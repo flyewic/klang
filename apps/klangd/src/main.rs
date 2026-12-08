@@ -2,6 +2,7 @@
 
 mod engine_actor;
 mod server;
+mod telemetry_server;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -11,9 +12,9 @@ use clap::Parser;
 use engine_actor::EngineHandle;
 use klang_config::ConfigStore;
 use klang_engine::KlangEngine;
-use klang_protocol::default_control_socket_path;
+use klang_protocol::{default_control_socket_path, default_telemetry_socket_path};
 use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -28,6 +29,11 @@ struct Args {
     /// `$XDG_RUNTIME_DIR/klang/control.sock`).
     #[arg(long)]
     socket: Option<PathBuf>,
+
+    /// Override telemetry socket path (defaults to `$KLANG_TELEMETRY_SOCKET` or
+    /// `$XDG_RUNTIME_DIR/klang/telemetry.sock`).
+    #[arg(long)]
+    telemetry_socket: Option<PathBuf>,
 
     /// Override configuration directory (defaults to `$KLANG_CONFIG_DIR` or
     /// `$XDG_CONFIG_HOME/klang` with `/etc/klang` fallback).
@@ -52,11 +58,22 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let socket_path = args
-        .socket
-        .or_else(|| std::env::var_os("KLANG_CONTROL_SOCKET").map(PathBuf::from))
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(default_control_socket_path);
+    let socket_path = resolve_path(
+        args.socket,
+        "KLANG_CONTROL_SOCKET",
+        default_control_socket_path,
+    );
+    let telemetry_socket_path = resolve_path(
+        args.telemetry_socket,
+        "KLANG_TELEMETRY_SOCKET",
+        default_telemetry_socket_path,
+    );
+    if socket_path == telemetry_socket_path {
+        bail!(
+            "control socket and telemetry socket must not point to the same path ({})",
+            socket_path.display()
+        );
+    }
     let store = args
         .config_dir
         .or_else(|| std::env::var_os("KLANG_CONFIG_DIR").map(PathBuf::from))
@@ -80,6 +97,7 @@ async fn main() -> Result<()> {
 
     let is_live = engine.is_live();
     let active_profile = engine.active_profile().map(str::to_owned);
+    let telemetry_hub = engine.telemetry_hub();
     let banner = klang_engine::engine_banner();
     info!(
         protocol = banner.protocol,
@@ -89,43 +107,47 @@ async fn main() -> Result<()> {
         config_dir = %config_root.display(),
         active_profile = active_profile.as_deref().unwrap_or("none"),
         socket = %socket_path.display(),
+        telemetry_socket = %telemetry_socket_path.display(),
         "starting klangd"
     );
 
     let (engine, engine_thread) = EngineHandle::spawn(engine)?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (telemetry_shutdown_tx, telemetry_shutdown_rx) = watch::channel(false);
+    let signal_telemetry_tx = telemetry_shutdown_tx.clone();
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         if shutdown_tx.send(()).is_err() {
-            // Server already exited.
+            // Control server already exited.
+        }
+        signal_telemetry_tx.send_replace(true);
+    });
+
+    let telemetry_task = tokio::spawn(async move {
+        if let Err(err) = telemetry_server::serve_telemetry_socket(
+            &telemetry_socket_path,
+            telemetry_hub,
+            telemetry_shutdown_rx,
+        )
+        .await
+        {
+            warn!(error = %err, "telemetry socket server exited with error");
         }
     });
 
-    let reconcile_task = is_live.then(|| {
-        let reconcile_engine = engine.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(LIVE_RECONCILE_INTERVAL);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                match reconcile_engine.reconcile_streams().await {
-                    Ok(updated) if updated > 0 => {
-                        debug!(updated, "auto-routed active streams");
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!(error = %err.message, code = ?err.code, "periodic stream reconciliation failed");
-                    }
-                }
-            }
-        })
-    });
+    let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone()));
 
     let result = server::serve_control_socket(&socket_path, engine.clone(), shutdown_rx).await;
     if let Some(handle) = reconcile_task {
         handle.abort();
+    }
+    telemetry_shutdown_tx.send_replace(true);
+    if tokio::time::timeout(Duration::from_secs(2), telemetry_task)
+        .await
+        .is_err()
+    {
+        warn!("telemetry socket server did not exit within timeout");
     }
     engine.shutdown().await;
     drop(engine);
@@ -133,6 +155,32 @@ async fn main() -> Result<()> {
         warn!(?err, "klang-engine thread panicked on shutdown");
     }
     result
+}
+
+fn resolve_path(cli: Option<PathBuf>, env_key: &str, default: fn() -> PathBuf) -> PathBuf {
+    cli.or_else(|| std::env::var_os(env_key).map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default)
+}
+
+fn spawn_reconcile_task(reconcile_engine: EngineHandle) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(LIVE_RECONCILE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            match reconcile_engine.reconcile_streams().await {
+                Ok(updated) if updated > 0 => {
+                    debug!(updated, "auto-routed active streams");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err.message, code = ?err.code, "periodic stream reconciliation failed");
+                }
+            }
+        }
+    })
 }
 
 async fn wait_for_shutdown_signal() {

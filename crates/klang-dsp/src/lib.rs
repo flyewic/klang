@@ -9,6 +9,7 @@ mod chain;
 mod descriptor;
 mod effect;
 mod meter;
+mod processor;
 mod smoother;
 mod spectrum;
 
@@ -28,6 +29,9 @@ pub use descriptor::{EffectCategory, EffectDescriptor, ParameterDescriptor, Para
 pub use effect::AudioEffect;
 pub use meter::{
     AtomicMeterSnapshot, LinearMeterReading, METER_FLOOR_DB, MeterReading, StereoMeter,
+};
+pub use processor::{
+    DspCommand, DspNodeController, DspNodeProcessor, InitialNodeGain, dsp_node_channel,
 };
 pub use smoother::OnePoleSmoother;
 pub use spectrum::{

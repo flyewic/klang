@@ -36,6 +36,15 @@ pub fn connect_or_mock() -> Box<dyn PipeWireBackend> {
     }
 }
 
+/// Real-time stereo audio processor attached to a Klang-managed virtual node.
+///
+/// Implementations run inside PipeWire's RT `process` callback and must never allocate,
+/// acquire blocking locks, perform syscalls, or panic.
+pub trait AudioProcessor: Send {
+    /// Processes planar stereo audio in-place (`left.len() == right.len()`).
+    fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]);
+}
+
 /// Abstraction over a live PipeWire daemon or an in-memory mock ([`MockPipeWire`]).
 pub trait PipeWireBackend: Send + std::fmt::Debug {
     /// Returns `true` when backed by a live PipeWire daemon.
@@ -106,6 +115,29 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
         gain_db: Option<f32>,
         muted: Option<bool>,
     ) -> Result<()>;
+
+    /// Attaches or replaces an inline real-time [`AudioProcessor`] on a Klang-managed virtual node.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::NotKlangManaged`] if `node_id` is invalid.
+    fn attach_audio_processor(
+        &mut self,
+        node_id: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        drop((node_id, processor));
+        Ok(())
+    }
+
+    /// Pumps one planar stereo audio block through a node's attached [`AudioProcessor`]
+    /// (supported by [`MockPipeWire`] for headless DSP/telemetry tests; no-op on live PipeWire).
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] if `node_id` does not exist.
+    fn pump_audio(&mut self, node_id: NodeId, left: &mut [f32], right: &mut [f32]) -> Result<()> {
+        let _ = (node_id, left, right);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

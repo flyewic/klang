@@ -2,12 +2,14 @@
 
 mod engine;
 mod state;
+mod telemetry;
 
 #[cfg(test)]
 mod tests;
 
 pub use engine::{DispatchOutcome, KlangEngine};
 pub use state::{EngineState, StreamTargetRecord};
+pub use telemetry::TelemetryHub;
 
 /// Summary of the core subsystem identifiers wired into `klang-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

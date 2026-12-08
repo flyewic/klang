@@ -3,12 +3,14 @@
 mod autoeq;
 mod convert;
 mod dispatch;
+mod dsp_runtime;
 mod history;
 mod ops;
 mod query;
 mod reconcile;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use klang_config::{ConfigStore, GlobalConfig};
 use klang_protocol::{
@@ -20,7 +22,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::state::{EngineState, HistoryStack, StreamTargetRecord};
+use crate::telemetry::TelemetryHub;
 use convert::map_cfg_err;
+use dsp_runtime::ManagedNodeDsp;
 
 /// Per-transaction touch log capturing only the PipeWire streams and hardware devices
 /// actually modified during a single `mutate` or `history.batch` call.
@@ -87,6 +91,8 @@ pub struct KlangEngine {
     pub(super) revision: Revision,
     pub(super) history: HistoryStack,
     pub(super) tx_log: TxTouchLog,
+    dsp_nodes: HashMap<NodeId, ManagedNodeDsp>,
+    telemetry: Arc<TelemetryHub>,
     next_rule_seq: u64,
     next_slot_seq: u64,
 }
@@ -105,6 +111,7 @@ impl KlangEngine {
                 &profile,
                 GainCeilingPolicy::Clamp,
             ));
+            engine.sync_all_virtual_dsp();
         }
         engine
     }
@@ -127,6 +134,7 @@ impl KlangEngine {
         let mut engine = Self::init_empty(backend, store);
         let profile = engine.store.load_profile(name).map_err(map_cfg_err)?;
         engine.apply_profile_config(Some(name.to_owned()), &profile, GainCeilingPolicy::Clamp)?;
+        engine.sync_all_virtual_dsp();
         Ok(engine)
     }
 
@@ -141,9 +149,32 @@ impl KlangEngine {
             revision: Revision::default(),
             history,
             tx_log: TxTouchLog::default(),
+            dsp_nodes: HashMap::new(),
+            telemetry: Arc::new(TelemetryHub::new()),
             next_rule_seq: 1,
             next_slot_seq: 1,
         }
+    }
+
+    /// Returns the shared wait-free [`TelemetryHub`] serving meters and on-demand FFT bins.
+    pub fn telemetry_hub(&self) -> Arc<TelemetryHub> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Pumps one stereo audio block through a virtual node's inline DSP chain (for headless
+    /// mock tests; no-op on live PipeWire).
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if `node_id` is unknown in the backend.
+    pub fn pump_mock_audio(
+        &mut self,
+        node_id: NodeId,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> Result<(), RpcError> {
+        self.backend
+            .pump_audio(PwNodeId(node_id.0), left, right)
+            .map_err(convert::map_pw_err)
     }
 
     /// Returns the current authoritative [`Revision`].
@@ -174,10 +205,12 @@ impl KlangEngine {
     /// Destroys all Klang-managed virtual nodes cleanly in PipeWire during daemon shutdown.
     pub fn shutdown(&mut self) {
         for vnode in &mut self.state.virtual_nodes {
-            if let Some(node_id) = vnode.node_id.take()
-                && let Err(err) = self.backend.destroy_virtual_node(PwNodeId(node_id.0))
-            {
-                warn!(node_id = node_id.0, error = %err, "failed to destroy virtual node on shutdown");
+            if let Some(node_id) = vnode.node_id.take() {
+                self.dsp_nodes.remove(&node_id);
+                self.telemetry.unregister_node(node_id);
+                if let Err(err) = self.backend.destroy_virtual_node(PwNodeId(node_id.0)) {
+                    warn!(node_id = node_id.0, error = %err, "failed to destroy virtual node on shutdown");
+                }
             }
         }
     }
@@ -194,8 +227,9 @@ impl KlangEngine {
             };
         }
 
+        let prev_revision = self.revision;
         let params = req.params.clone().unwrap_or(Value::Null);
-        match self.dispatch_method(source, req.method.as_str(), params) {
+        let outcome = match self.dispatch_method(source, req.method.as_str(), params) {
             Ok((value, events)) => DispatchOutcome {
                 response: RpcResponse {
                     jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
@@ -208,7 +242,11 @@ impl KlangEngine {
                 response: RpcResponse::err(Some(req.id.clone()), err),
                 events: Vec::new(),
             },
+        };
+        if self.revision != prev_revision {
+            self.sync_all_virtual_dsp();
         }
+        outcome
     }
 
     pub(super) fn record_stream_touch(
