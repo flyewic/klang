@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use klang_client::{ClientConfig, KlangClient};
 use klang_config::ConfigStore;
+use klang_engine::KlangEngine;
 use klang_protocol::{
     CreateVirtualParams, Decibels, RequestId, Revision, RpcOutcome, SetGainParams, UndoRedoParams,
     VirtualNodeKind, decode_line,
@@ -12,12 +13,14 @@ use klang_pw::MockPipeWire;
 
 use super::*;
 
-fn test_engine(dir: &Path) -> Arc<Mutex<KlangEngine>> {
+fn test_engine(dir: &Path) -> EngineHandle {
     let store = ConfigStore::new(dir.join("config"));
-    Arc::new(Mutex::new(KlangEngine::new(
+    let (handle, _thread) = EngineHandle::spawn(KlangEngine::new(
         Box::new(MockPipeWire::seeded_desktop()),
         store,
-    )))
+    ))
+    .unwrap();
+    handle
 }
 
 async fn wait_for_socket(sock: &Path) {
@@ -38,7 +41,7 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let sock_clone = sock.clone();
-    let engine_clone = Arc::clone(&engine);
+    let engine_clone = engine.clone();
     let server_task = tokio::spawn(async move {
         serve_control_socket(&sock_clone, engine_clone, shutdown_rx)
             .await
@@ -157,8 +160,8 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     server_task.await.unwrap();
 }
 
-#[test]
-fn subscription_rejects_invalid_jsonrpc_version() {
+#[tokio::test]
+async fn subscription_rejects_invalid_jsonrpc_version() {
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
@@ -173,7 +176,8 @@ fn subscription_rejects_invalid_jsonrpc_version() {
         &events_tx,
         &mut client_source,
         &mut subscribed,
-    );
+    )
+    .await;
     assert!(matches!(
         sub_resp.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
@@ -189,7 +193,8 @@ fn subscription_rejects_invalid_jsonrpc_version() {
         &events_tx,
         &mut client_source,
         &mut subscribed,
-    );
+    )
+    .await;
     assert!(matches!(
         unsub_resp.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
@@ -323,8 +328,8 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
         .unwrap();
 }
 
-#[test]
-fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error() {
+#[tokio::test]
+async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error() {
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(4);
@@ -337,7 +342,8 @@ fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error() {
         &events_tx,
         &mut client_source,
         &mut subscribed,
-    );
+    )
+    .await;
     assert!(matches!(
         malformed_req.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
@@ -349,7 +355,8 @@ fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error() {
         &events_tx,
         &mut client_source,
         &mut subscribed,
-    );
+    )
+    .await;
     assert!(matches!(
         syntax_err.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::PARSE_ERROR
@@ -366,4 +373,32 @@ fn verify_owned_directory_rejects_symlink() {
 
     assert!(verify_owned_directory(&real).is_ok());
     assert!(verify_owned_directory(&link).is_err());
+}
+
+#[tokio::test]
+async fn write_response_line_sends_error_fallback_on_oversized_response() {
+    let (server_stream, client_stream) = UnixStream::pair().unwrap();
+    let (_server_read, mut server_write) = server_stream.into_split();
+    let (client_read, _client_write) = client_stream.into_split();
+    let mut client_reader = BufReader::new(client_read);
+
+    let huge = "x".repeat(MAX_LINE_BYTES + 128);
+    let oversized = RpcResponse {
+        jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+        id: Some(RequestId::Number(77)),
+        outcome: RpcOutcome::Result(Value::String(huge)),
+    };
+
+    write_response_line(&mut server_write, &oversized)
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    client_reader.read_line(&mut line).await.unwrap();
+    let decoded: RpcResponse = decode_line(&line).unwrap();
+    assert_eq!(decoded.id, Some(RequestId::Number(77)));
+    assert!(matches!(
+        decoded.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INTERNAL_ERROR
+    ));
 }

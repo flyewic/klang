@@ -8,10 +8,8 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
-use klang_engine::KlangEngine;
 use klang_protocol::{
     ClientSource, EventNotification, EventTopic, HelloParams, MAX_LINE_BYTES, RpcError,
     RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, default_runtime_dir,
@@ -24,6 +22,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
 
+use crate::engine_actor::EngineHandle;
+
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
 /// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
@@ -34,7 +34,7 @@ const EVENT_BROADCAST_CAPACITY: usize = 256;
 /// the socket.
 pub(crate) async fn serve_control_socket(
     socket_path: &Path,
-    engine: Arc<Mutex<KlangEngine>>,
+    engine: EngineHandle,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
@@ -57,7 +57,7 @@ pub(crate) async fn serve_control_socket(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
-                        let engine_clone = Arc::clone(&engine);
+                        let engine_clone = engine.clone();
                         let events_clone = events_tx.clone();
                         tokio::spawn(async move {
                             handle_connection(stream, engine_clone, events_clone).await;
@@ -71,9 +71,7 @@ pub(crate) async fn serve_control_socket(
         }
     }
 
-    if let Ok(mut guard) = engine.lock() {
-        guard.shutdown();
-    }
+    engine.shutdown().await;
     if socket_path.exists() {
         drop(fs::remove_file(socket_path));
     }
@@ -111,9 +109,9 @@ fn verify_owned_directory(dir: &Path) -> Result<()> {
             dir.display()
         );
     }
-    if let Ok(self_meta) = fs::metadata("/proc/self")
-        && meta.uid() != self_meta.uid()
-    {
+    let self_meta =
+        fs::metadata("/proc/self").context("reading /proc/self to verify runtime dir ownership")?;
+    if meta.uid() != self_meta.uid() {
         bail!(
             "runtime dir {} is owned by uid {}, expected uid {}",
             dir.display(),
@@ -164,7 +162,7 @@ async fn ensure_socket_path_available(socket_path: &Path) -> Result<()> {
 
 async fn handle_connection(
     stream: UnixStream,
-    engine: Arc<Mutex<KlangEngine>>,
+    engine: EngineHandle,
     events_tx: broadcast::Sender<EventNotification>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -213,7 +211,8 @@ async fn handle_connection(
                             &events_tx,
                             &mut client_source,
                             &mut subscribed,
-                        );
+                        )
+                        .await;
                         buf.clear();
                         if write_json_line(&mut write_half, &response).await.is_err() {
                             break;
@@ -244,9 +243,9 @@ async fn handle_connection(
     }
 }
 
-fn process_line(
+async fn process_line(
     buf: &[u8],
-    engine: &Arc<Mutex<KlangEngine>>,
+    engine: &EngineHandle,
     events_tx: &broadcast::Sender<EventNotification>,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
@@ -301,15 +300,7 @@ fn process_line(
         _ => {}
     }
 
-    let outcome = {
-        let Ok(mut guard) = engine.lock() else {
-            return RpcResponse::err(
-                Some(req.id),
-                RpcError::new(RpcErrorCode::INTERNAL_ERROR, "engine lock poisoned"),
-            );
-        };
-        guard.handle_request(*client_source, &req)
-    };
+    let outcome = engine.handle_request(*client_source, req).await;
 
     for event in outcome.events {
         drop(events_tx.send(event));

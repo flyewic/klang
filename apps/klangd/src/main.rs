@@ -1,13 +1,14 @@
 //! `klangd` headless PipeWire audio routing and real-time DSP daemon.
 
+mod engine_actor;
 mod server;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use engine_actor::EngineHandle;
 use klang_config::ConfigStore;
 use klang_engine::KlangEngine;
 use klang_protocol::default_control_socket_path;
@@ -91,7 +92,7 @@ async fn main() -> Result<()> {
         "starting klangd"
     );
 
-    let engine = Arc::new(Mutex::new(engine));
+    let (engine, engine_thread) = EngineHandle::spawn(engine)?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -102,35 +103,34 @@ async fn main() -> Result<()> {
     });
 
     let reconcile_task = is_live.then(|| {
-        let reconcile_engine = Arc::clone(&engine);
+        let reconcile_engine = engine.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(LIVE_RECONCILE_INTERVAL);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                match reconcile_engine.lock() {
-                    Ok(mut guard) => match guard.reconcile_streams() {
-                        Ok(updated) if updated > 0 => {
-                            debug!(updated, "auto-routed active streams");
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!(error = %err.message, code = ?err.code, "periodic stream reconciliation failed");
-                        }
-                    },
+                match reconcile_engine.reconcile_streams().await {
+                    Ok(updated) if updated > 0 => {
+                        debug!(updated, "auto-routed active streams");
+                    }
+                    Ok(_) => {}
                     Err(err) => {
-                        warn!(error = %err, "engine lock poisoned during reconciliation");
-                        break;
+                        warn!(error = %err.message, code = ?err.code, "periodic stream reconciliation failed");
                     }
                 }
             }
         })
     });
 
-    let result = server::serve_control_socket(&socket_path, engine, shutdown_rx).await;
+    let result = server::serve_control_socket(&socket_path, engine.clone(), shutdown_rx).await;
     if let Some(handle) = reconcile_task {
         handle.abort();
+    }
+    engine.shutdown().await;
+    drop(engine);
+    if let Err(err) = engine_thread.join() {
+        warn!(?err, "klang-engine thread panicked on shutdown");
     }
     result
 }
