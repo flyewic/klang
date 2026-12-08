@@ -116,7 +116,7 @@ Because multiple clients (`klang-gui`, `klang` CLI, scripts/agents, `klang-contr
   - `label`: human-readable description (e.g. `"Agent: Cut 250 Hz -3.0 dB on Mic"`)
   - `inverse`: exact reverse patch pushed onto a bounded undo/redo ring buffer (default 100 entries)
 - **Coalescing:** Rapid continuous updates to the same parameter from the same client (e.g. dragging a fader or moving a MIDI slider within 300 ms) coalesce into a single undo entry.
-- **Batch transactions:** A client (such as an agent running `klang batch`) can bundle multiple operations into a single `batch` transaction so one `history.undo` reverts the entire action.
+- **Batch transactions:** A client can call `history.batch` to bundle multiple operations into a single transaction so one `history.undo` reverts the entire action.
 - **Result:** Pressing `Ctrl+Z` in `klang-gui` or running `klang undo` undoes the exact same unified timeline.
 
 ---
