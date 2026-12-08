@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -25,6 +31,8 @@ jobs:
             target: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install PipeWire & native build dependencies
         run: |
@@ -53,7 +61,7 @@ jobs:
 
       - name: Package release tarball
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           stage="klang-${TAG}-${TARGET}"
@@ -76,6 +84,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
@@ -100,11 +110,15 @@ jobs:
         working-directory: dist
         run: sha256sum *.tar.xz > SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Publish or upload GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "${TAG}" dist/*.tar.xz dist/SHA256SUMS.txt \
-            --title "Klang ${TAG}" \
-            --generate-notes
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.xz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" dist/*.tar.xz dist/SHA256SUMS.txt \
+              --title "Klang ${TAG}" \
+              --generate-notes
+          fi

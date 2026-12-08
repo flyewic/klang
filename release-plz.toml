@@ -1,0 +1,18 @@
+[workspace]
+# Internal workspace crates are not published to crates.io; releases ship via GitHub Releases + Nix.
+publish = false
+git_tag_enable = false
+git_release_enable = false
+changelog_update = false
+pr_labels = ["type:chore"]
+pr_name = "chore(repo): release v{{ version }}"
+
+# Single release anchor for the workspace: creates one `vX.Y.Z` tag, GitHub Release, and updates root CHANGELOG.md.
+[[package]]
+name = "klangd"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "Klang v{{ version }}"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
