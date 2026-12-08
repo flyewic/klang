@@ -73,5 +73,5 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 ### M6: Plugin Ecosystem & Extensibility
 - See [Plugin Architecture](plugins.md) for the full design.
 - **Out-of-process integration plugins:** `plugin.toml` manifest, `klangd` process supervisor with backoff/logs, `plugins.*` RPC namespace, `klang plugin` CLI commands, and thin client SDKs over `control.sock`.
-- **In-daemon automation scripts:** Embedded Luau or LuaJIT (`mlua`) on the off-RT control thread with event hooks, execution budgets, hot-reload, and generated editor type definitions.
+- **In-daemon automation scripts:** Embedded Luau (`mlua`) on the off-RT control thread with event hooks, execution budgets, hot-reload, and generated `klang.d.luau` type definitions.
 - **Native real-time DSP plugins:** CLAP (`clack-host`) and LV2 hosting behind `klang_dsp::AudioEffect` with preset state serialization.

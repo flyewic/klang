@@ -24,8 +24,9 @@ use tracing::{debug, info, warn};
 
 use crate::engine_actor::EngineHandle;
 use crate::plugins::PluginSupervisor;
+use crate::scripts::ScriptHost;
 
-const EVENT_BROADCAST_CAPACITY: usize = 256;
+pub(crate) const EVENT_BROADCAST_CAPACITY: usize = 256;
 
 /// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
 ///
@@ -37,6 +38,8 @@ pub(crate) async fn serve_control_socket(
     socket_path: &Path,
     engine: EngineHandle,
     plugins: PluginSupervisor,
+    scripts: ScriptHost,
+    events_tx: broadcast::Sender<EventNotification>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
@@ -48,7 +51,26 @@ pub(crate) async fn serve_control_socket(
         .with_context(|| format!("setting 0600 permissions on {}", socket_path.display()))?;
     info!(path = %socket_path.display(), "klangd control socket listening");
 
-    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    // Spawn off-RT Luau script event dispatcher subscribed to daemon events.
+    let mut script_events_rx = events_tx.subscribe();
+    let script_engine = engine.clone();
+    let script_host = scripts.clone();
+    let script_events_tx = events_tx.clone();
+    let script_task = tokio::spawn(async move {
+        loop {
+            match script_events_rx.recv().await {
+                Ok(evt) => {
+                    script_host
+                        .dispatch_event(&evt, &script_engine, &script_events_tx)
+                        .await;
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "Luau script event dispatcher lagged");
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
 
     loop {
         tokio::select! {
@@ -61,9 +83,17 @@ pub(crate) async fn serve_control_socket(
                     Ok((stream, _addr)) => {
                         let engine_clone = engine.clone();
                         let plugins_clone = plugins.clone();
+                        let scripts_clone = scripts.clone();
                         let events_clone = events_tx.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, engine_clone, plugins_clone, events_clone).await;
+                            handle_connection(
+                                stream,
+                                engine_clone,
+                                plugins_clone,
+                                scripts_clone,
+                                events_clone,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -74,6 +104,7 @@ pub(crate) async fn serve_control_socket(
         }
     }
 
+    script_task.abort();
     plugins.shutdown_all().await;
     engine.shutdown().await;
     if socket_path.exists() {
@@ -168,6 +199,7 @@ async fn handle_connection(
     stream: UnixStream,
     engine: EngineHandle,
     plugins: PluginSupervisor,
+    scripts: ScriptHost,
     events_tx: broadcast::Sender<EventNotification>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -214,6 +246,7 @@ async fn handle_connection(
                             &buf,
                             &engine,
                             &plugins,
+                            &scripts,
                             &events_tx,
                             &mut client_source,
                             &mut subscribed,
@@ -253,6 +286,7 @@ async fn process_line(
     buf: &[u8],
     engine: &EngineHandle,
     plugins: &PluginSupervisor,
+    scripts: &ScriptHost,
     events_tx: &broadcast::Sender<EventNotification>,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
@@ -309,6 +343,9 @@ async fn process_line(
 
     if PluginSupervisor::handles_method(&req.method) {
         return plugins.handle_request(&req).await;
+    }
+    if ScriptHost::handles_method(&req.method) {
+        return scripts.handle_request(&req).await;
     }
 
     let outcome = engine.handle_request(*client_source, req).await;

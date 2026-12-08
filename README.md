@@ -37,7 +37,7 @@ Then enable `services.klangd.enable = true;` via `klang.homeManagerModules.defau
 
 - [Architecture](docs/architecture.md) — daemon-centric design, PipeWire inline DSP, WirePlumber coexistence, crate layering
 - [Socket Protocol](docs/protocol.md) — NDJSON JSON-RPC 2.0 `control.sock` + binary `telemetry.sock` specification
-- [Plugin Architecture](docs/plugins.md): out-of-process integrations, Luau/LuaJIT scripting, and CLAP/LV2 DSP hosting
+- [Plugin Architecture](docs/plugins.md): out-of-process integrations, sandboxed Luau scripting, and CLAP/LV2 DSP hosting
 - [Roadmap](docs/roadmap.md): milestones (M0-M6)
 - [GUI Design Notes](docs/design.md): thin-client contract and CPUI desktop design notes
 - [Contributing](CONTRIBUTING.md) — dev setup, architecture rules, testing, and PR guidelines

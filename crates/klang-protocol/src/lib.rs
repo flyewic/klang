@@ -26,9 +26,10 @@ pub use methods::{
     LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult,
     PluginRestartPolicy, PluginRuntimeState, PortInfo, PortPair, ProfileNameParams, ProfileSummary,
     RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
+    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{

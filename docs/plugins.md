@@ -5,7 +5,7 @@ Klang separates extensibility into **three distinct tiers** based on latency, I/
 | Tier | Domain | Mechanism | Runs Where | Latency Budget |
 |---|---|---|---|---|
 | **1. Integration Plugins** | Hardware bridges, network protocols, weird setups (MIDI, OSC, Stream Deck HID, OBS, serial, D-Bus, Home Assistant) | Out-of-process binaries/scripts speaking `control.sock` + `telemetry.sock` | Separate OS process | 1 to 50 ms (~15 to 50 µs UDS overhead) |
-| **2. Automation Scripts** | Reactive routing, ducking, conditional profile switches, custom event hooks | Embedded **Luau** or **LuaJIT** (`mlua`) | Off-RT control thread in `klangd` | < 1 ms |
+| **2. Automation Scripts** | Reactive routing, ducking, conditional profile switches, custom event hooks | Embedded **Luau** (`mlua`) | Off-RT control thread in `klangd` | < 1 ms |
 | **3. Audio DSP Plugins** | Custom effects inside PipeWire `pw_filter` chains | Native **CLAP** and **LV2** behind `klang_dsp::AudioEffect` | PipeWire RT audio thread (or guarded DSP host) | < 5.3 ms (256 frames @ 48 kHz), zero allocs |
 
 ---
@@ -65,34 +65,31 @@ When a plugin is enabled, `klangd` (or an optional standalone `systemd --user` u
 
 ---
 
-## Tier 2: In-Daemon Automation Scripts (Luau / LuaJIT)
+## Tier 2: In-Daemon Automation Scripts (Sandboxed Luau)
 
-For lightweight reactive logic that does not need external hardware or network I/O (ducking music when a call starts, routing specific streams by complex metadata predicates, toggling presets on device hotplug), spawning a separate daemon can feel heavy.
+For lightweight reactive logic that does not need external hardware or network I/O (ducking music when a call starts, routing specific streams by metadata predicates, toggling presets on profile changes), spawning a separate daemon can feel heavy.
 
-Klang's optional scripting layer embeds **Luau** or **LuaJIT** via `mlua`, running strictly on the off-RT control thread.
+Klang embeds **Luau** via `mlua` (`luau` + `sandbox(true)`), running strictly on the off-RT control plane with an 8 MiB memory ceiling and a 50 ms / 100k-interrupt execution budget per callback.
 
-### Why Luau / LuaJIT
+### Type Safety & Linting (`klang.d.luau`)
 
-- **PipeWire ecosystem fit:** WirePlumber itself uses Lua, as do Neovim and mpv. Linux audio power users already know the language.
-- **Performance and footprint:** Both Luau and LuaJIT start in microseconds, have tiny binary overhead, and run much faster than general-purpose pure-Rust scripting engines.
-- **Sandboxing and tooling (Luau vs. LuaJIT):**
-  - **Luau (default candidate):** Built-in sandboxing with safe standard libraries, optional gradual static typing, predictable memory/execution limits, and `luau-lsp` editor autocomplete using generated `.d.luau` definitions.
-  - **LuaJIT (alternative candidate):** Peak runtime throughput and Lua 5.1 familiarity, though sandboxing untrusted scripts requires more care and it lacks native static typing.
-  - The final choice between Luau and LuaJIT will be locked in at the start of M6 via a short benchmark and `mlua` integration spike.
+- Export the canonical type definitions via `klang script types --out ~/.config/klang/scripts/klang.d.luau` (or `scripts.types` RPC) and pass them to `luau-lsp` as a definition file (`luau-lsp.types.definitionFiles` in editor settings or `luau-lsp analyze --definitions=...`) for autocomplete and `--!strict` static type checking.
+- `klang script check <file.luau>` (and `scripts.check` RPC) compiles and dry-run loads scripts inside a fresh sandbox, warning if `--!strict` is missing and rejecting syntax errors, unknown event topics, `require` calls, top-level mutations, or runaway loops. Static type checking itself is performed by `luau-lsp` / `luau-analyze` against `klang.d.luau`.
+- RPC namespace (`scripts.*`): `scripts.list`, `scripts.reload`, `scripts.check`, `scripts.types`.
 
 ### Script Lifecycle & Safety Rails
 
-- Scripts live in `$XDG_CONFIG_HOME/klang/scripts/*.luau` (or `*.lua`) and hot-reload on file change (or via `klang script reload`).
-- **Never on the RT audio thread:** Scripts run only in response to control-plane events (`on_node_added`, `on_node_removed`, `on_stream_routed`, `on_profile_changed`, `on_device_hotplug`, timers).
-- **Bounded execution:** Every callback runs with an instruction/time budget so an accidental infinite loop is aborted cleanly instead of stalling `klangd`.
-- **Transactional mutations:** Script calls into the `klang` API execute normal `klang-engine` transactions (`source = "script:<name>"`), respecting safety ceilings and unified undo history.
+- Scripts live in `$XDG_CONFIG_HOME/klang/scripts/*.luau` (`.d.luau` type files are ignored) and reload via `klang script reload` (or `scripts.reload`).
+- **Never on the RT audio thread:** Scripts run off-RT on blocking worker threads in response to control-plane `EventNotification`s (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `status`). Events emitted by `ClientSource::Script`, `history` events, and undo/redo replays are skipped to prevent feedback loops.
+- **Bounded execution & sandbox:** `StdLib::PACKAGE` and `require` are removed before `lua.sandbox(true)`. Every load and callback runs with a 50 ms / 100k-interrupt budget (100 ms total per event) and an 8 MiB VM memory cap.
+- **Transactional mutations:** `klang.set_gain`, `klang.set_mute`, `klang.set_solo`, `klang.set_mono`, and `klang.load_profile` execute normal `klang-engine` transactions (`source = "script"`), respecting safety ceilings and unified undo history.
 
 ```lua
--- Example: duck music when Discord voice stream becomes active
-klang.on("node.added", function(node)
-  if node.app_name == "Discord" and node.media_class == "Stream/Output/Audio" then
-    klang.set_gain("klang.sink.music", -6.0, { label = "Auto-duck for Discord" })
-  end
+--!strict
+-- Example: duck music when mixer state changes
+klang.on("mixer", function(evt: KlangEvent)
+  klang.set_gain("music", -6.0)
+  klang.log("info", "ducked music on rev " .. tostring(evt.revision))
 end)
 ```
 
@@ -139,6 +136,7 @@ klang plugin logs <id> [--lines <N>]
 klang script list
 klang script check <path>
 klang script reload
+klang script types [--out <path>]
 
 # Tier 3: Native DSP plugins
 klang dsp plugins

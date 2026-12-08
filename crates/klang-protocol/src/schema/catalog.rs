@@ -11,10 +11,11 @@ use crate::methods::{
     HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
     ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
     PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
+    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
+    ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams, SetDefaultParams,
+    SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SubscribeParams,
+    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -40,6 +41,7 @@ pub fn protocol_schema() -> ProtocolSchema {
     methods.extend(mixer_methods());
     methods.extend(dsp_methods());
     methods.extend(profile_history_event_methods());
+    methods.extend(plugin_and_script_methods());
     ProtocolSchema {
         protocol: PROTOCOL_VERSION.to_owned(),
         methods,
@@ -360,6 +362,11 @@ fn profile_history_event_methods() -> Vec<MethodSchema> {
             Some(schema_value::<SubscribeParams>()),
             None,
         ),
+    ]
+}
+
+fn plugin_and_script_methods() -> Vec<MethodSchema> {
+    vec![
         entry(
             method::PLUGINS_LIST,
             "List discovered Tier 1 out-of-process integration plugins and their runtime state.",
@@ -395,6 +402,30 @@ fn profile_history_event_methods() -> Vec<MethodSchema> {
             "Return recent captured stderr log lines for an integration plugin.",
             Some(schema_value::<PluginLogsParams>()),
             Some(schema_value::<PluginLogsResult>()),
+        ),
+        entry(
+            method::SCRIPTS_LIST,
+            "List discovered Tier 2 Luau automation scripts and their registered hooks.",
+            None,
+            Some(schema_value::<Vec<ScriptInfo>>()),
+        ),
+        entry(
+            method::SCRIPTS_RELOAD,
+            "Reload all Luau automation scripts from the scripts directory.",
+            None,
+            Some(schema_value::<Vec<ScriptInfo>>()),
+        ),
+        entry(
+            method::SCRIPTS_CHECK,
+            "Validate and lint a Luau automation script inside the sandbox without applying mutations.",
+            Some(schema_value::<ScriptCheckParams>()),
+            Some(schema_value::<ScriptCheckResult>()),
+        ),
+        entry(
+            method::SCRIPTS_TYPES,
+            "Return the canonical klang.d.luau type definition file for --!strict checking and luau-lsp.",
+            None,
+            Some(schema_value::<ScriptTypesResult>()),
         ),
     ]
 }

@@ -13,6 +13,10 @@ use klang_pw::MockPipeWire;
 
 use super::*;
 
+fn test_scripts(dir: &Path) -> ScriptHost {
+    ScriptHost::new(dir.join("scripts"))
+}
+
 fn test_plugins(dir: &Path) -> PluginSupervisor {
     PluginSupervisor::new(
         vec![dir.join("plugins")],
@@ -52,10 +56,19 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
     let sock_clone = sock.clone();
     let engine_clone = engine.clone();
     let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
+    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
     let server_task = tokio::spawn(async move {
-        serve_control_socket(&sock_clone, engine_clone, plugins, shutdown_rx)
-            .await
-            .unwrap();
+        serve_control_socket(
+            &sock_clone,
+            engine_clone,
+            plugins,
+            scripts,
+            events_tx,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
     });
 
     wait_for_socket(&sock).await;
@@ -141,18 +154,30 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let sock_clone = sock.clone();
     let engine_one = test_engine(dir.path());
     let plugins_one = test_plugins(dir.path());
+    let scripts_one = test_scripts(dir.path());
+    let (events_tx_one, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
     let server_task = tokio::spawn(async move {
-        serve_control_socket(&sock_clone, engine_one, plugins_one, shutdown_rx)
-            .await
-            .unwrap();
+        serve_control_socket(
+            &sock_clone,
+            engine_one,
+            plugins_one,
+            scripts_one,
+            events_tx_one,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
     });
     wait_for_socket(&sock).await;
 
     let (_tx2, rx2) = oneshot::channel();
+    let (events_tx_two, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
     let second_err = serve_control_socket(
         &sock,
         test_engine(dir.path()),
         test_plugins(dir.path()),
+        test_scripts(dir.path()),
+        events_tx_two,
         rx2,
     )
     .await
@@ -181,6 +206,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(dir.path());
     let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
     let mut client_source = ClientSource::Script;
     let mut subscribed = HashSet::new();
@@ -191,6 +217,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
         bad_sub,
         &engine,
         &plugins,
+        &scripts,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -209,6 +236,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
         bad_unsub,
         &engine,
         &plugins,
+        &scripts,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -226,6 +254,7 @@ async fn lagged_event_subscriber_is_disconnected() {
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(dir.path());
     let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
@@ -233,6 +262,7 @@ async fn lagged_event_subscriber_is_disconnected() {
         server_stream,
         engine,
         plugins,
+        scripts,
         events_tx.clone(),
     ));
     let (client_read, mut client_write) = client_stream.into_split();
@@ -287,6 +317,7 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(dir.path());
     let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
@@ -294,6 +325,7 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
         server_stream,
         engine,
         plugins,
+        scripts,
         events_tx.clone(),
     ));
     let (client_read, mut client_write) = client_stream.into_split();
@@ -364,6 +396,7 @@ async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error(
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(dir.path());
     let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(4);
     let mut client_source = ClientSource::Script;
     let mut subscribed = HashSet::new();
@@ -372,6 +405,7 @@ async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error(
         b"{\"foo\":1}\n",
         &engine,
         &plugins,
+        &scripts,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -386,6 +420,7 @@ async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error(
         b"{not json\n",
         &engine,
         &plugins,
+        &scripts,
         &events_tx,
         &mut client_source,
         &mut subscribed,

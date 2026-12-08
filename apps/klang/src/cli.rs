@@ -189,6 +189,13 @@ pub(crate) enum Command {
         action: PluginCommand,
     },
 
+    /// Manage Tier 2 sandboxed Luau automation scripts and `.d.luau` type definitions.
+    Script {
+        /// Script action.
+        #[command(subcommand)]
+        action: ScriptCommand,
+    },
+
     /// Stream live `events.notify` push deltas from `klangd`.
     Watch {
         /// Topics to subscribe to (defaults to all topics).
@@ -344,6 +351,25 @@ pub(crate) enum PluginCommand {
         /// Maximum number of recent lines to display.
         #[arg(long, default_value_t = 100)]
         lines: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ScriptCommand {
+    /// List discovered Luau automation scripts and their registered hooks.
+    List,
+    /// Reload all Luau automation scripts in `klangd`.
+    Reload,
+    /// Validate and lint a `.luau` script inside the sandbox without applying mutations.
+    Check {
+        /// Path to the `.luau` script file to check.
+        file: PathBuf,
+    },
+    /// Print or write the canonical `klang.d.luau` type definition file for `luau-lsp`.
+    Types {
+        /// Optional output path to write `klang.d.luau` instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
