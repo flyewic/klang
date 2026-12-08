@@ -10,6 +10,7 @@ members = [
   "crates/klang-engine",
   "crates/klang-protocol",
   "crates/klang-pw",
+  "crates/klang-ui",
   "xtask",
 ]
 
@@ -31,8 +32,10 @@ klang-pw = { path = "crates/klang-pw" }
 anyhow = "1.0"
 cargo_metadata = "0.23"
 clap = { version = "4.5", features = ["derive"] }
+cpui = { version = "0.1.4", features = ["jpeg", "webp"] }
 nnnoiseless = { version = "0.5", default-features = false }
 pipewire = "0.10.1"
+png = "0.18"
 realfft = "3.5"
 rtrb = "0.3"
 schemars = "1.0"

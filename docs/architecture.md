@@ -33,7 +33,7 @@ crates/
   klang-pw/          (Core)   PipeWire backend (`pipewire-rs`): graph watcher, metadata routing, `pw_filter` inline nodes, deterministic mock backend
   klang-config/      (Core)   Human-editable TOML config/profiles/presets under `$XDG_CONFIG_HOME/klang/`, atomic writes
   klang-engine/      (Engine) Headless daemon core composing `pw`, `dsp`, `config`, `protocol`, authoritative state & undo/redo log
-  klang-ui/          (Ui)     CPUI components & headless scene harness (used by `klang-gui`, parked)
+  klang-ui/          (Ui)     CPUI components & headless scene harness (used by `klang-gui`)
 
 xtask/               (Tool)   Workspace checks: fmt, crate layering, clippy (-D warnings), nextest, schema verification
 ```
@@ -46,7 +46,7 @@ Enforced automatically by `cargo xtask deps`:
 - **Client** (`klang-client`) depends only on `klang-protocol`.
 - **Effects** (`klang-effects`) depends only on `klang-dsp` (enforces a clean, portable `AudioEffect` contract).
 - **Engine** (`klang-engine`) depends only on `Core` and `Effects` crates (100% headless, testable without PipeWire via `MockPipeWire`).
-- **Ui** (`klang-ui`) depends only on `klang-protocol` + `cpui`.
+- **Ui** (`klang-ui`) depends only on `Core` crates (`klang-protocol`, `klang-dsp`) + `cpui`.
 - **App** crates wire one concrete binary together (`klangd` → `klang-engine`; `klang` → `klang-client`; `klang-gui` → `klang-client` + `klang-ui`; `klang-control` → `klang-client`).
 
 ---
