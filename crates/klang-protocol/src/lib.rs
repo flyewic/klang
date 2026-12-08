@@ -6,6 +6,8 @@
 mod error;
 mod jsonrpc;
 pub mod methods;
+mod schema;
+mod telemetry;
 mod types;
 
 /// Current Klang wire protocol version string.
@@ -20,12 +22,19 @@ pub use methods::{
     AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchOperation,
     BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspEffectParams,
     DspSlot, EqBand, EqFilterKind, EventNotification, HelloParams, HelloResult, HistoryEntry,
-    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo,
-    PortPair, PresetNameParams, ProfileNameParams, ProfileSummary, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
+    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadPresetParams, NodeInfo, PortInfo, PortPair, ProfileNameParams, ProfileSummary,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
+    SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
+};
+pub use schema::{MethodSchema, ProtocolSchema, protocol_schema};
+pub use telemetry::{
+    FLAG_HAS_FFT, MAX_FFT_BINS, MAX_TELEMETRY_NODES, METER_RECORD_BYTES, MeterRecord,
+    TELEMETRY_HEADER_BYTES, TELEMETRY_MAGIC, TELEMETRY_SUBSCRIBE_BYTES, TELEMETRY_VERSION,
+    TelemetryFrame, TelemetrySubscribe, decode_telemetry_frame, encode_telemetry_frame,
+    read_telemetry_frame, write_telemetry_frame,
 };
 pub use types::{
     ClientSource, Decibels, EventTopic, LinkId, NodeId, NodeKind, Pan, PortDirection, PortId,

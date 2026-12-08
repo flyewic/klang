@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -15,7 +16,7 @@ use crate::types::{
 // ---------------------------------------------------------------------------
 
 /// Parameters for `system.hello`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloParams {
     /// Requested protocol version (e.g. `"1.0"`).
     pub protocol: String,
@@ -26,7 +27,7 @@ pub struct HelloParams {
 }
 
 /// Result returned by `system.hello`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloResult {
     /// Negotiated protocol version.
     pub protocol: String,
@@ -39,7 +40,7 @@ pub struct HelloResult {
 }
 
 /// Live audio engine health returned by `system.status`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AudioStatus {
     /// Whether `klangd` is connected to a live PipeWire server (vs. mock/offline).
     pub pipewire_connected: bool,
@@ -61,7 +62,7 @@ pub struct AudioStatus {
 }
 
 /// Full point-in-time daemon state returned by `system.snapshot`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonSnapshot {
     /// Authoritative revision at which this snapshot was taken.
     pub revision: Revision,
@@ -86,7 +87,7 @@ pub struct DaemonSnapshot {
 // ---------------------------------------------------------------------------
 
 /// Summary of a PipeWire node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct NodeInfo {
     /// Live PipeWire node ID.
     pub id: NodeId,
@@ -107,7 +108,7 @@ pub struct NodeInfo {
 }
 
 /// Summary of a PipeWire port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PortInfo {
     /// Live PipeWire port ID.
     pub id: PortId,
@@ -123,7 +124,7 @@ pub struct PortInfo {
 }
 
 /// Summary of an active PipeWire link.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkInfo {
     /// Live PipeWire link ID.
     pub id: LinkId,
@@ -138,7 +139,7 @@ pub struct LinkInfo {
 }
 
 /// Parameters for `graph.list_nodes`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListNodesParams {
     /// Optional filter by node kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,7 +150,7 @@ pub struct ListNodesParams {
 }
 
 /// Parameters for `graph.list_ports`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListPortsParams {
     /// Optional filter to list ports belonging to a single node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,7 +158,7 @@ pub struct ListPortsParams {
 }
 
 /// Explicit port-to-port pair for `graph.link`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PortPair {
     /// Output port ID.
     pub output_port: PortId,
@@ -166,7 +167,7 @@ pub struct PortPair {
 }
 
 /// Parameters for `graph.link`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkParams {
     /// Source (output) node ID.
     pub output_node: NodeId,
@@ -178,7 +179,7 @@ pub struct LinkParams {
 }
 
 /// Parameters for `graph.unlink`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum UnlinkParams {
     /// Destroy a single link by its [`LinkId`].
@@ -196,7 +197,7 @@ pub enum UnlinkParams {
 }
 
 /// Parameters for `graph.set_default`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetDefaultParams {
     /// Whether to set the default sink or default source.
     pub kind: VirtualNodeKind,
@@ -205,7 +206,7 @@ pub struct SetDefaultParams {
 }
 
 /// Parameters for `graph.set_node_volume`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetNodeVolumeParams {
     /// Target PipeWire node ID.
     pub node_id: NodeId,
@@ -222,7 +223,7 @@ pub struct SetNodeVolumeParams {
 // ---------------------------------------------------------------------------
 
 /// Metadata and live state of a Klang-managed virtual sink or source.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VirtualNodeInfo {
     /// Stable logical Klang identifier (e.g. `"comms"`, `"stream-mic"`).
     pub id: String,
@@ -257,7 +258,7 @@ pub struct VirtualNodeInfo {
 }
 
 /// Parameters for `virtual.create`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CreateVirtualParams {
     /// Stable logical ID (lowercase slug, e.g. `"comms"`).
     pub id: String,
@@ -281,7 +282,7 @@ const fn default_stereo_channels() -> u16 {
 }
 
 /// Parameters for `virtual.update`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UpdateVirtualParams {
     /// Logical ID of the virtual node to update.
     pub id: String,
@@ -297,7 +298,7 @@ pub struct UpdateVirtualParams {
 }
 
 /// Parameters for `virtual.delete`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DeleteVirtualParams {
     /// Logical ID of the virtual node to destroy.
     pub id: String,
@@ -308,7 +309,7 @@ pub struct DeleteVirtualParams {
 // ---------------------------------------------------------------------------
 
 /// Active application audio stream discovered in PipeWire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AppStreamInfo {
     /// Live PipeWire stream node ID.
     pub node_id: NodeId,
@@ -329,7 +330,7 @@ pub struct AppStreamInfo {
 }
 
 /// Parameters for `route.assign_app`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AssignAppParams {
     /// Application stream node ID.
     pub app_node_id: NodeId,
@@ -341,7 +342,7 @@ pub struct AssignAppParams {
 }
 
 /// Persistent app auto-routing rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoutingRule {
     /// Unique rule identifier.
     pub id: String,
@@ -354,7 +355,7 @@ pub struct RoutingRule {
 }
 
 /// Parameters for `route.rules.add`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AddRuleParams {
     /// Stream metadata field to match against.
     pub match_field: RuleMatchField,
@@ -365,7 +366,7 @@ pub struct AddRuleParams {
 }
 
 /// Parameters for `route.rules.remove`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RemoveRuleParams {
     /// Rule identifier to remove.
     pub id: String,
@@ -376,7 +377,7 @@ pub struct RemoveRuleParams {
 // ---------------------------------------------------------------------------
 
 /// Parameters for `mixer.set_gain`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetGainParams {
     /// Target virtual node logical ID or PipeWire node ID string.
     pub target: String,
@@ -385,7 +386,7 @@ pub struct SetGainParams {
 }
 
 /// Parameters for `mixer.set_pan`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetPanParams {
     /// Target virtual node logical ID.
     pub target: String,
@@ -394,7 +395,7 @@ pub struct SetPanParams {
 }
 
 /// Parameters for `mixer.set_mute`, `mixer.set_solo`, and `mixer.set_mono`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ToggleTargetParams {
     /// Target virtual node logical ID or PipeWire node ID string.
     pub target: String,
@@ -403,7 +404,7 @@ pub struct ToggleTargetParams {
 }
 
 /// Parameters for `mixer.set_send`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetSendParams {
     /// Source virtual node logical ID.
     pub source: String,
@@ -421,7 +422,7 @@ pub struct SetSendParams {
 // ---------------------------------------------------------------------------
 
 /// Biquad filter shape for Parametric EQ bands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum EqFilterKind {
     /// Peaking EQ (`PK`).
@@ -441,7 +442,7 @@ pub enum EqFilterKind {
 }
 
 /// Single band in a Parametric EQ chain.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EqBand {
     /// Whether this band is active.
     pub enabled: bool,
@@ -456,7 +457,7 @@ pub struct EqBand {
 }
 
 /// Built-in inline DSP effect configuration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DspEffectParams {
     /// AutoEQ-compatible N-band Parametric EQ.
@@ -522,7 +523,7 @@ pub enum DspEffectParams {
 }
 
 /// One effect slot in a node's ordered inline DSP chain.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DspSlot {
     /// Stable slot identifier within the node's chain.
     pub slot_id: String,
@@ -533,14 +534,14 @@ pub struct DspSlot {
 }
 
 /// Parameters for `dsp.get_chain`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TargetNodeParams {
     /// Klang virtual node logical ID.
     pub target: String,
 }
 
 /// Parameters for `dsp.add_effect`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddEffectParams {
     /// Klang virtual node logical ID.
     pub target: String,
@@ -552,7 +553,7 @@ pub struct AddEffectParams {
 }
 
 /// Parameters for `dsp.update_effect`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UpdateEffectParams {
     /// Klang virtual node logical ID.
     pub target: String,
@@ -563,7 +564,7 @@ pub struct UpdateEffectParams {
 }
 
 /// Parameters for `dsp.set_bypass`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetBypassParams {
     /// Klang virtual node logical ID.
     pub target: String,
@@ -575,7 +576,7 @@ pub struct SetBypassParams {
 }
 
 /// Parameters for `dsp.reorder`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReorderEffectsParams {
     /// Klang virtual node logical ID.
     pub target: String,
@@ -584,7 +585,7 @@ pub struct ReorderEffectsParams {
 }
 
 /// Parameters for `dsp.remove_effect`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RemoveEffectParams {
     /// Klang virtual node logical ID.
     pub target: String,
@@ -593,7 +594,7 @@ pub struct RemoveEffectParams {
 }
 
 /// Parameters for `dsp.import_autoeq`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ImportAutoEqParams {
     /// Klang virtual node logical ID.
     pub target: String,
@@ -601,20 +602,27 @@ pub struct ImportAutoEqParams {
     pub contents: String,
 }
 
-/// Parameters for `dsp.presets.load` and `dsp.presets.list` (filtered by effect type).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PresetNameParams {
+/// Parameters for `dsp.presets.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ListPresetsParams {
+    /// Optional effect type filter (e.g. `"parametric_eq"`, `"compressor"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+}
+
+/// Parameters for `dsp.presets.load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoadPresetParams {
+    /// Target Klang virtual node logical ID.
+    pub target: String,
     /// Effect type identifier (e.g. `"parametric_eq"`, `"compressor"`).
     pub effect: String,
     /// Preset name (stem of `<name>.toml`).
     pub name: String,
-    /// Optional target Klang virtual node logical ID (required for `dsp.presets.load`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
 }
 
 /// Parameters for `dsp.presets.save`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SavePresetParams {
     /// Effect type identifier (e.g. `"parametric_eq"`).
     pub effect: String,
@@ -629,7 +637,7 @@ pub struct SavePresetParams {
 // ---------------------------------------------------------------------------
 
 /// Summary of a saved topology profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProfileSummary {
     /// Profile name (stem of `<name>.toml`).
     pub name: String,
@@ -638,7 +646,7 @@ pub struct ProfileSummary {
 }
 
 /// Parameters for `profile.load`, `profile.save`, and `profile.delete`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProfileNameParams {
     /// Profile name.
     pub name: String,
@@ -649,7 +657,7 @@ pub struct ProfileNameParams {
 // ---------------------------------------------------------------------------
 
 /// One operation inside a `history.batch` atomic transaction.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BatchOperation {
     /// RPC method name (e.g. `"mixer.set_gain"`, `"dsp.add_effect"`).
     pub method: String,
@@ -659,7 +667,7 @@ pub struct BatchOperation {
 }
 
 /// Parameters for `history.batch`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BatchParams {
     /// Human-readable transaction label stored in undo history.
     pub label: String,
@@ -671,7 +679,7 @@ pub struct BatchParams {
 }
 
 /// Parameters for `history.undo` and `history.redo`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UndoRedoParams {
     /// Number of transactions to undo or redo (defaults to `1`).
     #[serde(default = "default_one")]
@@ -683,7 +691,7 @@ const fn default_one() -> usize {
 }
 
 /// Metadata for a single transaction in `klangd`'s undo/redo timeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HistoryEntry {
     /// Authoritative revision produced by this transaction.
     pub revision: Revision,
@@ -700,14 +708,14 @@ pub struct HistoryEntry {
 // ---------------------------------------------------------------------------
 
 /// Parameters for `events.subscribe` and `events.unsubscribe`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SubscribeParams {
     /// Topics to subscribe to or unsubscribe from.
     pub topics: Vec<EventTopic>,
 }
 
 /// Push delta payload delivered inside `events.notify` notifications.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventNotification {
     /// Authoritative revision after the change.
     pub revision: Revision,

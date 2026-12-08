@@ -1,5 +1,6 @@
 //! Protocol error types and standard JSON-RPC 2.0 error codes.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -43,10 +44,37 @@ pub enum ProtocolError {
     /// Unsupported JSON-RPC version string (must be `"2.0"`).
     #[error("unsupported jsonrpc version {0:?}; expected \"2.0\"")]
     InvalidJsonRpcVersion(String),
+
+    /// Binary telemetry frame had an unexpected magic header.
+    #[error("invalid telemetry magic 0x{found:04X}; expected 0x{expected:04X}")]
+    InvalidTelemetryMagic {
+        /// Magic bytes read from the stream.
+        found: u16,
+        /// Expected magic constant.
+        expected: u16,
+    },
+
+    /// Binary telemetry frame had an unsupported version byte.
+    #[error("unsupported telemetry version {found}; expected {expected}")]
+    UnsupportedTelemetryVersion {
+        /// Version byte read from the stream.
+        found: u8,
+        /// Expected version constant.
+        expected: u8,
+    },
+
+    /// Binary telemetry frame was shorter than required by its header.
+    #[error("truncated telemetry frame: expected {expected} bytes, got {actual}")]
+    TruncatedTelemetryFrame {
+        /// Expected total byte count.
+        expected: usize,
+        /// Actual bytes available.
+        actual: usize,
+    },
 }
 
 /// Standard JSON-RPC 2.0 and Klang-specific error codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct RpcErrorCode(pub i32);
 
@@ -80,7 +108,7 @@ impl RpcErrorCode {
 }
 
 /// JSON-RPC 2.0 error object returned inside an error [`crate::RpcResponse`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RpcError {
     /// Numeric error code.
     pub code: RpcErrorCode,

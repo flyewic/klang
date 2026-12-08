@@ -3,12 +3,15 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ProtocolError, Result};
 
 /// PipeWire node identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct NodeId(pub u32);
 
@@ -19,7 +22,9 @@ impl fmt::Display for NodeId {
 }
 
 /// PipeWire port identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct PortId(pub u32);
 
@@ -30,7 +35,9 @@ impl fmt::Display for PortId {
 }
 
 /// PipeWire link identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct LinkId(pub u32);
 
@@ -42,7 +49,18 @@ impl fmt::Display for LinkId {
 
 /// Monotonically increasing authoritative state revision owned by `klangd`.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(transparent)]
 pub struct Revision(pub u64);
@@ -62,7 +80,7 @@ impl fmt::Display for Revision {
 }
 
 /// Audio gain or level measured in decibels (`dB`), guaranteed finite.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct Decibels(f32);
 
@@ -117,7 +135,7 @@ impl fmt::Display for Decibels {
 }
 
 /// Stereo balance pan in the closed range `[-1.0, 1.0]`.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct Pan(f32);
 
@@ -160,7 +178,7 @@ impl From<Pan> for f32 {
 }
 
 /// Client attribution tag recorded in `klangd` undo history and push events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientSource {
     /// `klang` CLI invocation.
@@ -178,7 +196,7 @@ pub enum ClientSource {
 }
 
 /// High-level classification of a PipeWire node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     /// Hardware playback sink (e.g. headphones, speakers).
@@ -196,7 +214,7 @@ pub enum NodeKind {
 }
 
 /// Kind of Klang-managed virtual device to create.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VirtualNodeKind {
     /// Virtual sink accepting application playback streams.
@@ -206,7 +224,7 @@ pub enum VirtualNodeKind {
 }
 
 /// Port signal direction in the PipeWire graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PortDirection {
     /// Audio input port.
@@ -216,7 +234,7 @@ pub enum PortDirection {
 }
 
 /// Stream property matched by persistent auto-routing rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleMatchField {
     /// Matches `application.process.binary`.
@@ -228,7 +246,7 @@ pub enum RuleMatchField {
 }
 
 /// Explicit state action for mute/solo/mono/bypass controls (avoids bare `bool` params).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToggleAction {
     /// Enable the state.
@@ -240,7 +258,7 @@ pub enum ToggleAction {
 }
 
 /// Subscription topics for `events.subscribe` / `events.unsubscribe`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EventTopic {
     /// PipeWire graph nodes, ports, and links changed.
