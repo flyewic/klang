@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a bug in klangd, klang CLI, klang mcp, or Nix packaging
+title: "fix(...): "
+labels: ["type:bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - klangd (daemon / engine)
+        - klang-pw (PipeWire / WirePlumber)
+        - klang-dsp (real-time DSP / audio)
+        - klang-protocol / socket API
+        - klang (CLI)
+        - klang mcp (MCP server)
+        - flake.nix / NixOS / Home Manager
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `klangd`
+        2. Run `klang ...`
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: |
+        - Distro & kernel:
+        - PipeWire & WirePlumber versions (`pipewire --version`, `wireplumber --version`):
+        - Klang version / commit:

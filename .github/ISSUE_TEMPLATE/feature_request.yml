@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new feature, RPC method, DSP processor, or MCP tool
+title: "feat(...): "
+labels: ["type:feat"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired API, CLI command, MCP tool, or PipeWire behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any trade-offs or alternative designs you considered.

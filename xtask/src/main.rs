@@ -1,0 +1,36 @@
+//! Repository automation: `cargo xtask <command>`.
+#![expect(clippy::print_stdout, reason = "CLI output")]
+
+mod check;
+mod commit_msg;
+mod deps;
+
+use std::path::Path;
+
+use anyhow::{Context as _, Result, bail};
+
+const USAGE: &str = "\
+usage: cargo xtask <command>
+
+commands:
+  check [OPTIONS]   run fmt, crate layering, clippy (-D warnings), nextest, and cargo-shear
+                    -j, --jobs N   cap parallelism across cargo and nextest
+  deps              enforce crate layering rules (docs/architecture.md)
+  commit-msg FILE   validate a commit message (git commit-msg hook)";
+
+fn main() -> Result<()> {
+    let invoked_from = std::env::current_dir()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("xtask must live one level below the workspace root")?;
+    std::env::set_current_dir(root)?;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["check", rest @ ..] => check::run(rest),
+        ["deps"] => deps::run(),
+        ["commit-msg", file] => commit_msg::run(&invoked_from.join(file)),
+        _ => bail!("{USAGE}"),
+    }
+}
