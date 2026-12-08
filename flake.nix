@@ -193,6 +193,30 @@
             ;
         };
 
+      # Matches klang-config's validate_slug rules so invalid profile names fail cleanly at Nix eval time.
+      isValidProfileSlug =
+        lib: name:
+        name != ""
+        && name != "."
+        && name != ".."
+        && !(lib.hasInfix ".." name)
+        && builtins.match "[A-Za-z0-9._-]+" name != null;
+
+      mkProfileFiles =
+        {
+          lib,
+          tomlFormat,
+          profiles,
+        }:
+        lib.mapAttrs' (
+          name: profile:
+          assert lib.assertMsg (isValidProfileSlug lib name)
+            "services.klangd.profiles: invalid profile name '${name}' (allowed: [A-Za-z0-9._-]+, no '..')";
+          lib.nameValuePair "klang/profiles/${name}.toml" {
+            source = tomlFormat.generate "klang-profile-${name}.toml" profile;
+          }
+        ) profiles;
+
       # Shared systemd --user unit configuration for NixOS and Home Manager.
       mkSystemdService =
         {
@@ -276,12 +300,165 @@
       );
 
       checks = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, system }:
         let
           packages = mkPackages pkgs;
+          dummyPkg =
+            name:
+            (pkgs.writeShellScriptBin name "exit 0")
+            // {
+              meta.mainProgram = name;
+            };
+
+          mkNixosEval =
+            klangdCfg:
+            nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.klangd
+                (
+                  { lib, ... }:
+                  {
+                    system.stateVersion = "24.11";
+                    fileSystems."/" = {
+                      device = "/dev/null";
+                      fsType = "ext4";
+                    };
+                    boot.loader.grub.enable = false;
+                    services.klangd = {
+                      package = lib.mkForce (dummyPkg "klangd");
+                      cliPackage = lib.mkForce (dummyPkg "klang");
+                    }
+                    // klangdCfg;
+                  }
+                )
+              ];
+            };
+
+          nixosEval = mkNixosEval {
+            enable = true;
+            settings = {
+              default_profile = "gaming";
+              max_gain_db = 6.0;
+            };
+            profiles.gaming = {
+              virtual_nodes = [
+                {
+                  id = "comms";
+                  label = "Comms";
+                  kind = "sink";
+                  channels = 2;
+                }
+              ];
+              rules = [ ];
+            };
+          };
+          nixosDisabledEval = mkNixosEval {
+            enable = false;
+            settings.default_profile = "gaming";
+            profiles.gaming.rules = [ ];
+          };
+          nixosEmptySettingsEval = mkNixosEval {
+            enable = true;
+          };
+
+          mkHmEval =
+            klangdCfg:
+            nixpkgs.lib.evalModules {
+              specialArgs = {
+                inherit pkgs;
+              };
+              modules = [
+                (
+                  { lib, ... }:
+                  {
+                    options = {
+                      home.packages = lib.mkOption {
+                        type = lib.types.listOf lib.types.package;
+                        default = [ ];
+                      };
+                      xdg.configFile = lib.mkOption {
+                        type = lib.types.attrsOf (
+                          lib.types.submodule {
+                            options.source = lib.mkOption {
+                              type = lib.types.path;
+                            };
+                          }
+                        );
+                        default = { };
+                      };
+                      systemd.user.services = lib.mkOption {
+                        type = lib.types.attrsOf lib.types.attrs;
+                        default = { };
+                      };
+                    };
+                  }
+                )
+                self.homeManagerModules.klangd
+                (
+                  { lib, ... }:
+                  {
+                    services.klangd = {
+                      package = lib.mkForce (dummyPkg "klangd");
+                      cliPackage = lib.mkForce (dummyPkg "klang");
+                    }
+                    // klangdCfg;
+                  }
+                )
+              ];
+            };
+
+          hmEval = mkHmEval {
+            enable = true;
+            settings = {
+              default_profile = "gaming";
+              max_gain_db = 6.0;
+            };
+            profiles.gaming = {
+              virtual_nodes = [
+                {
+                  id = "comms";
+                  label = "Comms";
+                  kind = "sink";
+                  channels = 2;
+                }
+              ];
+              rules = [ ];
+            };
+          };
+          hmDisabledEval = mkHmEval {
+            enable = false;
+            settings.default_profile = "gaming";
+            profiles.gaming.rules = [ ];
+          };
+          hmEmptySettingsEval = mkHmEval {
+            enable = true;
+          };
         in
         {
           inherit (packages) klangd klang;
+
+          nixos-module-eval =
+            assert !(nixosDisabledEval.config.environment.etc ? "klang/config.toml");
+            assert !(nixosDisabledEval.config.environment.etc ? "klang/profiles/gaming.toml");
+            assert !(nixosEmptySettingsEval.config.environment.etc ? "klang/config.toml");
+            pkgs.runCommand "klang-nixos-module-eval" { } ''
+              grep -q 'default_profile = "gaming"' "${nixosEval.config.environment.etc."klang/config.toml".source}"
+              grep -q 'id = "comms"' "${nixosEval.config.environment.etc."klang/profiles/gaming.toml".source}"
+              test -n "${nixosEval.config.systemd.user.services.klangd.serviceConfig.ExecStart}"
+              touch "$out"
+            '';
+
+          home-manager-module-eval =
+            assert !(hmDisabledEval.config.xdg.configFile ? "klang/config.toml");
+            assert !(hmDisabledEval.config.xdg.configFile ? "klang/profiles/gaming.toml");
+            assert !(hmEmptySettingsEval.config.xdg.configFile ? "klang/config.toml");
+            pkgs.runCommand "klang-home-manager-module-eval" { } ''
+              grep -q 'default_profile = "gaming"' "${hmEval.config.xdg.configFile."klang/config.toml".source}"
+              grep -q 'id = "comms"' "${hmEval.config.xdg.configFile."klang/profiles/gaming.toml".source}"
+              test -n "${hmEval.config.systemd.user.services.klangd.Service.ExecStart}"
+              touch "$out"
+            '';
         }
       );
 
@@ -296,6 +473,7 @@
           let
             cfg = config.services.klangd;
             defaultPkgs = self.packages.${pkgs.stdenv.hostPlatform.system};
+            tomlFormat = pkgs.formats.toml { };
           in
           {
             options.services.klangd = {
@@ -326,6 +504,18 @@
                 };
                 description = "Environment variables passed to the klangd user service.";
               };
+
+              settings = lib.mkOption {
+                type = tomlFormat.type;
+                default = { };
+                description = "System-wide configuration written to /etc/klang/config.toml.";
+              };
+
+              profiles = lib.mkOption {
+                type = lib.types.attrsOf tomlFormat.type;
+                default = { };
+                description = "Declarative profiles written to /etc/klang/profiles/<name>.toml.";
+              };
             };
 
             config = lib.mkIf cfg.enable {
@@ -333,6 +523,16 @@
                 cfg.package
               ]
               ++ lib.optional (cfg.cliPackage != null) cfg.cliPackage;
+
+              environment.etc = lib.mkMerge [
+                (lib.mkIf (cfg.settings != { }) {
+                  "klang/config.toml".source = tomlFormat.generate "klang-config.toml" cfg.settings;
+                })
+                (mkProfileFiles {
+                  inherit lib tomlFormat;
+                  inherit (cfg) profiles;
+                })
+              ];
 
               systemd.user.services.klangd = {
                 description = "Klang PipeWire audio routing and real-time DSP daemon";
@@ -406,6 +606,12 @@
                 default = { };
                 description = "Configuration written to $XDG_CONFIG_HOME/klang/config.toml.";
               };
+
+              profiles = lib.mkOption {
+                type = lib.types.attrsOf tomlFormat.type;
+                default = { };
+                description = "Declarative profiles written to $XDG_CONFIG_HOME/klang/profiles/<name>.toml.";
+              };
             };
 
             config = lib.mkIf cfg.enable {
@@ -414,9 +620,15 @@
               ]
               ++ lib.optional (cfg.cliPackage != null) cfg.cliPackage;
 
-              xdg.configFile."klang/config.toml" = lib.mkIf (cfg.settings != { }) {
-                source = tomlFormat.generate "klang-config.toml" cfg.settings;
-              };
+              xdg.configFile = lib.mkMerge [
+                (lib.mkIf (cfg.settings != { }) {
+                  "klang/config.toml".source = tomlFormat.generate "klang-config.toml" cfg.settings;
+                })
+                (mkProfileFiles {
+                  inherit lib tomlFormat;
+                  inherit (cfg) profiles;
+                })
+              ];
 
               systemd.user.services.klangd = mkSystemdService {
                 inherit lib cfg;
