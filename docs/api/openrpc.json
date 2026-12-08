@@ -843,6 +843,143 @@
         "minimum": -1.0,
         "type": "number"
       },
+      "PluginInfo": {
+        "description": "Public status summary for one discovered integration plugin.",
+        "properties": {
+          "api_version": {
+            "description": "Declared Klang plugin API version (e.g. `\"1\"`).",
+            "type": "string"
+          },
+          "description": {
+            "description": "Short description of the plugin's purpose.",
+            "type": "string"
+          },
+          "enabled": {
+            "description": "Whether the plugin is currently enabled for supervision.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Unique lowercase slug identifier from `plugin.toml`.",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Most recent spawn or exit error message, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Human-readable display name.",
+            "type": "string"
+          },
+          "pid": {
+            "description": "OS process ID when running.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "restart": {
+            "$ref": "#/components/schemas/PluginRestartPolicy",
+            "description": "Configured restart policy."
+          },
+          "restarts": {
+            "description": "Number of restarts since last enable/reload.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PluginRuntimeState",
+            "description": "Current runtime state."
+          },
+          "version": {
+            "description": "Plugin semantic version string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "description",
+          "api_version",
+          "restart",
+          "enabled",
+          "state",
+          "restarts"
+        ],
+        "type": "object"
+      },
+      "PluginLogsResult": {
+        "description": "Captured stderr log lines returned by `plugins.logs`.",
+        "properties": {
+          "id": {
+            "description": "Plugin slug ID.",
+            "type": "string"
+          },
+          "lines": {
+            "description": "Ordered recent stderr lines (oldest to newest).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "lines"
+        ],
+        "type": "object"
+      },
+      "PluginRestartPolicy": {
+        "description": "Restart policy declared in a plugin's `plugin.toml` manifest.",
+        "oneOf": [
+          {
+            "const": "never",
+            "description": "Never restart automatically after exit.",
+            "type": "string"
+          },
+          {
+            "const": "on-failure",
+            "description": "Restart with bounded exponential backoff only on non-zero exit.",
+            "type": "string"
+          },
+          {
+            "const": "always",
+            "description": "Always restart with bounded exponential backoff unless disabled.",
+            "type": "string"
+          }
+        ]
+      },
+      "PluginRuntimeState": {
+        "description": "Live supervision state of an out-of-process integration plugin.",
+        "oneOf": [
+          {
+            "const": "stopped",
+            "description": "Plugin is disabled or stopped cleanly.",
+            "type": "string"
+          },
+          {
+            "const": "running",
+            "description": "Plugin child process is currently running.",
+            "type": "string"
+          },
+          {
+            "const": "backoff",
+            "description": "Plugin exited and is waiting for exponential backoff before restarting.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Plugin exceeded `max_restarts` or failed to spawn.",
+            "type": "string"
+          }
+        ]
+      },
       "PortDirection": {
         "description": "Port signal direction in the PipeWire graph.",
         "oneOf": [
@@ -2814,6 +2951,170 @@
       "tags": [
         {
           "name": "events"
+        }
+      ]
+    },
+    {
+      "name": "plugins.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/PluginInfo"
+          },
+          "title": "Array_of_PluginInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List discovered Tier 1 out-of-process integration plugins and their runtime state.",
+      "tags": [
+        {
+          "name": "plugins"
+        }
+      ]
+    },
+    {
+      "name": "plugins.status",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Plugin slug ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PluginInfo"
+        }
+      },
+      "summary": "Return supervision status for a single integration plugin.",
+      "tags": [
+        {
+          "name": "plugins"
+        }
+      ]
+    },
+    {
+      "name": "plugins.enable",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Plugin slug ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PluginInfo"
+        }
+      },
+      "summary": "Enable and start supervision for an integration plugin.",
+      "tags": [
+        {
+          "name": "plugins"
+        }
+      ]
+    },
+    {
+      "name": "plugins.disable",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Plugin slug ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PluginInfo"
+        }
+      },
+      "summary": "Disable and cleanly stop a running integration plugin.",
+      "tags": [
+        {
+          "name": "plugins"
+        }
+      ]
+    },
+    {
+      "name": "plugins.reload",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Plugin slug ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PluginInfo"
+        }
+      },
+      "summary": "Re-read plugin.toml and restart an enabled integration plugin.",
+      "tags": [
+        {
+          "name": "plugins"
+        }
+      ]
+    },
+    {
+      "name": "plugins.logs",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Plugin slug ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Maximum number of recent stderr lines to return (default `100`).",
+          "name": "lines",
+          "required": false,
+          "schema": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PluginLogsResult"
+        }
+      },
+      "summary": "Return recent captured stderr log lines for an integration plugin.",
+      "tags": [
+        {
+          "name": "plugins"
         }
       ]
     }

@@ -3,6 +3,7 @@
 mod dsp;
 mod graph;
 mod mixer;
+mod plugins;
 mod profile_history;
 mod routing;
 mod system;
@@ -18,6 +19,10 @@ pub use graph::{
     SetDefaultParams, SetNodeVolumeParams, UnlinkParams,
 };
 pub use mixer::{SetGainParams, SetPanParams, SetSendParams, ToggleTargetParams};
+pub use plugins::{
+    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PluginRestartPolicy,
+    PluginRuntimeState,
+};
 pub use profile_history::{
     BatchOperation, BatchParams, EventNotification, HistoryEntry, ProfileNameParams,
     ProfileSummary, SubscribeParams, UndoRedoParams,
@@ -134,6 +139,19 @@ pub mod method {
     pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
     /// `events.notify` (server → client notification)
     pub const EVENTS_NOTIFY: &str = "events.notify";
+
+    /// `plugins.list`
+    pub const PLUGINS_LIST: &str = "plugins.list";
+    /// `plugins.status`
+    pub const PLUGINS_STATUS: &str = "plugins.status";
+    /// `plugins.enable`
+    pub const PLUGINS_ENABLE: &str = "plugins.enable";
+    /// `plugins.disable`
+    pub const PLUGINS_DISABLE: &str = "plugins.disable";
+    /// `plugins.reload`
+    pub const PLUGINS_RELOAD: &str = "plugins.reload";
+    /// `plugins.logs`
+    pub const PLUGINS_LOGS: &str = "plugins.logs";
 }
 
 #[cfg(test)]

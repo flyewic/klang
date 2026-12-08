@@ -41,7 +41,7 @@ restart = "on-failure" # "never" | "on-failure" | "always"
 max_restarts = 5
 
 [config]
-schema = "config.schema.json" # optional JSON Schema for validation/UI
+schema = "config.schema.json" # optional JSON Schema path (currently metadata-only)
 ```
 
 User configuration for each plugin lives under `$XDG_CONFIG_HOME/klang/plugins/<id>.toml`.
@@ -55,13 +55,13 @@ When a plugin is enabled, `klangd` (or an optional standalone `systemd --user` u
 - `KLANG_PLUGIN_ID`: plugin identifier from `plugin.toml`
 - `KLANG_PLUGIN_CONFIG`: path to the plugin's TOML config file
 
-`klangd` supervises enabled plugins with bounded exponential restart backoff, captures `stderr` for `klang plugin logs <id>`, and sends `SIGTERM` (followed by `SIGKILL` after a grace timeout) on disable or daemon shutdown.
+`klangd` supervises enabled plugins in their own process group with bounded exponential restart backoff, captures `stderr` (with bounded lossy UTF-8 framing) for `klang plugin logs <id>`, and sends `SIGTERM` to the process group (followed by `SIGKILL` after a 2 s grace timeout) on disable, reload, or daemon shutdown. Enable state is runtime-only and is not persisted across daemon restarts.
 
 ### Protocol & Undo Integration
 
-- Plugins identify themselves during `system.hello` with `source = "plugin:<id>"`.
+- Plugins identify themselves during `system.hello` with a `ClientSource` (`"control"` for control-surface bridges or `"script"` for automation bridges) and their plugin name in `client`.
 - Every state mutation a plugin makes enters the unified `klang-engine` undo/redo timeline with proper attribution, coalescing, and `history.batch` support.
-- Planned RPC namespace (`plugins.*`): `plugins.list`, `plugins.status`, `plugins.enable`, `plugins.disable`, `plugins.reload`.
+- RPC namespace (`plugins.*`): `plugins.list`, `plugins.status`, `plugins.enable`, `plugins.disable`, `plugins.reload`, `plugins.logs`.
 
 ---
 
@@ -124,7 +124,7 @@ External DSP plugins integrate behind `klang_dsp::AudioEffect`:
 
 ---
 
-## Planned CLI Surface (M6)
+## CLI Surface
 
 ```sh
 # Tier 1: Out-of-process integration plugins
@@ -133,7 +133,7 @@ klang plugin status <id>
 klang plugin enable <id>
 klang plugin disable <id>
 klang plugin reload <id>
-klang plugin logs <id>
+klang plugin logs <id> [--lines <N>]
 
 # Tier 2: In-daemon automation scripts
 klang script list

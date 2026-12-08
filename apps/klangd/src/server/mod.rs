@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::engine_actor::EngineHandle;
+use crate::plugins::PluginSupervisor;
 
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 
@@ -35,6 +36,7 @@ const EVENT_BROADCAST_CAPACITY: usize = 256;
 pub(crate) async fn serve_control_socket(
     socket_path: &Path,
     engine: EngineHandle,
+    plugins: PluginSupervisor,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
@@ -58,9 +60,10 @@ pub(crate) async fn serve_control_socket(
                 match accepted {
                     Ok((stream, _addr)) => {
                         let engine_clone = engine.clone();
+                        let plugins_clone = plugins.clone();
                         let events_clone = events_tx.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, engine_clone, events_clone).await;
+                            handle_connection(stream, engine_clone, plugins_clone, events_clone).await;
                         });
                     }
                     Err(err) => {
@@ -71,6 +74,7 @@ pub(crate) async fn serve_control_socket(
         }
     }
 
+    plugins.shutdown_all().await;
     engine.shutdown().await;
     if socket_path.exists() {
         drop(fs::remove_file(socket_path));
@@ -163,6 +167,7 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
 async fn handle_connection(
     stream: UnixStream,
     engine: EngineHandle,
+    plugins: PluginSupervisor,
     events_tx: broadcast::Sender<EventNotification>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -208,6 +213,7 @@ async fn handle_connection(
                         let response = process_line(
                             &buf,
                             &engine,
+                            &plugins,
                             &events_tx,
                             &mut client_source,
                             &mut subscribed,
@@ -246,6 +252,7 @@ async fn handle_connection(
 async fn process_line(
     buf: &[u8],
     engine: &EngineHandle,
+    plugins: &PluginSupervisor,
     events_tx: &broadcast::Sender<EventNotification>,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
@@ -298,6 +305,10 @@ async fn process_line(
             }
         }
         _ => {}
+    }
+
+    if PluginSupervisor::handles_method(&req.method) {
+        return plugins.handle_request(&req).await;
     }
 
     let outcome = engine.handle_request(*client_source, req).await;

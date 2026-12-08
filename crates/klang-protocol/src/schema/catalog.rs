@@ -9,11 +9,12 @@ use crate::methods::{
     AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
     CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspSlot, HelloParams, HelloResult,
     HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
-    ListPresetsParams, LoadPresetParams, NodeInfo, PortInfo, ProfileNameParams, ProfileSummary,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
+    ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
+    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, RemoveEffectParams,
+    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -358,6 +359,42 @@ fn profile_history_event_methods() -> Vec<MethodSchema> {
             "Unsubscribe from one or more live event topics.",
             Some(schema_value::<SubscribeParams>()),
             None,
+        ),
+        entry(
+            method::PLUGINS_LIST,
+            "List discovered Tier 1 out-of-process integration plugins and their runtime state.",
+            None,
+            Some(schema_value::<Vec<PluginInfo>>()),
+        ),
+        entry(
+            method::PLUGINS_STATUS,
+            "Return supervision status for a single integration plugin.",
+            Some(schema_value::<PluginIdParams>()),
+            Some(schema_value::<PluginInfo>()),
+        ),
+        entry(
+            method::PLUGINS_ENABLE,
+            "Enable and start supervision for an integration plugin.",
+            Some(schema_value::<PluginIdParams>()),
+            Some(schema_value::<PluginInfo>()),
+        ),
+        entry(
+            method::PLUGINS_DISABLE,
+            "Disable and cleanly stop a running integration plugin.",
+            Some(schema_value::<PluginIdParams>()),
+            Some(schema_value::<PluginInfo>()),
+        ),
+        entry(
+            method::PLUGINS_RELOAD,
+            "Re-read plugin.toml and restart an enabled integration plugin.",
+            Some(schema_value::<PluginIdParams>()),
+            Some(schema_value::<PluginInfo>()),
+        ),
+        entry(
+            method::PLUGINS_LOGS,
+            "Return recent captured stderr log lines for an integration plugin.",
+            Some(schema_value::<PluginLogsParams>()),
+            Some(schema_value::<PluginLogsResult>()),
         ),
     ]
 }
