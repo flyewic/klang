@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "apps/klang",
+  "apps/klang-gui",
   "apps/klangd",
   "crates/klang-client",
   "crates/klang-config",
@@ -28,6 +29,7 @@ klang-effects = { path = "crates/klang-effects" }
 klang-engine = { path = "crates/klang-engine" }
 klang-protocol = { path = "crates/klang-protocol" }
 klang-pw = { path = "crates/klang-pw" }
+klang-ui = { path = "crates/klang-ui" }
 
 anyhow = "1.0"
 cargo_metadata = "0.23"

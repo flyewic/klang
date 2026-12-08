@@ -1,0 +1,21 @@
+[package]
+name = "klang-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cpui.workspace = true
+klang-client.workspace = true
+klang-protocol.workspace = true
+klang-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

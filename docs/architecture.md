@@ -22,7 +22,7 @@ At the center is **`klangd`**: a single headless background daemon that owns Pip
 apps/
   klangd/            (App)    Headless systemd --user daemon (PipeWire loop, inline DSP, state, socket server)
   klang/             (App)    CLI (`--json`, `--skill` agent manual; thin client over klang-client)
-  klang-gui/         (App)    Native CPUI desktop frontend (parked; thin client over klang-client)
+  klang-gui/         (App)    Native CPUI desktop frontend (thin client over klang-client + klang-ui)
   klang-control/     (App)    Optional external control-surface daemon (MIDI/OSC/hotkeys) talking over the socket
 
 crates/
