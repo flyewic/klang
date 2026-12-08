@@ -119,6 +119,16 @@ pub(crate) enum Command {
 
     /// Print the machine-readable JSON Schema returned by `system.schema`.
     Schema,
+
+    /// Run the Model Context Protocol (MCP) stdio server for AI assistants.
+    Mcp {
+        /// Disable all mutating MCP tools (inspection & diagnostics only).
+        #[arg(long)]
+        read_only: bool,
+        /// Safety ceiling on gain in dB for MCP tool calls (clamped to +18.0 dB).
+        #[arg(long, default_value_t = 12.0)]
+        max_gain_db: f32,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -353,6 +363,16 @@ mod tests {
             Command::Virtual {
                 action: VirtualCommand::Create { .. }
             }
+        ));
+
+        let mcp =
+            Cli::try_parse_from(["klang", "mcp", "--read-only", "--max-gain-db", "6.0"]).unwrap();
+        assert!(matches!(
+            mcp.command,
+            Command::Mcp {
+                read_only: true,
+                max_gain_db
+            } if (max_gain_db - 6.0).abs() < 1e-6
         ));
     }
 }

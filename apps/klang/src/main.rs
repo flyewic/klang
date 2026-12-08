@@ -2,6 +2,7 @@
 #![expect(clippy::print_stdout, reason = "CLI stdout output")]
 
 mod cli;
+mod mcp;
 mod output;
 
 use anyhow::{Context as _, Result};
@@ -31,6 +32,19 @@ impl OutputMode {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Mcp {
+        read_only,
+        max_gain_db,
+    } = cli.command
+    {
+        return mcp::run(mcp::McpConfig {
+            socket: cli.socket,
+            read_only,
+            max_gain_db,
+        })
+        .await;
+    }
 
     let mut config = ClientConfig::new("klang-cli", ClientSource::Cli);
     if let Some(socket) = cli.socket {
@@ -322,6 +336,7 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
             let schema = client.schema().await?;
             output::print_json(&schema)?;
         }
+        Command::Mcp { .. } => {}
     }
     Ok(())
 }
