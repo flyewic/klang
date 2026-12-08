@@ -9,7 +9,7 @@ Klang is built around a single headless daemon (**`klangd`**) that owns your Pip
 - **`klangd`** — headless `systemd --user` daemon managing PipeWire virtual sinks/sources, WirePlumber-safe app routing, inline `pw_filter` DSP chains (Parametric EQ + AutoEQ, Noise Suppression, Gate, Compressor, Limiter, De-Esser), and authoritative state.
 - **`klang`** — fast CLI for scripts, Waybar, keybinds, Stream Deck, and AI coding agents (`--json`, `--skill`).
 - **`klang-gui`** (`apps/klang-gui`): native CPU-rendered desktop console (CPUI) acting as a thin client over `klangd`.
-- **`klang-control`** *(planned for M5)* — optional external client daemon for MIDI, OSC, and hardware control surfaces.
+- **`klang-control`** (`apps/klang-control`): optional external client daemon for ALSA MIDI, OSC 1.0 UDP, and hotkey triggers (`--trigger`).
 
 ## Quick Start (Development)
 

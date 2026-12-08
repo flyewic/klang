@@ -21,7 +21,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 | **M2** | `0.1.0` | Core Socket API (`control.sock` NDJSON), unified undo/redo engine, `klang` CLI (`--json`, `--skill`), and declarative NixOS/HM `settings` + `profiles` | done |
 | **M3** | `0.2.0` | Inline PipeWire `pw_filter` real-time DSP: Parametric EQ (+ AutoEQ), Noise Suppression, Gate, Compressor, Limiter, De-Esser, `telemetry.sock` meters & off-RT FFT | done |
 | **M4** | later | `klang-gui` desktop client (CPUI thin client): mixer console, docked DSP drawer, patchbay, 60 Hz telemetry, headless visual snap tests | done |
-| **M5** | later | External control surfaces (`klang-control`): optional MIDI (`alsa::seq`), OSC, and hotkey bridge daemon over `control.sock` | planned |
+| **M5** | later | External control surfaces (`klang-control`): optional MIDI (`alsa::seq`), OSC, and hotkey bridge daemon over `control.sock` | done |
 | **M6** | later | Plugin ecosystem: out-of-process integration plugins (`plugin.toml` + supervisor), embedded Luau/LuaJIT automation scripts (`mlua`), and native CLAP/LV2 DSP hosting | planned |
 
 ---
@@ -68,7 +68,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 
 ### M5: External Control Surfaces (`klang-control`)
 - Separate optional client daemon (`klang-control`) talking to `klangd` over `control.sock`.
-- ALSA MIDI controller bindings with soft-takeover pickup and MIDI Learn, OSC listener, and global hotkey bindings.
+- ALSA MIDI controller bindings with soft-takeover pickup and MIDI Learn, OSC 1.0 UDP listener, and hotkey bindings (`klang-control --trigger <combo>`).
 
 ### M6: Plugin Ecosystem & Extensibility
 - See [Plugin Architecture](plugins.md) for the full design.
