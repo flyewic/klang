@@ -1,4 +1,174 @@
-//! PipeWire backend (`pipewire-rs`), WirePlumber-safe metadata routing, and deterministic mock backend.
+//! PipeWire backend abstraction, WirePlumber-safe metadata routing, rule matcher, and
+//! deterministic [`MockPipeWire`] backend for headless tests.
+
+mod error;
+mod mock;
+mod model;
+mod routing;
 
 /// PipeWire node property marking nodes created and owned by `klangd`.
 pub const MANAGED_PROPERTY: &str = "klang.managed";
+
+/// PipeWire `default` metadata key honored by WirePlumber for stream target routing.
+pub const TARGET_OBJECT_METADATA_KEY: &str = "target.object";
+
+pub use error::{PwError, Result};
+pub use mock::MockPipeWire;
+pub use model::{
+    GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwLink, PwNode, PwPort,
+    VirtualNodeKind, VirtualNodeSpec,
+};
+pub use routing::{MatchRule, RuleField, glob_matches_ignore_case, match_stream_to_target};
+
+/// Abstraction over a live PipeWire daemon or an in-memory mock ([`MockPipeWire`]).
+pub trait PipeWireBackend: Send + std::fmt::Debug {
+    /// Returns `true` when backed by a live PipeWire daemon.
+    fn is_live(&self) -> bool;
+
+    /// Returns a consistent point-in-time snapshot of the PipeWire audio graph.
+    ///
+    /// # Errors
+    /// Returns [`PwError`] if the graph state cannot be read.
+    fn snapshot(&self) -> Result<GraphSnapshot>;
+
+    /// Creates a Klang-managed virtual sink or virtual source node (`klang.managed = true`,
+    /// `node.passive = true`).
+    ///
+    /// # Errors
+    /// Returns [`PwError`] if the spec is invalid, duplicate, or rejected by PipeWire.
+    fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId>;
+
+    /// Destroys a previously created Klang-managed virtual node and its links.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::NotKlangManaged`].
+    fn destroy_virtual_node(&mut self, id: NodeId) -> Result<()>;
+
+    /// Links `output_node` to `input_node` using channel-matched audio ports (or mono fan-out).
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::IncompatiblePorts`].
+    fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>>;
+
+    /// Removes all PipeWire links between `output_node` and `input_node`.
+    ///
+    /// # Errors
+    /// Returns [`PwError`] if removing links fails.
+    fn unlink_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<()>;
+
+    /// Destroys a single PipeWire link by ID.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownLink`] if the link does not exist.
+    fn destroy_link(&mut self, id: LinkId) -> Result<()>;
+
+    /// Sets or clears PipeWire's `target.object` metadata on `stream_node` so WirePlumber
+    /// routes the stream to the requested target without fighting `klangd`.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] if `stream_node` does not exist.
+    fn set_stream_target_object(
+        &mut self,
+        stream_node: NodeId,
+        target_object: Option<&str>,
+    ) -> Result<()>;
+
+    /// Sets the system default sink or source via PipeWire metadata.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] if `node_id` does not exist, or [`PwError::InvalidSpec`]
+    /// if the node's media class does not match `kind`.
+    fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()>;
+
+    /// Updates gain (dB) and/or mute state on any PipeWire node.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::InvalidSpec`].
+    fn set_node_volume(
+        &mut self,
+        node_id: NodeId,
+        gain_db: Option<f32>,
+        muted: Option<bool>,
+    ) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_pipewire_virtual_node_lifecycle_and_metadata_routing() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        assert!(!pw.is_live());
+
+        let comms_id = pw
+            .create_virtual_node(&VirtualNodeSpec {
+                node_name: "klang.sink.comms".to_owned(),
+                description: "Klang Comms".to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+            })
+            .unwrap();
+
+        let snap = pw.snapshot().unwrap();
+        let discord_id = snap
+            .nodes
+            .iter()
+            .find(|n| n.binary.as_deref() == Some("Discord"))
+            .unwrap()
+            .id;
+        let headphones_id = snap.default_sink.unwrap();
+
+        // Route Discord via WirePlumber-compatible target.object metadata.
+        pw.set_stream_target_object(discord_id, Some("klang.sink.comms"))
+            .unwrap();
+        let links = pw.link_nodes(comms_id, headphones_id).unwrap();
+        assert_eq!(links.len(), 2);
+
+        let after = pw.snapshot().unwrap();
+        assert_eq!(
+            after.node(discord_id).unwrap().target_object.as_deref(),
+            Some("klang.sink.comms")
+        );
+        assert!(
+            after
+                .links
+                .iter()
+                .any(|l| l.output_node == discord_id && l.input_node == comms_id)
+        );
+
+        // Destroying a non-Klang hardware node must fail.
+        assert!(matches!(
+            pw.destroy_virtual_node(headphones_id),
+            Err(PwError::NotKlangManaged(_))
+        ));
+
+        // Destroying the virtual node cleans up its ports and links.
+        pw.destroy_virtual_node(comms_id).unwrap();
+        let final_snap = pw.snapshot().unwrap();
+        assert!(final_snap.node(comms_id).is_none());
+        assert!(
+            !final_snap
+                .links
+                .iter()
+                .any(|l| l.output_node == comms_id || l.input_node == comms_id)
+        );
+    }
+
+    #[test]
+    fn mock_pipewire_mono_mic_fans_out_to_stereo_virtual_source() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        let mic_id = pw.snapshot().unwrap().default_source.unwrap();
+        let stream_mic = pw
+            .create_virtual_node(&VirtualNodeSpec {
+                node_name: "klang.source.mic".to_owned(),
+                description: "Processed Mic".to_owned(),
+                kind: VirtualNodeKind::Source,
+                channels: 2,
+            })
+            .unwrap();
+
+        let links = pw.link_nodes(mic_id, stream_mic).unwrap();
+        assert_eq!(links.len(), 2);
+    }
+}
