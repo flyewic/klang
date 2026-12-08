@@ -112,11 +112,15 @@ mod tests {
         assert_eq!(chain.slot_parameter("trim", "gain_db"), Some(0.0));
         assert!(!chain.set_slot_parameter("trim", "gain_db", f32::NAN));
         assert!(!chain.set_slot_parameter("missing", "gain_db", 0.0));
-        let mut updated_l = [1.0_f32; 2048];
-        let mut updated_r = [1.0_f32; 2048];
-        let mut updated_buf = AudioBuffer::new(&mut updated_l, &mut updated_r);
-        chain.process(&mut updated_buf);
-        assert!((updated_buf.left()[2047] - 1.0).abs() < 0.01);
+        let mut updated_l = [1.0_f32; 256];
+        let mut updated_r = [1.0_f32; 256];
+        for _ in 0..8 {
+            updated_l.fill(1.0);
+            updated_r.fill(1.0);
+            let mut updated_buf = AudioBuffer::new(&mut updated_l, &mut updated_r);
+            chain.process(&mut updated_buf);
+        }
+        assert!((updated_l[255] - 1.0).abs() < 0.01);
 
         assert!(chain.set_slot_bypass("trim", BypassState::Bypassed));
         let mut bypassed_l = [1.0_f32; 16];
