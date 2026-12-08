@@ -2,14 +2,16 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tempfile::NamedTempFile;
 
 use crate::error::{ConfigError, Result};
+use crate::fs::{
+    ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
+    write_toml_atomic,
+};
 use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
 use crate::{CONFIG_DIR_NAME, SYSTEM_CONFIG_DIR};
 
@@ -83,15 +85,7 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if reading, parsing, or validating fails.
     pub fn load_global(&self) -> Result<GlobalConfig> {
-        let primary = self.root.join("config.toml");
-        let parsed: Option<GlobalConfig> = match read_toml_optional(&primary)? {
-            Some(cfg) => Some(cfg),
-            None => match &self.fallback_root {
-                Some(fallback) => read_toml_optional(&fallback.join("config.toml"))?,
-                None => None,
-            },
-        };
-        let Some(cfg) = parsed else {
+        let Some(cfg) = self.read_with_fallback::<GlobalConfig>(Path::new("config.toml"))? else {
             return Ok(GlobalConfig::default());
         };
         cfg.validate()?;
@@ -112,13 +106,7 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError::Io`] if a `profiles/` directory cannot be read.
     pub fn list_profiles(&self) -> Result<Vec<String>> {
-        let mut names = list_toml_stems(&self.root.join("profiles"))?;
-        if let Some(fallback) = &self.fallback_root {
-            names.extend(list_toml_stems(&fallback.join("profiles"))?);
-            names.sort();
-            names.dedup();
-        }
-        Ok(names)
+        self.list_merged_stems(Path::new("profiles"))
     }
 
     /// Loads `profiles/<name>.toml`, checking primary root first and then fallback root.
@@ -127,17 +115,8 @@ impl ConfigStore {
     /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or parse/validation errors.
     pub fn load_profile(&self, name: &str) -> Result<ProfileConfig> {
         validate_slug("profile", name)?;
-        let primary = self.profile_path(name);
-        let parsed: Option<ProfileConfig> = match read_toml_optional(&primary)? {
-            Some(profile) => Some(profile),
-            None => match &self.fallback_root {
-                Some(fallback) => {
-                    read_toml_optional(&fallback.join("profiles").join(format!("{name}.toml")))?
-                }
-                None => None,
-            },
-        };
-        let Some(profile) = parsed else {
+        let rel = PathBuf::from("profiles").join(format!("{name}.toml"));
+        let Some(profile) = self.read_with_fallback::<ProfileConfig>(&rel)? else {
             return Err(ConfigError::NotFound {
                 kind: "profile",
                 name: name.to_owned(),
@@ -183,11 +162,11 @@ impl ConfigStore {
                     name: name.to_owned(),
                 })
             }
-            Err(source) if is_readonly_io_error(&source) => Err(ConfigError::ReadOnly {
-                path,
-                reason: "filesystem or directory is read-only",
-            }),
-            Err(source) => Err(ConfigError::Io { path, source }),
+            Err(source) => Err(map_io_or_readonly(
+                &path,
+                source,
+                "filesystem or directory is read-only",
+            )),
         }
     }
 
@@ -197,13 +176,7 @@ impl ConfigStore {
     /// Returns [`ConfigError::InvalidName`] or [`ConfigError::Io`].
     pub fn list_presets(&self, effect: &str) -> Result<Vec<String>> {
         validate_slug("effect", effect)?;
-        let mut names = list_toml_stems(&self.root.join("presets").join(effect))?;
-        if let Some(fallback) = &self.fallback_root {
-            names.extend(list_toml_stems(&fallback.join("presets").join(effect))?);
-            names.sort();
-            names.dedup();
-        }
-        Ok(names)
+        self.list_merged_stems(&PathBuf::from("presets").join(effect))
     }
 
     /// Loads `presets/<effect>/<name>.toml`, checking primary root first and then fallback root.
@@ -213,20 +186,10 @@ impl ConfigStore {
     pub fn load_preset(&self, effect: &str, name: &str) -> Result<EffectPresetConfig> {
         validate_slug("effect", effect)?;
         validate_slug("preset", name)?;
-        let primary = self.preset_path(effect, name);
-        let parsed: Option<EffectPresetConfig> = match read_toml_optional(&primary)? {
-            Some(preset) => Some(preset),
-            None => match &self.fallback_root {
-                Some(fallback) => read_toml_optional(
-                    &fallback
-                        .join("presets")
-                        .join(effect)
-                        .join(format!("{name}.toml")),
-                )?,
-                None => None,
-            },
-        };
-        let Some(preset) = parsed else {
+        let rel = PathBuf::from("presets")
+            .join(effect)
+            .join(format!("{name}.toml"));
+        let Some(preset) = self.read_with_fallback::<EffectPresetConfig>(&rel)? else {
             return Err(ConfigError::NotFound {
                 kind: "preset",
                 name: format!("{effect}/{name}"),
@@ -247,6 +210,26 @@ impl ConfigStore {
         write_toml_atomic(&self.preset_path(effect, name), preset)
     }
 
+    fn read_with_fallback<T: DeserializeOwned>(&self, rel_path: &Path) -> Result<Option<T>> {
+        if let Some(parsed) = read_toml_optional(&self.root.join(rel_path))? {
+            return Ok(Some(parsed));
+        }
+        match &self.fallback_root {
+            Some(fallback) => read_toml_optional(&fallback.join(rel_path)),
+            None => Ok(None),
+        }
+    }
+
+    fn list_merged_stems(&self, rel_dir: &Path) -> Result<Vec<String>> {
+        let mut names = list_toml_stems(&self.root.join(rel_dir))?;
+        if let Some(fallback) = &self.fallback_root {
+            names.extend(list_toml_stems(&fallback.join(rel_dir))?);
+            names.sort();
+            names.dedup();
+        }
+        Ok(names)
+    }
+
     fn profile_path(&self, name: &str) -> PathBuf {
         self.root.join("profiles").join(format!("{name}.toml"))
     }
@@ -259,39 +242,6 @@ impl ConfigStore {
     }
 }
 
-/// Validates a safe single-segment identifier (prevents path traversal).
-///
-/// # Errors
-/// Returns [`ConfigError::InvalidName`] if `name` is empty, contains traversal segments, or
-/// includes disallowed characters.
-pub fn validate_slug(kind: &'static str, name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(ConfigError::InvalidName {
-            kind,
-            name: name.to_owned(),
-            reason: "name must not be empty",
-        });
-    }
-    if name == "." || name == ".." || name.contains("..") {
-        return Err(ConfigError::InvalidName {
-            kind,
-            name: name.to_owned(),
-            reason: "name must not contain path traversal segments",
-        });
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(ConfigError::InvalidName {
-            kind,
-            name: name.to_owned(),
-            reason: "only ASCII letters, digits, '-', '_', and '.' are allowed",
-        });
-    }
-    Ok(())
-}
-
 fn validate_preset_effect(effect: &str, preset: &EffectPresetConfig) -> Result<()> {
     if preset.effect != effect {
         return Err(ConfigError::Validation(format!(
@@ -300,165 +250,6 @@ fn validate_preset_effect(effect: &str, preset: &EffectPresetConfig) -> Result<(
         )));
     }
     Ok(())
-}
-
-fn read_toml_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let parsed = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(Some(parsed))
-}
-
-fn is_readonly_io_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-    )
-}
-
-/// Refuses to overwrite or unlink declaratively managed read-only symlinks (e.g. Nix store links).
-fn ensure_writable_target(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                match fs::metadata(path) {
-                    Ok(target_meta) if target_meta.permissions().readonly() => {
-                        return Err(ConfigError::ReadOnly {
-                            path: path.to_path_buf(),
-                            reason: "managed symlink points to a read-only file (e.g. Nix store)",
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(source) if source.kind() == ErrorKind::NotFound => {}
-                    Err(source) if is_readonly_io_error(&source) => {
-                        return Err(ConfigError::ReadOnly {
-                            path: path.to_path_buf(),
-                            reason: "symlink target is not accessible for writing",
-                        });
-                    }
-                    Err(source) => {
-                        return Err(ConfigError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        });
-                    }
-                }
-            } else if meta.permissions().readonly() {
-                return Err(ConfigError::ReadOnly {
-                    path: path.to_path_buf(),
-                    reason: "target file is read-only",
-                });
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) if is_readonly_io_error(&source) => Err(ConfigError::ReadOnly {
-            path: path.to_path_buf(),
-            reason: "config directory or parent path is not writable",
-        }),
-        Err(source) => Err(ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    ensure_writable_target(path)?;
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|source| {
-        if is_readonly_io_error(&source) {
-            ConfigError::ReadOnly {
-                path: parent.to_path_buf(),
-                reason: "config directory is read-only",
-            }
-        } else {
-            ConfigError::Io {
-                path: parent.to_path_buf(),
-                source,
-            }
-        }
-    })?;
-
-    let rendered = toml::to_string_pretty(value)?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(|source| {
-        if is_readonly_io_error(&source) {
-            ConfigError::ReadOnly {
-                path: parent.to_path_buf(),
-                reason: "config directory is read-only",
-            }
-        } else {
-            ConfigError::Io {
-                path: parent.to_path_buf(),
-                source,
-            }
-        }
-    })?;
-    temp.write_all(rendered.as_bytes())
-        .map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temp.persist(path).map_err(|err| {
-        if is_readonly_io_error(&err.error) {
-            ConfigError::ReadOnly {
-                path: path.to_path_buf(),
-                reason: "config path is read-only",
-            }
-        } else {
-            ConfigError::Io {
-                path: path.to_path_buf(),
-                source: err.error,
-            }
-        }
-    })?;
-    Ok(())
-}
-
-fn list_toml_stems(dir: &Path) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: dir.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| ConfigError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("toml")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            names.push(stem.to_owned());
-        }
-    }
-    names.sort();
-    Ok(names)
 }
 
 #[cfg(test)]
@@ -490,8 +281,6 @@ mod tests {
     #[test]
     fn store_propagates_non_not_found_io_errors() {
         let dir = tempfile::tempdir().unwrap();
-        // Use a regular file as the store root so accessing children fails with ENOTDIR
-        // (works reliably even if tests run as root).
         let file_root = dir.path().join("not-a-dir");
         fs::write(&file_root, "blocker").unwrap();
         let store = ConfigStore::new(&file_root);
@@ -531,7 +320,6 @@ mod tests {
             Err(ConfigError::Validation(_))
         ));
 
-        // Manually write a preset with a mismatched `effect` field on disk.
         let path = dir.path().join("presets/gain/tampered.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "effect = \"compressor\"\n").unwrap();
@@ -572,13 +360,11 @@ mod tests {
         );
         assert!(store.load_profile("system-default").is_ok());
 
-        // Deleting a profile that only exists in the system fallback returns ReadOnly.
         assert!(matches!(
             store.delete_profile("system-default"),
             Err(ConfigError::ReadOnly { .. })
         ));
 
-        // Saving in primary overrides fallback on reads.
         store
             .save_global(&GlobalConfig {
                 default_profile: "user-override".to_owned(),

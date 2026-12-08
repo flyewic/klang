@@ -4,6 +4,7 @@
 //! never leave half-written TOML files under `$XDG_CONFIG_HOME/klang/`.
 
 mod error;
+mod fs;
 mod model;
 mod store;
 
@@ -14,11 +15,12 @@ pub const CONFIG_DIR_NAME: &str = "klang";
 pub const SYSTEM_CONFIG_DIR: &str = "/etc/klang";
 
 pub use error::{ConfigError, Result};
+pub use fs::validate_slug;
 pub use model::{
     DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig, RoutingRuleConfig,
     RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
 };
-pub use store::{ConfigStore, default_config_dir, validate_slug};
+pub use store::{ConfigStore, default_config_dir};
 
 #[cfg(test)]
 mod tests {
