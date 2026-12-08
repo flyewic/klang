@@ -34,6 +34,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 const OUTBOUND_CHANNEL_CAPACITY: usize = 128;
 
 type PendingMap = Arc<Mutex<HashMap<RequestId, oneshot::Sender<RpcResponse>>>>;
+type EventBus = Arc<Mutex<Option<broadcast::Sender<EventNotification>>>>;
 
 /// Configuration for connecting [`KlangClient`] to `klangd`.
 #[derive(Debug, Clone)]
@@ -82,7 +83,7 @@ impl ClientConfig {
 pub struct KlangClient {
     outbound: mpsc::Sender<String>,
     pending: PendingMap,
-    events: broadcast::Sender<EventNotification>,
+    events: EventBus,
     next_id: Arc<AtomicI64>,
     request_timeout: Duration,
     hello: HelloResult,
@@ -99,13 +100,15 @@ impl KlangClient {
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
         let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_CHANNEL_CAPACITY);
+        let events: EventBus = Arc::new(Mutex::new(Some(events_tx.clone())));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(writer_task(write_half, outbound_rx));
         tokio::spawn(reader_task(
             read_half,
             Arc::clone(&pending),
-            events_tx.clone(),
+            events_tx,
+            Arc::clone(&events),
         ));
 
         let placeholder_hello = HelloResult {
@@ -118,7 +121,7 @@ impl KlangClient {
         let mut client = Self {
             outbound: outbound_tx,
             pending,
-            events: events_tx,
+            events,
             next_id: Arc::new(AtomicI64::new(1)),
             request_timeout: config.request_timeout,
             hello: placeholder_hello,
@@ -142,9 +145,17 @@ impl KlangClient {
 
     /// Creates a new receiver for `events.notify` push notifications from `klangd`.
     ///
-    /// Call [`Self::subscribe`] to ask `klangd` which topics to stream.
+    /// Call [`Self::subscribe`] to ask `klangd` which topics to stream. If the
+    /// underlying socket has already disconnected, the returned receiver yields
+    /// `RecvError::Closed` immediately.
     pub fn events(&self) -> broadcast::Receiver<EventNotification> {
-        self.events.subscribe()
+        if let Ok(guard) = self.events.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            return tx.subscribe();
+        }
+        let (_tx, rx) = broadcast::channel(1);
+        rx
     }
 
     /// Sends a typed JSON-RPC 2.0 request with `params` and decodes the response as `R`.
@@ -622,7 +633,8 @@ async fn writer_task(mut writer: OwnedWriteHalf, mut rx: mpsc::Receiver<String>)
 async fn reader_task(
     read_half: OwnedReadHalf,
     pending: PendingMap,
-    events: broadcast::Sender<EventNotification>,
+    events_tx: broadcast::Sender<EventNotification>,
+    events_bus: EventBus,
 ) {
     let mut reader = BufReader::new(read_half);
     let max_read = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
@@ -661,7 +673,7 @@ async fn reader_task(
                         if let Ok(event) =
                             serde_json::from_value::<EventNotification>(notification.params)
                         {
-                            drop(events.send(event));
+                            drop(events_tx.send(event));
                         }
                     }
                     WireMessage::Notification(_) | WireMessage::Request(_) => {}
@@ -670,10 +682,14 @@ async fn reader_task(
         }
     }
 
-    // Wake all in-flight callers immediately with Disconnected.
+    // Wake all in-flight callers and event subscribers immediately on disconnect.
     if let Ok(mut guard) = pending.lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = events_bus.lock() {
+        *guard = None;
+    }
+    drop(events_tx);
 }
 
 #[cfg(test)]
@@ -692,7 +708,7 @@ mod tests {
         let client = KlangClient {
             outbound: outbound_tx,
             pending: Arc::clone(&pending),
-            events: events_tx,
+            events: Arc::new(Mutex::new(Some(events_tx))),
             next_id: Arc::new(AtomicI64::new(1)),
             request_timeout: timeout,
             hello: HelloResult {
