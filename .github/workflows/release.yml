@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PipeWire & native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries (klangd + klang)
+        run: |
+          cargo build --locked --release \
+            --target ${{ matrix.target }} \
+            -p klangd --bin klangd \
+            -p klang --bin klang
+
+      - name: Package release tarball
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          stage="klang-${TAG}-${TARGET}"
+          mkdir -p "dist/${stage}/bin" "dist/${stage}/systemd"
+          install -m755 "target/${TARGET}/release/klangd" "dist/${stage}/bin/klangd"
+          install -m755 "target/${TARGET}/release/klang"  "dist/${stage}/bin/klang"
+          install -m644 "assets/systemd/klangd.service"   "dist/${stage}/systemd/klangd.service"
+          install -m644 "LICENSE" "README.md" "CHANGELOG.md" "dist/${stage}/"
+          tar -C dist -cJf "dist/${stage}.tar.xz" "${stage}"
+          rm -rf "dist/${stage}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: klang-${{ matrix.target }}
+          path: dist/*.tar.xz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum *.tar.xz > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" dist/*.tar.xz dist/SHA256SUMS.txt \
+            --title "Klang ${TAG}" \
+            --generate-notes

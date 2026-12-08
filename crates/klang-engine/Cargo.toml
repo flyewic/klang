@@ -1,0 +1,15 @@
+[package]
+name = "klang-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+klang-config.workspace = true
+klang-dsp.workspace = true
+klang-protocol.workspace = true
+klang-pw.workspace = true
+
+[lints]
+workspace = true

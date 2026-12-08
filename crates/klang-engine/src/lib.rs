@@ -1,0 +1,11 @@
+//! Headless daemon engine composing PipeWire, inline DSP, configuration, protocol, and unified undo/redo.
+
+/// Returns a summary of the core subsystem identifiers wired into `klang-engine`.
+pub fn engine_banner() -> (&'static str, &'static str, &'static str, u32) {
+    (
+        klang_protocol::PROTOCOL_VERSION,
+        klang_config::CONFIG_DIR_NAME,
+        klang_pw::MANAGED_PROPERTY,
+        klang_dsp::DEFAULT_SAMPLE_RATE_HZ,
+    )
+}
