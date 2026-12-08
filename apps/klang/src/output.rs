@@ -70,16 +70,20 @@ pub(crate) fn print_virtual_nodes(nodes: &[VirtualNodeInfo]) {
     }
 }
 
+fn format_app_target(app: &AppStreamInfo) -> String {
+    app.target_virtual_id
+        .clone()
+        .or_else(|| app.target_node_id.map(|id| id.to_string()))
+        .unwrap_or_else(|| "unassigned".to_owned())
+}
+
 pub(crate) fn print_apps(apps: &[AppStreamInfo]) {
     if apps.is_empty() {
         println!("(no active app streams)");
         return;
     }
     for app in apps {
-        let target = app
-            .target_virtual_id
-            .as_deref()
-            .map_or_else(|| "unassigned".to_owned(), ToOwned::to_owned);
+        let target = format_app_target(app);
         let bin = app.binary.as_deref().unwrap_or("-");
         println!(
             "{:>4}  {:<20}  ({bin}) -> {target}",
@@ -130,4 +134,35 @@ pub(crate) fn print_event(event: &EventNotification) {
         "rev {} [{:?} / {:?}] {}",
         event.revision, event.topic, event.source, event.payload
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use klang_protocol::NodeId;
+
+    use super::*;
+
+    fn sample_app(
+        target_node_id: Option<NodeId>,
+        target_virtual_id: Option<&str>,
+    ) -> AppStreamInfo {
+        AppStreamInfo {
+            node_id: NodeId(101),
+            app_name: "Firefox".to_owned(),
+            binary: Some("firefox".to_owned()),
+            media_role: None,
+            target_node_id,
+            target_virtual_id: target_virtual_id.map(ToOwned::to_owned),
+        }
+    }
+
+    #[test]
+    fn format_app_target_prefers_virtual_id_then_node_id_then_unassigned() {
+        assert_eq!(
+            format_app_target(&sample_app(Some(NodeId(42)), Some("comms"))),
+            "comms"
+        );
+        assert_eq!(format_app_target(&sample_app(Some(NodeId(42)), None)), "42");
+        assert_eq!(format_app_target(&sample_app(None, None)), "unassigned");
+    }
 }

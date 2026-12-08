@@ -9,10 +9,10 @@ use clap::Parser as _;
 use klang_client::{ClientConfig, KlangClient};
 use klang_protocol::{
     AddRuleParams, AssignAppParams, ClientSource, CreateVirtualParams, Decibels,
-    DeleteVirtualParams, ListNodesParams, NodeId, ProfileNameParams, RemoveRuleParams,
-    SetGainParams, ToggleTargetParams, UndoRedoParams,
+    DeleteVirtualParams, EventNotification, ListNodesParams, NodeId, ProfileNameParams,
+    RemoveRuleParams, SetGainParams, ToggleAction, ToggleTargetParams, UndoRedoParams,
 };
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cli::{Cli, Command, ProfileCommand, RouteCommand, VirtualCommand, all_topics};
 
@@ -199,40 +199,43 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
             }
         }
         Command::Mute { target, action } => {
+            let toggle_action = ToggleAction::from(action);
             client
                 .set_mute(&ToggleTargetParams {
                     target: target.clone(),
-                    action: action.into(),
+                    action: toggle_action,
                 })
                 .await?;
             if json {
-                output::print_json(&serde_json::json!({ "target": target, "mute": true }))?;
+                output::print_json(&toggle_json("mute", &target, toggle_action))?;
             } else {
                 println!("{target}: mute updated");
             }
         }
         Command::Solo { target, action } => {
+            let toggle_action = ToggleAction::from(action);
             client
                 .set_solo(&ToggleTargetParams {
                     target: target.clone(),
-                    action: action.into(),
+                    action: toggle_action,
                 })
                 .await?;
             if json {
-                output::print_json(&serde_json::json!({ "target": target, "solo": true }))?;
+                output::print_json(&toggle_json("solo", &target, toggle_action))?;
             } else {
                 println!("{target}: solo updated");
             }
         }
         Command::Mono { target, action } => {
+            let toggle_action = ToggleAction::from(action);
             client
                 .set_mono(&ToggleTargetParams {
                     target: target.clone(),
-                    action: action.into(),
+                    action: toggle_action,
                 })
                 .await?;
             if json {
-                output::print_json(&serde_json::json!({ "target": target, "mono": true }))?;
+                output::print_json(&toggle_json("mono", &target, toggle_action))?;
             } else {
                 println!("{target}: mono updated");
             }
@@ -309,19 +312,7 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
             };
             let mut rx = client.events();
             client.subscribe(topics).await?;
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if json {
-                            output::print_json_line(&event)?;
-                        } else {
-                            output::print_event(&event);
-                        }
-                    }
-                    Err(RecvError::Lagged(_skipped)) => {}
-                    Err(RecvError::Closed) => break,
-                }
-            }
+            pump_watch_events(&mut rx, mode).await?;
         }
         Command::Schema => {
             let schema = client.schema().await?;
@@ -329,4 +320,90 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
         }
     }
     Ok(())
+}
+
+fn toggle_json(control: &str, target: &str, action: ToggleAction) -> serde_json::Value {
+    serde_json::json!({
+        "target": target,
+        control: action,
+    })
+}
+
+async fn pump_watch_events(
+    rx: &mut broadcast::Receiver<EventNotification>,
+    mode: OutputMode,
+) -> Result<()> {
+    let json = mode.is_json();
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                if json {
+                    output::print_json_line(&event)?;
+                } else {
+                    output::print_event(&event);
+                }
+            }
+            Err(RecvError::Lagged(skipped)) => {
+                anyhow::bail!(
+                    "event stream lagged and dropped {skipped} events; restart `klang watch` to resynchronize"
+                );
+            }
+            Err(RecvError::Closed) => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use klang_protocol::{EventTopic, Revision};
+
+    use super::*;
+
+    fn sample_event(rev: u64) -> EventNotification {
+        EventNotification {
+            topic: EventTopic::Mixer,
+            revision: Revision(rev),
+            source: ClientSource::Cli,
+            payload: serde_json::json!({ "rev": rev }),
+        }
+    }
+
+    #[test]
+    fn toggle_json_emits_requested_action() {
+        assert_eq!(
+            toggle_json("mute", "mic", ToggleAction::Disable),
+            serde_json::json!({ "target": "mic", "mute": "disable" })
+        );
+        assert_eq!(
+            toggle_json("solo", "comms", ToggleAction::Enable),
+            serde_json::json!({ "target": "comms", "solo": "enable" })
+        );
+        assert_eq!(
+            toggle_json("mono", "comms", ToggleAction::Toggle),
+            serde_json::json!({ "target": "comms", "mono": "toggle" })
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_watch_events_fails_on_lagged_receiver() {
+        let (tx, mut rx) = broadcast::channel(1);
+        tx.send(sample_event(1)).unwrap();
+        tx.send(sample_event(2)).unwrap();
+        tx.send(sample_event(3)).unwrap();
+
+        let err = pump_watch_events(&mut rx, OutputMode::Json)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("dropped 2 events"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn pump_watch_events_exits_cleanly_on_closed_channel() {
+        let (tx, mut rx) = broadcast::channel(4);
+        drop(tx);
+
+        pump_watch_events(&mut rx, OutputMode::Json).await.unwrap();
+    }
 }
