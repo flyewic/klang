@@ -2,16 +2,17 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io;
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use klang_engine::KlangEngine;
 use klang_protocol::{
     ClientSource, EventNotification, EventTopic, HelloParams, MAX_LINE_BYTES, RpcError,
     RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, decode_line,
-    encode_line, methods::method,
+    default_runtime_dir, encode_line, methods::method,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -24,21 +25,22 @@ const EVENT_BROADCAST_CAPACITY: usize = 256;
 
 /// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
 ///
-/// Ensures the parent runtime directory exists with `0700` permissions, removes any stale
-/// socket file before binding, calls [`KlangEngine::shutdown`] on exit, and unlinks the socket.
+/// Ensures the parent directory exists (applying `0700` only to newly created directories or the
+/// dedicated Klang runtime directory), refuses startup if another `klangd` is already listening,
+/// removes stale socket files before binding, calls [`KlangEngine::shutdown`] on exit, and unlinks
+/// the socket.
 pub(crate) async fn serve_control_socket(
     socket_path: &Path,
     engine: Arc<Mutex<KlangEngine>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
-    if socket_path.exists() {
-        fs::remove_file(socket_path)
-            .with_context(|| format!("removing stale socket at {}", socket_path.display()))?;
-    }
+    ensure_socket_path_available(socket_path).await?;
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding control socket at {}", socket_path.display()))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting 0600 permissions on {}", socket_path.display()))?;
     info!(path = %socket_path.display(), "klangd control socket listening");
 
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
@@ -78,12 +80,58 @@ pub(crate) async fn serve_control_socket(
 fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
     let parent = socket_path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    fs::create_dir_all(&parent)
-        .with_context(|| format!("creating runtime dir {}", parent.display()))?;
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("setting 0700 permissions on {}", parent.display()))?;
+
+    let created = !parent.exists();
+    if created {
+        fs::create_dir_all(&parent)
+            .with_context(|| format!("creating runtime dir {}", parent.display()))?;
+    }
+
+    if created || parent == default_runtime_dir() {
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", parent.display()))?;
+    }
     Ok(())
+}
+
+async fn ensure_socket_path_available(socket_path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting existing path {}", socket_path.display()));
+        }
+    };
+
+    if !meta.file_type().is_socket() {
+        bail!(
+            "refusing to remove non-socket path at {}",
+            socket_path.display()
+        );
+    }
+
+    match UnixStream::connect(socket_path).await {
+        Ok(_) => {
+            bail!(
+                "another klangd instance is already listening at {}",
+                socket_path.display()
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+            match fs::remove_file(socket_path) {
+                Ok(()) => Ok(()),
+                Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(rm_err) => Err(rm_err)
+                    .with_context(|| format!("removing stale socket at {}", socket_path.display())),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("probing existing socket at {}", socket_path.display())),
+    }
 }
 
 async fn handle_connection(
@@ -97,12 +145,22 @@ async fn handle_connection(
     let mut subscribed: HashSet<EventTopic> = HashSet::new();
     let mut client_source = ClientSource::Script;
 
-    let max_read = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let max_frame_bytes = MAX_LINE_BYTES.saturating_add(1);
     let mut buf = Vec::new();
 
     loop {
-        buf.clear();
-        let mut bounded = (&mut reader).take(max_read);
+        if buf.len() > MAX_LINE_BYTES {
+            let resp = RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::INVALID_REQUEST, "message exceeds 4 MiB limit"),
+            );
+            drop(write_json_line(&mut write_half, &resp).await);
+            break;
+        }
+
+        let remaining =
+            u64::try_from(max_frame_bytes.saturating_sub(buf.len())).unwrap_or(u64::MAX);
+        let mut bounded = (&mut reader).take(remaining);
         tokio::select! {
             read_res = bounded.read_until(b'\n', &mut buf) => {
                 match read_res {
@@ -117,9 +175,7 @@ async fn handle_connection(
                                 None,
                                 RpcError::new(RpcErrorCode::INVALID_REQUEST, "message exceeds 4 MiB limit"),
                             );
-                            if write_json_line(&mut write_half, &resp).await.is_err() {
-                                break;
-                            }
+                            drop(write_json_line(&mut write_half, &resp).await);
                             break;
                         }
 
@@ -130,6 +186,7 @@ async fn handle_connection(
                             &mut client_source,
                             &mut subscribed,
                         );
+                        buf.clear();
                         if write_json_line(&mut write_half, &response).await.is_err() {
                             break;
                         }
@@ -145,7 +202,13 @@ async fn handle_connection(
                             break;
                         }
                     }
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(skipped)) => {
+                        if !subscribed.is_empty() {
+                            warn!(skipped, "event subscriber lagged behind; closing connection");
+                            break;
+                        }
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -175,6 +238,12 @@ fn process_line(
             );
         }
     };
+    if let Err(err) = req.validate() {
+        return RpcResponse::err(
+            Some(req.id),
+            RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+        );
+    }
 
     // Handle connection-local subscription methods directly.
     match req.method.as_str() {
@@ -261,21 +330,36 @@ mod tests {
     use klang_client::{ClientConfig, KlangClient};
     use klang_config::ConfigStore;
     use klang_protocol::{
-        CreateVirtualParams, Decibels, SetGainParams, UndoRedoParams, VirtualNodeKind,
+        CreateVirtualParams, Decibels, RequestId, Revision, RpcOutcome, SetGainParams,
+        UndoRedoParams, VirtualNodeKind,
     };
     use klang_pw::MockPipeWire;
 
     use super::*;
 
+    fn test_engine(dir: &Path) -> Arc<Mutex<KlangEngine>> {
+        let store = ConfigStore::new(dir.join("config"));
+        Arc::new(Mutex::new(KlangEngine::new(
+            Box::new(MockPipeWire::seeded_desktop()),
+            store,
+        )))
+    }
+
+    async fn wait_for_socket(sock: &Path) {
+        for _ in 0..50 {
+            if UnixStream::connect(sock).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("control socket {} did not become reachable", sock.display());
+    }
+
     #[tokio::test]
     async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("runtime").join("control.sock");
-        let store = ConfigStore::new(dir.path().join("config"));
-        let engine = Arc::new(Mutex::new(KlangEngine::new(
-            Box::new(MockPipeWire::seeded_desktop()),
-            store,
-        )));
+        let engine = test_engine(dir.path());
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let sock_clone = sock.clone();
@@ -286,14 +370,7 @@ mod tests {
                 .unwrap();
         });
 
-        // Wait briefly for the listener to bind.
-        for _ in 0..50 {
-            if sock.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(sock.exists());
+        wait_for_socket(&sock).await;
 
         let client = KlangClient::connect(
             ClientConfig::new("e2e-test", ClientSource::Cli)
@@ -343,5 +420,247 @@ mod tests {
         shutdown_tx.send(()).unwrap();
         server_task.await.unwrap();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn prepare_socket_dir_preserves_existing_parent_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Existing non-klang parent must keep its original permissions.
+        prepare_socket_dir(&shared.join("control.sock")).unwrap();
+        let mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // Newly created subdirectory receives 0700.
+        let fresh = dir.path().join("fresh");
+        prepare_socket_dir(&fresh.join("control.sock")).unwrap();
+        let fresh_mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fresh_mode, 0o700);
+    }
+
+    #[tokio::test]
+    async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("runtime").join("control.sock");
+
+        // Leave a stale socket file on disk from a dropped listener.
+        prepare_socket_dir(&sock).unwrap();
+        let stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(stale);
+        assert!(sock.exists());
+
+        // First daemon cleans up the stale socket and starts listening.
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let sock_clone = sock.clone();
+        let engine_one = test_engine(dir.path());
+        let server_task = tokio::spawn(async move {
+            serve_control_socket(&sock_clone, engine_one, shutdown_rx)
+                .await
+                .unwrap();
+        });
+        wait_for_socket(&sock).await;
+
+        // Second daemon on the same path must fail without disturbing the first.
+        let (_tx2, rx2) = oneshot::channel();
+        let second_err = serve_control_socket(&sock, test_engine(dir.path()), rx2)
+            .await
+            .unwrap_err();
+        assert!(
+            second_err.to_string().contains("already listening"),
+            "unexpected error: {second_err}"
+        );
+
+        // First daemon is still reachable.
+        let client = KlangClient::connect(
+            ClientConfig::new("still-alive", ClientSource::Cli)
+                .with_socket_path(&sock)
+                .with_timeout(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        let _status = client.status().await.unwrap();
+        drop(client);
+
+        shutdown_tx.send(()).unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn subscription_rejects_invalid_jsonrpc_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let (events_tx, _) = broadcast::channel::<EventNotification>(16);
+        let mut client_source = ClientSource::Script;
+        let mut subscribed = HashSet::new();
+
+        let bad_sub =
+            br#"{"jsonrpc":"1.0","id":1,"method":"events.subscribe","params":{"topics":["virtual"]}}"#;
+        let sub_resp = process_line(
+            bad_sub,
+            &engine,
+            &events_tx,
+            &mut client_source,
+            &mut subscribed,
+        );
+        assert!(matches!(
+            sub_resp.outcome,
+            RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
+        ));
+        assert!(subscribed.is_empty());
+
+        subscribed.insert(EventTopic::Virtual);
+        let bad_unsub =
+            br#"{"jsonrpc":"1.0","id":2,"method":"events.unsubscribe","params":{"topics":["virtual"]}}"#;
+        let unsub_resp = process_line(
+            bad_unsub,
+            &engine,
+            &events_tx,
+            &mut client_source,
+            &mut subscribed,
+        );
+        assert!(matches!(
+            unsub_resp.outcome,
+            RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
+        ));
+        assert!(subscribed.contains(&EventTopic::Virtual));
+    }
+
+    #[tokio::test]
+    async fn lagged_event_subscriber_is_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+
+        let conn_task = tokio::spawn(handle_connection(server_stream, engine, events_tx.clone()));
+        let (client_read, mut client_write) = client_stream.into_split();
+        let mut client_reader = BufReader::new(client_read);
+
+        // Subscribe to Virtual events.
+        client_write
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"events.subscribe","params":{"topics":["virtual"]}}"#,
+            )
+            .await
+            .unwrap();
+        client_write.write_all(b"\n").await.unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut line = String::new();
+        client_reader.read_line(&mut line).await.unwrap();
+        let resp: RpcResponse = decode_line(&line).unwrap();
+        assert!(matches!(resp.outcome, RpcOutcome::Result(_)));
+
+        // Overflow the broadcast channel beyond its capacity.
+        let overflow_count = u64::try_from(EVENT_BROADCAST_CAPACITY).unwrap() + 16;
+        for rev in 1..=overflow_count {
+            drop(events_tx.send(EventNotification {
+                revision: Revision(rev),
+                topic: EventTopic::Virtual,
+                source: ClientSource::Cli,
+                payload: Value::Null,
+            }));
+        }
+
+        // The server must detect lag and close the connection.
+        tokio::time::timeout(Duration::from_secs(2), conn_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Draining any buffered notifications eventually yields EOF.
+        let mut eof = false;
+        for _ in 0..=EVENT_BROADCAST_CAPACITY {
+            line.clear();
+            let n =
+                tokio::time::timeout(Duration::from_secs(2), client_reader.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if n == 0 {
+                eof = true;
+                break;
+            }
+        }
+        assert!(eof, "expected EOF after subscriber lagged");
+    }
+
+    #[tokio::test]
+    async fn partial_request_bytes_survive_interleaved_event_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let (events_tx, _) = broadcast::channel::<EventNotification>(16);
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+
+        let conn_task = tokio::spawn(handle_connection(server_stream, engine, events_tx.clone()));
+        let (client_read, mut client_write) = client_stream.into_split();
+        let mut client_reader = BufReader::new(client_read);
+
+        // Subscribe to Virtual events first.
+        client_write
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{\"topics\":[\"virtual\"]}}\n",
+            )
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        let mut line = String::new();
+        client_reader.read_line(&mut line).await.unwrap();
+        let sub_resp: RpcResponse = decode_line(&line).unwrap();
+        assert!(matches!(sub_resp.outcome, RpcOutcome::Result(_)));
+
+        // Send only the first half of a JSON-RPC request (no trailing newline yet).
+        client_write
+            .write_all(br#"{"jsonrpc":"2.0","id":2,"#)
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Emit an event so the event branch wins select! while read_until holds partial bytes.
+        events_tx
+            .send(EventNotification {
+                revision: Revision(1),
+                topic: EventTopic::Virtual,
+                source: ClientSource::Cli,
+                payload: serde_json::json!({ "action": "test" }),
+            })
+            .unwrap();
+
+        // Confirm the event notification arrived before sending the second half of the request.
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), client_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let notif: RpcNotification = decode_line(&line).unwrap();
+        assert_eq!(notif.method, method::EVENTS_NOTIFY);
+
+        // Now send the remainder of the request and verify the full request parses cleanly.
+        client_write
+            .write_all(b"\"method\":\"system.status\"}\n")
+            .await
+            .unwrap();
+        client_write.flush().await.unwrap();
+
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), client_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp: RpcResponse = decode_line(&line).unwrap();
+        assert_eq!(resp.id, Some(RequestId::Number(2)));
+        assert!(matches!(resp.outcome, RpcOutcome::Result(_)));
+
+        drop(client_write);
+        drop(client_reader);
+        tokio::time::timeout(Duration::from_secs(2), conn_task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
