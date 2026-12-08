@@ -78,7 +78,7 @@ pub(crate) async fn serve_control_socket(
     Ok(())
 }
 
-fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
+pub(crate) fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
     let parent = socket_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -122,7 +122,7 @@ fn verify_owned_directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_socket_path_available(socket_path: &Path) -> Result<()> {
+pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(socket_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),

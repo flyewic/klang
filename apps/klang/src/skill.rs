@@ -32,7 +32,7 @@ klang --json schema                  # Full JSON Schema for control.sock RPC met
 ### Virtual Nodes & Patchbay Links
 ```sh
 klang --source agent --json virtual create comms "Comms" --kind sink --channels 2
-klang --source agent --json virtual update comms --label "Voice Comms" --color "#5197ed"
+klang --source agent --json virtual update comms --label "Voice Comms" --color "#5197ed" --position 0
 klang --source agent --json virtual delete comms
 
 klang --source agent --json link <output_node_id> <input_node_id>
@@ -65,6 +65,7 @@ klang --source agent --json profile delete <name>
 
 klang --source agent --json batch --label "Duck music for call" --expected-revision 12 \
   '[{"method":"mixer.set_gain","params":{"target":"music","gain_db":-6.0}},{"method":"mixer.set_mute","params":{"target":"mic","action":"disable"}}]'
+# Also supports reading operations JSON from --file <path> or stdin (`-`).
 
 klang --source agent --json undo [count]
 klang --source agent --json redo [count]

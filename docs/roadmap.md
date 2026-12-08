@@ -19,7 +19,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 | **M0** | `0.1.0` | Workspace foundation, `flake.nix` (devShell + packages + NixOS/HM modules), `xtask`, `klang-protocol` & `klang-client` | done |
 | **M1** | `0.1.0` | `klangd` PipeWire-native graph engine: virtual sinks/sources, hardware discovery, WirePlumber-safe metadata routing, persistent rules, profiles | done |
 | **M2** | `0.1.0` | Core Socket API (`control.sock` NDJSON), unified undo/redo engine, `klang` CLI (`--json`, `--skill`), and declarative NixOS/HM `settings` + `profiles` | done |
-| **M3** | `0.2.0` | Inline PipeWire `pw_filter` real-time DSP: Parametric EQ (+ AutoEQ), Noise Suppression, Gate, Compressor, Limiter, De-Esser, `telemetry.sock` meters & off-RT FFT | planned |
+| **M3** | `0.2.0` | Inline PipeWire `pw_filter` real-time DSP: Parametric EQ (+ AutoEQ), Noise Suppression, Gate, Compressor, Limiter, De-Esser, `telemetry.sock` meters & off-RT FFT | done |
 | **M4** | later | `klang-gui` desktop client (CPUI thin client): mixer console, docked DSP drawer, patchbay, 60 Hz telemetry, headless visual snap tests | parked |
 | **M5** | later | External control surfaces (`klang-control`): optional MIDI (`alsa::seq`), OSC, and hotkey bridge daemon over `control.sock` | planned |
 | **M6** | later | Plugin ecosystem: out-of-process integration plugins (`plugin.toml` + supervisor), embedded Luau/LuaJIT automation scripts (`mlua`), and native CLAP/LV2 DSP hosting | planned |

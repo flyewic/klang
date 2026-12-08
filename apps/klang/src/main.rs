@@ -49,7 +49,15 @@ async fn main() -> Result<()> {
 
     let source = resolve_source(cli.source)?;
     let mut config = ClientConfig::new("klang-cli", source);
-    if let Some(socket) = cli.socket {
+    let socket = cli
+        .socket
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("KLANG_CONTROL_SOCKET")
+                .map(std::path::PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+        });
+    if let Some(socket) = socket {
         config = config.with_socket_path(socket);
     }
     let client = KlangClient::connect(config)
