@@ -1,0 +1,199 @@
+//! Zero-GPU headless CPUI scene renderer for visual snapshot PNGs and AccessKit tree dumps.
+
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+
+use cpui::{Context, Offscreen, Theme};
+use serde::Serialize;
+
+use crate::shell::KlangApp;
+use crate::state::{ActiveView, StripDensity, UiState};
+use crate::theme::{ThemeMode, theme_for_mode};
+use crate::{Result, UiError};
+
+const MIN_SURFACE_DIM: f32 = 64.0;
+const MAX_SURFACE_DIM: f32 = 8192.0;
+
+/// Registered deterministic scene function.
+pub type SceneFn = fn(&mut UiState);
+
+/// Built-in headless test scenes.
+pub const SCENES: &[(&str, SceneFn)] = &[
+    ("mixer", |s| {
+        *s = UiState::demo_console();
+    }),
+    ("mixer-dsp", |s| {
+        *s = UiState::demo_console();
+        s.select_virtual_for_dsp("desktop");
+    }),
+    ("mixer-compact", |s| {
+        *s = UiState::demo_console();
+        s.density = StripDensity::Compact;
+    }),
+    ("mixer-broadcast", |s| {
+        *s = UiState::demo_console();
+        s.density = StripDensity::Broadcast;
+    }),
+    ("patchbay", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+    }),
+    ("settings", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Settings;
+    }),
+];
+
+/// Options for rendering a deterministic headless scene.
+#[derive(Debug, Clone)]
+pub struct SnapOptions<'a> {
+    /// Registered scene name in [`SCENES`].
+    pub scene: &'a str,
+    /// Theme name (`"dark"`, `"slate-dark"`, or `"light"`).
+    pub theme: &'a str,
+    /// Logical width in points.
+    pub width: f32,
+    /// Logical height in points.
+    pub height: f32,
+    /// Optional PNG output path.
+    pub snap_path: Option<&'a Path>,
+    /// Optional AccessKit JSON output path.
+    pub tree_path: Option<&'a Path>,
+}
+
+/// Serializable node from CPUI's AccessKit tree for headless UI verification.
+#[derive(Debug, Serialize)]
+pub struct TreeNode {
+    /// Stable AccessKit node identifier.
+    pub id: u64,
+    /// ARIA / AccessKit role name.
+    pub role: String,
+    /// Accessible label, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Accessible value, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Bounding box `[x0, y0, x1, y1]` in logical pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f64; 4]>,
+    /// Child node IDs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<u64>,
+}
+
+/// Renders a named scene headlessly on the CPU (zero GPU/display) and writes PNG / JSON outputs.
+///
+/// # Errors
+/// Returns an error if the scene is unknown, offscreen rendering fails, or writing fails.
+pub fn render_scene(opts: &SnapOptions<'_>) -> Result<()> {
+    if !opts.width.is_finite()
+        || !opts.height.is_finite()
+        || opts.width < MIN_SURFACE_DIM
+        || opts.height < MIN_SURFACE_DIM
+        || opts.width > MAX_SURFACE_DIM
+        || opts.height > MAX_SURFACE_DIM
+    {
+        return Err(UiError::InvalidDimensions(format!(
+            "{}x{} out of supported range ({MIN_SURFACE_DIM}..={MAX_SURFACE_DIM})",
+            opts.width, opts.height
+        )));
+    }
+    let (_, apply) = SCENES
+        .iter()
+        .find(|(name, _)| *name == opts.scene)
+        .ok_or_else(|| UiError::UnknownScene(opts.scene.to_owned()))?;
+
+    let theme_mode = ThemeMode::from_name(opts.theme);
+    let mut state = UiState::default();
+    apply(&mut state);
+    state.theme_mode = theme_mode;
+    let mut app = KlangApp::new(state);
+    let theme = theme_for_mode(theme_mode);
+    render_app(
+        &mut app,
+        &theme,
+        opts.width,
+        opts.height,
+        opts.snap_path,
+        opts.tree_path,
+    )
+}
+
+fn render_app(
+    app: &mut KlangApp,
+    theme: &Theme,
+    width: f32,
+    height: f32,
+    snap_path: Option<&Path>,
+    tree_path: Option<&Path>,
+) -> Result<()> {
+    let mut target =
+        Offscreen::new(width, height, 2.0).map_err(|err| UiError::Cpui(err.to_string()))?;
+    let mut ctx = Context::new(*theme);
+    ctx.frame(&mut target, app);
+    ctx.frame(&mut target, app);
+
+    if let Some(path) = snap_path {
+        write_png(&target, path)?;
+    }
+    if let Some(path) = tree_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tree = dump_tree(&ctx);
+        let json = serde_json::to_string_pretty(&tree)?;
+        std::fs::write(path, json)?;
+    }
+    Ok(())
+}
+
+/// Extracts the current AccessKit semantic tree from `ctx`.
+pub fn dump_tree(ctx: &Context) -> Vec<TreeNode> {
+    let update = ctx.accessibility();
+    update
+        .nodes
+        .into_iter()
+        .map(|(id, node)| {
+            let bounds = node.bounds().map(|b| [b.x0, b.y0, b.x1, b.y1]);
+            TreeNode {
+                id: id.0,
+                role: format!("{:?}", node.role()),
+                label: node.label().map(str::to_owned),
+                value: node.value().map(str::to_owned),
+                bounds,
+                children: node.children().iter().map(|c| c.0).collect(),
+            }
+        })
+        .collect()
+}
+
+fn write_png(target: &Offscreen, path: &Path) -> Result<()> {
+    let snap = target.snapshot();
+    if snap.width == 0 || snap.height == 0 {
+        return Err(UiError::InvalidDimensions(format!(
+            "offscreen target has zero size ({}x{})",
+            snap.width, snap.height
+        )));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+    for &px in &snap.pixels {
+        let [a, r, g, b] = px.to_be_bytes();
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    let file = File::create(path)?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), snap.width, snap.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgba)?;
+    Ok(())
+}
