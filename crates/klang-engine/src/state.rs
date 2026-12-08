@@ -1,9 +1,12 @@
 //! Authoritative in-memory state and bounded undo/redo history for `klang-engine`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use klang_protocol::{ClientSource, HistoryEntry, Revision, RoutingRule, VirtualNodeInfo};
+use klang_config::ProfileConfig;
+use klang_protocol::{
+    ClientSource, Decibels, HistoryEntry, NodeId, Revision, RoutingRule, VirtualNodeInfo,
+};
 
 /// Window within which repeated edits to the same parameter from the same client coalesce.
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(300);
@@ -17,6 +20,20 @@ pub struct EngineState {
     pub virtual_nodes: Vec<VirtualNodeInfo>,
     /// Persistent application auto-routing rules.
     pub rules: Vec<RoutingRule>,
+    /// Tracked PipeWire `target.object` metadata overrides for routed app streams.
+    pub stream_targets: BTreeMap<NodeId, Option<String>>,
+    /// Tracked `(gain_db, muted)` state for non-virtual PipeWire nodes modified via `mixer.*`.
+    pub hardware_volumes: BTreeMap<NodeId, (Decibels, bool)>,
+}
+
+/// Optional profile file mutation paired with an [`UndoRecord`] so `profile.delete` is undoable.
+#[derive(Debug, Clone)]
+pub(crate) enum ProfileDiskOp {
+    /// A profile TOML file was deleted from disk and can be restored on undo.
+    Deleted {
+        name: String,
+        config: Box<ProfileConfig>,
+    },
 }
 
 /// One undoable transaction in `klangd`'s unified timeline.
@@ -27,6 +44,7 @@ pub(crate) struct UndoRecord {
     pub(crate) after: EngineState,
     pub(crate) coalesce_key: Option<String>,
     pub(crate) committed_at: Instant,
+    pub(crate) disk_op: Option<ProfileDiskOp>,
 }
 
 /// Bounded undo/redo ring buffer shared across all connected clients.
@@ -46,6 +64,10 @@ impl HistoryStack {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal history record constructor capturing before/after state and optional disk op"
+    )]
     pub(crate) fn record(
         &mut self,
         revision: Revision,
@@ -54,6 +76,7 @@ impl HistoryStack {
         before: EngineState,
         after: EngineState,
         coalesce_key: Option<String>,
+        disk_op: Option<ProfileDiskOp>,
     ) -> HistoryEntry {
         let now = Instant::now();
         let entry = HistoryEntry {
@@ -65,8 +88,10 @@ impl HistoryStack {
 
         self.redo.clear();
 
-        if let Some(key) = &coalesce_key
+        if disk_op.is_none()
+            && let Some(key) = &coalesce_key
             && let Some(last) = self.undo.back_mut()
+            && last.disk_op.is_none()
             && last.entry.source == source
             && last.coalesce_key.as_deref() == Some(key.as_str())
             && now.duration_since(last.committed_at) <= COALESCE_WINDOW
@@ -86,6 +111,7 @@ impl HistoryStack {
             after,
             coalesce_key,
             committed_at: now,
+            disk_op,
         });
         entry
     }
@@ -110,7 +136,11 @@ impl HistoryStack {
     }
 
     pub(crate) fn entries(&self) -> Vec<HistoryEntry> {
-        self.undo.iter().map(|r| r.entry.clone()).collect()
+        self.undo
+            .iter()
+            .chain(self.redo.iter().rev())
+            .map(|r| r.entry.clone())
+            .collect()
     }
 }
 
