@@ -37,6 +37,10 @@ impl EffectRegistry {
 
     /// Builds a registry pre-populated with all enabled built-in Klang effects.
     pub fn with_builtins() -> Self {
+        #[cfg_attr(
+            not(feature = "gain"),
+            expect(unused_mut, reason = "no built-in effect features enabled")
+        )]
         let mut registry = Self::new();
         #[cfg(feature = "gain")]
         registry.register(&crate::gain::DESCRIPTOR, || {

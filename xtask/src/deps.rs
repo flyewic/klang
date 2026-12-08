@@ -1,9 +1,10 @@
 //! Enforces the crate layering in `docs/architecture.md`:
 //! - Core (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other.
 //! - Client (`klang-client`) depends only on `klang-protocol`.
-//! - Engine (`klang-engine`) depends only on Core crates.
+//! - Effects (`klang-effects`) depends only on `klang-dsp`.
+//! - Engine (`klang-engine`) depends only on Core and Effects crates.
 //! - Ui (`klang-ui`) depends only on Core crates.
-//! - App (`apps/*`) may depend on Core, Client, Engine, and Ui.
+//! - App (`apps/*`) may depend on Core, Client, Effects, Engine, and Ui.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -131,9 +132,13 @@ mod tests {
         assert!(!allowed(Layer::Engine, Layer::Client));
         assert!(!allowed(Layer::Ui, Layer::Engine));
         assert!(allowed(Layer::Client, Layer::Core));
+        assert!(allowed(Layer::Effects, Layer::Core));
+        assert!(!allowed(Layer::Effects, Layer::Engine));
         assert!(allowed(Layer::Engine, Layer::Core));
+        assert!(allowed(Layer::Engine, Layer::Effects));
         assert!(allowed(Layer::Ui, Layer::Core));
         assert!(allowed(Layer::App, Layer::Client));
+        assert!(allowed(Layer::App, Layer::Effects));
         assert!(allowed(Layer::App, Layer::Engine));
     }
 
@@ -152,6 +157,10 @@ mod tests {
         assert_eq!(
             classify(Path::new("crates/klang-client")),
             Some(Layer::Client)
+        );
+        assert_eq!(
+            classify(Path::new("crates/klang-effects")),
+            Some(Layer::Effects)
         );
         assert_eq!(
             classify(Path::new("crates/klang-engine")),

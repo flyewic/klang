@@ -11,8 +11,11 @@ mod effect;
 /// Default audio sample rate in Hz used when no PipeWire rate is negotiated yet.
 pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000;
 
+/// Default maximum block size in frames used when constructing a default [`DspChain`].
+pub const DEFAULT_MAX_BLOCK_SIZE: usize = 256;
+
 pub use buffer::AudioBuffer;
-pub use chain::{BypassState, DspChain, EffectSlot};
+pub use chain::{BypassState, ChainError, DspChain, EffectSlot};
 pub use descriptor::{EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit};
 pub use effect::AudioEffect;
 

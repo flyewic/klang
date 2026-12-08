@@ -33,6 +33,22 @@ pub trait AudioEffect: Send + fmt::Debug {
     /// Processes one stereo block in-place on the real-time audio thread.
     fn process(&mut self, buffer: &mut AudioBuffer<'_>);
 
+    /// Updates a parameter by its descriptor `id` (RT-safe, zero allocations).
+    ///
+    /// Implementations should reject non-finite values and clamp finite values to the
+    /// parameter's declared `[min, max]` range. Returns `true` if `id` matched a parameter
+    /// and the value was accepted.
+    fn set_parameter(&mut self, id: &str, value: f32) -> bool {
+        let _ = (id, value);
+        false
+    }
+
+    /// Reads the current value of a parameter by its descriptor `id`, or `None` if unknown.
+    fn parameter(&self, id: &str) -> Option<f32> {
+        let _ = id;
+        None
+    }
+
     /// Algorithmic lookahead / framing latency in samples (defaults to `0`).
     fn latency_samples(&self) -> usize {
         0
