@@ -47,6 +47,9 @@ use crate::{MANAGED_PROPERTY, PipeWireBackend, TARGET_OBJECT_METADATA_KEY};
 /// Floor in dB used when converting a silent linear gain (`<= 0.0`) back to dB.
 const MIN_GAIN_DB: f32 = -120.0;
 
+/// Hard ceiling in dB applied to PipeWire node volume updates.
+const MAX_GAIN_DB: f32 = 18.0;
+
 enum PwCommand {
     CreateVirtualNode {
         spec: VirtualNodeSpec,
@@ -350,6 +353,7 @@ struct PendingLinkBatch {
     existing_ids: Vec<LinkId>,
     proxy_ids: Vec<u32>,
     resolved_ids: HashMap<u32, LinkId>,
+    error: Option<String>,
     reply: mpsc::Sender<Result<Vec<LinkId>>>,
 }
 
@@ -695,14 +699,30 @@ fn handle_core_done(
     };
     for batch in completed_batches {
         let mut ids = batch.existing_ids;
-        for proxy_id in batch.proxy_ids {
-            if let Some(&global_id) = batch.resolved_ids.get(&proxy_id) {
+        let mut unresolved = Vec::new();
+        for proxy_id in &batch.proxy_ids {
+            if let Some(&global_id) = batch.resolved_ids.get(proxy_id) {
                 ids.push(global_id);
             } else {
-                ids.push(LinkId(proxy_id));
+                unresolved.push(*proxy_id);
             }
         }
-        drop(batch.reply.send(Ok(ids)));
+        if unresolved.is_empty() && batch.error.is_none() {
+            drop(batch.reply.send(Ok(ids)));
+        } else {
+            let mut state = proxies.borrow_mut();
+            for proxy_id in &unresolved {
+                state.pending_links.remove(proxy_id);
+            }
+            for global_id in batch.resolved_ids.values() {
+                state.links.remove(global_id);
+            }
+            drop(state);
+            let msg = batch.error.unwrap_or_else(|| {
+                format!("PipeWire link creation failed for unbound proxies: {unresolved:?}")
+            });
+            drop(batch.reply.send(Err(PwError::Backend(msg))));
+        }
     }
 }
 
@@ -1126,6 +1146,7 @@ fn create_live_links(
         };
         let proxy_id = link.upcast_ref().id();
         let proxies_bound = Rc::clone(proxies);
+        let proxies_err = Rc::clone(proxies);
         let listener = link
             .upcast_ref()
             .add_listener_local()
@@ -1138,6 +1159,15 @@ fn create_live_links(
                 for batch in &mut state.pending_link_batches {
                     if batch.proxy_ids.contains(&proxy_id) {
                         batch.resolved_ids.insert(proxy_id, global_link_id);
+                    }
+                }
+            })
+            .error(move |_seq, _res, message| {
+                let mut state = proxies_err.borrow_mut();
+                state.pending_links.remove(&proxy_id);
+                for batch in &mut state.pending_link_batches {
+                    if batch.proxy_ids.contains(&proxy_id) && batch.error.is_none() {
+                        batch.error = Some(format!("link proxy error: {message}"));
                     }
                 }
             })
@@ -1162,6 +1192,7 @@ fn create_live_links(
                     existing_ids,
                     proxy_ids,
                     resolved_ids: HashMap::new(),
+                    error: None,
                     reply,
                 });
         }
@@ -1209,6 +1240,14 @@ fn set_live_target_object(
     stream_node: NodeId,
     target_object: Option<&str>,
 ) -> Result<()> {
+    if graph
+        .read()
+        .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))?
+        .node(stream_node)
+        .is_none()
+    {
+        return Err(PwError::UnknownNode(stream_node));
+    }
     let borrow = proxies.borrow();
     let Some((meta, _)) = borrow.default_metadata.as_ref() else {
         return Err(PwError::Backend(
@@ -1316,7 +1355,7 @@ fn db_to_linear(gain_db: f32) -> f32 {
     if gain_db <= MIN_GAIN_DB {
         0.0
     } else {
-        10.0_f32.powf(gain_db / 20.0)
+        10.0_f32.powf(gain_db.min(MAX_GAIN_DB) / 20.0)
     }
 }
 
@@ -1522,6 +1561,20 @@ mod tests {
         let (gain_db, muted) = parse_props_pod(pod);
         assert_eq!(gain_db, None);
         assert_eq!(muted, Some(false));
+    }
+
+    #[test]
+    fn volume_pod_clamps_gain_to_max_ceiling() {
+        let bytes = build_volume_pod(Some(1_000.0), None, 2).unwrap();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        let (gain_db, muted) = parse_props_pod(pod);
+        assert_eq!(muted, None);
+        let db = gain_db.unwrap();
+        assert!(db.is_finite());
+        assert!(
+            (db - MAX_GAIN_DB).abs() < 0.01,
+            "expected ~{MAX_GAIN_DB} dB, got {db}"
+        );
     }
 
     #[test]

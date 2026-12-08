@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use crate::PipeWireBackend;
-use crate::error::Result;
-use crate::model::{LinkId, MediaClass, NodeId, VirtualNodeSpec};
+use crate::error::{PwError, Result};
+use crate::model::{LinkId, MediaClass, NodeId, VirtualNodeKind, VirtualNodeSpec};
 use crate::routing::{MatchRule, match_stream_to_target};
 
 /// Desired node-to-node link expressed by stable PipeWire `node.name`s.
@@ -61,9 +61,22 @@ pub fn reconcile_topology(
     // 1. Ensure desired virtual nodes exist.
     let mut snap = backend.snapshot()?;
     for spec in &desired.virtual_nodes {
-        if snap.node_by_name(&spec.node_name).is_none() {
-            let id = backend.create_virtual_node(spec)?;
-            report.created_nodes.push(id);
+        let expected_class = match spec.kind {
+            VirtualNodeKind::Sink => MediaClass::VirtualSink,
+            VirtualNodeKind::Source => MediaClass::VirtualSource,
+        };
+        match snap.node_by_name(&spec.node_name) {
+            Some(existing) if existing.klang_managed && existing.media_class == expected_class => {}
+            Some(existing) => {
+                return Err(PwError::InvalidSpec(format!(
+                    "existing node {:?} (managed={}, class={:?}) conflicts with desired virtual {:?}",
+                    spec.node_name, existing.klang_managed, existing.media_class, spec.kind
+                )));
+            }
+            None => {
+                let id = backend.create_virtual_node(spec)?;
+                report.created_nodes.push(id);
+            }
         }
     }
 
@@ -245,5 +258,48 @@ mod tests {
 
         let second = reconcile_topology(&mut pw, &desired).unwrap();
         assert_eq!(second, ReconcileReport::default());
+    }
+
+    #[test]
+    fn reconcile_rejects_unmanaged_or_mismatched_same_name_node() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        // Unmanaged hardware sink with the same name as a desired virtual sink.
+        let conflict_unmanaged = DesiredTopology {
+            virtual_nodes: vec![VirtualNodeSpec {
+                node_name: "alsa_output.usb-headphones".to_owned(),
+                description: "Conflicting Sink".to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+            }],
+            links: Vec::new(),
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            reconcile_topology(&mut pw, &conflict_unmanaged),
+            Err(PwError::InvalidSpec(_))
+        ));
+
+        // Managed virtual sink requested as a virtual source.
+        pw.create_virtual_node(&VirtualNodeSpec {
+            node_name: "klang.sink.comms".to_owned(),
+            description: "Klang Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+        })
+        .unwrap();
+        let conflict_class = DesiredTopology {
+            virtual_nodes: vec![VirtualNodeSpec {
+                node_name: "klang.sink.comms".to_owned(),
+                description: "Wrong Kind".to_owned(),
+                kind: VirtualNodeKind::Source,
+                channels: 2,
+            }],
+            links: Vec::new(),
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            reconcile_topology(&mut pw, &conflict_class),
+            Err(PwError::InvalidSpec(_))
+        ));
     }
 }
