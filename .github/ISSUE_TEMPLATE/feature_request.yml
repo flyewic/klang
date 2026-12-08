@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new feature, RPC method, DSP processor, or MCP tool
+description: Propose a new feature, RPC method, DSP processor, or CLI command
 title: "feat(...): "
 labels: ["type:feat"]
 body:
@@ -14,7 +14,7 @@ body:
     id: proposal
     attributes:
       label: Proposed Solution
-      description: Describe the desired API, CLI command, MCP tool, or PipeWire behavior.
+      description: Describe the desired API, CLI command, or PipeWire behavior.
     validations:
       required: true
   - type: textarea

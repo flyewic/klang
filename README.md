@@ -7,9 +7,9 @@ A daemon-first Linux audio router, PipeWire virtual device manager, and real-tim
 Klang is built around a single headless daemon (**`klangd`**) that owns your PipeWire virtual sinks/sources, inline real-time DSP filter nodes, app routing rules, profiles, and unified undo/redo timeline. Every interface talks to `klangd` over its documented Unix-domain socket API:
 
 - **`klangd`** — headless `systemd --user` daemon managing PipeWire virtual sinks/sources, WirePlumber-safe app routing, inline `pw_filter` DSP chains (Parametric EQ + AutoEQ, Noise Suppression, Gate, Compressor, Limiter, De-Esser), and authoritative state.
-- **`klang`** — fast CLI for scripts, Waybar, keybinds, and Stream Deck, plus **`klang mcp`**, a built-in Model Context Protocol (MCP) server for AI assistants with safety rails.
-- **`klang-gui`** *(planned for M5)* — native CPU-rendered desktop console (CPUI) acting as a thin client over `klangd`.
-- **`klang-control`** *(planned for M6)* — optional external client daemon for MIDI, OSC, and hardware control surfaces.
+- **`klang`** — fast CLI for scripts, Waybar, keybinds, Stream Deck, and AI coding agents (`--json`, `--skill`).
+- **`klang-gui`** *(planned for M4)* — native CPU-rendered desktop console (CPUI) acting as a thin client over `klangd`.
+- **`klang-control`** *(planned for M5)* — optional external client daemon for MIDI, OSC, and hardware control surfaces.
 
 ## Quick Start (Development)
 
@@ -37,7 +37,6 @@ Then enable `services.klangd.enable = true;` via `klang.homeManagerModules.defau
 
 - [Architecture](docs/architecture.md) — daemon-centric design, PipeWire inline DSP, WirePlumber coexistence, crate layering
 - [Socket Protocol](docs/protocol.md) — NDJSON JSON-RPC 2.0 `control.sock` + binary `telemetry.sock` specification
-- [MCP Server](docs/mcp.md) — `klang mcp` tools, resources, and safety rails
 - [Plugin Architecture](docs/plugins.md): out-of-process integrations, Luau/LuaJIT scripting, and CLAP/LV2 DSP hosting
 - [Roadmap](docs/roadmap.md) — milestones (M0–M7)
 - [GUI Design Notes](docs/design.md) — thin-client contract & parked CPUI desktop design notes

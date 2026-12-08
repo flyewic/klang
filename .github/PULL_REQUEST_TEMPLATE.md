@@ -8,4 +8,4 @@
 - [ ] Crate dependency layering (`cargo xtask deps`) is respected
 - [ ] Headless unit/integration tests added or updated (using `MockPipeWire` where applicable)
 - [ ] Real-time safety rules respected (zero allocations/locks/syscalls/panics in audio callbacks)
-- [ ] Docs updated (`docs/protocol.md`, `docs/mcp.md`, `docs/architecture.md`) if public API changed
+- [ ] Docs updated (`docs/protocol.md`, `docs/architecture.md`) if public API changed

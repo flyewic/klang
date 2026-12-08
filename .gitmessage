@@ -2,4 +2,4 @@
 #
 # types:  feat, fix, perf, refactor, test, docs, build, ci, chore, revert
 # scopes: repo, workspace, tooling, deps, docs, nix, xtask,
-#         protocol, client, config, dsp, pw, engine, daemon, cli, mcp, gui, control
+#         protocol, client, config, dsp, effects, pw, engine, daemon, cli, gui, control

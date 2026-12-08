@@ -2,7 +2,7 @@
 
 Klang is a **daemon-first Linux audio routing, virtual device, and real-time DSP platform** built on PipeWire.
 
-At the center is **`klangd`**: a single headless background daemon that owns PipeWire virtual sinks/sources, inline DSP filter nodes, routing state, profiles, and a unified undo/redo timeline. Every user-facing interface—CLI, MCP server, desktop GUI, and optional hardware control bridges (MIDI/OSC)—is a **thin client** talking to `klangd` over its public Unix-domain socket API.
+At the center is **`klangd`**: a single headless background daemon that owns PipeWire virtual sinks/sources, inline DSP filter nodes, routing state, profiles, and a unified undo/redo timeline. Every user-facing interface (CLI, desktop GUI, and optional hardware control bridges like MIDI/OSC) is a **thin client** talking to `klangd` over its public Unix-domain socket API.
 
 ---
 
@@ -11,7 +11,7 @@ At the center is **`klangd`**: a single headless background daemon that owns Pip
 1. **`klangd` is the single source of truth.** All live audio state, PipeWire graph overlays, DSP parameters, profiles, and undo history live in `klangd`. Clients never hold diverging business logic.
 2. **PipeWire-native first, mixer abstractions second.** The core domain models PipeWire sinks, sources, streams, ports, links, and inline DSP filter nodes directly. Voicemeeter-style strips and A/B buses are a clean, optional layer built on top—not a rigid constraint.
 3. **Co-exist with WirePlumber, never replace it.** WirePlumber owns hardware discovery, ALSA/UCM card profiles, Bluetooth codecs, cameras, portals, and seat management. `klangd` owns Klang-managed virtual nodes, DSP chains, and user routing intent, cooperating via PipeWire's standard metadata API.
-4. **One rock-solid public socket API.** CLI, MCP, GUI, shell scripts, and external control surfaces all speak the same documented, versioned NDJSON JSON-RPC 2.0 protocol (plus an opt-in binary telemetry stream for 60 Hz meters/FFT).
+4. **One rock-solid public socket API.** CLI, GUI, shell scripts, AI coding agents (`klang --skill`), and external control surfaces all speak the same documented, versioned NDJSON JSON-RPC 2.0 protocol (plus an opt-in binary telemetry stream for 60 Hz meters/FFT).
 5. **Strict real-time safety.** Audio callbacks run lock-free with zero heap allocations, zero syscalls, and zero blocking locks.
 
 ---
@@ -21,13 +21,13 @@ At the center is **`klangd`**: a single headless background daemon that owns Pip
 ```text
 apps/
   klangd/            (App)    Headless systemd --user daemon (PipeWire loop, inline DSP, state, socket server)
-  klang/             (App)    CLI + `klang mcp` stdio MCP server (thin client over klang-client)
+  klang/             (App)    CLI (`--json`, `--skill` agent manual; thin client over klang-client)
   klang-gui/         (App)    Native CPUI desktop frontend (parked; thin client over klang-client)
   klang-control/     (App)    Optional external control-surface daemon (MIDI/OSC/hotkeys) talking over the socket
 
 crates/
   klang-protocol/    (Core)   Wire types, JSON-RPC 2.0 NDJSON framing, binary telemetry frames, JSON Schema export
-  klang-client/      (Client) Typed async/sync Unix socket client SDK used by CLI, MCP, GUI, and third-party Rust tools
+  klang-client/      (Client) Typed async/sync Unix socket client SDK used by CLI, GUI, and third-party Rust tools
   klang-dsp/         (Core)    RT-safe DSP interface (`AudioEffect`, `AudioBuffer`, `EffectDescriptor`, `DspChain`, metering/FFT)
   klang-effects/     (Effects) Built-in feature-gated effects implementing `klang_dsp::AudioEffect` + `EffectRegistry` (Gain, Parametric EQ + AutoEQ, Noise Suppression, Gate, Compressor, Limiter, De-Esser)
   klang-pw/          (Core)   PipeWire backend (`pipewire-rs`): graph watcher, metadata routing, `pw_filter` inline nodes, deterministic mock backend
@@ -106,18 +106,18 @@ DSP runs **inline inside PipeWire's real-time graph** rather than in a detached 
 
 ## Authoritative State & Unified Undo/Redo
 
-Because multiple clients (`klang-gui`, `klang` CLI, `klang mcp`, `klang-control`) can mutate `klangd` concurrently:
+Because multiple clients (`klang-gui`, `klang` CLI, scripts/agents, `klang-control`) can mutate `klangd` concurrently:
 
 - Every mutation executes as an atomic **Transaction** inside `klang-engine`, advancing a monotonic `revision: u64`.
 - Transactions support optional **optimistic concurrency** (`expected_revision`) so multi-step edits never silently clobber each other.
 - Each transaction records:
   - `id: u64` & `revision: u64`
-  - `source`: client identifier (`gui`, `cli`, `mcp`, `control`, `internal`)
-  - `label`: human-readable description (e.g. `"MCP: Cut 250 Hz -3.0 dB on Mic"`)
+  - `source`: client identifier (`gui`, `cli`, `agent`, `control`, `script`, `internal`)
+  - `label`: human-readable description (e.g. `"Agent: Cut 250 Hz -3.0 dB on Mic"`)
   - `inverse`: exact reverse patch pushed onto a bounded undo/redo ring buffer (default 100 entries)
 - **Coalescing:** Rapid continuous updates to the same parameter from the same client (e.g. dragging a fader or moving a MIDI slider within 300 ms) coalesce into a single undo entry.
-- **Batch transactions:** A client (especially `klang mcp`) can bundle multiple operations into a single `batch` transaction so one `history.undo` reverts the entire action.
-- **Result:** Pressing `Ctrl+Z` in `klang-gui`, running `klang undo`, or invoking `undo` via MCP all undo the exact same unified timeline.
+- **Batch transactions:** A client (such as an agent running `klang batch`) can bundle multiple operations into a single `batch` transaction so one `history.undo` reverts the entire action.
+- **Result:** Pressing `Ctrl+Z` in `klang-gui` or running `klang undo` undoes the exact same unified timeline.
 
 ---
 

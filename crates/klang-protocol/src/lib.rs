@@ -1,7 +1,7 @@
 //! Wire protocol types for Klang (`control.sock` NDJSON JSON-RPC 2.0 + `telemetry.sock` binary frames).
 //!
 //! This crate is pure `std` (zero async runtime dependencies) so it can be shared cleanly
-//! across `klangd`, `klang-engine`, `klang-client`, `klang` CLI/MCP, and third-party tools.
+//! across `klangd`, `klang-engine`, `klang-client`, `klang` CLI, and third-party tools.
 
 mod error;
 mod jsonrpc;

@@ -198,8 +198,8 @@ impl From<Pan> for f32 {
 pub enum ClientSource {
     /// `klang` CLI invocation.
     Cli,
-    /// `klang mcp` AI assistant server.
-    Mcp,
+    /// AI coding agent (e.g. via `klang --skill`).
+    Agent,
     /// `klang-gui` desktop frontend.
     Gui,
     /// External hardware/network control surface (`klang-control`).

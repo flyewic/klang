@@ -154,7 +154,7 @@
           klang = mkKlangBin {
             pname = "klang";
             cargoPackage = "klang";
-            description = "Klang CLI and MCP server client for klangd";
+            description = "Klang CLI client for klangd";
           };
 
           klang-gui = mkKlangBin {
@@ -179,7 +179,7 @@
               klang
             ];
             meta = baseMeta // {
-              description = "Klang audio daemon (klangd) and CLI/MCP client (klang)";
+              description = "Klang audio daemon (klangd) and CLI client (klang)";
               mainProgram = "klang";
             };
           };
@@ -310,7 +310,7 @@
               cliPackage = lib.mkOption {
                 type = lib.types.nullOr lib.types.package;
                 default = defaultPkgs.klang;
-                description = "Optional klang CLI / MCP client package to install system-wide.";
+                description = "Optional klang CLI client package to install system-wide.";
               };
 
               extraArgs = lib.mkOption {
@@ -384,7 +384,7 @@
               cliPackage = lib.mkOption {
                 type = lib.types.nullOr lib.types.package;
                 default = defaultPkgs.klang;
-                description = "Optional klang CLI / MCP client package to install in home.packages.";
+                description = "Optional klang CLI client package to install in home.packages.";
               };
 
               extraArgs = lib.mkOption {
