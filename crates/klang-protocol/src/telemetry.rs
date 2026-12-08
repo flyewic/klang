@@ -239,41 +239,44 @@ pub fn write_telemetry_frame<W: Write>(writer: &mut W, frame: &TelemetryFrame) -
 /// [`ProtocolError`] on malformed headers, truncation, or I/O failure.
 pub fn read_telemetry_frame<R: Read>(reader: &mut R) -> Result<TelemetryFrame> {
     let mut header = [0_u8; TELEMETRY_HEADER_BYTES];
-    let mut read_so_far = 0;
-    while read_so_far < TELEMETRY_HEADER_BYTES {
-        let Some(dst) = header.get_mut(read_so_far..) else {
-            break;
-        };
-        match reader.read(dst) {
-            Ok(0) => {
-                if read_so_far == 0 {
-                    return Err(ProtocolError::UnexpectedEof);
-                }
-                return Err(ProtocolError::TruncatedTelemetryFrame {
-                    expected: TELEMETRY_HEADER_BYTES,
-                    actual: read_so_far,
-                });
-            }
-            Ok(n) => read_so_far += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(ProtocolError::Io(err)),
-        }
+    let header_read = read_up_to(reader, &mut header)?;
+    if header_read == 0 {
+        return Err(ProtocolError::UnexpectedEof);
+    }
+    if header_read < TELEMETRY_HEADER_BYTES {
+        return Err(ProtocolError::TruncatedTelemetryFrame {
+            expected: TELEMETRY_HEADER_BYTES,
+            actual: header_read,
+        });
     }
 
     let (seq, node_count, fft_bins) = parse_header(header)?;
     let payload_bytes = usize::from(node_count) * METER_RECORD_BYTES + usize::from(fft_bins) * 4;
     let mut payload = vec![0_u8; payload_bytes];
-    reader.read_exact(&mut payload).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            ProtocolError::TruncatedTelemetryFrame {
-                expected: TELEMETRY_HEADER_BYTES + payload_bytes,
-                actual: TELEMETRY_HEADER_BYTES,
-            }
-        } else {
-            ProtocolError::Io(err)
-        }
-    })?;
+    let payload_read = read_up_to(reader, &mut payload)?;
+    if payload_read < payload_bytes {
+        return Err(ProtocolError::TruncatedTelemetryFrame {
+            expected: TELEMETRY_HEADER_BYTES + payload_bytes,
+            actual: TELEMETRY_HEADER_BYTES + payload_read,
+        });
+    }
     parse_payload(seq, node_count, fft_bins, &payload)
+}
+
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let Some(dst) = buf.get_mut(total..) else {
+            break;
+        };
+        match reader.read(dst) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(ProtocolError::Io(err)),
+        }
+    }
+    Ok(total)
 }
 
 fn parse_header(header: [u8; TELEMETRY_HEADER_BYTES]) -> Result<(u32, u16, u16)> {
@@ -474,6 +477,16 @@ mod tests {
                 expected: TELEMETRY_HEADER_BYTES,
                 actual: 5
             })
+        ));
+
+        // Partial payload over stream must report exact bytes read (header + partial payload).
+        let mut partial_payload = Cursor::new(&bytes[..TELEMETRY_HEADER_BYTES + 10]);
+        assert!(matches!(
+            read_telemetry_frame(&mut partial_payload),
+            Err(ProtocolError::TruncatedTelemetryFrame {
+                expected,
+                actual
+            }) if expected == bytes.len() && actual == TELEMETRY_HEADER_BYTES + 10
         ));
 
         // Bad version
