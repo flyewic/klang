@@ -78,7 +78,7 @@ Klang's optional scripting layer embeds **Luau** or **LuaJIT** via `mlua`, runni
 - **Sandboxing and tooling (Luau vs. LuaJIT):**
   - **Luau (default candidate):** Built-in sandboxing with safe standard libraries, optional gradual static typing, predictable memory/execution limits, and `luau-lsp` editor autocomplete using generated `.d.luau` definitions.
   - **LuaJIT (alternative candidate):** Peak runtime throughput and Lua 5.1 familiarity, though sandboxing untrusted scripts requires more care and it lacks native static typing.
-  - The final choice between Luau and LuaJIT will be locked in at the start of M7 via a short benchmark and `mlua` integration spike.
+  - The final choice between Luau and LuaJIT will be locked in at the start of M6 via a short benchmark and `mlua` integration spike.
 
 ### Script Lifecycle & Safety Rails
 
@@ -124,7 +124,7 @@ External DSP plugins integrate behind `klang_dsp::AudioEffect`:
 
 ---
 
-## Planned CLI Surface (M7)
+## Planned CLI Surface (M6)
 
 ```sh
 # Tier 1: Out-of-process integration plugins
