@@ -2,8 +2,10 @@
 //! deterministic [`MockPipeWire`] backend for headless tests.
 
 mod error;
+mod live;
 mod mock;
 mod model;
+mod reconcile;
 mod routing;
 
 /// PipeWire node property marking nodes created and owned by `klangd`.
@@ -13,12 +15,26 @@ pub const MANAGED_PROPERTY: &str = "klang.managed";
 pub const TARGET_OBJECT_METADATA_KEY: &str = "target.object";
 
 pub use error::{PwError, Result};
+pub use live::LivePipeWire;
 pub use mock::MockPipeWire;
 pub use model::{
     GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwLink, PwNode, PwPort,
     VirtualNodeKind, VirtualNodeSpec,
 };
+pub use reconcile::{DesiredLink, DesiredTopology, ReconcileReport, reconcile_topology};
 pub use routing::{MatchRule, RuleField, glob_matches_ignore_case, match_stream_to_target};
+
+/// Connects to the live PipeWire daemon, falling back to [`MockPipeWire::seeded_desktop`]
+/// when no PipeWire server is reachable (e.g. headless CI).
+pub fn connect_or_mock() -> Box<dyn PipeWireBackend> {
+    match LivePipeWire::connect() {
+        Ok(live) => Box::new(live),
+        Err(err) => {
+            tracing::warn!(error = %err, "PipeWire unavailable; falling back to MockPipeWire");
+            Box::new(MockPipeWire::seeded_desktop())
+        }
+    }
+}
 
 /// Abstraction over a live PipeWire daemon or an in-memory mock ([`MockPipeWire`]).
 pub trait PipeWireBackend: Send + std::fmt::Debug {

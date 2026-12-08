@@ -67,6 +67,21 @@ pub enum VirtualNodeKind {
     Source,
 }
 
+impl VirtualNodeKind {
+    /// Returns whether a node with `media_class` is a valid default for this kind.
+    pub const fn matches_media_class(self, media_class: MediaClass) -> bool {
+        match self {
+            Self::Sink => matches!(media_class, MediaClass::AudioSink | MediaClass::VirtualSink),
+            Self::Source => {
+                matches!(
+                    media_class,
+                    MediaClass::AudioSource | MediaClass::VirtualSource
+                )
+            }
+        }
+    }
+}
+
 /// Specification for creating a Klang-managed virtual sink or source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualNodeSpec {
@@ -183,5 +198,110 @@ impl GraphSnapshot {
     /// Looks up a node by its stable `node.name`.
     pub fn node_by_name(&self, name: &str) -> Option<&PwNode> {
         self.nodes.iter().find(|n| n.name == name)
+    }
+
+    /// Computes channel-matched `(output_port, input_port)` pairs between two nodes,
+    /// with mono-to-stereo fan-out when the source has 1 output port.
+    pub fn match_port_pairs(
+        &self,
+        output_node: NodeId,
+        input_node: NodeId,
+    ) -> Vec<(PortId, PortId)> {
+        let outs: Vec<&PwPort> = self
+            .ports
+            .iter()
+            .filter(|p| p.node_id == output_node && p.direction == PortDirection::Output)
+            .collect();
+        let ins: Vec<&PwPort> = self
+            .ports
+            .iter()
+            .filter(|p| p.node_id == input_node && p.direction == PortDirection::Input)
+            .collect();
+
+        if outs.is_empty() || ins.is_empty() {
+            return Vec::new();
+        }
+
+        if let [only_out] = outs.as_slice()
+            && ins.len() == 2
+        {
+            return ins.iter().map(|i| (only_out.id, i.id)).collect();
+        }
+
+        let mut pairs = Vec::new();
+        for out_port in &outs {
+            if let Some(ch) = &out_port.channel
+                && let Some(in_port) = ins
+                    .iter()
+                    .find(|i| i.channel.as_deref() == Some(ch.as_str()))
+            {
+                pairs.push((out_port.id, in_port.id));
+            }
+        }
+        let matched_outs: Vec<PortId> = pairs.iter().map(|(out, _)| *out).collect();
+        let matched_ins: Vec<PortId> = pairs.iter().map(|(_, input)| *input).collect();
+        let unmatched_outs = outs.iter().filter(|out| !matched_outs.contains(&out.id));
+        let unmatched_ins = ins.iter().filter(|input| !matched_ins.contains(&input.id));
+        pairs.extend(
+            unmatched_outs
+                .zip(unmatched_ins)
+                .map(|(out, input)| (out.id, input.id)),
+        );
+        pairs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_port_pairs_fills_unmatched_channels_positionally() {
+        let out_node = NodeId(1);
+        let in_node = NodeId(2);
+        let snap = GraphSnapshot {
+            sample_rate: 48_000,
+            quantum: 256,
+            default_sink: None,
+            default_source: None,
+            nodes: Vec::new(),
+            ports: vec![
+                PwPort {
+                    id: PortId(10),
+                    node_id: out_node,
+                    name: "out_FL".to_owned(),
+                    direction: PortDirection::Output,
+                    channel: Some("FL".to_owned()),
+                },
+                PwPort {
+                    id: PortId(11),
+                    node_id: out_node,
+                    name: "out_AUX1".to_owned(),
+                    direction: PortDirection::Output,
+                    channel: Some("AUX1".to_owned()),
+                },
+                PwPort {
+                    id: PortId(20),
+                    node_id: in_node,
+                    name: "in_FL".to_owned(),
+                    direction: PortDirection::Input,
+                    channel: Some("FL".to_owned()),
+                },
+                PwPort {
+                    id: PortId(21),
+                    node_id: in_node,
+                    name: "in_FR".to_owned(),
+                    direction: PortDirection::Input,
+                    channel: Some("FR".to_owned()),
+                },
+            ],
+            links: Vec::new(),
+        };
+
+        let pairs = snap.match_port_pairs(out_node, in_node);
+        assert_eq!(
+            pairs,
+            vec![(PortId(10), PortId(20)), (PortId(11), PortId(21))]
+        );
     }
 }
