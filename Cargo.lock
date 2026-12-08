@@ -341,7 +341,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "klang"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "klang-client"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "klang-protocol",
  "serde",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "klang-config"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -376,18 +376,18 @@ dependencies = [
 
 [[package]]
 name = "klang-dsp"
-version = "0.1.0-dev"
+version = "0.1.0"
 
 [[package]]
 name = "klang-effects"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "klang-dsp",
 ]
 
 [[package]]
 name = "klang-engine"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "klang-config",
  "klang-dsp",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "klang-protocol"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "klang-pw"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "pipewire",
  "serde_json",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "klangd"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1181,7 +1181,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "cargo_metadata",
