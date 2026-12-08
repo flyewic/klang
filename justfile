@@ -23,7 +23,11 @@ daemon *args:
 cli *args:
     cargo run -p klang --bin klang -- {{args}}
 
-# Full workspace gate: fmt, crate layering, clippy (-D warnings), nextest, cargo-shear
+# Generate docs/api/openrpc.json and docs/api/reference.md from klang-protocol
+schema *args:
+    cargo xtask schema {{args}}
+
+# Full workspace gate: fmt, crate layering, schema check, clippy (-D warnings), nextest, cargo-shear
 check *args:
     cargo xtask check --jobs {{jobs}} {{args}}
 

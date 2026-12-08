@@ -4,7 +4,7 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::deps;
+use crate::{deps, schema};
 
 pub(crate) fn run(args: &[&str]) -> Result<()> {
     let mut jobs: Option<String> = None;
@@ -26,6 +26,7 @@ pub(crate) fn run(args: &[&str]) -> Result<()> {
 
     run_step("fmt", "cargo", &["fmt", "--all", "--check"])?;
     deps::run()?;
+    schema::run(&["--check"])?;
 
     let mut clippy_args = vec![
         "clippy",
