@@ -7,6 +7,7 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -14,6 +15,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      crane,
     }:
     let
       supportedSystems = [
@@ -34,7 +36,13 @@
           f { inherit pkgs system; }
         );
 
-      mkRustToolchain =
+      toolchainChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+
+      # Minimal toolchain (rustc + cargo + rust-std only) for package builds.
+      mkBuildRustToolchain = pkgs: pkgs.rust-bin.stable.${toolchainChannel}.minimal;
+
+      # Full toolchain (with rustfmt, clippy) for the dev shell.
+      mkDevRustToolchain =
         pkgs:
         if builtins.pathExists ./rust-toolchain.toml then
           pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml
@@ -52,13 +60,10 @@
         pkgs:
         let
           lib = pkgs.lib;
-          rustToolchain = mkRustToolchain pkgs;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
+          craneLib = (crane.mkLib pkgs).overrideToolchain mkBuildRustToolchain;
+          src = craneLib.cleanCargoSource ./.;
 
-          commonNativeBuildInputs = with pkgs; [
+          pipewireNativeBuildInputs = with pkgs; [
             pkg-config
             clang
             rustPlatform.bindgenHook
@@ -83,68 +88,66 @@
             platforms = lib.platforms.linux;
           };
 
-          src = lib.cleanSourceWith {
-            src = ./.;
-            filter =
-              path: type:
-              let
-                baseName = baseNameOf path;
-              in
-              !(lib.elem baseName [
-                "target"
-                ".git"
-                "result"
-              ])
-              && (lib.cleanSourceFilter path type);
+          commonArgs = {
+            inherit src;
+            version = "0.1.0-dev";
+            strictDeps = true;
+            # Workspace tests run in CI via `cargo xtask check` (nextest).
+            doCheck = false;
           };
+
+          # Build third-party workspace dependencies once and reuse across binaries.
+          cargoArtifacts = craneLib.buildDepsOnly (
+            commonArgs
+            // {
+              pname = "klang";
+              cargoExtraArgs = "-p klangd -p klang";
+              nativeBuildInputs = pipewireNativeBuildInputs;
+              buildInputs = pipewireBuildInputs;
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            }
+          );
 
           mkKlangBin =
             {
               pname,
               cargoPackage,
               binName ? cargoPackage,
-              extraBuildInputs ? [ ],
-              extraNativeBuildInputs ? [ ],
+              nativeBuildInputs ? [ ],
+              buildInputs ? [ ],
+              extraEnv ? { },
               postFixup ? "",
               description,
             }:
-            rustPlatform.buildRustPackage {
-              inherit pname src;
-              version = "0.1.0-dev";
+            craneLib.buildPackage (
+              commonArgs
+              // extraEnv
+              // {
+                inherit
+                  pname
+                  cargoArtifacts
+                  nativeBuildInputs
+                  buildInputs
+                  postFixup
+                  ;
 
-              cargoLock = {
-                lockFile = ./Cargo.lock;
-              };
+                cargoExtraArgs = "--package ${cargoPackage} --bin ${binName}";
 
-              cargoBuildFlags = [
-                "--package"
-                cargoPackage
-                "--bin"
-                binName
-              ];
-
-              # Run headless unit tests (MockPipeWire) during package build.
-              cargoTestFlags = [
-                "--package"
-                cargoPackage
-              ];
-
-              nativeBuildInputs = commonNativeBuildInputs ++ extraNativeBuildInputs;
-              buildInputs = pipewireBuildInputs ++ extraBuildInputs;
-
-              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-
-              inherit postFixup;
-
-              meta = baseMeta // {
-                inherit description;
-                mainProgram = binName;
-              };
-            };
+                meta = baseMeta // {
+                  inherit description;
+                  mainProgram = binName;
+                };
+              }
+            );
 
           klangd = mkKlangBin {
             pname = "klangd";
             cargoPackage = "klangd";
+            nativeBuildInputs = pipewireNativeBuildInputs;
+            buildInputs = pipewireBuildInputs;
+            extraEnv = {
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            };
             description = "Klang PipeWire audio routing & real-time DSP daemon";
           };
 
@@ -157,8 +160,11 @@
           klang-gui = mkKlangBin {
             pname = "klang-gui";
             cargoPackage = "klang-gui";
-            extraNativeBuildInputs = [ pkgs.makeWrapper ];
-            extraBuildInputs = guiRuntimeLibs;
+            nativeBuildInputs = pipewireNativeBuildInputs ++ [ pkgs.makeWrapper ];
+            buildInputs = pipewireBuildInputs ++ guiRuntimeLibs;
+            extraEnv = {
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+            };
             postFixup = ''
               wrapProgram $out/bin/klang-gui \
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath guiRuntimeLibs}"
@@ -226,7 +232,7 @@
       devShells = forAllSystems (
         { pkgs, ... }:
         let
-          rustToolchain = mkRustToolchain pkgs;
+          rustToolchain = mkDevRustToolchain pkgs;
           runtimeLibs = with pkgs; [
             pipewire
             alsa-lib
