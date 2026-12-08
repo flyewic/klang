@@ -3,18 +3,26 @@
 
 mod cli;
 mod output;
+mod skill;
 
-use anyhow::{Context as _, Result};
-use clap::Parser as _;
+use std::fs;
+use std::io::Read as _;
+
+use anyhow::{Context as _, Result, bail};
+use clap::{CommandFactory as _, Parser as _};
 use klang_client::{ClientConfig, KlangClient};
 use klang_protocol::{
-    AddRuleParams, AssignAppParams, ClientSource, CreateVirtualParams, Decibels,
-    DeleteVirtualParams, EventNotification, ListNodesParams, NodeId, ProfileNameParams,
-    RemoveRuleParams, SetGainParams, ToggleAction, ToggleTargetParams, UndoRedoParams,
+    AddRuleParams, AssignAppParams, BatchOperation, BatchParams, ClientSource, CreateVirtualParams,
+    Decibels, DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams, NodeId,
+    ProfileNameParams, RemoveRuleParams, Revision, SetDefaultParams, SetGainParams, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateVirtualParams,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::cli::{Cli, Command, ProfileCommand, RouteCommand, VirtualCommand, all_topics};
+use crate::cli::{
+    Cli, Command, ProfileCommand, RouteCommand, RulesCommand, VirtualCommand, all_topics,
+    parse_source_env,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -31,8 +39,36 @@ impl OutputMode {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    cli.validate()?;
 
-    let mut config = ClientConfig::new("klang-cli", ClientSource::Cli);
+    if cli.skill {
+        print!("{}", skill::SKILL_MANUAL);
+        return Ok(());
+    }
+
+    let Some(command) = cli.command else {
+        let mut cmd = Cli::command();
+        cmd.print_help()?;
+        println!();
+        bail!("a subcommand (or `--skill`) is required");
+    };
+
+    // Parse batch input before opening a socket so invalid JSON/files fail fast
+    // and reading stdin never blocks the Tokio client reader task.
+    let preloaded_batch = if let Command::Batch {
+        file, operations, ..
+    } = &command
+    {
+        Some(read_batch_operations(
+            file.as_deref(),
+            operations.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    let source = resolve_source(cli.source)?;
+    let mut config = ClientConfig::new("klang-cli", source);
     if let Some(socket) = cli.socket {
         config = config.with_socket_path(socket);
     }
@@ -45,11 +81,47 @@ async fn main() -> Result<()> {
     } else {
         OutputMode::Human
     };
-    dispatch(&client, cli.command, mode).await
+    dispatch(&client, command, preloaded_batch, mode).await
+}
+
+fn read_batch_operations(
+    file: Option<&std::path::Path>,
+    operations: Option<&str>,
+) -> Result<Vec<BatchOperation>> {
+    let raw = if let Some(path) = file {
+        fs::read_to_string(path)
+            .with_context(|| format!("reading batch operations from {}", path.display()))?
+    } else if let Some(inline) = operations {
+        inline.to_owned()
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading batch operations JSON from stdin")?;
+        buf
+    };
+    serde_json::from_str(&raw).context("parsing batch operations JSON array")
+}
+
+fn resolve_source(cli_source: Option<cli::SourceArg>) -> Result<ClientSource> {
+    if let Some(source) = cli_source {
+        return Ok(source.into());
+    }
+    if let Ok(raw) = std::env::var("KLANG_SOURCE")
+        && !raw.trim().is_empty()
+    {
+        return parse_source_env(&raw);
+    }
+    Ok(ClientSource::Cli)
 }
 
 #[expect(clippy::too_many_lines, reason = "top-level CLI subcommand dispatcher")]
-async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> Result<()> {
+async fn dispatch(
+    client: &KlangClient,
+    command: Command,
+    preloaded_batch: Option<Vec<BatchOperation>>,
+    mode: OutputMode,
+) -> Result<()> {
     let json = mode.is_json();
     match command {
         Command::Status => {
@@ -109,6 +181,30 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
                     );
                 }
             }
+            VirtualCommand::Update {
+                id,
+                label,
+                color,
+                position,
+            } => {
+                let updated = client
+                    .update_virtual(&UpdateVirtualParams {
+                        id,
+                        label,
+                        color,
+                        position,
+                    })
+                    .await?;
+                if json {
+                    output::print_json(&updated)?;
+                } else {
+                    println!(
+                        "updated virtual {:?} ({})",
+                        updated.id,
+                        output::sanitize_terminal(&updated.label)
+                    );
+                }
+            }
             VirtualCommand::Delete { id } => {
                 client
                     .delete_virtual(&DeleteVirtualParams { id: id.clone() })
@@ -117,6 +213,109 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
                     output::print_json(&serde_json::json!({ "deleted": id }))?;
                 } else {
                     println!("deleted virtual {id:?}");
+                }
+            }
+        },
+        Command::Link {
+            output_node,
+            input_node,
+        } => {
+            let links = client
+                .link(&LinkParams {
+                    output_node: NodeId(output_node),
+                    input_node: NodeId(input_node),
+                    port_pairs: Vec::new(),
+                })
+                .await?;
+            if json {
+                output::print_json(&links)?;
+            } else {
+                println!(
+                    "linked node {output_node} -> {input_node} ({} link(s))",
+                    links.len()
+                );
+            }
+        }
+        Command::Unlink {
+            id,
+            output_node,
+            input_node,
+        } => {
+            let params = match (id, output_node, input_node) {
+                (Some(link_id), None, None) => UnlinkParams::ById {
+                    link_id: LinkId(link_id),
+                },
+                (None, Some(out_id), Some(in_id)) => UnlinkParams::ByNodes {
+                    output_node: NodeId(out_id),
+                    input_node: NodeId(in_id),
+                },
+                _ => bail!("specify either `--id <link_id>` or `<output_node> <input_node>`"),
+            };
+            client.unlink(&params).await?;
+            if json {
+                output::print_json(&serde_json::json!({ "unlinked": params }))?;
+            } else {
+                match params {
+                    UnlinkParams::ById { link_id } => println!("removed link {}", link_id.0),
+                    UnlinkParams::ByNodes {
+                        output_node: out_id,
+                        input_node: in_id,
+                    } => println!("unlinked node {} -> {}", out_id.0, in_id.0),
+                }
+            }
+        }
+        Command::Default { kind, node_id } => {
+            let kind = klang_protocol::VirtualNodeKind::from(kind);
+            client
+                .set_default(&SetDefaultParams {
+                    kind,
+                    node_id: NodeId(node_id),
+                })
+                .await?;
+            if json {
+                output::print_json(&serde_json::json!({
+                    "kind": kind,
+                    "node_id": node_id,
+                }))?;
+            } else {
+                println!("set default {kind:?} to node {node_id}");
+            }
+        }
+        Command::Rules { action } => match action {
+            RulesCommand::List => {
+                let rules = client.list_rules().await?;
+                if json {
+                    output::print_json(&rules)?;
+                } else {
+                    output::print_rules(&rules);
+                }
+            }
+            RulesCommand::Add {
+                field,
+                pattern,
+                target,
+            } => {
+                let rule = client
+                    .add_rule(&AddRuleParams {
+                        match_field: field.into(),
+                        pattern,
+                        target,
+                    })
+                    .await?;
+                if json {
+                    output::print_json(&rule)?;
+                } else {
+                    println!("added rule {}", rule.id);
+                }
+            }
+            RulesCommand::Remove { id } => {
+                client
+                    .remove_rule(&RemoveRuleParams { id: id.clone() })
+                    .await?;
+                if json {
+                    output::print_json(&serde_json::json!({ "removed": id }))?;
+                } else {
+                    println!("removed rule {id}");
                 }
             }
         },
@@ -306,6 +505,33 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
                 output::print_json(&entries)?;
             } else {
                 output::print_history(&entries);
+            }
+        }
+        Command::Batch {
+            label,
+            expected_revision,
+            file,
+            operations,
+        } => {
+            let ops = match preloaded_batch {
+                Some(ops) => ops,
+                None => read_batch_operations(file.as_deref(), operations.as_deref())?,
+            };
+            let entry = client
+                .batch(&BatchParams {
+                    label,
+                    expected_revision: expected_revision.map(Revision),
+                    operations: ops,
+                })
+                .await?;
+            if json {
+                output::print_json(&entry)?;
+            } else {
+                println!(
+                    "batch committed (rev {}): {}",
+                    entry.revision.0,
+                    output::sanitize_terminal(&entry.label)
+                );
             }
         }
         Command::Watch { topics } => {
