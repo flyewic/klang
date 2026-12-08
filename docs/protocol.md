@@ -1,0 +1,189 @@
+# Klang v2 Socket Protocol Specification
+
+`klangd` exposes a versioned, language-agnostic Unix-domain socket API designed so **CLI**, **MCP**, **GUI**, **shell scripts**, and **third-party tools** can all interact with the daemon cleanly.
+
+---
+
+## Transports & Socket Paths
+
+All sockets live in `$XDG_RUNTIME_DIR/klang/` (with `0700` directory permissions so only the owning user can connect):
+
+| Socket | Format | Purpose |
+|---|---|---|
+| `$XDG_RUNTIME_DIR/klang/control.sock` | **NDJSON JSON-RPC 2.0** (UTF-8, `\n`-delimited) | Control commands, graph/state queries, schema discovery, and push event subscriptions |
+| `$XDG_RUNTIME_DIR/klang/telemetry.sock` | **Compact Binary Frames** (little-endian, length-prefixed) | Opt-in 60 Hz stereo Peak/RMS meters, clip flags, gain reduction, and on-demand FFT bins |
+
+### Why Split Control (NDJSON) and Telemetry (Binary)?
+
+- **Universal accessibility on `control.sock`:** Any tool in any language—including `socat`, `jq`, Python, TypeScript, Go, Waybar scripts, and MCP servers—can talk to `klangd` with zero binary framing code.
+- **Zero-overhead high-frequency metering on `telemetry.sock`:** Only real-time visualizers (like `klang-gui`) connect to `telemetry.sock`. When zero telemetry clients are connected, `klangd` performs **zero** meter serialization and **zero** FFT computation.
+
+---
+
+## Control Plane (`control.sock`)
+
+### Framing & Encoding
+
+- One JSON object per line, terminated by `\n` (`0x0A`).
+- Maximum message size: **4 MiB**.
+- Follows **JSON-RPC 2.0** (`"jsonrpc": "2.0"`):
+  - **Request:** `{"jsonrpc":"2.0","id":1,"method":"...","params":{...}}`
+  - **Response (ok):** `{"jsonrpc":"2.0","id":1,"result":{...}}`
+  - **Response (err):** `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"...","data":{...}}}`
+  - **Notification (server → client event):** `{"jsonrpc":"2.0","method":"events.notify","params":{...}}`
+
+### Handshake & Versioning
+
+Clients should begin with `system.hello` (one-shot CLI/script calls may omit it and default to the current minor version):
+
+```json
+-> {"jsonrpc":"2.0","id":1,"method":"system.hello","params":{"protocol":"2.0","client":"klang-cli","source":"cli"}}
+<- {"jsonrpc":"2.0","id":1,"result":{"protocol":"2.0","daemon_version":"2.0.0","revision":42,"capabilities":["pipewire.live","dsp.inline","history.undo","telemetry.v2"]}}
+```
+
+- **Semantic protocol versioning:** `major.minor`. Breaking changes increment `major`; additive methods/fields increment `minor`.
+- **`source` attribution:** Clients declare their `source` (`cli`, `mcp`, `gui`, `control`, `script`) so undo history and audit logs record who made each change.
+
+---
+
+## Core Method Namespaces
+
+### 1. `system.*` — Daemon Info & Introspection
+
+| Method | Description |
+|---|---|
+| `system.hello` | Negotiate protocol version, register client metadata, return capabilities and current `revision`. |
+| `system.status` | Audio engine health: PipeWire connection state, sample rate, quantum, latency, xruns, DSP CPU %, active profile. |
+| `system.schema` | Returns machine-readable JSON Schema for all RPC methods, params, and return types (used by CLI completions, MCP tool generation, and third-party SDKs). |
+| `system.snapshot` | Full authoritative state snapshot at the current `revision` (PipeWire graph, virtual nodes, routes, mixer strips/buses, DSP chains, profiles). |
+
+### 2. `graph.*` — PipeWire-Native Graph Inspection & Control
+
+| Method | Description |
+|---|---|
+| `graph.list_nodes` | List all PipeWire nodes (filterable by `kind`: `sink`, `source`, `stream_out`, `stream_in`, `virtual_sink`, `virtual_source`, `klang_managed`). |
+| `graph.list_ports` | List ports for a node or the entire graph. |
+| `graph.list_links` | List active PipeWire links. |
+| `graph.link` | Create a channel-matched link between `output_node` and `input_node` (or explicit port pairs). |
+| `graph.unlink` | Remove links between two nodes or by `link_id`. |
+| `graph.set_default` | Set the system default hardware/virtual sink or source (via PipeWire `default` metadata). |
+| `graph.set_node_volume` | Set volume (dB or linear) / mute on any PipeWire node. |
+
+### 3. `virtual.*` — Klang-Managed Virtual Sinks & Sources
+
+| Method | Description |
+|---|---|
+| `virtual.create` | Create a Klang-managed virtual sink or virtual source (`id`, `label`, `kind`: `sink \| source`, `channels`, `color`, optional `dsp` chain). |
+| `virtual.update` | Rename, recolor, reorder, or update properties of a virtual node. |
+| `virtual.delete` | Destroy a virtual sink/source and clean up its links (undoable). |
+| `virtual.list` | List all Klang-managed virtual nodes and their live PipeWire IDs. |
+
+### 4. `route.*` — Application Routing & Persistent Rules
+
+| Method | Description |
+|---|---|
+| `route.list_apps` | List active application audio streams and their current target sink/source. |
+| `route.assign_app` | Route an active app stream to a target sink/source (sets PipeWire `target.object` metadata + links). Optional `remember: true` to persist an auto-routing rule. |
+| `route.rules.list` | List persistent auto-routing rules (`match_field`: `binary \| app_name \| media_role`, `pattern`, `target`). |
+| `route.rules.add` | Add a persistent auto-routing rule. |
+| `route.rules.remove` | Remove an auto-routing rule by ID. |
+
+### 5. `mixer.*` — Optional Mixer & Bus Controls
+
+Built cleanly on top of virtual/hardware nodes:
+
+| Method | Description |
+|---|---|
+| `mixer.set_gain` | Set node gain in dB (clamped to safety ceiling, default `+12.0 dB`). |
+| `mixer.set_pan` | Set stereo balance (`-1.0..=1.0`). |
+| `mixer.set_mute` | Set or toggle mute state. |
+| `mixer.set_solo` | Set or toggle solo state. |
+| `mixer.set_mono` | Set or toggle mono sum. |
+| `mixer.set_send` | Enable/disable or set per-send gain from a source/virtual strip to an output bus. |
+
+### 6. `dsp.*` — Inline DSP Chains & Presets
+
+| Method | Description |
+|---|---|
+| `dsp.get_chain` | Inspect the ordered DSP chain on a Klang-managed node. |
+| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`). |
+| `dsp.update_effect` | Update parameters of a specific effect slot (live lock-free RT update). |
+| `dsp.set_bypass` | Bypass/enable a single effect slot or the entire node chain. |
+| `dsp.reorder` | Reorder effect slots in a node's DSP chain. |
+| `dsp.remove_effect` | Remove an effect slot. |
+| `dsp.import_autoeq` | Parse and apply an AutoEQ / EqualizerAPO `.txt` filter file to a node's Parametric EQ. |
+| `dsp.export_autoeq` | Export a node's Parametric EQ to AutoEQ `.txt` format. |
+| `dsp.presets.list` / `load` / `save` | Manage reusable per-effect TOML presets. |
+
+### 7. `profile.*` — Topology Profiles
+
+| Method | Description |
+|---|---|
+| `profile.list` | List saved profiles under `$XDG_CONFIG_HOME/klang/profiles/`. |
+| `profile.load` | Switch active profile and reconcile PipeWire nodes, links, and DSP chains. |
+| `profile.save` | Save current live topology to a named profile (atomic TOML write). |
+| `profile.delete` | Delete a saved profile. |
+
+### 8. `history.*` — Unified Transactions & Undo/Redo
+
+| Method | Description |
+|---|---|
+| `history.batch` | Execute an array of mutations as a **single atomic, undoable transaction** with a custom `label` and optional `expected_revision`. |
+| `history.undo` | Revert the most recent transaction (or `count` transactions). |
+| `history.redo` | Re-apply the most recently undone transaction. |
+| `history.list` | Inspect recent undo/redo entries (with `revision`, `source`, `label`, `timestamp`). |
+
+### 9. `events.*` — Live Subscriptions
+
+| Method | Description |
+|---|---|
+| `events.subscribe` | Subscribe to push notifications by topic (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `history`, `status`). |
+| `events.unsubscribe` | Unsubscribe from one or more topics. |
+
+Each `events.notify` payload includes `revision`, `topic`, `source`, and a compact delta so clients stay in sync without polling.
+
+---
+
+## Standard Error Codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| `-32600`..`-32603` | Standard JSON-RPC | Invalid request, method not found, invalid params, internal error |
+| `-32001` | `NOT_FOUND` | Unknown node, port, link, effect slot, rule, or profile |
+| `-32002` | `REVISION_CONFLICT` | `expected_revision` did not match current daemon revision |
+| `-32003` | `SAFETY_LIMIT` | Parameter exceeded safety guardrails (e.g. gain above ceiling) |
+| `-32004` | `PIPEWIRE_UNAVAILABLE` | Live PipeWire daemon disconnected or rejected operation |
+| `-32005` | `NOTHING_TO_UNDO` | Undo or redo stack is empty |
+
+---
+
+## Telemetry Plane (`telemetry.sock`)
+
+Clients that need 60 Hz visual metering connect to `$XDG_RUNTIME_DIR/klang/telemetry.sock` and send a small subscription header specifying:
+- `fps`: requested frame rate (e.g. `30` or `60`)
+- `fft_node_id`: optional single node ID for live spectrum bins (`0` = none)
+
+`klangd` streams compact little-endian binary frames:
+
+```text
+Header (12 bytes):
+  magic:       u16   (0x4B4C = "KL")
+  version:     u8    (2)
+  flags:       u8    (bit 0: has_fft)
+  seq:         u32   (monotonic frame sequence)
+  node_count:  u16
+  fft_bins:    u16   (0 unless bit 0 set)
+
+Per-node meter record (24 bytes × node_count):
+  node_id:     u32
+  peak_l_db:   f32
+  peak_r_db:   f32
+  rms_l_db:    f32
+  rms_r_db:    f32
+  gr_db:       f32   (compressor/limiter gain reduction, 0.0 if none)
+
+Optional FFT payload (4 bytes × fft_bins):
+  magnitudes:  [f32; fft_bins]   (dBFS per log-spaced display bin)
+```
+
+If a telemetry client falls behind (socket buffer full), `klangd` drops the stale frame rather than blocking the audio or control plane.
