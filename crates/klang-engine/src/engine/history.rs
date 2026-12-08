@@ -140,6 +140,8 @@ impl KlangEngine {
             method::DSP_SET_BYPASS => self.op_set_bypass(&parse_params(params)?),
             method::DSP_REORDER => self.op_reorder_effects(&parse_params(params)?),
             method::DSP_REMOVE_EFFECT => self.op_remove_effect(&parse_params(params)?),
+            method::DSP_IMPORT_AUTOEQ => self.op_import_autoeq(&parse_params(params)?),
+            method::DSP_PRESETS_LOAD => self.op_load_preset(&parse_params(params)?),
             _ => Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
                 format!("method {method_name:?} is not supported inside history.batch"),
