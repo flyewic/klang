@@ -184,4 +184,52 @@ impl GraphSnapshot {
     pub fn node_by_name(&self, name: &str) -> Option<&PwNode> {
         self.nodes.iter().find(|n| n.name == name)
     }
+
+    /// Computes channel-matched `(output_port, input_port)` pairs between two nodes,
+    /// with mono-to-stereo fan-out when the source has 1 output port.
+    pub fn match_port_pairs(
+        &self,
+        output_node: NodeId,
+        input_node: NodeId,
+    ) -> Vec<(PortId, PortId)> {
+        let outs: Vec<&PwPort> = self
+            .ports
+            .iter()
+            .filter(|p| p.node_id == output_node && p.direction == PortDirection::Output)
+            .collect();
+        let ins: Vec<&PwPort> = self
+            .ports
+            .iter()
+            .filter(|p| p.node_id == input_node && p.direction == PortDirection::Input)
+            .collect();
+
+        if outs.is_empty() || ins.is_empty() {
+            return Vec::new();
+        }
+
+        if let [only_out] = outs.as_slice()
+            && ins.len() > 1
+        {
+            return ins.iter().map(|i| (only_out.id, i.id)).collect();
+        }
+
+        let mut pairs = Vec::new();
+        for out_port in &outs {
+            if let Some(ch) = &out_port.channel
+                && let Some(in_port) = ins
+                    .iter()
+                    .find(|i| i.channel.as_deref() == Some(ch.as_str()))
+            {
+                pairs.push((out_port.id, in_port.id));
+            }
+        }
+        if pairs.is_empty() {
+            pairs = outs
+                .iter()
+                .zip(ins.iter())
+                .map(|(o, i)| (o.id, i.id))
+                .collect();
+        }
+        pairs
+    }
 }
