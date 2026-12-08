@@ -1056,4 +1056,160 @@ mod tests {
         assert_eq!(chain[0].slot_id, "slot-1");
         assert_eq!(chain[1].slot_id, "slot-2");
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers channel count, graph volume sync, rule update, link restore, and node spec change"
+    )]
+    fn graph_volume_sync_remember_update_link_restore_and_channel_count() {
+        let (_dir, mut engine) = test_engine();
+
+        // Mono mic must report channels == 1 rather than hardcoded 2.
+        let nodes: Vec<NodeInfo> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::GRAPH_LIST_NODES,
+            serde_json::Value::Null,
+        );
+        let mic = nodes
+            .iter()
+            .find(|n| n.name == "alsa_input.usb-mic")
+            .unwrap();
+        assert_eq!(mic.channels, 1);
+        let headphones_id = nodes
+            .iter()
+            .find(|n| n.name == "alsa_output.usb-headphones")
+            .unwrap()
+            .id;
+        let speakers_id = nodes
+            .iter()
+            .find(|n| n.name == "alsa_output.pci-speakers")
+            .unwrap()
+            .id;
+
+        // Create virtual sink, link to headphones, then delete and undo -> link must be restored.
+        let vnode: klang_protocol::VirtualNodeInfo = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: "comms".to_owned(),
+                label: "Comms".to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let comms_pw_id = vnode.node_id.unwrap();
+        call(
+            &mut engine,
+            ClientSource::Cli,
+            method::GRAPH_LINK,
+            serde_json::to_value(LinkParams {
+                output_node: comms_pw_id,
+                input_node: headphones_id,
+                port_pairs: Vec::new(),
+            })
+            .unwrap(),
+        );
+
+        // graph.set_node_volume on a virtual node must sync VirtualNodeInfo.
+        call(
+            &mut engine,
+            ClientSource::Cli,
+            method::GRAPH_SET_NODE_VOLUME,
+            serde_json::to_value(klang_protocol::SetNodeVolumeParams {
+                node_id: comms_pw_id,
+                gain_db: Some(Decibels::new(-3.0).unwrap()),
+                mute: Some(ToggleAction::Enable),
+            })
+            .unwrap(),
+        );
+        let vlist: Vec<klang_protocol::VirtualNodeInfo> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_LIST,
+            serde_json::Value::Null,
+        );
+        assert!((vlist[0].gain_db.get() - (-3.0)).abs() < 1e-4);
+        assert!(vlist[0].muted);
+
+        // Delete virtual node, then undo -> recreated node must be linked to headphones again.
+        call(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_DELETE,
+            serde_json::json!({ "id": "comms" }),
+        );
+        call(
+            &mut engine,
+            ClientSource::Cli,
+            method::HISTORY_UNDO,
+            serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+        );
+        let vlist_after: Vec<klang_protocol::VirtualNodeInfo> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_LIST,
+            serde_json::Value::Null,
+        );
+        let recreated_id = vlist_after[0].node_id.unwrap();
+        let links: Vec<klang_protocol::LinkInfo> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::GRAPH_LIST_LINKS,
+            serde_json::Value::Null,
+        );
+        assert!(
+            links
+                .iter()
+                .any(|l| l.output_node == recreated_id && l.input_node == headphones_id)
+        );
+
+        // Remembered reassignment must update an existing rule's target.
+        let apps: Vec<AppStreamInfo> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::ROUTE_LIST_APPS,
+            serde_json::Value::Null,
+        );
+        let discord_id = apps
+            .iter()
+            .find(|a| a.binary.as_deref() == Some("Discord"))
+            .unwrap()
+            .node_id;
+        call(
+            &mut engine,
+            ClientSource::Cli,
+            method::ROUTE_ASSIGN_APP,
+            serde_json::to_value(AssignAppParams {
+                app_node_id: discord_id,
+                target: "comms".to_owned(),
+                remember: true,
+            })
+            .unwrap(),
+        );
+        call(
+            &mut engine,
+            ClientSource::Cli,
+            method::ROUTE_ASSIGN_APP,
+            serde_json::to_value(AssignAppParams {
+                app_node_id: discord_id,
+                target: speakers_id.to_string(),
+                remember: true,
+            })
+            .unwrap(),
+        );
+        let rules: Vec<RoutingRule> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::ROUTE_RULES_LIST,
+            serde_json::Value::Null,
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].target, speakers_id.to_string());
+    }
 }

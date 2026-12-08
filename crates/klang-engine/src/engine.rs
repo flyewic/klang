@@ -26,7 +26,7 @@ use klang_pw::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::state::{EngineState, HistoryStack, ProfileDiskOp};
+use crate::state::{EngineState, HistoryStack, ProfileDiskOp, UndoRecord};
 
 /// Policy for handling gains above the configured safety ceiling when loading a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,15 @@ enum GainCeilingPolicy {
     Reject,
     /// Clamp gains down to the configured ceiling (used on daemon startup).
     Clamp,
+}
+
+/// Error-handling mode during PipeWire state reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileErrorMode {
+    /// Propagate PipeWire node creation errors (used by `profile.load`).
+    Strict,
+    /// Best-effort reconciliation (used during undo, redo, rollback, and startup).
+    BestEffort,
 }
 
 /// Resolved target for `mixer.set_gain` and `mixer.set_mute`.
@@ -187,7 +196,11 @@ impl KlangEngine {
             method::GRAPH_LIST_NODES => {
                 let filter: ListNodesParams = parse_optional_params(params)?;
                 let snap = self.backend.snapshot().map_err(map_pw_err)?;
-                let mut nodes: Vec<NodeInfo> = snap.nodes.iter().map(convert_node).collect();
+                let mut nodes: Vec<NodeInfo> = snap
+                    .nodes
+                    .iter()
+                    .map(|n| convert_node(n, &snap.ports))
+                    .collect();
                 if let Some(kind) = filter.kind {
                     nodes.retain(|n| n.kind == kind);
                 }
@@ -314,6 +327,19 @@ impl KlangEngine {
                         next_mute,
                     )
                     .map_err(map_pw_err)?;
+                if let Some(vnode) = self
+                    .state
+                    .virtual_nodes
+                    .iter_mut()
+                    .find(|v| v.node_id == Some(p.node_id))
+                {
+                    if let Some(gain) = p.gain_db {
+                        vnode.gain_db = gain;
+                    }
+                    if let Some(muted) = next_mute {
+                        vnode.muted = muted;
+                    }
+                }
                 let rev = self.bump_revision();
                 Ok((
                     Value::Null,
@@ -775,7 +801,7 @@ impl KlangEngine {
         count: usize,
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
         let before_all = self.state.clone();
-        let mut undone = Vec::new();
+        let mut undone_records: Vec<UndoRecord> = Vec::new();
         let mut touched_profile_disk = false;
         for _ in 0..count.max(1) {
             let Some(record) = self.history.pop_undo() else {
@@ -784,19 +810,42 @@ impl KlangEngine {
             if let Some(ProfileDiskOp::Deleted { name, config }) = &record.disk_op {
                 if let Err(err) = self.store.save_profile(name, config).map_err(map_cfg_err) {
                     self.history.push_undo(record);
+                    // Roll back any prefix already undone in this multi-step request.
+                    while let Some(prev) = undone_records.pop() {
+                        if let Some(ProfileDiskOp::Deleted {
+                            name: prev_name, ..
+                        }) = &prev.disk_op
+                        {
+                            drop(self.store.delete_profile(prev_name));
+                        }
+                        drop(self.reconcile_transition(
+                            &prev.before,
+                            &prev.after,
+                            ReconcileErrorMode::BestEffort,
+                        ));
+                        self.history.push_undo(prev);
+                    }
                     return Err(err);
                 }
                 touched_profile_disk = true;
             }
-            self.reconcile_transition(&record.after, &record.before);
-            undone.push(record.entry.clone());
-            self.history.push_redo(record);
+            drop(self.reconcile_transition(
+                &record.after,
+                &record.before,
+                ReconcileErrorMode::BestEffort,
+            ));
+            undone_records.push(record);
         }
-        if undone.is_empty() {
+        if undone_records.is_empty() {
             return Err(RpcError::new(
                 RpcErrorCode::NOTHING_TO_UNDO,
                 "undo stack is empty",
             ));
+        }
+        let mut undone = Vec::with_capacity(undone_records.len());
+        for record in undone_records {
+            undone.push(record.entry.clone());
+            self.history.push_redo(record);
         }
         let mut affected_topics = diff_state_topics(&before_all, &self.state);
         if touched_profile_disk && !affected_topics.contains(&EventTopic::Profile) {
@@ -819,7 +868,7 @@ impl KlangEngine {
         count: usize,
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
         let before_all = self.state.clone();
-        let mut redone = Vec::new();
+        let mut redone_records: Vec<UndoRecord> = Vec::new();
         let mut touched_profile_disk = false;
         for _ in 0..count.max(1) {
             let Some(record) = self.history.pop_redo() else {
@@ -828,19 +877,43 @@ impl KlangEngine {
             if let Some(ProfileDiskOp::Deleted { name, .. }) = &record.disk_op {
                 if let Err(err) = self.store.delete_profile(name).map_err(map_cfg_err) {
                     self.history.push_redo(record);
+                    // Roll back any prefix already redone in this multi-step request.
+                    while let Some(prev) = redone_records.pop() {
+                        if let Some(ProfileDiskOp::Deleted {
+                            name: prev_name,
+                            config: prev_cfg,
+                        }) = &prev.disk_op
+                        {
+                            drop(self.store.save_profile(prev_name, prev_cfg));
+                        }
+                        drop(self.reconcile_transition(
+                            &prev.after,
+                            &prev.before,
+                            ReconcileErrorMode::BestEffort,
+                        ));
+                        self.history.push_redo(prev);
+                    }
                     return Err(err);
                 }
                 touched_profile_disk = true;
             }
-            self.reconcile_transition(&record.before, &record.after);
-            redone.push(record.entry.clone());
-            self.history.push_undo(record);
+            drop(self.reconcile_transition(
+                &record.before,
+                &record.after,
+                ReconcileErrorMode::BestEffort,
+            ));
+            redone_records.push(record);
         }
-        if redone.is_empty() {
+        if redone_records.is_empty() {
             return Err(RpcError::new(
                 RpcErrorCode::NOTHING_TO_UNDO,
                 "redo stack is empty",
             ));
+        }
+        let mut redone = Vec::with_capacity(redone_records.len());
+        for record in redone_records {
+            redone.push(record.entry.clone());
+            self.history.push_undo(record);
         }
         let mut affected_topics = diff_state_topics(&before_all, &self.state);
         if touched_profile_disk && !affected_topics.contains(&EventTopic::Profile) {
@@ -955,10 +1028,12 @@ impl KlangEngine {
                     format!("virtual node {id:?} not found"),
                 )
             })?;
-        let removed = self.state.virtual_nodes.remove(pos);
-        if let Some(node_id) = removed.node_id {
-            drop(self.backend.destroy_virtual_node(PwNodeId(node_id.0)));
+        if let Some(node_id) = self.state.virtual_nodes.get(pos).and_then(|n| n.node_id) {
+            self.backend
+                .destroy_virtual_node(PwNodeId(node_id.0))
+                .map_err(map_pw_err)?;
         }
+        self.state.virtual_nodes.remove(pos);
         Ok(Value::Null)
     }
 
@@ -987,12 +1062,14 @@ impl KlangEngine {
                         .unwrap_or_else(|| stream.name.clone()),
                 )
             };
-            if !self
+            if let Some(existing) = self
                 .state
                 .rules
-                .iter()
-                .any(|r| r.match_field == field && r.pattern.eq_ignore_ascii_case(&pattern))
+                .iter_mut()
+                .find(|r| r.match_field == field && r.pattern.eq_ignore_ascii_case(&pattern))
             {
+                existing.target.clone_from(&p.target);
+            } else {
                 let id = self.alloc_rule_id();
                 self.state.rules.push(RoutingRule {
                     id,
@@ -1262,6 +1339,20 @@ impl KlangEngine {
                     snap_state.hardware_volumes.insert(id, (gain, node.muted));
                 }
             }
+            let mut links = Vec::new();
+            let mut seen = HashSet::new();
+            for link in &graph.links {
+                if let (Some(out_node), Some(in_node)) =
+                    (graph.node(link.output_node), graph.node(link.input_node))
+                    && (out_node.klang_managed || in_node.klang_managed)
+                {
+                    let pair = (out_node.name.clone(), in_node.name.clone());
+                    if seen.insert(pair.clone()) {
+                        links.push(pair);
+                    }
+                }
+            }
+            snap_state.virtual_links = links;
         }
         snap_state
     }
@@ -1375,19 +1466,25 @@ impl KlangEngine {
 
     fn reconcile_rollback(&mut self, before: &EngineState) {
         let current = self.state.clone();
-        self.reconcile_transition(&current, before);
+        drop(self.reconcile_transition(&current, before, ReconcileErrorMode::BestEffort));
     }
 
-    fn reconcile_transition(&mut self, from: &EngineState, to: &EngineState) {
+    fn reconcile_transition(
+        &mut self,
+        from: &EngineState,
+        to: &EngineState,
+        error_mode: ReconcileErrorMode,
+    ) -> Result<(), RpcError> {
         let preserve_active = from.active_profile == to.active_profile;
         let current_active = self.state.active_profile.clone();
         let ceiling = self.gain_ceiling();
 
-        // Destroy existing Klang virtual nodes not present in `to`.
+        // Destroy existing Klang virtual nodes not present in `to`, or whose kind/channels changed.
         for current in &self.state.virtual_nodes {
-            if !to.virtual_nodes.iter().any(|d| d.id == current.id)
-                && let Some(node_id) = current.node_id
-            {
+            let compatible = to.virtual_nodes.iter().any(|d| {
+                d.id == current.id && d.kind == current.kind && d.channels == current.channels
+            });
+            if !compatible && let Some(node_id) = current.node_id {
                 drop(self.backend.destroy_virtual_node(PwNodeId(node_id.0)));
             }
         }
@@ -1406,15 +1503,17 @@ impl KlangEngine {
             let live_id = if let Some(id) = existing_id {
                 Some(id)
             } else {
-                self.backend
-                    .create_virtual_node(&VirtualNodeSpec {
-                        node_name: pw_name,
-                        description: vnode.label.clone(),
-                        kind: convert_virtual_kind(vnode.kind),
-                        channels: vnode.channels,
-                    })
-                    .ok()
-                    .map(|id| NodeId(id.0))
+                let res = self.backend.create_virtual_node(&VirtualNodeSpec {
+                    node_name: pw_name,
+                    description: vnode.label.clone(),
+                    kind: convert_virtual_kind(vnode.kind),
+                    channels: vnode.channels,
+                });
+                match (res, error_mode) {
+                    (Ok(id), _) => Some(NodeId(id.0)),
+                    (Err(err), ReconcileErrorMode::Strict) => return Err(map_pw_err(err)),
+                    (Err(_), ReconcileErrorMode::BestEffort) => None,
+                }
             };
             vnode.node_id = live_id;
             if let Some(id) = live_id {
@@ -1424,6 +1523,19 @@ impl KlangEngine {
                     Some(clamped_gain),
                     Some(vnode.muted),
                 ));
+            }
+        }
+
+        // Restore PipeWire links involving Klang virtual nodes (e.g. after undoing virtual.delete).
+        if !to.virtual_links.is_empty()
+            && let Ok(snap) = self.backend.snapshot()
+        {
+            for (out_name, in_name) in &to.virtual_links {
+                if let (Some(out_node), Some(in_node)) =
+                    (snap.node_by_name(out_name), snap.node_by_name(in_name))
+                {
+                    drop(self.backend.link_nodes(out_node.id, in_node.id));
+                }
             }
         }
 
@@ -1471,6 +1583,7 @@ impl KlangEngine {
         }
 
         self.state = next;
+        Ok(())
     }
 
     fn apply_profile_config(
@@ -1486,6 +1599,7 @@ impl KlangEngine {
             rules: Vec::with_capacity(profile.rules.len()),
             stream_targets: self.state.stream_targets.clone(),
             hardware_volumes: self.state.hardware_volumes.clone(),
+            virtual_links: Vec::new(),
         };
 
         for v in &profile.virtual_nodes {
@@ -1553,10 +1667,21 @@ impl KlangEngine {
             });
         }
 
+        let error_mode = match ceiling_policy {
+            GainCeilingPolicy::Reject => ReconcileErrorMode::Strict,
+            GainCeilingPolicy::Clamp => ReconcileErrorMode::BestEffort,
+        };
         let current = self.state.clone();
-        self.reconcile_transition(&current, &desired);
+        self.reconcile_transition(&current, &desired, error_mode)?;
         self.state.active_profile = desired.active_profile;
-        drop(self.apply_routing_rules());
+        match ceiling_policy {
+            GainCeilingPolicy::Reject => {
+                self.apply_routing_rules()?;
+            }
+            GainCeilingPolicy::Clamp => {
+                drop(self.apply_routing_rules());
+            }
+        }
         Ok(())
     }
 
@@ -1634,7 +1759,11 @@ impl KlangEngine {
         Ok(DaemonSnapshot {
             revision: self.revision,
             status: self.build_status()?,
-            nodes: snap.nodes.iter().map(convert_node).collect(),
+            nodes: snap
+                .nodes
+                .iter()
+                .map(|n| convert_node(n, &snap.ports))
+                .collect(),
             links: snap.links.iter().map(convert_link).collect(),
             virtual_nodes: self.state.virtual_nodes.clone(),
             apps: self.collect_apps(&snap),
@@ -1892,7 +2021,21 @@ const fn apply_toggle(current: bool, action: ToggleAction) -> bool {
     }
 }
 
-fn convert_node(n: &klang_pw::PwNode) -> NodeInfo {
+fn convert_node(n: &klang_pw::PwNode, ports: &[klang_pw::PwPort]) -> NodeInfo {
+    let in_count = ports
+        .iter()
+        .filter(|p| p.node_id == n.id && p.direction == PwPortDirection::Input)
+        .count();
+    let out_count = ports
+        .iter()
+        .filter(|p| p.node_id == n.id && p.direction == PwPortDirection::Output)
+        .count();
+    let max_ports = in_count.max(out_count);
+    let channels = if max_ports == 0 {
+        2
+    } else {
+        u16::try_from(max_ports).unwrap_or(u16::MAX)
+    };
     NodeInfo {
         id: NodeId(n.id.0),
         name: n.name.clone(),
@@ -1908,7 +2051,7 @@ fn convert_node(n: &klang_pw::PwNode) -> NodeInfo {
         klang_managed: n.klang_managed,
         gain_db: Decibels::new(n.gain_db).unwrap_or(Decibels::ZERO),
         muted: n.muted,
-        channels: 2,
+        channels,
     }
 }
 

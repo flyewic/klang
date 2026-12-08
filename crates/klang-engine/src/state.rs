@@ -24,6 +24,8 @@ pub struct EngineState {
     pub stream_targets: BTreeMap<NodeId, Option<String>>,
     /// Tracked `(gain_db, muted)` state for non-virtual PipeWire nodes modified via `mixer.*`.
     pub hardware_volumes: BTreeMap<NodeId, (Decibels, bool)>,
+    /// PipeWire links (`(output_node_name, input_node_name)`) touching Klang virtual nodes.
+    pub virtual_links: Vec<(String, String)>,
 }
 
 /// Optional profile file mutation paired with an [`UndoRecord`] so `profile.delete` is undoable.
@@ -93,6 +95,7 @@ impl HistoryStack {
             && let Some(last) = self.undo.back_mut()
             && last.disk_op.is_none()
             && last.entry.source == source
+            && last.entry.revision.next() == revision
             && last.coalesce_key.as_deref() == Some(key.as_str())
             && now.duration_since(last.committed_at) <= COALESCE_WINDOW
         {
