@@ -199,52 +199,6 @@ impl MockPipeWire {
             });
         }
     }
-
-    fn match_port_pairs(&self, output_node: NodeId, input_node: NodeId) -> Vec<(PortId, PortId)> {
-        let outs: Vec<&PwPort> = self
-            .graph
-            .ports
-            .iter()
-            .filter(|p| p.node_id == output_node && p.direction == PortDirection::Output)
-            .collect();
-        let ins: Vec<&PwPort> = self
-            .graph
-            .ports
-            .iter()
-            .filter(|p| p.node_id == input_node && p.direction == PortDirection::Input)
-            .collect();
-
-        if outs.is_empty() || ins.is_empty() {
-            return Vec::new();
-        }
-
-        // Mono source -> stereo sink fan-out.
-        if let [only_out] = outs.as_slice()
-            && ins.len() > 1
-        {
-            return ins.iter().map(|i| (only_out.id, i.id)).collect();
-        }
-
-        // Match by canonical channel label first, falling back to positional zip.
-        let mut pairs = Vec::new();
-        for out_port in &outs {
-            if let Some(ch) = &out_port.channel
-                && let Some(in_port) = ins
-                    .iter()
-                    .find(|i| i.channel.as_deref() == Some(ch.as_str()))
-            {
-                pairs.push((out_port.id, in_port.id));
-            }
-        }
-        if pairs.is_empty() {
-            pairs = outs
-                .iter()
-                .zip(ins.iter())
-                .map(|(o, i)| (o.id, i.id))
-                .collect();
-        }
-        pairs
-    }
 }
 
 impl PipeWireBackend for MockPipeWire {
@@ -332,7 +286,7 @@ impl PipeWireBackend for MockPipeWire {
         if self.graph.node(input_node).is_none() {
             return Err(PwError::UnknownNode(input_node));
         }
-        let pairs = self.match_port_pairs(output_node, input_node);
+        let pairs = self.graph.match_port_pairs(output_node, input_node);
         if pairs.is_empty() {
             return Err(PwError::IncompatiblePorts {
                 output: output_node,
@@ -432,21 +386,7 @@ impl PipeWireBackend for MockPipeWire {
         let Some(node) = self.graph.node(node_id) else {
             return Err(PwError::UnknownNode(node_id));
         };
-        let valid = match kind {
-            VirtualNodeKind::Sink => {
-                matches!(
-                    node.media_class,
-                    MediaClass::AudioSink | MediaClass::VirtualSink
-                )
-            }
-            VirtualNodeKind::Source => {
-                matches!(
-                    node.media_class,
-                    MediaClass::AudioSource | MediaClass::VirtualSource
-                )
-            }
-        };
-        if !valid {
+        if !kind.matches_media_class(node.media_class) {
             return Err(PwError::InvalidSpec(format!(
                 "node {node_id} with media class {:?} cannot be set as default {kind:?}",
                 node.media_class
@@ -573,6 +513,16 @@ mod tests {
 
         let links = pw.link_nodes(surround_stream, surround_sink).unwrap();
         assert_eq!(links.len(), 6);
+
+        // Mono output into a 5.1 sink must not fan out across all 6 channels.
+        let mono_mic = pw.add_hardware_node(
+            "alsa_input.mono-mic",
+            "Mono Mic",
+            MediaClass::AudioSource,
+            1,
+        );
+        let mono_links = pw.link_nodes(mono_mic, surround_sink).unwrap();
+        assert_eq!(mono_links.len(), 1);
     }
 
     #[test]

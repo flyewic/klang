@@ -67,6 +67,21 @@ pub enum VirtualNodeKind {
     Source,
 }
 
+impl VirtualNodeKind {
+    /// Returns whether a node with `media_class` is a valid default for this kind.
+    pub const fn matches_media_class(self, media_class: MediaClass) -> bool {
+        match self {
+            Self::Sink => matches!(media_class, MediaClass::AudioSink | MediaClass::VirtualSink),
+            Self::Source => {
+                matches!(
+                    media_class,
+                    MediaClass::AudioSource | MediaClass::VirtualSource
+                )
+            }
+        }
+    }
+}
+
 /// Specification for creating a Klang-managed virtual sink or source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualNodeSpec {
@@ -208,7 +223,7 @@ impl GraphSnapshot {
         }
 
         if let [only_out] = outs.as_slice()
-            && ins.len() > 1
+            && ins.len() == 2
         {
             return ins.iter().map(|i| (only_out.id, i.id)).collect();
         }

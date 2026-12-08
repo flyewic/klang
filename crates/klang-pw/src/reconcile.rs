@@ -4,9 +4,11 @@
 //! Klang virtual node, desired node-to-node link, and auto-routing rule is applied
 //! without duplicating existing links.
 
+use std::collections::HashSet;
+
 use crate::PipeWireBackend;
 use crate::error::Result;
-use crate::model::{MediaClass, NodeId, VirtualNodeSpec};
+use crate::model::{LinkId, MediaClass, NodeId, VirtualNodeSpec};
 use crate::routing::{MatchRule, match_stream_to_target};
 
 /// Desired node-to-node link expressed by stable PipeWire `node.name`s.
@@ -70,6 +72,8 @@ pub fn reconcile_topology(
     }
 
     // 2. Ensure desired node-to-node links exist when both endpoints are present.
+    let existing_link_ids: HashSet<LinkId> = snap.links.iter().map(|l| l.id).collect();
+    let mut processed_pairs: HashSet<(NodeId, NodeId)> = HashSet::new();
     for link in &desired.links {
         let Some(out_id) = snap.node_by_name(&link.output_node_name).map(|n| n.id) else {
             continue;
@@ -77,13 +81,22 @@ pub fn reconcile_topology(
         let Some(in_id) = snap.node_by_name(&link.input_node_name).map(|n| n.id) else {
             continue;
         };
-        let already_linked = snap
-            .links
-            .iter()
-            .any(|l| l.output_node == out_id && l.input_node == in_id);
-        if !already_linked {
+        if !processed_pairs.insert((out_id, in_id)) {
+            continue;
+        }
+        let expected_pairs = snap.match_port_pairs(out_id, in_id);
+        let all_linked = !expected_pairs.is_empty()
+            && expected_pairs.iter().all(|&(out_port, in_port)| {
+                snap.links
+                    .iter()
+                    .any(|l| l.output_port == out_port && l.input_port == in_port)
+            });
+        if !all_linked {
             let created = backend.link_nodes(out_id, in_id)?;
-            report.created_links += created.len();
+            report.created_links += created
+                .into_iter()
+                .filter(|id| !existing_link_ids.contains(id))
+                .count();
         }
     }
 
@@ -95,11 +108,16 @@ pub fn reconcile_topology(
         ) {
             continue;
         }
-        if let Some(target) = match_stream_to_target(node, &desired.rules)
-            && node.target_object.as_deref() != Some(target)
-        {
-            backend.set_stream_target_object(node.id, Some(target))?;
-            report.routed_streams += 1;
+        if let Some(raw_target) = match_stream_to_target(node, &desired.rules) {
+            let resolved_target = raw_target
+                .parse::<u32>()
+                .ok()
+                .and_then(|raw_id| snap.node(NodeId(raw_id)))
+                .map_or(raw_target, |target_node| target_node.name.as_str());
+            if node.target_object.as_deref() != Some(resolved_target) {
+                backend.set_stream_target_object(node.id, Some(resolved_target))?;
+                report.routed_streams += 1;
+            }
         }
     }
 
@@ -140,6 +158,91 @@ mod tests {
         assert_eq!(first.routed_streams, 1);
 
         // Second pass with no graph changes must be a complete no-op.
+        let second = reconcile_topology(&mut pw, &desired).unwrap();
+        assert_eq!(second, ReconcileReport::default());
+    }
+
+    #[test]
+    fn reconcile_deduplicates_links_and_restores_missing_channel() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        let desired = DesiredTopology {
+            virtual_nodes: vec![VirtualNodeSpec {
+                node_name: "klang.sink.comms".to_owned(),
+                description: "Klang Comms".to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+            }],
+            links: vec![
+                DesiredLink {
+                    output_node_name: "klang.sink.comms".to_owned(),
+                    input_node_name: "alsa_output.usb-headphones".to_owned(),
+                },
+                DesiredLink {
+                    output_node_name: "klang.sink.comms".to_owned(),
+                    input_node_name: "alsa_output.usb-headphones".to_owned(),
+                },
+            ],
+            rules: Vec::new(),
+        };
+
+        let first = reconcile_topology(&mut pw, &desired).unwrap();
+        assert_eq!(first.created_links, 2);
+
+        // Destroy one of the two stereo channel links and ensure reconciliation restores it.
+        let snap = pw.snapshot().unwrap();
+        let comms_id = snap.node_by_name("klang.sink.comms").unwrap().id;
+        let hp_id = snap.node_by_name("alsa_output.usb-headphones").unwrap().id;
+        let one_link = snap
+            .links
+            .iter()
+            .find(|l| l.output_node == comms_id && l.input_node == hp_id)
+            .unwrap()
+            .id;
+        pw.destroy_link(one_link).unwrap();
+
+        let repaired = reconcile_topology(&mut pw, &desired).unwrap();
+        assert_eq!(repaired.created_links, 1);
+
+        let after = pw.snapshot().unwrap();
+        let link_count = after
+            .links
+            .iter()
+            .filter(|l| l.output_node == comms_id && l.input_node == hp_id)
+            .count();
+        assert_eq!(link_count, 2);
+    }
+
+    #[test]
+    fn reconcile_resolves_numeric_hardware_id_rule_target_to_node_name() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        let snap = pw.snapshot().unwrap();
+        let speakers = snap.node_by_name("alsa_output.pci-speakers").unwrap();
+        let speakers_id_str = speakers.id.to_string();
+
+        let desired = DesiredTopology {
+            virtual_nodes: Vec::new(),
+            links: Vec::new(),
+            rules: vec![MatchRule {
+                field: RuleField::Binary,
+                pattern: "spotify".to_owned(),
+                target: speakers_id_str,
+            }],
+        };
+
+        let first = reconcile_topology(&mut pw, &desired).unwrap();
+        assert_eq!(first.routed_streams, 1);
+
+        let after = pw.snapshot().unwrap();
+        let spotify = after
+            .nodes
+            .iter()
+            .find(|n| n.binary.as_deref() == Some("spotify"))
+            .unwrap();
+        assert_eq!(
+            spotify.target_object.as_deref(),
+            Some("alsa_output.pci-speakers")
+        );
+
         let second = reconcile_topology(&mut pw, &desired).unwrap();
         assert_eq!(second, ReconcileReport::default());
     }
