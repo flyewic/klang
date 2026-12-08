@@ -1452,9 +1452,22 @@ fn parse_default_node_name(json: &str) -> Option<String> {
     None
 }
 
+fn is_klang_managed_node(name: &str, managed_prop: Option<&str>) -> bool {
+    managed_prop.map_or_else(
+        || name.starts_with("klang.sink.") || name.starts_with("klang.source."),
+        |v| v == "true",
+    )
+}
+
 fn parse_node(id: u32, props: &pw::spa::utils::dict::DictRef) -> Option<PwNode> {
     let raw_class = props.get("media.class")?;
-    let klang_managed = props.get(MANAGED_PROPERTY) == Some("true");
+    let name = props
+        .get("node.name")
+        .map_or_else(|| format!("node-{id}"), ToOwned::to_owned);
+    // PipeWire's registry `global` event only forwards a standard subset of node properties
+    // and omits custom keys like `klang.managed`, so fall back to Klang's deterministic
+    // `klang.sink.*` / `klang.source.*` naming prefix as well.
+    let klang_managed = is_klang_managed_node(&name, props.get(MANAGED_PROPERTY));
     let media_class = match raw_class {
         "Audio/Sink" if klang_managed => MediaClass::VirtualSink,
         "Audio/Sink" => MediaClass::AudioSink,
@@ -1465,9 +1478,6 @@ fn parse_node(id: u32, props: &pw::spa::utils::dict::DictRef) -> Option<PwNode> 
         _ => return None,
     };
 
-    let name = props
-        .get("node.name")
-        .map_or_else(|| format!("node-{id}"), ToOwned::to_owned);
     let description = props
         .get("node.description")
         .or_else(|| props.get("node.nick"))
@@ -1583,5 +1593,15 @@ mod tests {
         assert_eq!(parse_nonzero_u32(" 128 "), Some(128));
         assert_eq!(parse_nonzero_u32("0"), None);
         assert_eq!(parse_nonzero_u32("abc"), None);
+    }
+
+    #[test]
+    fn klang_managed_node_detected_by_property_or_prefix() {
+        assert!(is_klang_managed_node("custom", Some("true")));
+        assert!(is_klang_managed_node("klang.sink.comms", None));
+        assert!(is_klang_managed_node("klang.source.mic", None));
+        assert!(!is_klang_managed_node("klang.sink.comms", Some("false")));
+        assert!(!is_klang_managed_node("alsa_output.pci-0000", None));
+        assert!(!is_klang_managed_node("klang.other.foo", Some("false")));
     }
 }
