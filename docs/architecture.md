@@ -129,3 +129,13 @@ Hardware and network control surfaces—MIDI controllers (`alsa::seq` + `midly`)
 - **Lean daemon:** `klangd` has zero ALSA sequencer or OSC dependencies.
 - **Negligible latency:** Local Unix-domain socket round-trips take ~15–50 µs, well below the ~5–10 ms threshold of human fader perception.
 - **Dogfooding:** External control surfaces prove the public socket API is fast and complete enough for real-time physical controllers.
+
+---
+
+## Extensibility & Plugins
+
+Klang splits extensibility across three tiers so control-plane integrations never compromise real-time audio safety (see [Plugin Architecture](plugins.md)):
+
+1. **Out-of-process integration plugins:** Hardware/network bridges (MIDI, OSC, HID, OBS, serial, D-Bus) run as supervised external processes speaking `control.sock` and `telemetry.sock`.
+2. **In-daemon automation scripts:** Lightweight reactive routing and event hooks run on the off-RT control thread via embedded Luau or LuaJIT (`mlua`).
+3. **Real-time DSP plugins:** Native CLAP and LV2 processors plug into `klang_dsp::AudioEffect` for inline `pw_filter` audio chains.
