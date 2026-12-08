@@ -1,0 +1,187 @@
+//! PipeWire graph domain model (nodes, ports, links, virtual node specs, snapshots).
+
+use std::fmt;
+
+/// PipeWire object ID for a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeId(pub u32);
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// PipeWire object ID for a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PortId(pub u32);
+
+impl fmt::Display for PortId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// PipeWire object ID for a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinkId(pub u32);
+
+impl fmt::Display for LinkId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// PipeWire `media.class` classification relevant to audio routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaClass {
+    /// Hardware playback sink (`Audio/Sink`).
+    AudioSink,
+    /// Hardware capture source (`Audio/Source`).
+    AudioSource,
+    /// Virtual sink (`Audio/Sink` created by Klang).
+    VirtualSink,
+    /// Virtual source (`Audio/Source/Virtual` created by Klang).
+    VirtualSource,
+    /// Application playback stream (`Stream/Output/Audio`).
+    StreamOutputAudio,
+    /// Application capture stream (`Stream/Input/Audio`).
+    StreamInputAudio,
+}
+
+/// Signal direction of a PipeWire port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortDirection {
+    /// Audio input port.
+    Input,
+    /// Audio output port.
+    Output,
+}
+
+/// Kind of Klang-managed virtual node to create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualNodeKind {
+    /// Virtual sink accepting application playback streams.
+    Sink,
+    /// Virtual source exposing processed audio to capture apps.
+    Source,
+}
+
+/// Specification for creating a Klang-managed virtual sink or source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualNodeSpec {
+    /// Stable PipeWire `node.name` (e.g. `"klang.sink.comms"`).
+    pub node_name: String,
+    /// Human-readable `node.description` (e.g. `"Klang Comms"`).
+    pub description: String,
+    /// Virtual sink or virtual source.
+    pub kind: VirtualNodeKind,
+    /// Number of audio channels (`1` mono or `2` stereo).
+    pub channels: u16,
+}
+
+/// A PipeWire audio port belonging to a [`PwNode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PwPort {
+    /// Live PipeWire port ID.
+    pub id: PortId,
+    /// Owning node ID.
+    pub node_id: NodeId,
+    /// Port name (e.g. `"playback_FL"`, `"monitor_FL"`).
+    pub name: String,
+    /// Port direction.
+    pub direction: PortDirection,
+    /// Canonical channel label (`"FL"`, `"FR"`, `"MONO"`, etc.), if known.
+    pub channel: Option<String>,
+}
+
+/// A PipeWire node in the live audio graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PwNode {
+    /// Live PipeWire node ID.
+    pub id: NodeId,
+    /// Stable `node.name`.
+    pub name: String,
+    /// Human-readable description or nick.
+    pub description: String,
+    /// Audio media class.
+    pub media_class: MediaClass,
+    /// Whether this node carries `klang.managed = "true"`.
+    pub klang_managed: bool,
+    /// Whether `node.passive = "true"` is set (suspends when idle).
+    pub passive: bool,
+    /// Application display name (`application.name`) for stream nodes.
+    pub application_name: Option<String>,
+    /// Application binary (`application.process.binary`) for stream nodes.
+    pub binary: Option<String>,
+    /// Media role (`media.role`) for stream nodes.
+    pub media_role: Option<String>,
+    /// WirePlumber-compatible `target.object` metadata assigned to this stream, if any.
+    pub target_object: Option<String>,
+    /// Current node gain in dB.
+    pub gain_db: f32,
+    /// Current mute flag.
+    pub muted: bool,
+}
+
+/// An active PipeWire port-to-port link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PwLink {
+    /// Live PipeWire link ID.
+    pub id: LinkId,
+    /// Source (output) node ID.
+    pub output_node: NodeId,
+    /// Source (output) port ID.
+    pub output_port: PortId,
+    /// Destination (input) node ID.
+    pub input_node: NodeId,
+    /// Destination (input) port ID.
+    pub input_port: PortId,
+}
+
+/// Point-in-time snapshot of the PipeWire audio graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphSnapshot {
+    /// Active PipeWire graph sample rate in Hz (e.g. `48_000`).
+    pub sample_rate: u32,
+    /// Active PipeWire quantum in frames (e.g. `256`).
+    pub quantum: u32,
+    /// Current default playback sink, if known.
+    pub default_sink: Option<NodeId>,
+    /// Current default capture source, if known.
+    pub default_source: Option<NodeId>,
+    /// All discovered audio nodes.
+    pub nodes: Vec<PwNode>,
+    /// All discovered audio ports.
+    pub ports: Vec<PwPort>,
+    /// All active audio links.
+    pub links: Vec<PwLink>,
+}
+
+impl GraphSnapshot {
+    /// Returns the estimated buffer latency in milliseconds (`quantum / sample_rate * 1000`).
+    pub fn latency_ms(&self) -> f32 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+        let ms = (f64::from(self.quantum) / f64::from(self.sample_rate)) * 1000.0;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::as_conversions,
+            reason = "audio latency in ms easily fits in f32 precision"
+        )]
+        {
+            ms as f32
+        }
+    }
+
+    /// Looks up a node by its [`NodeId`].
+    pub fn node(&self, id: NodeId) -> Option<&PwNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Looks up a node by its stable `node.name`.
+    pub fn node_by_name(&self, name: &str) -> Option<&PwNode> {
+        self.nodes.iter().find(|n| n.name == name)
+    }
+}

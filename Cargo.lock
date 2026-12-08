@@ -106,6 +106,9 @@ dependencies = [
 [[package]]
 name = "klang-pw"
 version = "0.1.0-dev"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "klangd"
