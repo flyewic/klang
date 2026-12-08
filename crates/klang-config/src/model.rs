@@ -160,17 +160,20 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
-    /// Validates node IDs, channel counts, gains, and pans in this profile.
+    /// Validates virtual node IDs, channel counts, gains, pans, sends, DSP slot IDs, and
+    /// routing rule IDs in this profile.
     ///
     /// # Errors
-    /// Returns [`ConfigError::Validation`] if any virtual node has invalid settings.
+    /// Returns [`ConfigError::Validation`] if any virtual node, DSP slot, or rule has invalid
+    /// settings.
     pub fn validate(&self) -> Result<()> {
         let mut seen_ids = std::collections::HashSet::new();
         for node in &self.virtual_nodes {
-            if node.id.trim().is_empty() {
-                return Err(ConfigError::Validation(
-                    "virtual node id must not be empty".to_owned(),
-                ));
+            if !is_lowercase_slug(&node.id) {
+                return Err(ConfigError::Validation(format!(
+                    "virtual node id {:?} must be a non-empty lowercase slug ([a-z0-9_-]+)",
+                    node.id
+                )));
             }
             if !seen_ids.insert(node.id.as_str()) {
                 return Err(ConfigError::Validation(format!(
@@ -196,9 +199,53 @@ impl ProfileConfig {
                     node.id
                 )));
             }
+            for (target, gain_db) in &node.sends {
+                if !gain_db.is_finite() {
+                    return Err(ConfigError::Validation(format!(
+                        "virtual node {:?} send gain for {:?} must be finite",
+                        node.id, target
+                    )));
+                }
+            }
+            let mut seen_slots = std::collections::HashSet::new();
+            for slot in &node.dsp_chain {
+                if slot.slot_id.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "virtual node {:?} DSP slot_id must not be empty",
+                        node.id
+                    )));
+                }
+                if !seen_slots.insert(slot.slot_id.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "virtual node {:?} has duplicate DSP slot_id {:?}",
+                        node.id, slot.slot_id
+                    )));
+                }
+            }
+        }
+        let mut seen_rule_ids = std::collections::HashSet::new();
+        for rule in &self.rules {
+            if rule.id.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "routing rule id must not be empty".to_owned(),
+                ));
+            }
+            if !seen_rule_ids.insert(rule.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate routing rule id {:?}",
+                    rule.id
+                )));
+            }
         }
         Ok(())
     }
+}
+
+fn is_lowercase_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 /// Reusable per-effect preset persisted at `$XDG_CONFIG_HOME/klang/presets/<effect>/<name>.toml`.
@@ -236,4 +283,135 @@ const fn default_true() -> bool {
 
 const fn default_stereo() -> u16 {
     2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_node(id: &str) -> VirtualNodeConfig {
+        VirtualNodeConfig {
+            id: id.to_owned(),
+            label: "Sample".to_owned(),
+            kind: VirtualNodeKindConfig::Sink,
+            channels: 2,
+            color: None,
+            gain_db: 0.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            mono: false,
+            sends: BTreeMap::new(),
+            dsp_chain: Vec::new(),
+        }
+    }
+
+    fn sample_slot(slot_id: &str) -> DspSlotConfig {
+        DspSlotConfig {
+            slot_id: slot_id.to_owned(),
+            effect: "gain".to_owned(),
+            bypassed: false,
+            params: toml::Table::new(),
+        }
+    }
+
+    fn sample_rule(id: &str) -> RoutingRuleConfig {
+        RoutingRuleConfig {
+            id: id.to_owned(),
+            match_field: RuleMatchFieldConfig::Binary,
+            pattern: "firefox*".to_owned(),
+            target: "comms".to_owned(),
+        }
+    }
+
+    #[test]
+    fn profile_validation_enforces_lowercase_slug_node_ids() {
+        for valid in ["comms", "stream-mic", "aux_1"] {
+            let profile = ProfileConfig {
+                virtual_nodes: vec![sample_node(valid)],
+                rules: Vec::new(),
+            };
+            assert!(profile.validate().is_ok(), "expected {valid:?} to be valid");
+        }
+
+        for invalid in ["", "Comms", "my sink", "a.b", "a/b", "  comms  "] {
+            let profile = ProfileConfig {
+                virtual_nodes: vec![sample_node(invalid)],
+                rules: Vec::new(),
+            };
+            assert!(
+                matches!(profile.validate(), Err(ConfigError::Validation(_))),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_validation_rejects_duplicate_dsp_slot_ids_within_node() {
+        let mut node = sample_node("comms");
+        node.dsp_chain = vec![sample_slot("trim"), sample_slot("trim")];
+        let dup_profile = ProfileConfig {
+            virtual_nodes: vec![node],
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            dup_profile.validate(),
+            Err(ConfigError::Validation(_))
+        ));
+
+        // Same slot_id on two distinct nodes is allowed.
+        let mut node_a = sample_node("comms");
+        node_a.dsp_chain = vec![sample_slot("trim")];
+        let mut node_b = sample_node("music");
+        node_b.dsp_chain = vec![sample_slot("trim")];
+        let ok_profile = ProfileConfig {
+            virtual_nodes: vec![node_a, node_b],
+            rules: Vec::new(),
+        };
+        assert!(ok_profile.validate().is_ok());
+    }
+
+    #[test]
+    fn profile_validation_rejects_duplicate_and_empty_rule_ids() {
+        let dup = ProfileConfig {
+            virtual_nodes: Vec::new(),
+            rules: vec![sample_rule("rule-1"), sample_rule("rule-1")],
+        };
+        assert!(matches!(dup.validate(), Err(ConfigError::Validation(_))));
+
+        let empty = ProfileConfig {
+            virtual_nodes: Vec::new(),
+            rules: vec![sample_rule("   ")],
+        };
+        assert!(matches!(empty.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn profile_validation_rejects_non_finite_send_gains() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut node = sample_node("comms");
+            node.sends.insert("headphones".to_owned(), bad);
+            let profile = ProfileConfig {
+                virtual_nodes: vec![node],
+                rules: Vec::new(),
+            };
+            assert!(
+                matches!(profile.validate(), Err(ConfigError::Validation(_))),
+                "expected send gain {bad:?} to be rejected"
+            );
+        }
+
+        // Verify TOML `nan` and `inf` literals are caught after deserialization.
+        let raw = r#"
+[[virtual_nodes]]
+id = "comms"
+label = "Comms"
+kind = "sink"
+
+[virtual_nodes.sends]
+headphones = nan
+"#;
+        let parsed: ProfileConfig = toml::from_str(raw).unwrap();
+        assert!(matches!(parsed.validate(), Err(ConfigError::Validation(_))));
+    }
 }

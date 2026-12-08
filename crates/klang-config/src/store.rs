@@ -1,7 +1,8 @@
 //! Atomic TOML file store under `$XDG_CONFIG_HOME/klang/`.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -13,12 +14,23 @@ use crate::error::{ConfigError, Result};
 use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
 
 /// Returns the default Klang configuration root (`$XDG_CONFIG_HOME/klang` or `~/.config/klang`).
+///
+/// Relative `XDG_CONFIG_HOME` values are ignored per the XDG Base Directory Specification.
 pub fn default_config_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join(CONFIG_DIR_NAME);
+    resolve_config_dir(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn resolve_config_dir(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
+    if let Some(xdg) = xdg_config_home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return xdg.join(CONFIG_DIR_NAME);
     }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
+    home.filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
         .join(".config")
         .join(CONFIG_DIR_NAME)
@@ -52,10 +64,9 @@ impl ConfigStore {
     /// Returns [`ConfigError`] if reading, parsing, or validating fails.
     pub fn load_global(&self) -> Result<GlobalConfig> {
         let path = self.root.join("config.toml");
-        if !path.exists() {
+        let Some(cfg): Option<GlobalConfig> = read_toml_optional(&path)? else {
             return Ok(GlobalConfig::default());
-        }
-        let cfg: GlobalConfig = read_toml(&path)?;
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -84,13 +95,12 @@ impl ConfigStore {
     pub fn load_profile(&self, name: &str) -> Result<ProfileConfig> {
         validate_slug("profile", name)?;
         let path = self.profile_path(name);
-        if !path.exists() {
+        let Some(profile): Option<ProfileConfig> = read_toml_optional(&path)? else {
             return Err(ConfigError::NotFound {
                 kind: "profile",
                 name: name.to_owned(),
             });
-        }
-        let profile: ProfileConfig = read_toml(&path)?;
+        };
         profile.validate()?;
         Ok(profile)
     }
@@ -112,13 +122,14 @@ impl ConfigStore {
     pub fn delete_profile(&self, name: &str) -> Result<()> {
         validate_slug("profile", name)?;
         let path = self.profile_path(name);
-        if !path.exists() {
-            return Err(ConfigError::NotFound {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == ErrorKind::NotFound => Err(ConfigError::NotFound {
                 kind: "profile",
                 name: name.to_owned(),
-            });
+            }),
+            Err(source) => Err(ConfigError::Io { path, source }),
         }
-        fs::remove_file(&path).map_err(|source| ConfigError::Io { path, source })
     }
 
     /// Lists saved preset names for `effect` under `presets/<effect>/`.
@@ -133,27 +144,29 @@ impl ConfigStore {
     /// Loads `presets/<effect>/<name>.toml`.
     ///
     /// # Errors
-    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or parse errors.
+    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or parse/validation errors.
     pub fn load_preset(&self, effect: &str, name: &str) -> Result<EffectPresetConfig> {
         validate_slug("effect", effect)?;
         validate_slug("preset", name)?;
         let path = self.preset_path(effect, name);
-        if !path.exists() {
+        let Some(preset): Option<EffectPresetConfig> = read_toml_optional(&path)? else {
             return Err(ConfigError::NotFound {
                 kind: "preset",
                 name: format!("{effect}/{name}"),
             });
-        }
-        read_toml(&path)
+        };
+        validate_preset_effect(effect, &preset)?;
+        Ok(preset)
     }
 
     /// Atomically saves `presets/<effect>/<name>.toml`.
     ///
     /// # Errors
-    /// Returns [`ConfigError`] if names are invalid or writing fails.
+    /// Returns [`ConfigError`] if names or preset effect are invalid or writing fails.
     pub fn save_preset(&self, effect: &str, name: &str, preset: &EffectPresetConfig) -> Result<()> {
         validate_slug("effect", effect)?;
         validate_slug("preset", name)?;
+        validate_preset_effect(effect, preset)?;
         write_toml_atomic(&self.preset_path(effect, name), preset)
     }
 
@@ -202,15 +215,32 @@ pub fn validate_slug(kind: &'static str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+fn validate_preset_effect(effect: &str, preset: &EffectPresetConfig) -> Result<()> {
+    if preset.effect != effect {
+        return Err(ConfigError::Validation(format!(
+            "preset effect {:?} does not match expected effect {:?}",
+            preset.effect, effect
+        )));
+    }
+    Ok(())
+}
+
+fn read_toml_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let parsed = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
         source,
     })?;
-    toml::from_str(&raw).map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })
+    Ok(Some(parsed))
 }
 
 fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -244,14 +274,17 @@ fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn list_toml_stems(dir: &Path) -> Result<Vec<String>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
-    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
     let mut names = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|source| ConfigError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
     for entry in entries {
         let entry = entry.map_err(|source| ConfigError::Io {
             path: dir.to_path_buf(),
@@ -266,4 +299,85 @@ fn list_toml_stems(dir: &Path) -> Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_config_dir_ignores_relative_xdg_config_home() {
+        assert_eq!(
+            resolve_config_dir(
+                Some(OsStr::new("/custom/xdg")),
+                Some(OsStr::new("/home/alice")),
+            ),
+            PathBuf::from("/custom/xdg/klang")
+        );
+        assert_eq!(
+            resolve_config_dir(
+                Some(OsStr::new("relative/xdg")),
+                Some(OsStr::new("/home/alice")),
+            ),
+            PathBuf::from("/home/alice/.config/klang")
+        );
+        assert_eq!(
+            resolve_config_dir(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
+            PathBuf::from("/home/alice/.config/klang")
+        );
+    }
+
+    #[test]
+    fn store_propagates_non_not_found_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // Use a regular file as the store root so accessing children fails with ENOTDIR
+        // (works reliably even if tests run as root).
+        let file_root = dir.path().join("not-a-dir");
+        fs::write(&file_root, "blocker").unwrap();
+        let store = ConfigStore::new(&file_root);
+
+        assert!(matches!(store.load_global(), Err(ConfigError::Io { .. })));
+        assert!(matches!(
+            store.load_profile("default"),
+            Err(ConfigError::Io { .. })
+        ));
+        assert!(matches!(
+            store.delete_profile("default"),
+            Err(ConfigError::Io { .. })
+        ));
+        assert!(matches!(store.list_profiles(), Err(ConfigError::Io { .. })));
+        assert!(matches!(
+            store.load_preset("gain", "pad"),
+            Err(ConfigError::Io { .. })
+        ));
+        assert!(matches!(
+            store.list_presets("gain"),
+            Err(ConfigError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn preset_rejects_mismatched_effect_on_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+
+        let mismatched = EffectPresetConfig {
+            effect: "compressor".to_owned(),
+            description: None,
+            params: toml::Table::new(),
+        };
+        assert!(matches!(
+            store.save_preset("gain", "vocal", &mismatched),
+            Err(ConfigError::Validation(_))
+        ));
+
+        // Manually write a preset with a mismatched `effect` field on disk.
+        let path = dir.path().join("presets/gain/tampered.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "effect = \"compressor\"\n").unwrap();
+        assert!(matches!(
+            store.load_preset("gain", "tampered"),
+            Err(ConfigError::Validation(_))
+        ));
+    }
 }
