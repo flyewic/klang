@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use klang_protocol::{EventTopic, NodeKind, RuleMatchField, ToggleAction, VirtualNodeKind};
+use klang_protocol::{
+    ClientSource, EventTopic, NodeKind, RuleMatchField, ToggleAction, VirtualNodeKind,
+};
 
 /// Klang CLI client for `klangd`.
 #[derive(Debug, Parser)]
@@ -17,9 +19,28 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
+    /// Attribution source recorded in `klangd` undo history (falls back to `KLANG_SOURCE`).
+    #[arg(long, global = true, value_enum)]
+    pub(crate) source: Option<SourceArg>,
+
+    /// Print the built-in agent manual for driving `klang` and exit without connecting to `klangd`.
+    #[arg(long, exclusive = true)]
+    pub(crate) skill: bool,
+
     /// Subcommand to execute.
     #[command(subcommand)]
-    pub(crate) command: Command,
+    pub(crate) command: Option<Command>,
+}
+
+impl Cli {
+    /// Validates cross-field constraints that clap's `exclusive` does not cover (such as
+    /// combining `--skill` with a subcommand).
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if self.skill && self.command.is_some() {
+            anyhow::bail!("`--skill` cannot be combined with a subcommand");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -44,11 +65,47 @@ pub(crate) enum Command {
         action: VirtualCommand,
     },
 
+    /// Link two PipeWire nodes (`output_node` -> `input_node`).
+    Link {
+        /// Source (output) PipeWire node ID.
+        output_node: u32,
+        /// Destination (input) PipeWire node ID.
+        input_node: u32,
+    },
+
+    /// Remove links between two PipeWire nodes or destroy a single link by `--id`.
+    Unlink {
+        /// Destroy a single link by its PipeWire link ID.
+        #[arg(long, conflicts_with_all = ["output_node", "input_node"])]
+        id: Option<u32>,
+        /// Source (output) PipeWire node ID (required unless `--id` is passed).
+        #[arg(required_unless_present = "id", requires = "input_node")]
+        output_node: Option<u32>,
+        /// Destination (input) PipeWire node ID (required unless `--id` is passed).
+        #[arg(requires = "output_node")]
+        input_node: Option<u32>,
+    },
+
+    /// Set the system default sink or source via PipeWire metadata.
+    Default {
+        /// Whether to set the default `sink` or `source`.
+        kind: VirtualKindArg,
+        /// Target PipeWire node ID.
+        node_id: u32,
+    },
+
     /// Inspect and route application audio streams and persistent rules.
     Route {
         /// Routing action.
         #[command(subcommand)]
         action: RouteCommand,
+    },
+
+    /// Manage persistent auto-routing rules.
+    Rules {
+        /// Rule action.
+        #[command(subcommand)]
+        action: RulesCommand,
     },
 
     /// Set gain in dB on a node (e.g. `klang gain comms -3.5`).
@@ -111,6 +168,21 @@ pub(crate) enum Command {
     /// Show recent transactions in `klangd`'s unified undo/redo timeline.
     History,
 
+    /// Execute a JSON array of RPC operations atomically as a single undoable transaction.
+    Batch {
+        /// Human-readable transaction label recorded in undo history.
+        #[arg(long)]
+        label: String,
+        /// Optional optimistic concurrency revision guard.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        /// Read JSON operations array from a file instead of positional arg or stdin.
+        #[arg(long, conflicts_with = "operations")]
+        file: Option<PathBuf>,
+        /// Inline JSON array of `{"method": "...", "params": {...}}` operations (reads stdin if omitted).
+        operations: Option<String>,
+    },
+
     /// Stream live `events.notify` push deltas from `klangd`.
     Watch {
         /// Topics to subscribe to (defaults to all topics).
@@ -141,9 +213,43 @@ pub(crate) enum VirtualCommand {
         #[arg(long)]
         color: Option<String>,
     },
+    /// Update display metadata on a Klang virtual sink or source.
+    Update {
+        /// Logical ID of the virtual node to update.
+        id: String,
+        /// New display label.
+        #[arg(long)]
+        label: Option<String>,
+        /// New accent color token or hex.
+        #[arg(long)]
+        color: Option<String>,
+        /// New display order index.
+        #[arg(long)]
+        position: Option<usize>,
+    },
     /// Delete a Klang virtual sink or source (undoable).
     Delete {
         /// Logical ID of the virtual node to delete.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RulesCommand {
+    /// List persistent auto-routing rules.
+    List,
+    /// Add a persistent auto-routing rule.
+    Add {
+        /// Metadata field to match (`binary`, `app-name`, or `media-role`).
+        field: RuleFieldArg,
+        /// Case-insensitive glob pattern (e.g. `discord*`).
+        pattern: String,
+        /// Target virtual or hardware node ID.
+        target: String,
+    },
+    /// Remove a persistent auto-routing rule by ID.
+    Remove {
+        /// Rule ID to remove.
         id: String,
     },
 }
@@ -199,6 +305,41 @@ pub(crate) enum ProfileCommand {
         /// Profile name.
         name: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SourceArg {
+    Cli,
+    Agent,
+    Gui,
+    Control,
+    Script,
+}
+
+impl From<SourceArg> for ClientSource {
+    fn from(value: SourceArg) -> Self {
+        match value {
+            SourceArg::Cli => Self::Cli,
+            SourceArg::Agent => Self::Agent,
+            SourceArg::Gui => Self::Gui,
+            SourceArg::Control => Self::Control,
+            SourceArg::Script => Self::Script,
+        }
+    }
+}
+
+/// Parses a `KLANG_SOURCE` environment variable string into a [`ClientSource`].
+pub(crate) fn parse_source_env(raw: &str) -> anyhow::Result<ClientSource> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cli" => Ok(ClientSource::Cli),
+        "agent" => Ok(ClientSource::Agent),
+        "gui" => Ok(ClientSource::Gui),
+        "control" => Ok(ClientSource::Control),
+        "script" => Ok(ClientSource::Script),
+        other => anyhow::bail!(
+            "invalid KLANG_SOURCE {other:?}; expected one of: cli, agent, gui, control, script"
+        ),
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -324,16 +465,16 @@ mod tests {
         assert!(cli.json);
         assert!(matches!(
             cli.command,
-            Command::Gain { ref target, db } if target == "comms" && (db - (-6.5)).abs() < 1e-6
+            Some(Command::Gain { ref target, db }) if target == "comms" && (db - (-6.5)).abs() < 1e-6
         ));
 
         let mute = Cli::try_parse_from(["klang", "mute", "mic"]).unwrap();
         assert!(matches!(
             mute.command,
-            Command::Mute {
+            Some(Command::Mute {
                 ref target,
                 action: ToggleArg::Toggle
-            } if target == "mic"
+            }) if target == "mic"
         ));
 
         let create = Cli::try_parse_from([
@@ -350,9 +491,85 @@ mod tests {
         .unwrap();
         assert!(matches!(
             create.command,
-            Command::Virtual {
+            Some(Command::Virtual {
                 action: VirtualCommand::Create { .. }
-            }
+            })
         ));
+    }
+
+    #[test]
+    fn parses_skill_source_link_unlink_default_rules_and_batch() {
+        let skill = Cli::try_parse_from(["klang", "--skill"]).unwrap();
+        assert!(skill.skill);
+        assert!(skill.command.is_none());
+        assert!(skill.validate().is_ok());
+        assert!(Cli::try_parse_from(["klang", "--skill", "--json"]).is_err());
+        let skill_with_subcmd = Cli::try_parse_from(["klang", "--skill", "status"]).unwrap();
+        assert!(skill_with_subcmd.validate().is_err());
+        assert!(Cli::try_parse_from(["klang", "unlink"]).is_err());
+
+        let sourced =
+            Cli::try_parse_from(["klang", "--source", "agent", "--json", "status"]).unwrap();
+        assert_eq!(sourced.source, Some(SourceArg::Agent));
+        assert!(matches!(sourced.command, Some(Command::Status)));
+
+        let link = Cli::try_parse_from(["klang", "link", "10", "20"]).unwrap();
+        assert!(matches!(
+            link.command,
+            Some(Command::Link {
+                output_node: 10,
+                input_node: 20
+            })
+        ));
+
+        let unlink_id = Cli::try_parse_from(["klang", "unlink", "--id", "42"]).unwrap();
+        assert!(matches!(
+            unlink_id.command,
+            Some(Command::Unlink {
+                id: Some(42),
+                output_node: None,
+                input_node: None
+            })
+        ));
+
+        let default_sink = Cli::try_parse_from(["klang", "default", "sink", "7"]).unwrap();
+        assert!(matches!(
+            default_sink.command,
+            Some(Command::Default {
+                kind: VirtualKindArg::Sink,
+                node_id: 7
+            })
+        ));
+
+        let rules_add =
+            Cli::try_parse_from(["klang", "rules", "add", "binary", "discord*", "comms"]).unwrap();
+        assert!(matches!(
+            rules_add.command,
+            Some(Command::Rules {
+                action: RulesCommand::Add { .. }
+            })
+        ));
+
+        let batch = Cli::try_parse_from([
+            "klang",
+            "batch",
+            "--label",
+            "Duck music",
+            "--expected-revision",
+            "5",
+            "[]",
+        ])
+        .unwrap();
+        assert!(matches!(
+            batch.command,
+            Some(Command::Batch {
+                expected_revision: Some(5),
+                operations: Some(_),
+                ..
+            })
+        ));
+
+        assert_eq!(parse_source_env("agent").unwrap(), ClientSource::Agent);
+        assert!(parse_source_env("bogus").is_err());
     }
 }
