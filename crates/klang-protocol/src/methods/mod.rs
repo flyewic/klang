@@ -1,0 +1,220 @@
+//! Typed RPC request parameters, response payloads, and snapshot models for all protocol namespaces.
+
+mod dsp;
+mod graph;
+mod mixer;
+mod profile_history;
+mod routing;
+mod system;
+mod virtual_node;
+
+pub use dsp::{
+    AddEffectParams, DspEffectParams, DspSlot, EqBand, EqFilterKind, ImportAutoEqParams,
+    ListPresetsParams, LoadPresetParams, RemoveEffectParams, ReorderEffectsParams,
+    SavePresetParams, SetBypassParams, TargetNodeParams, UpdateEffectParams,
+};
+pub use graph::{
+    LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo, PortPair,
+    SetDefaultParams, SetNodeVolumeParams, UnlinkParams,
+};
+pub use mixer::{SetGainParams, SetPanParams, SetSendParams, ToggleTargetParams};
+pub use profile_history::{
+    BatchOperation, BatchParams, EventNotification, HistoryEntry, ProfileNameParams,
+    ProfileSummary, SubscribeParams, UndoRedoParams,
+};
+pub use routing::{AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule};
+pub use system::{AudioStatus, DaemonSnapshot, HelloParams, HelloResult};
+pub use virtual_node::{
+    CreateVirtualParams, DeleteVirtualParams, UpdateVirtualParams, VirtualNodeInfo,
+};
+
+/// Canonical JSON-RPC method names exposed by `klangd`.
+pub mod method {
+    /// `system.hello`
+    pub const SYSTEM_HELLO: &str = "system.hello";
+    /// `system.status`
+    pub const SYSTEM_STATUS: &str = "system.status";
+    /// `system.schema`
+    pub const SYSTEM_SCHEMA: &str = "system.schema";
+    /// `system.snapshot`
+    pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
+
+    /// `graph.list_nodes`
+    pub const GRAPH_LIST_NODES: &str = "graph.list_nodes";
+    /// `graph.list_ports`
+    pub const GRAPH_LIST_PORTS: &str = "graph.list_ports";
+    /// `graph.list_links`
+    pub const GRAPH_LIST_LINKS: &str = "graph.list_links";
+    /// `graph.link`
+    pub const GRAPH_LINK: &str = "graph.link";
+    /// `graph.unlink`
+    pub const GRAPH_UNLINK: &str = "graph.unlink";
+    /// `graph.set_default`
+    pub const GRAPH_SET_DEFAULT: &str = "graph.set_default";
+    /// `graph.set_node_volume`
+    pub const GRAPH_SET_NODE_VOLUME: &str = "graph.set_node_volume";
+
+    /// `virtual.create`
+    pub const VIRTUAL_CREATE: &str = "virtual.create";
+    /// `virtual.update`
+    pub const VIRTUAL_UPDATE: &str = "virtual.update";
+    /// `virtual.delete`
+    pub const VIRTUAL_DELETE: &str = "virtual.delete";
+    /// `virtual.list`
+    pub const VIRTUAL_LIST: &str = "virtual.list";
+
+    /// `route.list_apps`
+    pub const ROUTE_LIST_APPS: &str = "route.list_apps";
+    /// `route.assign_app`
+    pub const ROUTE_ASSIGN_APP: &str = "route.assign_app";
+    /// `route.rules.list`
+    pub const ROUTE_RULES_LIST: &str = "route.rules.list";
+    /// `route.rules.add`
+    pub const ROUTE_RULES_ADD: &str = "route.rules.add";
+    /// `route.rules.remove`
+    pub const ROUTE_RULES_REMOVE: &str = "route.rules.remove";
+
+    /// `mixer.set_gain`
+    pub const MIXER_SET_GAIN: &str = "mixer.set_gain";
+    /// `mixer.set_pan`
+    pub const MIXER_SET_PAN: &str = "mixer.set_pan";
+    /// `mixer.set_mute`
+    pub const MIXER_SET_MUTE: &str = "mixer.set_mute";
+    /// `mixer.set_solo`
+    pub const MIXER_SET_SOLO: &str = "mixer.set_solo";
+    /// `mixer.set_mono`
+    pub const MIXER_SET_MONO: &str = "mixer.set_mono";
+    /// `mixer.set_send`
+    pub const MIXER_SET_SEND: &str = "mixer.set_send";
+
+    /// `dsp.get_chain`
+    pub const DSP_GET_CHAIN: &str = "dsp.get_chain";
+    /// `dsp.add_effect`
+    pub const DSP_ADD_EFFECT: &str = "dsp.add_effect";
+    /// `dsp.update_effect`
+    pub const DSP_UPDATE_EFFECT: &str = "dsp.update_effect";
+    /// `dsp.set_bypass`
+    pub const DSP_SET_BYPASS: &str = "dsp.set_bypass";
+    /// `dsp.reorder`
+    pub const DSP_REORDER: &str = "dsp.reorder";
+    /// `dsp.remove_effect`
+    pub const DSP_REMOVE_EFFECT: &str = "dsp.remove_effect";
+    /// `dsp.import_autoeq`
+    pub const DSP_IMPORT_AUTOEQ: &str = "dsp.import_autoeq";
+    /// `dsp.export_autoeq`
+    pub const DSP_EXPORT_AUTOEQ: &str = "dsp.export_autoeq";
+    /// `dsp.presets.list`
+    pub const DSP_PRESETS_LIST: &str = "dsp.presets.list";
+    /// `dsp.presets.load`
+    pub const DSP_PRESETS_LOAD: &str = "dsp.presets.load";
+    /// `dsp.presets.save`
+    pub const DSP_PRESETS_SAVE: &str = "dsp.presets.save";
+
+    /// `profile.list`
+    pub const PROFILE_LIST: &str = "profile.list";
+    /// `profile.load`
+    pub const PROFILE_LOAD: &str = "profile.load";
+    /// `profile.save`
+    pub const PROFILE_SAVE: &str = "profile.save";
+    /// `profile.delete`
+    pub const PROFILE_DELETE: &str = "profile.delete";
+
+    /// `history.batch`
+    pub const HISTORY_BATCH: &str = "history.batch";
+    /// `history.undo`
+    pub const HISTORY_UNDO: &str = "history.undo";
+    /// `history.redo`
+    pub const HISTORY_REDO: &str = "history.redo";
+    /// `history.list`
+    pub const HISTORY_LIST: &str = "history.list";
+
+    /// `events.subscribe`
+    pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+    /// `events.unsubscribe`
+    pub const EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
+    /// `events.notify` (server → client notification)
+    pub const EVENTS_NOTIFY: &str = "events.notify";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ClientSource, Decibels, LinkId, NodeId, Revision};
+
+    #[test]
+    fn hello_roundtrip_matches_protocol_spec() {
+        let params = HelloParams {
+            protocol: crate::PROTOCOL_VERSION.to_owned(),
+            client: "klang-cli".to_owned(),
+            source: ClientSource::Cli,
+        };
+        let json = serde_json::to_string(&params).unwrap();
+        let decoded: HelloParams = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, params);
+
+        let result = HelloResult {
+            protocol: crate::PROTOCOL_VERSION.to_owned(),
+            daemon_version: "0.1.0".to_owned(),
+            revision: Revision(42),
+            capabilities: vec!["pipewire.live".to_owned(), "dsp.inline".to_owned()],
+        };
+        let decoded_res: HelloResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(decoded_res, result);
+    }
+
+    #[test]
+    fn dsp_effect_and_batch_roundtrip() {
+        let eq = DspEffectParams::ParametricEq {
+            preamp_db: Decibels::new(-1.5).unwrap(),
+            bands: vec![EqBand {
+                enabled: true,
+                kind: EqFilterKind::Peaking,
+                freq_hz: 3200.0,
+                gain_db: Decibels::new(2.5).unwrap(),
+                q: 1.4,
+            }],
+        };
+        let encoded = serde_json::to_string(&eq).unwrap();
+        assert!(encoded.contains("\"type\":\"parametric_eq\""));
+        let decoded: DspEffectParams = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, eq);
+
+        let batch = BatchParams {
+            label: "Agent: Boost presence on Mic".to_owned(),
+            expected_revision: Some(Revision(7)),
+            operations: vec![BatchOperation {
+                method: method::DSP_ADD_EFFECT.to_owned(),
+                params: serde_json::to_value(&AddEffectParams {
+                    target: "mic".to_owned(),
+                    effect: eq,
+                    index: None,
+                })
+                .unwrap(),
+            }],
+        };
+        let decoded_batch: BatchParams =
+            serde_json::from_str(&serde_json::to_string(&batch).unwrap()).unwrap();
+        assert_eq!(decoded_batch, batch);
+    }
+
+    #[test]
+    fn unlink_params_supports_by_id_and_by_nodes() {
+        let by_id = UnlinkParams::ById {
+            link_id: LinkId(99),
+        };
+        let by_nodes = UnlinkParams::ByNodes {
+            output_node: NodeId(10),
+            input_node: NodeId(20),
+        };
+        assert_eq!(
+            serde_json::from_str::<UnlinkParams>(&serde_json::to_string(&by_id).unwrap()).unwrap(),
+            by_id
+        );
+        assert_eq!(
+            serde_json::from_str::<UnlinkParams>(&serde_json::to_string(&by_nodes).unwrap())
+                .unwrap(),
+            by_nodes
+        );
+    }
+}

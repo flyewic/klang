@@ -1,0 +1,363 @@
+//! Declarative catalog of JSON-RPC methods and their JSON Schemas.
+
+use schemars::{JsonSchema, schema_for};
+use serde_json::Value;
+
+use super::{MethodSchema, ProtocolSchema};
+use crate::PROTOCOL_VERSION;
+use crate::methods::{
+    AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspSlot, HelloParams, HelloResult,
+    HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
+    ListPresetsParams, LoadPresetParams, NodeInfo, PortInfo, ProfileNameParams, ProfileSummary,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
+    SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
+};
+
+fn schema_value<T: JsonSchema>() -> Value {
+    serde_json::to_value(schema_for!(T)).unwrap_or(Value::Null)
+}
+
+fn entry(name: &str, summary: &str, params: Option<Value>, result: Option<Value>) -> MethodSchema {
+    MethodSchema {
+        method: name.to_owned(),
+        summary: summary.to_owned(),
+        params,
+        result,
+    }
+}
+
+/// Builds the complete machine-readable [`ProtocolSchema`] for `system.schema`.
+pub fn protocol_schema() -> ProtocolSchema {
+    let mut methods = Vec::with_capacity(48);
+    methods.extend(system_methods());
+    methods.extend(graph_methods());
+    methods.extend(virtual_methods());
+    methods.extend(route_methods());
+    methods.extend(mixer_methods());
+    methods.extend(dsp_methods());
+    methods.extend(profile_history_event_methods());
+    ProtocolSchema {
+        protocol: PROTOCOL_VERSION.to_owned(),
+        methods,
+    }
+}
+
+fn system_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::SYSTEM_HELLO,
+            "Negotiate protocol version, register client metadata, and return capabilities and current revision.",
+            Some(schema_value::<HelloParams>()),
+            Some(schema_value::<HelloResult>()),
+        ),
+        entry(
+            method::SYSTEM_STATUS,
+            "Return live audio engine health, sample rate, quantum, latency, xruns, and active profile.",
+            None,
+            Some(schema_value::<AudioStatus>()),
+        ),
+        entry(
+            method::SYSTEM_SCHEMA,
+            "Return machine-readable JSON Schema for all RPC methods, params, and results.",
+            None,
+            Some(schema_value::<ProtocolSchema>()),
+        ),
+        entry(
+            method::SYSTEM_SNAPSHOT,
+            "Return a full authoritative state snapshot at the current revision.",
+            None,
+            Some(schema_value::<DaemonSnapshot>()),
+        ),
+    ]
+}
+
+fn graph_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::GRAPH_LIST_NODES,
+            "List PipeWire nodes, optionally filtered by kind or Klang ownership.",
+            Some(schema_value::<ListNodesParams>()),
+            Some(schema_value::<Vec<NodeInfo>>()),
+        ),
+        entry(
+            method::GRAPH_LIST_PORTS,
+            "List ports for a single node or the entire PipeWire graph.",
+            Some(schema_value::<ListPortsParams>()),
+            Some(schema_value::<Vec<PortInfo>>()),
+        ),
+        entry(
+            method::GRAPH_LIST_LINKS,
+            "List active PipeWire links.",
+            None,
+            Some(schema_value::<Vec<LinkInfo>>()),
+        ),
+        entry(
+            method::GRAPH_LINK,
+            "Create a channel-matched link between two nodes or explicit port pairs.",
+            Some(schema_value::<LinkParams>()),
+            Some(schema_value::<Vec<LinkInfo>>()),
+        ),
+        entry(
+            method::GRAPH_UNLINK,
+            "Remove a link by ID or all links between two nodes.",
+            Some(schema_value::<UnlinkParams>()),
+            None,
+        ),
+        entry(
+            method::GRAPH_SET_DEFAULT,
+            "Set the system default sink or source via PipeWire default metadata.",
+            Some(schema_value::<SetDefaultParams>()),
+            None,
+        ),
+        entry(
+            method::GRAPH_SET_NODE_VOLUME,
+            "Set volume (dB) or mute state on any PipeWire node.",
+            Some(schema_value::<SetNodeVolumeParams>()),
+            None,
+        ),
+    ]
+}
+
+fn virtual_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::VIRTUAL_CREATE,
+            "Create a Klang-managed virtual sink or virtual source.",
+            Some(schema_value::<CreateVirtualParams>()),
+            Some(schema_value::<VirtualNodeInfo>()),
+        ),
+        entry(
+            method::VIRTUAL_UPDATE,
+            "Rename or update display properties of a Klang-managed virtual node.",
+            Some(schema_value::<UpdateVirtualParams>()),
+            Some(schema_value::<VirtualNodeInfo>()),
+        ),
+        entry(
+            method::VIRTUAL_DELETE,
+            "Destroy a Klang-managed virtual sink or source and clean up its links.",
+            Some(schema_value::<DeleteVirtualParams>()),
+            None,
+        ),
+        entry(
+            method::VIRTUAL_LIST,
+            "List all Klang-managed virtual nodes and their live PipeWire IDs.",
+            None,
+            Some(schema_value::<Vec<VirtualNodeInfo>>()),
+        ),
+    ]
+}
+
+fn route_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::ROUTE_LIST_APPS,
+            "List active application audio streams and their current routing target.",
+            None,
+            Some(schema_value::<Vec<AppStreamInfo>>()),
+        ),
+        entry(
+            method::ROUTE_ASSIGN_APP,
+            "Route an active app stream to a target sink or source, optionally persisting a rule.",
+            Some(schema_value::<AssignAppParams>()),
+            None,
+        ),
+        entry(
+            method::ROUTE_RULES_LIST,
+            "List persistent application auto-routing rules.",
+            None,
+            Some(schema_value::<Vec<RoutingRule>>()),
+        ),
+        entry(
+            method::ROUTE_RULES_ADD,
+            "Add a persistent application auto-routing rule.",
+            Some(schema_value::<AddRuleParams>()),
+            Some(schema_value::<RoutingRule>()),
+        ),
+        entry(
+            method::ROUTE_RULES_REMOVE,
+            "Remove a persistent auto-routing rule by ID.",
+            Some(schema_value::<RemoveRuleParams>()),
+            None,
+        ),
+    ]
+}
+
+fn mixer_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::MIXER_SET_GAIN,
+            "Set node gain in dB (clamped to the daemon safety ceiling).",
+            Some(schema_value::<SetGainParams>()),
+            None,
+        ),
+        entry(
+            method::MIXER_SET_PAN,
+            "Set stereo balance pan in [-1.0, 1.0].",
+            Some(schema_value::<SetPanParams>()),
+            None,
+        ),
+        entry(
+            method::MIXER_SET_MUTE,
+            "Set or toggle mute state on a node.",
+            Some(schema_value::<ToggleTargetParams>()),
+            None,
+        ),
+        entry(
+            method::MIXER_SET_SOLO,
+            "Set or toggle solo state on a node.",
+            Some(schema_value::<ToggleTargetParams>()),
+            None,
+        ),
+        entry(
+            method::MIXER_SET_MONO,
+            "Set or toggle mono sum on a node.",
+            Some(schema_value::<ToggleTargetParams>()),
+            None,
+        ),
+        entry(
+            method::MIXER_SET_SEND,
+            "Enable, disable, or set per-send gain from a strip to an output bus.",
+            Some(schema_value::<SetSendParams>()),
+            None,
+        ),
+    ]
+}
+
+fn dsp_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::DSP_GET_CHAIN,
+            "Inspect the ordered inline DSP chain on a Klang-managed node.",
+            Some(schema_value::<TargetNodeParams>()),
+            Some(schema_value::<Vec<DspSlot>>()),
+        ),
+        entry(
+            method::DSP_ADD_EFFECT,
+            "Append or insert a DSP effect into a node's chain.",
+            Some(schema_value::<AddEffectParams>()),
+            Some(schema_value::<DspSlot>()),
+        ),
+        entry(
+            method::DSP_UPDATE_EFFECT,
+            "Update parameters of an existing DSP effect slot.",
+            Some(schema_value::<UpdateEffectParams>()),
+            Some(schema_value::<DspSlot>()),
+        ),
+        entry(
+            method::DSP_SET_BYPASS,
+            "Bypass or enable a single effect slot or the entire node DSP chain.",
+            Some(schema_value::<SetBypassParams>()),
+            None,
+        ),
+        entry(
+            method::DSP_REORDER,
+            "Reorder effect slots in a node's DSP chain.",
+            Some(schema_value::<ReorderEffectsParams>()),
+            None,
+        ),
+        entry(
+            method::DSP_REMOVE_EFFECT,
+            "Remove an effect slot from a node's DSP chain.",
+            Some(schema_value::<RemoveEffectParams>()),
+            None,
+        ),
+        entry(
+            method::DSP_IMPORT_AUTOEQ,
+            "Parse and apply an AutoEQ / EqualizerAPO .txt profile to a node's Parametric EQ.",
+            Some(schema_value::<ImportAutoEqParams>()),
+            Some(schema_value::<DspSlot>()),
+        ),
+        entry(
+            method::DSP_EXPORT_AUTOEQ,
+            "Export a node's Parametric EQ to AutoEQ .txt format.",
+            Some(schema_value::<TargetNodeParams>()),
+            Some(schema_value::<String>()),
+        ),
+        entry(
+            method::DSP_PRESETS_LIST,
+            "List saved per-effect DSP presets.",
+            Some(schema_value::<ListPresetsParams>()),
+            Some(schema_value::<Vec<String>>()),
+        ),
+        entry(
+            method::DSP_PRESETS_LOAD,
+            "Load a saved preset into a DSP effect slot.",
+            Some(schema_value::<LoadPresetParams>()),
+            None,
+        ),
+        entry(
+            method::DSP_PRESETS_SAVE,
+            "Save a DSP effect slot's current parameters as a named preset.",
+            Some(schema_value::<SavePresetParams>()),
+            None,
+        ),
+    ]
+}
+
+fn profile_history_event_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::PROFILE_LIST,
+            "List saved topology profiles.",
+            None,
+            Some(schema_value::<Vec<ProfileSummary>>()),
+        ),
+        entry(
+            method::PROFILE_LOAD,
+            "Switch active profile and reconcile PipeWire nodes, links, and DSP chains.",
+            Some(schema_value::<ProfileNameParams>()),
+            None,
+        ),
+        entry(
+            method::PROFILE_SAVE,
+            "Save the current live topology to a named profile.",
+            Some(schema_value::<ProfileNameParams>()),
+            None,
+        ),
+        entry(
+            method::PROFILE_DELETE,
+            "Delete a saved topology profile.",
+            Some(schema_value::<ProfileNameParams>()),
+            None,
+        ),
+        entry(
+            method::HISTORY_BATCH,
+            "Execute multiple mutations as a single atomic, undoable transaction.",
+            Some(schema_value::<BatchParams>()),
+            Some(schema_value::<HistoryEntry>()),
+        ),
+        entry(
+            method::HISTORY_UNDO,
+            "Revert the most recent transaction(s) on the unified undo stack.",
+            Some(schema_value::<UndoRedoParams>()),
+            Some(schema_value::<Vec<HistoryEntry>>()),
+        ),
+        entry(
+            method::HISTORY_REDO,
+            "Re-apply the most recently undone transaction(s).",
+            Some(schema_value::<UndoRedoParams>()),
+            Some(schema_value::<Vec<HistoryEntry>>()),
+        ),
+        entry(
+            method::HISTORY_LIST,
+            "List recent undo/redo history entries.",
+            None,
+            Some(schema_value::<Vec<HistoryEntry>>()),
+        ),
+        entry(
+            method::EVENTS_SUBSCRIBE,
+            "Subscribe to live push notifications for one or more topics.",
+            Some(schema_value::<SubscribeParams>()),
+            None,
+        ),
+        entry(
+            method::EVENTS_UNSUBSCRIBE,
+            "Unsubscribe from one or more live event topics.",
+            Some(schema_value::<SubscribeParams>()),
+            None,
+        ),
+    ]
+}
