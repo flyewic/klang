@@ -6,7 +6,7 @@ use klang_protocol::{
 use klang_pw::{GraphSnapshot, MediaClass};
 
 use super::KlangEngine;
-use super::convert::{convert_link, convert_node, map_pw_err};
+use super::convert::{build_port_counts, convert_link, convert_node, map_pw_err};
 
 impl KlangEngine {
     pub(super) fn build_status(&self) -> Result<AudioStatus, RpcError> {
@@ -35,13 +35,14 @@ impl KlangEngine {
                 name,
             })
             .collect();
+        let port_counts = build_port_counts(&snap.ports);
         Ok(DaemonSnapshot {
             revision: self.revision,
             status: self.build_status()?,
             nodes: snap
                 .nodes
                 .iter()
-                .map(|n| convert_node(n, &snap.ports))
+                .map(|n| convert_node(n, &port_counts))
                 .collect(),
             links: snap.links.iter().map(convert_link).collect(),
             virtual_nodes: self.state.virtual_nodes.clone(),

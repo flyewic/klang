@@ -7,16 +7,38 @@ mod ops;
 mod query;
 mod reconcile;
 
+use std::collections::BTreeMap;
+
 use klang_config::{ConfigStore, GlobalConfig};
 use klang_protocol::{
-    ClientSource, Decibels, EventNotification, Revision, RpcError, RpcErrorCode, RpcRequest,
-    RpcResponse, VirtualNodeInfo,
+    ClientSource, Decibels, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
+    RpcRequest, RpcResponse, VirtualNodeInfo,
 };
 use klang_pw::{NodeId as PwNodeId, PipeWireBackend};
 use serde_json::Value;
+use tracing::warn;
 
-use crate::state::{EngineState, HistoryStack};
+use crate::state::{EngineState, HistoryStack, StreamTargetRecord};
 use convert::map_cfg_err;
+
+/// Per-transaction touch log capturing only the PipeWire streams and hardware devices
+/// actually modified during a single `mutate` or `history.batch` call.
+#[derive(Debug, Default)]
+pub(super) struct TxTouchLog {
+    pub(super) before_streams: BTreeMap<NodeId, StreamTargetRecord>,
+    pub(super) after_streams: BTreeMap<NodeId, StreamTargetRecord>,
+    pub(super) before_hw: BTreeMap<NodeId, (Decibels, bool)>,
+    pub(super) after_hw: BTreeMap<NodeId, (Decibels, bool)>,
+}
+
+impl TxTouchLog {
+    pub(super) fn clear(&mut self) {
+        self.before_streams.clear();
+        self.after_streams.clear();
+        self.before_hw.clear();
+        self.after_hw.clear();
+    }
+}
 
 /// Policy for handling gains above the configured safety ceiling when loading a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +64,7 @@ pub(super) enum MixerTarget {
     /// Index into `self.state.virtual_nodes`.
     Virtual(usize),
     /// Non-virtual PipeWire node ID.
-    Hardware(klang_protocol::NodeId),
+    Hardware(NodeId),
 }
 
 /// Output of handling a single JSON-RPC 2.0 request.
@@ -63,6 +85,7 @@ pub struct KlangEngine {
     pub(super) state: EngineState,
     pub(super) revision: Revision,
     pub(super) history: HistoryStack,
+    pub(super) tx_log: TxTouchLog,
     next_rule_seq: u64,
     next_slot_seq: u64,
 }
@@ -116,6 +139,7 @@ impl KlangEngine {
             state: EngineState::default(),
             revision: Revision::default(),
             history,
+            tx_log: TxTouchLog::default(),
             next_rule_seq: 1,
             next_slot_seq: 1,
         }
@@ -149,8 +173,10 @@ impl KlangEngine {
     /// Destroys all Klang-managed virtual nodes cleanly in PipeWire during daemon shutdown.
     pub fn shutdown(&mut self) {
         for vnode in &mut self.state.virtual_nodes {
-            if let Some(node_id) = vnode.node_id.take() {
-                drop(self.backend.destroy_virtual_node(PwNodeId(node_id.0)));
+            if let Some(node_id) = vnode.node_id.take()
+                && let Err(err) = self.backend.destroy_virtual_node(PwNodeId(node_id.0))
+            {
+                warn!(node_id = node_id.0, error = %err, "failed to destroy virtual node on shutdown");
             }
         }
     }
@@ -182,6 +208,39 @@ impl KlangEngine {
                 events: Vec::new(),
             },
         }
+    }
+
+    pub(super) fn record_stream_touch(
+        &mut self,
+        stream_id: NodeId,
+        node_name: &str,
+        before_target: Option<String>,
+        after_target: Option<String>,
+    ) {
+        self.tx_log
+            .before_streams
+            .entry(stream_id)
+            .or_insert_with(|| StreamTargetRecord {
+                node_name: node_name.to_owned(),
+                target: before_target,
+            });
+        self.tx_log.after_streams.insert(
+            stream_id,
+            StreamTargetRecord {
+                node_name: node_name.to_owned(),
+                target: after_target,
+            },
+        );
+    }
+
+    pub(super) fn record_hw_touch(
+        &mut self,
+        node_id: NodeId,
+        before_vol: (Decibels, bool),
+        after_vol: (Decibels, bool),
+    ) {
+        self.tx_log.before_hw.entry(node_id).or_insert(before_vol);
+        self.tx_log.after_hw.insert(node_id, after_vol);
     }
 
     pub(super) fn gain_ceiling(&self) -> f32 {

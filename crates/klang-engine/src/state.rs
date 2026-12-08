@@ -11,6 +11,16 @@ use klang_protocol::{
 /// Window within which repeated edits to the same parameter from the same client coalesce.
 pub(crate) const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
+/// Recorded PipeWire stream routing override paired with the stream's `node.name`
+/// so undo/rollback does not touch an unrelated stream that reused an old PipeWire ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTargetRecord {
+    /// PipeWire `node.name` of the stream when the override was recorded.
+    pub node_name: String,
+    /// `target.object` value (`None` clears the override).
+    pub target: Option<String>,
+}
+
 /// Authoritative mutable state managed by `klangd` and reconciled with PipeWire.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineState {
@@ -20,9 +30,9 @@ pub struct EngineState {
     pub virtual_nodes: Vec<VirtualNodeInfo>,
     /// Persistent application auto-routing rules.
     pub rules: Vec<RoutingRule>,
-    /// Tracked PipeWire `target.object` metadata overrides for routed app streams.
-    pub stream_targets: BTreeMap<NodeId, Option<String>>,
-    /// Tracked `(gain_db, muted)` state for non-virtual PipeWire nodes modified via `mixer.*`.
+    /// PipeWire `target.object` overrides touched by a transaction (populated on history snapshots).
+    pub stream_targets: BTreeMap<NodeId, StreamTargetRecord>,
+    /// `(gain_db, muted)` state for non-virtual PipeWire nodes touched by a transaction.
     pub hardware_volumes: BTreeMap<NodeId, (Decibels, bool)>,
     /// PipeWire links (`(output_node_name, input_node_name)`) touching Klang virtual nodes.
     pub virtual_links: Vec<(String, String)>,

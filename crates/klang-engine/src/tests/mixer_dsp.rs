@@ -191,3 +191,38 @@ fn failed_dsp_reorder_does_not_corrupt_chain_state() {
     assert_eq!(chain[0].slot_id, "slot-1");
     assert_eq!(chain[1].slot_id, "slot-2");
 }
+
+#[test]
+fn virtual_create_validates_slug_label_and_channels() {
+    let (_dir, mut engine) = test_engine();
+
+    for (id, label, channels) in [
+        ("My Sink", "Valid", 2),
+        ("", "Valid", 2),
+        ("valid", "   ", 2),
+        ("valid", "Valid", 0),
+        ("valid", "Valid", 4),
+    ] {
+        let res = call(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+        assert!(
+            matches!(
+                res.response.outcome,
+                RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+            ),
+            "expected INVALID_PARAMS for id={id:?}, label={label:?}, channels={channels}"
+        );
+    }
+}

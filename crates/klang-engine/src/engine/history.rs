@@ -1,14 +1,23 @@
 //! Atomic mutations, `history.batch`, unified undo/redo, and topic diffing.
 
+use std::mem;
+
 use klang_protocol::{
     BatchParams, ClientSource, Decibels, DeleteVirtualParams, EventNotification, EventTopic, Pan,
-    RemoveRuleParams, RpcError, RpcErrorCode, SetGainParams, SetSendParams, methods::method,
+    RemoveRuleParams, RpcError, RpcErrorCode, methods::method,
 };
 use serde_json::Value;
 
-use super::convert::{make_event, map_cfg_err, parse_params};
+use super::convert::{make_event, map_cfg_err, parse_params, to_json_value};
 use super::{KlangEngine, ReconcileErrorMode};
 use crate::state::{EngineState, ProfileDiskOp, UndoRecord};
+
+#[derive(Default)]
+struct ExtraTopics {
+    profile: bool,
+    mixer: bool,
+    route: bool,
+}
 
 impl KlangEngine {
     pub(super) fn mutate<F>(
@@ -22,7 +31,8 @@ impl KlangEngine {
     where
         F: FnOnce(&mut Self) -> Result<Value, RpcError>,
     {
-        let before = self.snapshot_engine_state();
+        self.tx_log.clear();
+        let mut before = self.snapshot_engine_state();
         let value = match op(self) {
             Ok(v) => v,
             Err(err) => {
@@ -30,7 +40,12 @@ impl KlangEngine {
                 return Err(err);
             }
         };
-        let after = self.state.clone();
+        let mut after = self.state.clone();
+        before.stream_targets = mem::take(&mut self.tx_log.before_streams);
+        before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
+        after.stream_targets = mem::take(&mut self.tx_log.after_streams);
+        after.hardware_volumes = mem::take(&mut self.tx_log.after_hw);
+
         let rev = self.bump_revision();
         let entry = self
             .history
@@ -64,7 +79,8 @@ impl KlangEngine {
             ));
         }
 
-        let before = self.snapshot_engine_state();
+        self.tx_log.clear();
+        let mut before = self.snapshot_engine_state();
         for op in batch.operations {
             if let Err(err) = self.apply_batch_op(&op.method, op.params) {
                 self.reconcile_rollback(&before);
@@ -72,14 +88,18 @@ impl KlangEngine {
             }
         }
 
-        let after = self.state.clone();
+        let mut after = self.state.clone();
+        before.stream_targets = mem::take(&mut self.tx_log.before_streams);
+        before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
+        after.stream_targets = mem::take(&mut self.tx_log.after_streams);
+        after.hardware_volumes = mem::take(&mut self.tx_log.after_hw);
+
         let affected_topics = diff_state_topics(&before, &after);
         let rev = self.bump_revision();
         let entry = self
             .history
             .record(rev, source, batch.label, before, after, None, None);
-        let val = serde_json::to_value(&entry)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))?;
+        let val = to_json_value(&entry)?;
         let mut events: Vec<EventNotification> = affected_topics
             .into_iter()
             .map(|topic| {
@@ -109,22 +129,12 @@ impl KlangEngine {
                 let p: RemoveRuleParams = parse_params(params)?;
                 self.op_remove_rule(&p.id)
             }
-            method::MIXER_SET_GAIN => {
-                let p: SetGainParams = parse_params(params)?;
-                self.check_gain_ceiling(p.gain_db)?;
-                self.op_set_gain(&p)
-            }
+            method::MIXER_SET_GAIN => self.op_set_gain(&parse_params(params)?),
             method::MIXER_SET_PAN => self.op_set_pan(&parse_params(params)?),
             method::MIXER_SET_MUTE => self.op_set_mute(&parse_params(params)?),
             method::MIXER_SET_SOLO => self.op_set_solo(&parse_params(params)?),
             method::MIXER_SET_MONO => self.op_set_mono(&parse_params(params)?),
-            method::MIXER_SET_SEND => {
-                let p: SetSendParams = parse_params(params)?;
-                if let Some(gain) = p.gain_db {
-                    self.check_gain_ceiling(gain)?;
-                }
-                self.op_set_send(&p)
-            }
+            method::MIXER_SET_SEND => self.op_set_send(&parse_params(params)?),
             method::DSP_ADD_EFFECT => self.op_add_effect(parse_params(params)?),
             method::DSP_UPDATE_EFFECT => self.op_update_effect(parse_params(params)?),
             method::DSP_SET_BYPASS => self.op_set_bypass(&parse_params(params)?),
@@ -144,7 +154,7 @@ impl KlangEngine {
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
         let before_all = self.state.clone();
         let mut undone_records: Vec<UndoRecord> = Vec::new();
-        let mut touched_profile_disk = false;
+        let mut extra = ExtraTopics::default();
         for _ in 0..count.max(1) {
             let Some(record) = self.history.pop_undo() else {
                 break;
@@ -168,8 +178,12 @@ impl KlangEngine {
                     }
                     return Err(err);
                 }
-                touched_profile_disk = true;
+                extra.profile = true;
             }
+            extra.mixer |= !record.before.hardware_volumes.is_empty()
+                || !record.after.hardware_volumes.is_empty();
+            extra.route |=
+                !record.before.stream_targets.is_empty() || !record.after.stream_targets.is_empty();
             drop(self.reconcile_transition(
                 &record.after,
                 &record.before,
@@ -188,7 +202,7 @@ impl KlangEngine {
             undone.push(record.entry.clone());
             self.history.push_redo(record);
         }
-        self.finalize_history_events(source, &before_all, touched_profile_disk, "undo", &undone)
+        self.finalize_history_events(source, &before_all, &extra, "undo", &undone)
     }
 
     pub(super) fn execute_redo(
@@ -198,7 +212,7 @@ impl KlangEngine {
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
         let before_all = self.state.clone();
         let mut redone_records: Vec<UndoRecord> = Vec::new();
-        let mut touched_profile_disk = false;
+        let mut extra = ExtraTopics::default();
         for _ in 0..count.max(1) {
             let Some(record) = self.history.pop_redo() else {
                 break;
@@ -223,8 +237,12 @@ impl KlangEngine {
                     }
                     return Err(err);
                 }
-                touched_profile_disk = true;
+                extra.profile = true;
             }
+            extra.mixer |= !record.before.hardware_volumes.is_empty()
+                || !record.after.hardware_volumes.is_empty();
+            extra.route |=
+                !record.before.stream_targets.is_empty() || !record.after.stream_targets.is_empty();
             drop(self.reconcile_transition(
                 &record.before,
                 &record.after,
@@ -243,28 +261,29 @@ impl KlangEngine {
             redone.push(record.entry.clone());
             self.history.push_undo(record);
         }
-        self.finalize_history_events(source, &before_all, touched_profile_disk, "redo", &redone)
+        self.finalize_history_events(source, &before_all, &extra, "redo", &redone)
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "tracks whether undo/redo restored or deleted a profile file on disk"
-    )]
     fn finalize_history_events(
         &mut self,
         source: ClientSource,
         before_all: &EngineState,
-        touched_profile_disk: bool,
+        extra: &ExtraTopics,
         action_key: &str,
         entries: &[klang_protocol::HistoryEntry],
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
         let mut affected_topics = diff_state_topics(before_all, &self.state);
-        if touched_profile_disk && !affected_topics.contains(&EventTopic::Profile) {
+        if extra.profile && !affected_topics.contains(&EventTopic::Profile) {
             affected_topics.push(EventTopic::Profile);
         }
+        if extra.mixer && !affected_topics.contains(&EventTopic::Mixer) {
+            affected_topics.push(EventTopic::Mixer);
+        }
+        if extra.route && !affected_topics.contains(&EventTopic::Route) {
+            affected_topics.push(EventTopic::Route);
+        }
         let rev = self.bump_revision();
-        let val = serde_json::to_value(entries)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))?;
+        let val = to_json_value(&entries)?;
         let mut events: Vec<EventNotification> = affected_topics
             .into_iter()
             .map(|topic| {

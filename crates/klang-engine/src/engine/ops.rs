@@ -11,11 +11,41 @@ use klang_protocol::{
 use klang_pw::{NodeId as PwNodeId, VirtualNodeSpec};
 use serde_json::Value;
 
-use super::convert::{apply_toggle, convert_virtual_kind, map_pw_err, virtual_pw_name};
+use super::convert::{
+    apply_toggle, convert_virtual_kind, map_pw_err, to_json_value, virtual_pw_name,
+};
 use super::{KlangEngine, MixerTarget};
+
+fn is_lowercase_slug(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
 
 impl KlangEngine {
     pub(super) fn op_create_virtual(&mut self, p: CreateVirtualParams) -> Result<Value, RpcError> {
+        if !is_lowercase_slug(&p.id) {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!(
+                    "virtual node id {:?} must be a non-empty lowercase slug ([a-z0-9_-]+)",
+                    p.id
+                ),
+            ));
+        }
+        if p.label.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "virtual node label must not be empty",
+            ));
+        }
+        if p.channels == 0 || p.channels > 2 {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("unsupported channel count {}; expected 1 or 2", p.channels),
+            ));
+        }
         if self.state.virtual_nodes.iter().any(|n| n.id == p.id) {
             return Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
@@ -61,13 +91,20 @@ impl KlangEngine {
             sends: BTreeMap::new(),
             dsp_chain,
         };
-        let val = serde_json::to_value(&info)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))?;
+        let val = to_json_value(&info)?;
         self.state.virtual_nodes.push(info);
         Ok(val)
     }
 
     pub(super) fn op_update_virtual(&mut self, p: UpdateVirtualParams) -> Result<Value, RpcError> {
+        if let Some(ref label) = p.label
+            && label.trim().is_empty()
+        {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "virtual node label must not be empty",
+            ));
+        }
         let pos = self
             .state
             .virtual_nodes
@@ -93,8 +130,7 @@ impl KlangEngine {
             self.state.virtual_nodes.insert(clamped, item);
         }
         let updated = self.find_virtual(&p.id)?;
-        serde_json::to_value(updated)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))
+        to_json_value(updated)
     }
 
     pub(super) fn op_delete_virtual(&mut self, id: &str) -> Result<Value, RpcError> {
@@ -121,43 +157,43 @@ impl KlangEngine {
     pub(super) fn op_assign_app(&mut self, p: &AssignAppParams) -> Result<Value, RpcError> {
         let snap = self.backend.snapshot().map_err(map_pw_err)?;
         let pw_target = self.resolve_target_pw_name(&p.target, &snap)?;
+        let stream_info = snap.node(PwNodeId(p.app_node_id.0)).map(|s| {
+            (
+                s.name.clone(),
+                s.target_object.clone(),
+                s.binary.clone(),
+                s.application_name.clone(),
+            )
+        });
 
         self.backend
             .set_stream_target_object(PwNodeId(p.app_node_id.0), Some(&pw_target))
             .map_err(map_pw_err)?;
-        self.state
-            .stream_targets
-            .insert(p.app_node_id, Some(pw_target));
 
-        if p.remember
-            && let Some(stream) = snap.node(PwNodeId(p.app_node_id.0))
-        {
-            let (field, pattern) = if let Some(bin) = &stream.binary {
-                (RuleMatchField::Binary, bin.clone())
-            } else {
-                (
-                    RuleMatchField::AppName,
-                    stream
-                        .application_name
-                        .clone()
-                        .unwrap_or_else(|| stream.name.clone()),
-                )
-            };
-            if let Some(existing) = self
-                .state
-                .rules
-                .iter_mut()
-                .find(|r| r.match_field == field && r.pattern.eq_ignore_ascii_case(&pattern))
-            {
-                existing.target.clone_from(&p.target);
-            } else {
-                let id = self.alloc_rule_id();
-                self.state.rules.push(RoutingRule {
-                    id,
-                    match_field: field,
-                    pattern,
-                    target: p.target.clone(),
-                });
+        if let Some((stream_name, old_target, binary, app_name)) = stream_info {
+            self.record_stream_touch(p.app_node_id, &stream_name, old_target, Some(pw_target));
+
+            if p.remember {
+                let (field, pattern) = if let Some(bin) = binary {
+                    (RuleMatchField::Binary, bin)
+                } else {
+                    (RuleMatchField::AppName, app_name.unwrap_or(stream_name))
+                };
+                if let Some(existing) =
+                    self.state.rules.iter_mut().find(|r| {
+                        r.match_field == field && r.pattern.eq_ignore_ascii_case(&pattern)
+                    })
+                {
+                    existing.target.clone_from(&p.target);
+                } else {
+                    let id = self.alloc_rule_id();
+                    self.state.rules.push(RoutingRule {
+                        id,
+                        match_field: field,
+                        pattern,
+                        target: p.target.clone(),
+                    });
+                }
             }
         }
         Ok(Value::Null)
@@ -170,8 +206,7 @@ impl KlangEngine {
             pattern: p.pattern,
             target: p.target,
         };
-        let val = serde_json::to_value(&rule)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))?;
+        let val = to_json_value(&rule)?;
         self.state.rules.push(rule);
         self.apply_routing_rules()?;
         Ok(val)
@@ -191,6 +226,7 @@ impl KlangEngine {
     }
 
     pub(super) fn op_set_gain(&mut self, p: &SetGainParams) -> Result<Value, RpcError> {
+        self.check_gain_ceiling(p.gain_db)?;
         match self.resolve_mixer_target(&p.target)? {
             MixerTarget::Virtual(idx) => {
                 let node_id = if let Some(node) = self.state.virtual_nodes.get_mut(idx) {
@@ -207,18 +243,19 @@ impl KlangEngine {
             }
             MixerTarget::Hardware(node_id) => {
                 let snap = self.backend.snapshot().map_err(map_pw_err)?;
-                let current_muted = snap
-                    .node(PwNodeId(node_id.0))
-                    .ok_or_else(|| {
-                        RpcError::new(RpcErrorCode::NOT_FOUND, format!("node {node_id} not found"))
-                    })?
-                    .muted;
+                let pw_node = snap.node(PwNodeId(node_id.0)).ok_or_else(|| {
+                    RpcError::new(RpcErrorCode::NOT_FOUND, format!("node {node_id} not found"))
+                })?;
+                let prev_gain = Decibels::new(pw_node.gain_db).unwrap_or(Decibels::ZERO);
+                let current_muted = pw_node.muted;
                 self.backend
                     .set_node_volume(PwNodeId(node_id.0), Some(p.gain_db.get()), None)
                     .map_err(map_pw_err)?;
-                self.state
-                    .hardware_volumes
-                    .insert(node_id, (p.gain_db, current_muted));
+                self.record_hw_touch(
+                    node_id,
+                    (prev_gain, current_muted),
+                    (p.gain_db, current_muted),
+                );
             }
         }
         Ok(Value::Null)
@@ -256,12 +293,11 @@ impl KlangEngine {
                 })?;
                 let next = apply_toggle(pw_node.muted, p.action);
                 let current_gain = Decibels::new(pw_node.gain_db).unwrap_or(Decibels::ZERO);
+                let prev_muted = pw_node.muted;
                 self.backend
                     .set_node_volume(PwNodeId(node_id.0), None, Some(next))
                     .map_err(map_pw_err)?;
-                self.state
-                    .hardware_volumes
-                    .insert(node_id, (current_gain, next));
+                self.record_hw_touch(node_id, (current_gain, prev_muted), (current_gain, next));
             }
         }
         Ok(Value::Null)
@@ -280,6 +316,9 @@ impl KlangEngine {
     }
 
     pub(super) fn op_set_send(&mut self, p: &SetSendParams) -> Result<Value, RpcError> {
+        if let Some(gain) = p.gain_db {
+            self.check_gain_ceiling(gain)?;
+        }
         let node = self.find_virtual_mut(&p.source)?;
         let currently_on = node.sends.contains_key(&p.destination);
         let enable = apply_toggle(currently_on, p.action);
@@ -305,8 +344,7 @@ impl KlangEngine {
             .unwrap_or(node.dsp_chain.len())
             .min(node.dsp_chain.len());
         node.dsp_chain.insert(idx, slot.clone());
-        serde_json::to_value(&slot)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))
+        to_json_value(&slot)
     }
 
     pub(super) fn op_update_effect(&mut self, p: UpdateEffectParams) -> Result<Value, RpcError> {
@@ -322,8 +360,7 @@ impl KlangEngine {
                 )
             })?;
         slot.effect = p.effect;
-        serde_json::to_value(slot)
-            .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))
+        to_json_value(slot)
     }
 
     pub(super) fn op_set_bypass(&mut self, p: &SetBypassParams) -> Result<Value, RpcError> {

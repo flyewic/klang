@@ -14,8 +14,8 @@ use klang_pw::{LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDi
 use serde_json::Value;
 
 use super::convert::{
-    apply_toggle, convert_link, convert_node, convert_virtual_kind, make_event, map_cfg_err,
-    map_pw_err, parse_optional_params, parse_params, to_ok,
+    apply_toggle, build_port_counts, convert_link, convert_node, convert_virtual_kind, make_event,
+    map_cfg_err, map_pw_err, parse_optional_params, parse_params, to_ok,
 };
 use super::{GainCeilingPolicy, KlangEngine};
 use crate::state::ProfileDiskOp;
@@ -49,7 +49,7 @@ impl KlangEngine {
         match method_name {
             method::SYSTEM_HELLO => {
                 let _hello: HelloParams = parse_params(params)?;
-                let mut caps = vec!["history.undo".to_owned(), "telemetry.v1".to_owned()];
+                let mut caps = vec!["history.undo".to_owned()];
                 if self.backend.is_live() {
                     caps.push("pipewire.live".to_owned());
                 }
@@ -80,10 +80,11 @@ impl KlangEngine {
             method::GRAPH_LIST_NODES => {
                 let filter: ListNodesParams = parse_optional_params(params)?;
                 let snap = self.backend.snapshot().map_err(map_pw_err)?;
+                let port_counts = build_port_counts(&snap.ports);
                 let mut nodes: Vec<NodeInfo> = snap
                     .nodes
                     .iter()
-                    .map(|n| convert_node(n, &snap.ports))
+                    .map(|n| convert_node(n, &port_counts))
                     .collect();
                 if let Some(kind) = filter.kind {
                     nodes.retain(|n| n.kind == kind);
@@ -206,16 +207,20 @@ impl KlangEngine {
             self.check_gain_ceiling(gain)?;
         }
         let snap = self.backend.snapshot().map_err(map_pw_err)?;
-        let current_muted = snap
-            .node(PwNodeId(p.node_id.0))
-            .ok_or_else(|| {
-                RpcError::new(
-                    RpcErrorCode::NOT_FOUND,
-                    format!("node {} not found", p.node_id),
-                )
-            })?
-            .muted;
-        let next_mute = p.mute.map(|act| apply_toggle(current_muted, act));
+        let pw_node = snap.node(PwNodeId(p.node_id.0)).ok_or_else(|| {
+            RpcError::new(
+                RpcErrorCode::NOT_FOUND,
+                format!("node {} not found", p.node_id),
+            )
+        })?;
+        let prev_gain = Decibels::new(pw_node.gain_db).unwrap_or(Decibels::ZERO);
+        let prev_muted = pw_node.muted;
+        let next_mute = p.mute.map(|act| apply_toggle(prev_muted, act));
+        let next_gain = p.gain_db.unwrap_or(prev_gain);
+        let next_muted_val = next_mute.unwrap_or(prev_muted);
+
+        self.tx_log.clear();
+        let mut before = self.snapshot_engine_state();
         self.backend
             .set_node_volume(
                 PwNodeId(p.node_id.0),
@@ -237,9 +242,27 @@ impl KlangEngine {
             }
             Some(vnode.id.clone())
         } else {
+            self.record_hw_touch(
+                p.node_id,
+                (prev_gain, prev_muted),
+                (next_gain, next_muted_val),
+            );
             None
         };
+        let mut after = self.state.clone();
+        before.hardware_volumes = std::mem::take(&mut self.tx_log.before_hw);
+        after.hardware_volumes = std::mem::take(&mut self.tx_log.after_hw);
+
         let rev = self.bump_revision();
+        let entry = self.history.record(
+            rev,
+            source,
+            format!("Set volume on node {}", p.node_id),
+            before,
+            after,
+            Some(format!("graph.volume:{}", p.node_id.0)),
+            None,
+        );
         let mut events = vec![make_event(
             rev,
             EventTopic::Graph,
@@ -254,6 +277,12 @@ impl KlangEngine {
                 serde_json::json!({ "target": vid, "node_id": p.node_id }),
             ));
         }
+        events.push(make_event(
+            rev,
+            EventTopic::History,
+            source,
+            serde_json::to_value(&entry).unwrap_or(Value::Null),
+        ));
         Ok((Value::Null, events))
     }
 
@@ -355,7 +384,6 @@ impl KlangEngine {
         match method_name {
             method::MIXER_SET_GAIN => {
                 let p: SetGainParams = parse_params(params)?;
-                self.check_gain_ceiling(p.gain_db)?;
                 let key = format!("mixer.gain:{}", p.target);
                 self.mutate(
                     source,
@@ -408,9 +436,6 @@ impl KlangEngine {
             }
             method::MIXER_SET_SEND => {
                 let p: SetSendParams = parse_params(params)?;
-                if let Some(gain) = p.gain_db {
-                    self.check_gain_ceiling(gain)?;
-                }
                 self.mutate(
                     source,
                     format!("Update send {} -> {}", p.source, p.destination),

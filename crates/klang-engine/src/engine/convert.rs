@@ -1,13 +1,17 @@
 //! Pure conversion, serialization, and error-mapping helpers for `KlangEngine`.
 
+use std::collections::HashMap;
+
 use klang_config::{ConfigError, DspSlotConfig};
 use klang_protocol::{
     ClientSource, Decibels, DspEffectParams, DspSlot, EventNotification, EventTopic, LinkInfo,
     NodeId, NodeInfo, NodeKind, Revision, RpcError, RpcErrorCode, ToggleAction, VirtualNodeKind,
 };
 use klang_pw::{
-    MediaClass, PortDirection as PwPortDirection, PwError, VirtualNodeKind as PwVirtualKind,
+    MediaClass, NodeId as PwNodeId, PortDirection as PwPortDirection, PwError,
+    VirtualNodeKind as PwVirtualKind,
 };
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -76,15 +80,23 @@ pub(super) const fn apply_toggle(current: bool, action: ToggleAction) -> bool {
     }
 }
 
-pub(super) fn convert_node(n: &klang_pw::PwNode, ports: &[klang_pw::PwPort]) -> NodeInfo {
-    let in_count = ports
-        .iter()
-        .filter(|p| p.node_id == n.id && p.direction == PwPortDirection::Input)
-        .count();
-    let out_count = ports
-        .iter()
-        .filter(|p| p.node_id == n.id && p.direction == PwPortDirection::Output)
-        .count();
+pub(super) fn build_port_counts(ports: &[klang_pw::PwPort]) -> HashMap<PwNodeId, (usize, usize)> {
+    let mut counts: HashMap<PwNodeId, (usize, usize)> = HashMap::new();
+    for port in ports {
+        let entry = counts.entry(port.node_id).or_insert((0, 0));
+        match port.direction {
+            PwPortDirection::Input => entry.0 += 1,
+            PwPortDirection::Output => entry.1 += 1,
+        }
+    }
+    counts
+}
+
+pub(super) fn convert_node(
+    n: &klang_pw::PwNode,
+    port_counts: &HashMap<PwNodeId, (usize, usize)>,
+) -> NodeInfo {
+    let (in_count, out_count) = port_counts.get(&n.id).copied().unwrap_or((0, 0));
     let max_ports = in_count.max(out_count);
     let channels = if max_ports == 0 {
         2
@@ -134,13 +146,16 @@ pub(super) fn make_event(
     }
 }
 
-pub(super) fn to_ok<T: serde::Serialize>(
+pub(super) fn to_json_value<T: Serialize>(value: &T) -> Result<Value, RpcError> {
+    serde_json::to_value(value)
+        .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))
+}
+
+pub(super) fn to_ok<T: Serialize>(
     value: &T,
     events: Vec<EventNotification>,
 ) -> Result<(Value, Vec<EventNotification>), RpcError> {
-    let json = serde_json::to_value(value)
-        .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))?;
-    Ok((json, events))
+    Ok((to_json_value(value)?, events))
 }
 
 pub(super) fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {

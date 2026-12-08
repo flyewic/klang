@@ -149,3 +149,81 @@ fn batch_undo_and_redo_emit_affected_topic_events_and_history_list_keeps_redo() 
     assert!(redo_topics.contains(&EventTopic::Mixer));
     assert!(redo_topics.contains(&EventTopic::History));
 }
+
+#[test]
+fn unrelated_undo_and_failed_rpc_do_not_overwrite_external_hardware_volumes() {
+    use klang_protocol::{NodeInfo, Pan, SetPanParams};
+    use klang_pw::{MockPipeWire, PipeWireBackend as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = klang_config::ConfigStore::new(dir.path());
+    let pw = MockPipeWire::seeded_desktop();
+    let headphones_id = pw.snapshot().unwrap().default_sink.unwrap();
+    let mut engine = crate::KlangEngine::new(Box::new(pw), store);
+
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    // Set hardware volume via mixer.set_gain (-6 dB), then change pan on comms.
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_GAIN,
+        serde_json::to_value(SetGainParams {
+            target: headphones_id.0.to_string(),
+            gain_db: Decibels::new(-6.0).unwrap(),
+        })
+        .unwrap(),
+    );
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_PAN,
+        serde_json::to_value(SetPanParams {
+            target: "comms".to_owned(),
+            pan: Pan::new(0.5).unwrap(),
+        })
+        .unwrap(),
+    );
+
+    // Failed RPC (nonexistent target) must not touch headphones volume.
+    let bad = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_PAN,
+        serde_json::to_value(SetPanParams {
+            target: "nonexistent".to_owned(),
+            pan: Pan::new(-0.5).unwrap(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(bad.response.outcome, RpcOutcome::Error(_)));
+
+    // Undoing the pan change must leave headphones at -6 dB.
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let hp = nodes.iter().find(|n| n.id.0 == headphones_id.0).unwrap();
+    assert!((hp.gain_db.get() - (-6.0)).abs() < 1e-4);
+}

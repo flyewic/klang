@@ -423,3 +423,59 @@ fn graph_volume_sync_remember_update_link_restore_and_channel_count() {
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].target, speakers_id.to_string());
 }
+
+#[test]
+fn routing_rule_for_sink_does_not_reroute_capture_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+    let mut pw = MockPipeWire::seeded_desktop();
+    let mic_id = pw.snapshot().unwrap().default_source.unwrap();
+    let firefox_mic = pw.add_hardware_node(
+        "firefox-mic",
+        "Firefox Mic",
+        MediaClass::StreamInputAudio,
+        1,
+    );
+    // Give the capture stream the same binary as a playback rule.
+    pw.link_nodes(mic_id, firefox_mic).unwrap();
+
+    let mut engine = KlangEngine::new(Box::new(pw), store);
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "web".to_owned(),
+            label: "Web".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::AppName,
+            pattern: "*".to_owned(),
+            target: "web".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let capture = apps
+        .iter()
+        .find(|a| a.node_id == NodeId(firefox_mic.0))
+        .unwrap();
+    assert_eq!(capture.target_node_id, Some(NodeId(mic_id.0)));
+    assert_eq!(capture.target_virtual_id, None);
+}

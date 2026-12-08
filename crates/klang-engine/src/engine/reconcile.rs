@@ -15,6 +15,7 @@ use klang_pw::{
     GraphSnapshot, MatchRule, MediaClass, NodeId as PwNodeId, RuleField, VirtualNodeSpec,
     match_stream_to_target,
 };
+use tracing::warn;
 
 use super::convert::{
     convert_virtual_kind, dsp_slot_from_config, dsp_slot_to_config, map_pw_err, virtual_pw_name,
@@ -22,24 +23,31 @@ use super::convert::{
 use super::{GainCeilingPolicy, KlangEngine, MixerTarget, ReconcileErrorMode};
 use crate::state::EngineState;
 
+const fn stream_compatible_with_target(stream_class: MediaClass, target_class: MediaClass) -> bool {
+    match stream_class {
+        MediaClass::StreamOutputAudio => {
+            matches!(
+                target_class,
+                MediaClass::AudioSink | MediaClass::VirtualSink
+            )
+        }
+        MediaClass::StreamInputAudio => matches!(
+            target_class,
+            MediaClass::AudioSource | MediaClass::VirtualSource
+        ),
+        MediaClass::AudioSink
+        | MediaClass::AudioSource
+        | MediaClass::VirtualSink
+        | MediaClass::VirtualSource => false,
+    }
+}
+
 impl KlangEngine {
     pub(super) fn snapshot_engine_state(&self) -> EngineState {
         let mut snap_state = self.state.clone();
+        snap_state.stream_targets.clear();
+        snap_state.hardware_volumes.clear();
         if let Ok(graph) = self.backend.snapshot() {
-            for node in &graph.nodes {
-                let id = NodeId(node.id.0);
-                if matches!(
-                    node.media_class,
-                    MediaClass::StreamOutputAudio | MediaClass::StreamInputAudio
-                ) {
-                    snap_state
-                        .stream_targets
-                        .insert(id, node.target_object.clone());
-                } else if !node.klang_managed {
-                    let gain = Decibels::new(node.gain_db).unwrap_or(Decibels::ZERO);
-                    snap_state.hardware_volumes.insert(id, (gain, node.muted));
-                }
-            }
             let mut links = Vec::new();
             let mut seen = HashSet::new();
             for link in &graph.links {
@@ -58,18 +66,25 @@ impl KlangEngine {
         snap_state
     }
 
-    pub(super) fn resolve_target_pw_name_opt(
+    pub(super) fn resolve_target_pw_info_opt(
         &self,
         target: &str,
         snap: &GraphSnapshot,
-    ) -> Option<String> {
+    ) -> Option<(String, MediaClass)> {
         if let Some(v) = self.state.virtual_nodes.iter().find(|n| n.id == target) {
-            return Some(virtual_pw_name(v.kind, &v.id));
+            let class = match v.kind {
+                VirtualNodeKind::Sink => MediaClass::VirtualSink,
+                VirtualNodeKind::Source => MediaClass::VirtualSource,
+            };
+            return Some((virtual_pw_name(v.kind, &v.id), class));
         }
         if let Ok(raw_id) = target.parse::<u32>() {
-            return snap.node(PwNodeId(raw_id)).map(|n| n.name.clone());
+            return snap
+                .node(PwNodeId(raw_id))
+                .map(|n| (n.name.clone(), n.media_class));
         }
-        snap.node_by_name(target).map(|n| n.name.clone())
+        snap.node_by_name(target)
+            .map(|n| (n.name.clone(), n.media_class))
     }
 
     pub(super) fn resolve_target_pw_name(
@@ -77,7 +92,8 @@ impl KlangEngine {
         target: &str,
         snap: &GraphSnapshot,
     ) -> Result<String, RpcError> {
-        self.resolve_target_pw_name_opt(target, snap)
+        self.resolve_target_pw_info_opt(target, snap)
+            .map(|(name, _)| name)
             .ok_or_else(|| {
                 RpcError::new(
                     RpcErrorCode::NOT_FOUND,
@@ -151,27 +167,48 @@ impl KlangEngine {
                 continue;
             }
             if let Some(rule_target) = match_stream_to_target(node, &pw_rules)
-                && let Some(pw_target) = self.resolve_target_pw_name_opt(rule_target, &snap)
+                && let Some((pw_target, target_class)) =
+                    self.resolve_target_pw_info_opt(rule_target, &snap)
+                && stream_compatible_with_target(node.media_class, target_class)
                 && node.target_object.as_deref() != Some(pw_target.as_str())
             {
-                updates.push((node.id, pw_target));
+                updates.push((
+                    node.id,
+                    node.name.clone(),
+                    node.target_object.clone(),
+                    pw_target,
+                ));
             }
         }
 
-        for (stream_id, pw_target) in &updates {
+        for (stream_id, stream_name, old_target, pw_target) in &updates {
             self.backend
                 .set_stream_target_object(*stream_id, Some(pw_target))
                 .map_err(map_pw_err)?;
-            self.state
-                .stream_targets
-                .insert(NodeId(stream_id.0), Some(pw_target.clone()));
+            self.record_stream_touch(
+                NodeId(stream_id.0),
+                stream_name,
+                old_target.clone(),
+                Some(pw_target.clone()),
+            );
         }
         Ok(updates.len())
     }
 
     pub(super) fn reconcile_rollback(&mut self, before: &EngineState) {
-        let current = self.state.clone();
-        drop(self.reconcile_transition(&current, before, ReconcileErrorMode::BestEffort));
+        let mut current = self.state.clone();
+        current.stream_targets = std::mem::take(&mut self.tx_log.after_streams);
+        current.hardware_volumes = std::mem::take(&mut self.tx_log.after_hw);
+
+        let mut target = before.clone();
+        target.stream_targets = std::mem::take(&mut self.tx_log.before_streams);
+        target.hardware_volumes = std::mem::take(&mut self.tx_log.before_hw);
+
+        if let Err(err) =
+            self.reconcile_transition(&current, &target, ReconcileErrorMode::BestEffort)
+        {
+            warn!(error = %err.message, "rollback reconciliation encountered errors");
+        }
     }
 
     pub(super) fn reconcile_transition(
@@ -184,12 +221,16 @@ impl KlangEngine {
         let current_active = self.state.active_profile.clone();
         let ceiling = self.gain_ceiling();
 
+        let mut destroyed_ids = HashSet::new();
         for current in &self.state.virtual_nodes {
             let compatible = to.virtual_nodes.iter().any(|d| {
                 d.id == current.id && d.kind == current.kind && d.channels == current.channels
             });
             if !compatible && let Some(node_id) = current.node_id {
-                drop(self.backend.destroy_virtual_node(PwNodeId(node_id.0)));
+                destroyed_ids.insert(node_id);
+                if let Err(err) = self.backend.destroy_virtual_node(PwNodeId(node_id.0)) {
+                    warn!(node_id = node_id.0, error = %err, "failed to destroy virtual node during reconcile");
+                }
             }
         }
 
@@ -197,13 +238,15 @@ impl KlangEngine {
         if preserve_active {
             next.active_profile = current_active;
         }
+        let pre_snap = self.backend.snapshot().ok();
         for vnode in &mut next.virtual_nodes {
             let pw_name = virtual_pw_name(vnode.kind, &vnode.id);
-            let existing_id = self
-                .backend
-                .snapshot()
-                .ok()
-                .and_then(|snap| snap.node_by_name(&pw_name).map(|n| NodeId(n.id.0)));
+            let existing_id = pre_snap.as_ref().and_then(|snap| {
+                snap.node_by_name(&pw_name).and_then(|n| {
+                    let nid = NodeId(n.id.0);
+                    (n.klang_managed && !destroyed_ids.contains(&nid)).then_some(nid)
+                })
+            });
             let live_id = if let Some(id) = existing_id {
                 Some(id)
             } else {
@@ -216,53 +259,92 @@ impl KlangEngine {
                 match (res, error_mode) {
                     (Ok(id), _) => Some(NodeId(id.0)),
                     (Err(err), ReconcileErrorMode::Strict) => return Err(map_pw_err(err)),
-                    (Err(_), ReconcileErrorMode::BestEffort) => None,
+                    (Err(err), ReconcileErrorMode::BestEffort) => {
+                        warn!(virtual_id = %vnode.id, error = %err, "failed to recreate virtual node");
+                        None
+                    }
                 }
             };
             vnode.node_id = live_id;
             if let Some(id) = live_id {
                 let clamped_gain = vnode.gain_db.get().min(ceiling);
-                drop(self.backend.set_node_volume(
+                if let Err(err) = self.backend.set_node_volume(
                     PwNodeId(id.0),
                     Some(clamped_gain),
                     Some(vnode.muted),
-                ));
+                ) {
+                    warn!(node_id = id.0, error = %err, "failed to restore virtual node volume");
+                }
             }
         }
 
-        if !to.virtual_links.is_empty()
-            && let Ok(snap) = self.backend.snapshot()
+        self.restore_links_and_overrides(from, to, ceiling);
+
+        next.stream_targets.clear();
+        next.hardware_volumes.clear();
+        self.state = next;
+        Ok(())
+    }
+
+    fn restore_links_and_overrides(&mut self, from: &EngineState, to: &EngineState, ceiling: f32) {
+        let post_snap = if !to.virtual_links.is_empty()
+            || !from.stream_targets.is_empty()
+            || !to.stream_targets.is_empty()
         {
+            self.backend.snapshot().ok()
+        } else {
+            None
+        };
+
+        if let Some(ref snap) = post_snap {
             for (out_name, in_name) in &to.virtual_links {
                 if let (Some(out_node), Some(in_node)) =
                     (snap.node_by_name(out_name), snap.node_by_name(in_name))
+                    && let Err(err) = self.backend.link_nodes(out_node.id, in_node.id)
                 {
-                    drop(self.backend.link_nodes(out_node.id, in_node.id));
+                    warn!(out_name, in_name, error = %err, "failed to restore virtual link");
                 }
             }
         }
 
         for stream_id in changed_map_keys(&from.stream_targets, &to.stream_targets) {
-            let desired_target = to.stream_targets.get(&stream_id).and_then(Option::as_deref);
-            drop(
-                self.backend
-                    .set_stream_target_object(PwNodeId(stream_id.0), desired_target),
-            );
+            let expected_name = to
+                .stream_targets
+                .get(&stream_id)
+                .or_else(|| from.stream_targets.get(&stream_id))
+                .map(|r| r.node_name.as_str());
+            if let Some(ref snap) = post_snap {
+                let still_same_stream = snap
+                    .node(PwNodeId(stream_id.0))
+                    .is_some_and(|n| expected_name.is_none_or(|name| n.name == name));
+                if !still_same_stream {
+                    continue;
+                }
+            }
+            let desired_target = to
+                .stream_targets
+                .get(&stream_id)
+                .and_then(|r| r.target.as_deref());
+            if let Err(err) = self
+                .backend
+                .set_stream_target_object(PwNodeId(stream_id.0), desired_target)
+            {
+                warn!(stream_id = stream_id.0, error = %err, "failed to restore stream target");
+            }
         }
 
         for node_id in changed_map_keys(&from.hardware_volumes, &to.hardware_volumes) {
             if let Some(&(gain_db, muted)) = to.hardware_volumes.get(&node_id) {
                 let clamped_gain = gain_db.get().min(ceiling);
-                drop(self.backend.set_node_volume(
+                if let Err(err) = self.backend.set_node_volume(
                     PwNodeId(node_id.0),
                     Some(clamped_gain),
                     Some(muted),
-                ));
+                ) {
+                    warn!(node_id = node_id.0, error = %err, "failed to restore hardware node volume");
+                }
             }
         }
-
-        self.state = next;
-        Ok(())
     }
 
     pub(super) fn apply_profile_config(
@@ -275,8 +357,8 @@ impl KlangEngine {
             active_profile: name,
             virtual_nodes: Vec::with_capacity(profile.virtual_nodes.len()),
             rules: Vec::with_capacity(profile.rules.len()),
-            stream_targets: self.state.stream_targets.clone(),
-            hardware_volumes: self.state.hardware_volumes.clone(),
+            stream_targets: BTreeMap::new(),
+            hardware_volumes: BTreeMap::new(),
             virtual_links: Vec::new(),
         };
 
@@ -341,7 +423,9 @@ impl KlangEngine {
                 self.apply_routing_rules()?;
             }
             GainCeilingPolicy::Clamp => {
-                drop(self.apply_routing_rules());
+                if let Err(err) = self.apply_routing_rules() {
+                    warn!(error = %err.message, "failed to apply routing rules on startup");
+                }
             }
         }
         Ok(())
