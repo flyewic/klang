@@ -22,6 +22,7 @@ const SCOPES: &[&str] = &[
     "client",
     "config",
     "dsp",
+    "effects",
     "pw",
     "engine",
     "daemon",

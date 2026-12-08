@@ -6,6 +6,7 @@ members = [
   "crates/klang-client",
   "crates/klang-config",
   "crates/klang-dsp",
+  "crates/klang-effects",
   "crates/klang-engine",
   "crates/klang-protocol",
   "crates/klang-pw",
@@ -22,6 +23,7 @@ repository = "https://github.com/flyewic/klang"
 klang-client = { path = "crates/klang-client" }
 klang-config = { path = "crates/klang-config" }
 klang-dsp = { path = "crates/klang-dsp" }
+klang-effects = { path = "crates/klang-effects" }
 klang-engine = { path = "crates/klang-engine" }
 klang-protocol = { path = "crates/klang-protocol" }
 klang-pw = { path = "crates/klang-pw" }

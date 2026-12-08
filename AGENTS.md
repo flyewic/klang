@@ -24,7 +24,8 @@ Klang is a daemon-first Linux PipeWire audio router, virtual device manager, and
 1. **Respect crate layering** (enforced by `cargo xtask deps`):
    - `Core` (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other or upper layers.
    - `Client` (`klang-client`) depends only on `klang-protocol`.
-   - `Engine` (`klang-engine`) depends only on `Core` crates and stays 100% headless (testable via `MockPipeWire`).
+   - `Effects` (`klang-effects`) depends only on `klang-dsp` (all built-in effects implement `klang_dsp::AudioEffect`).
+   - `Engine` (`klang-engine`) depends only on `Core` and `Effects` crates and stays 100% headless (testable via `MockPipeWire`).
 2. **Never push directly to `main`.** Work on a feature/fix branch and open a PR.
 3. **Run `cargo xtask check` before every commit/PR.** Zero warnings (`clippy -D warnings`), formatting, layering, tests, and `cargo-shear` must all pass.
 4. **Never break RT safety** inside PipeWire `process` callbacks (zero allocs, zero locks, zero syscalls, zero panics).

@@ -1,9 +1,10 @@
 //! Enforces the crate layering in `docs/architecture.md`:
 //! - Core (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other.
 //! - Client (`klang-client`) depends only on `klang-protocol`.
-//! - Engine (`klang-engine`) depends only on Core crates.
+//! - Effects (`klang-effects`) depends only on `klang-dsp`.
+//! - Engine (`klang-engine`) depends only on Core and Effects crates.
 //! - Ui (`klang-ui`) depends only on Core crates.
-//! - App (`apps/*`) may depend on Core, Client, Engine, and Ui.
+//! - App (`apps/*`) may depend on Core, Client, Effects, Engine, and Ui.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,6 +16,7 @@ use cargo_metadata::MetadataCommand;
 enum Layer {
     Core,
     Client,
+    Effects,
     Engine,
     Ui,
     App,
@@ -29,6 +31,7 @@ fn classify(relative: &Path) -> Option<Layer> {
             "klang-protocol" | "klang-dsp" | "klang-pw" | "klang-config",
         ] => Some(Layer::Core),
         ["crates", "klang-client"] => Some(Layer::Client),
+        ["crates", "klang-effects"] => Some(Layer::Effects),
         ["crates", "klang-engine"] => Some(Layer::Engine),
         ["crates", "klang-ui"] => Some(Layer::Ui),
         ["apps", "klangd" | "klang" | "klang-gui" | "klang-control"] => Some(Layer::App),
@@ -38,11 +41,12 @@ fn classify(relative: &Path) -> Option<Layer> {
 }
 
 fn allowed(from: Layer, to: Layer) -> bool {
-    use Layer::{App, Client, Core, Engine, Tool, Ui};
+    use Layer::{App, Client, Core, Effects, Engine, Tool, Ui};
     match from {
         Core => false,
-        Client | Engine | Ui => to == Core,
-        App => matches!(to, Core | Client | Engine | Ui),
+        Client | Effects | Ui => to == Core,
+        Engine => matches!(to, Core | Effects),
+        App => matches!(to, Core | Client | Effects | Engine | Ui),
         Tool => true,
     }
 }
@@ -97,6 +101,15 @@ pub(crate) fn run() -> Result<()> {
                     package.name, dep.name
                 ));
             }
+            if from == Layer::Effects
+                && dep.name != "klang-dsp"
+                && layers.contains_key(dep.name.as_str())
+            {
+                problems.push(format!(
+                    "{} (Effects) may only depend on klang-dsp, not {}",
+                    package.name, dep.name
+                ));
+            }
         }
     }
 
@@ -119,9 +132,13 @@ mod tests {
         assert!(!allowed(Layer::Engine, Layer::Client));
         assert!(!allowed(Layer::Ui, Layer::Engine));
         assert!(allowed(Layer::Client, Layer::Core));
+        assert!(allowed(Layer::Effects, Layer::Core));
+        assert!(!allowed(Layer::Effects, Layer::Engine));
         assert!(allowed(Layer::Engine, Layer::Core));
+        assert!(allowed(Layer::Engine, Layer::Effects));
         assert!(allowed(Layer::Ui, Layer::Core));
         assert!(allowed(Layer::App, Layer::Client));
+        assert!(allowed(Layer::App, Layer::Effects));
         assert!(allowed(Layer::App, Layer::Engine));
     }
 
@@ -140,6 +157,10 @@ mod tests {
         assert_eq!(
             classify(Path::new("crates/klang-client")),
             Some(Layer::Client)
+        );
+        assert_eq!(
+            classify(Path::new("crates/klang-effects")),
+            Some(Layer::Effects)
         );
         assert_eq!(
             classify(Path::new("crates/klang-engine")),

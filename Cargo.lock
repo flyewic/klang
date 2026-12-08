@@ -70,11 +70,19 @@ name = "klang-dsp"
 version = "0.1.0-dev"
 
 [[package]]
+name = "klang-effects"
+version = "0.1.0-dev"
+dependencies = [
+ "klang-dsp",
+]
+
+[[package]]
 name = "klang-engine"
 version = "0.1.0-dev"
 dependencies = [
  "klang-config",
  "klang-dsp",
+ "klang-effects",
  "klang-protocol",
  "klang-pw",
 ]
