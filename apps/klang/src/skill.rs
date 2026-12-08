@@ -1,0 +1,77 @@
+//! Built-in agent manual printed by `klang --skill`.
+
+/// Self-contained Markdown skill/manual for AI coding agents driving `klang`.
+pub(crate) const SKILL_MANUAL: &str = r##"# Klang CLI Agent Manual (`klang`)
+
+Klang is a daemon-first Linux PipeWire audio router and virtual device manager (`klangd`).
+Use `klang` with `--json` for structured output and `--source agent` (or `KLANG_SOURCE=agent`)
+so every mutation is clearly attributed in `klangd`'s unified undo/redo history.
+
+## Ground Rules for Agents
+
+1. **Always pass `--json` and set `KLANG_SOURCE=agent`** (or `--source agent`) before mutating state.
+2. **Inspect before mutating:** read `klang --json status`, `klang --json nodes`, and `klang --json virtual list` first so you have exact node IDs and the current `revision`.
+3. **Group multi-step changes with `klang batch`:** pass `--label "..."` and `--expected-revision <rev>` so the entire change is atomic and reverts with a single `klang undo`.
+4. **Protect the user's ears:** never jump gain abruptly. Check current gain first and respect `klangd`'s configured `max_gain_db` ceiling.
+5. **Respect read-only configs:** on NixOS / Home Manager systems, profiles or `config.toml` may be read-only symlinks. If `profile save` or `profile delete` reports a read-only error, do not try to work around it.
+
+## Quick Reference
+
+### Inspect State (Read-Only)
+```sh
+klang --json status                  # PipeWire status, sample rate, quantum, active profile
+klang --json nodes                   # All PipeWire nodes (filter with --kind or --managed)
+klang --json virtual list            # Klang-managed virtual sinks and sources
+klang --json route list              # Active application audio streams and current targets
+klang --json rules list              # Persistent auto-routing rules
+klang --json profile list            # Saved profiles (user + /etc/klang fallback)
+klang --json history                 # Recent undo/redo transactions
+klang --json schema                  # Full JSON Schema for control.sock RPC methods
+```
+
+### Virtual Nodes & Patchbay Links
+```sh
+klang --source agent --json virtual create comms "Comms" --kind sink --channels 2
+klang --source agent --json virtual update comms --label "Voice Comms" --color "#5197ed"
+klang --source agent --json virtual delete comms
+
+klang --source agent --json link <output_node_id> <input_node_id>
+klang --source agent --json unlink <output_node_id> <input_node_id>
+klang --source agent --json unlink --id <link_id>
+klang --source agent --json default sink <node_id>
+klang --source agent --json default source <node_id>
+```
+
+### App Routing & Persistent Rules
+```sh
+klang --source agent --json route assign <app_node_id> <target> [--remember]
+klang --source agent --json rules add binary "discord*" comms
+klang --source agent --json rules remove <rule_id>
+```
+
+### Mixer Controls
+```sh
+klang --source agent --json gain <target> -3.5
+klang --source agent --json mute <target> [on|off|toggle]
+klang --source agent --json solo <target> [on|off|toggle]
+klang --source agent --json mono <target> [on|off|toggle]
+```
+
+### Profiles, Atomic Batches & Undo
+```sh
+klang --source agent --json profile load <name>
+klang --source agent --json profile save <name>
+klang --source agent --json profile delete <name>
+
+klang --source agent --json batch --label "Duck music for call" --expected-revision 12 \
+  '[{"method":"mixer.set_gain","params":{"target":"music","gain_db":-6.0}},{"method":"mixer.set_mute","params":{"target":"mic","action":"disable"}}]'
+
+klang --source agent --json undo [count]
+klang --source agent --json redo [count]
+```
+
+### Live Events
+```sh
+klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status ...]
+```
+"##;
