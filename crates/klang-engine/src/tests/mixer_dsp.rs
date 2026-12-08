@@ -226,3 +226,345 @@ fn virtual_create_validates_slug_label_and_channels() {
         );
     }
 }
+
+#[test]
+fn autoeq_import_and_export_roundtrip() {
+    use klang_protocol::ImportAutoEqParams;
+
+    let (_dir, mut engine) = test_engine();
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "headphones".to_owned(),
+            label: "Headphones".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    let autoeq_txt = "\
+Preamp: -4.5 dB
+Filter 1: ON LSC Fc 105 Hz Gain 4.0 dB Q 0.71
+Filter 2: ON PK Fc 2500 Hz Gain -2.0 dB Q 1.50
+";
+    let imported: DspSlot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_IMPORT_AUTOEQ,
+        serde_json::to_value(ImportAutoEqParams {
+            target: "headphones".to_owned(),
+            contents: autoeq_txt.to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        imported.effect,
+        DspEffectParams::ParametricEq { ref bands, .. } if bands.len() == 2
+    ));
+
+    let exported: String = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_EXPORT_AUTOEQ,
+        serde_json::to_value(TargetNodeParams {
+            target: "headphones".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(exported.contains("Preamp: -4.50 dB"));
+    assert!(exported.contains("Filter 1: ON LSC Fc 105.0 Hz Gain 4.00 dB"));
+}
+
+#[test]
+fn dsp_presets_save_list_load_and_undo() {
+    use klang_protocol::{ListPresetsParams, LoadPresetParams, SavePresetParams};
+
+    let (_dir, mut engine) = test_engine();
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "headphones".to_owned(),
+            label: "Headphones".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    let limiter = DspEffectParams::Limiter {
+        ceiling_db: Decibels::new(-1.0).unwrap(),
+        release_ms: 45.0,
+    };
+    let saved = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_SAVE,
+        serde_json::to_value(SavePresetParams {
+            effect: "limiter".to_owned(),
+            name: "safe-broadcast".to_owned(),
+            params: limiter.clone(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(saved.response.outcome, RpcOutcome::Result(_)));
+
+    let listed: Vec<String> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_LIST,
+        serde_json::to_value(ListPresetsParams {
+            effect: Some("limiter".to_owned()),
+        })
+        .unwrap(),
+    );
+    assert_eq!(listed, vec!["safe-broadcast".to_owned()]);
+
+    let loaded = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_LOAD,
+        serde_json::to_value(LoadPresetParams {
+            target: "headphones".to_owned(),
+            effect: "limiter".to_owned(),
+            name: "safe-broadcast".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(loaded.response.outcome, RpcOutcome::Result(_)));
+
+    let chain: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_GET_CHAIN,
+        serde_json::to_value(TargetNodeParams {
+            target: "headphones".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].effect, limiter);
+
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let chain_after_undo: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_GET_CHAIN,
+        serde_json::to_value(TargetNodeParams {
+            target: "headphones".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(chain_after_undo.len(), 0);
+}
+
+#[test]
+fn autoeq_enforces_ceiling_replaces_bypassed_eq_and_export_not_found() {
+    use klang_protocol::{ImportAutoEqParams, SetBypassParams};
+
+    let (_dir, mut engine) = test_engine();
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "hp".to_owned(),
+            label: "HP".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    // Export with no EQ returns NOT_FOUND.
+    let missing = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_EXPORT_AUTOEQ,
+        serde_json::to_value(TargetNodeParams {
+            target: "hp".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        missing.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::NOT_FOUND
+    ));
+
+    // Preamp above safety ceiling is rejected.
+    let too_loud = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_IMPORT_AUTOEQ,
+        serde_json::to_value(ImportAutoEqParams {
+            target: "hp".to_owned(),
+            contents: "Preamp: 30.0 dB\nFilter 1: ON PK Fc 100 Hz Gain 1 dB Q 1.0\n".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        too_loud.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    // Import, bypass, then re-import -> replaces in place and clears bypass.
+    let first: DspSlot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_IMPORT_AUTOEQ,
+        serde_json::to_value(ImportAutoEqParams {
+            target: "hp".to_owned(),
+            contents: "Preamp: -1.0 dB\nFilter 1: ON PK Fc 100 Hz Gain 1 dB Q 1.0\n".to_owned(),
+        })
+        .unwrap(),
+    );
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_SET_BYPASS,
+        serde_json::to_value(SetBypassParams {
+            target: "hp".to_owned(),
+            slot_id: Some(first.slot_id.clone()),
+            action: ToggleAction::Enable,
+        })
+        .unwrap(),
+    );
+    let second: DspSlot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_IMPORT_AUTOEQ,
+        serde_json::to_value(ImportAutoEqParams {
+            target: "hp".to_owned(),
+            contents: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 1.5 kHz Gain -3 dB Q 1.4\n".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(second.slot_id, first.slot_id);
+    assert!(!second.bypassed);
+}
+
+#[test]
+fn dsp_presets_reject_mismatch_nan_and_work_in_batch() {
+    use klang_protocol::{
+        BatchOperation, BatchParams, EventTopic, ListPresetsParams, LoadPresetParams,
+        SavePresetParams,
+    };
+
+    let (dir, mut engine) = test_engine();
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "mic".to_owned(),
+            label: "Mic".to_owned(),
+            kind: VirtualNodeKind::Source,
+            channels: 1,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    // Mismatched effect vs params discriminant rejected.
+    let bad = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_SAVE,
+        serde_json::to_value(SavePresetParams {
+            effect: "compressor".to_owned(),
+            name: "wrong".to_owned(),
+            params: DspEffectParams::Limiter {
+                ceiling_db: Decibels::new(-1.0).unwrap(),
+                release_ms: 40.0,
+            },
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        bad.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+
+    // Valid save emits EventTopic::Dsp and appears in unfiltered list.
+    let save_out = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_SAVE,
+        serde_json::to_value(SavePresetParams {
+            effect: "limiter".to_owned(),
+            name: "clean".to_owned(),
+            params: DspEffectParams::Limiter {
+                ceiling_db: Decibels::new(-1.5).unwrap(),
+                release_ms: 30.0,
+            },
+        })
+        .unwrap(),
+    );
+    assert!(save_out.events.iter().any(|e| e.topic == EventTopic::Dsp));
+    let all_presets: Vec<String> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_LIST,
+        serde_json::to_value(ListPresetsParams { effect: None }).unwrap(),
+    );
+    assert_eq!(all_presets, vec!["limiter/clean".to_owned()]);
+
+    // Hand-edited preset with NaN float is rejected on load.
+    let bad_path = dir.path().join("presets/limiter/nan.toml");
+    std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+    let bad_toml = "effect = \"limiter\"\n[params]\nceiling_db = -1.0\nrelease_ms = nan\n";
+    std::fs::write(&bad_path, bad_toml).unwrap();
+    let nan_res = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_LOAD,
+        serde_json::to_value(LoadPresetParams {
+            target: "mic".to_owned(),
+            effect: "limiter".to_owned(),
+            name: "nan".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        nan_res.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+
+    // dsp.presets.load works inside history.batch.
+    let batch_res = call(
+        &mut engine,
+        ClientSource::Agent,
+        method::HISTORY_BATCH,
+        serde_json::to_value(BatchParams {
+            label: "load preset".to_owned(),
+            expected_revision: None,
+            operations: vec![BatchOperation {
+                method: method::DSP_PRESETS_LOAD.to_owned(),
+                params: serde_json::to_value(LoadPresetParams {
+                    target: "mic".to_owned(),
+                    effect: "limiter".to_owned(),
+                    name: "clean".to_owned(),
+                })
+                .unwrap(),
+            }],
+        })
+        .unwrap(),
+    );
+    assert!(matches!(batch_res.response.outcome, RpcOutcome::Result(_)));
+}

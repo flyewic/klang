@@ -15,8 +15,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-pub(super) fn dsp_slot_to_config(slot: &DspSlot) -> Result<DspSlotConfig, RpcError> {
-    let value = toml::Value::try_from(&slot.effect)
+pub(super) fn dsp_effect_to_table(
+    effect: &DspEffectParams,
+) -> Result<(String, toml::Table), RpcError> {
+    let value = toml::Value::try_from(effect)
         .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))?;
     let toml::Value::Table(mut params) = value else {
         return Err(RpcError::new(
@@ -24,12 +26,124 @@ pub(super) fn dsp_slot_to_config(slot: &DspSlot) -> Result<DspSlotConfig, RpcErr
             "DSP effect did not serialize to a TOML table",
         ));
     };
-    let Some(toml::Value::String(effect)) = params.remove("type") else {
+    let Some(toml::Value::String(kind)) = params.remove("type") else {
         return Err(RpcError::new(
             RpcErrorCode::INTERNAL_ERROR,
             "DSP effect missing type discriminator",
         ));
     };
+    Ok((kind, params))
+}
+
+pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcError> {
+    let bad = |msg: &str| RpcError::new(RpcErrorCode::INVALID_PARAMS, msg);
+    match effect {
+        DspEffectParams::ParametricEq { bands, .. } => {
+            for band in bands {
+                if !band.freq_hz.is_finite() || band.freq_hz <= 0.0 {
+                    return Err(bad(
+                        "parametric_eq band freq_hz must be finite and positive",
+                    ));
+                }
+                if !band.q.is_finite() || band.q <= 0.0 {
+                    return Err(bad("parametric_eq band q must be finite and positive"));
+                }
+            }
+        }
+        DspEffectParams::NoiseSuppression { vad_threshold, mix } => {
+            if !vad_threshold.is_finite() || !(0.0..=1.0).contains(vad_threshold) {
+                return Err(bad("noise_suppression vad_threshold must be in [0.0, 1.0]"));
+            }
+            if !mix.is_finite() || !(0.0..=1.0).contains(mix) {
+                return Err(bad("noise_suppression mix must be in [0.0, 1.0]"));
+            }
+        }
+        DspEffectParams::NoiseGate {
+            ratio,
+            attack_ms,
+            hold_ms,
+            release_ms,
+            ..
+        } => {
+            if !ratio.is_finite() || *ratio < 1.0 {
+                return Err(bad("noise_gate ratio must be finite and >= 1.0"));
+            }
+            if !attack_ms.is_finite()
+                || *attack_ms < 0.0
+                || !hold_ms.is_finite()
+                || *hold_ms < 0.0
+                || !release_ms.is_finite()
+                || *release_ms < 0.0
+            {
+                return Err(bad("noise_gate time parameters must be finite and >= 0.0"));
+            }
+        }
+        DspEffectParams::Compressor {
+            ratio,
+            knee_db,
+            attack_ms,
+            release_ms,
+            ..
+        } => {
+            if !ratio.is_finite() || *ratio < 1.0 {
+                return Err(bad("compressor ratio must be finite and >= 1.0"));
+            }
+            if !knee_db.is_finite()
+                || *knee_db < 0.0
+                || !attack_ms.is_finite()
+                || *attack_ms < 0.0
+                || !release_ms.is_finite()
+                || *release_ms < 0.0
+            {
+                return Err(bad(
+                    "compressor knee_db/attack_ms/release_ms must be finite and >= 0.0",
+                ));
+            }
+        }
+        DspEffectParams::Limiter { release_ms, .. } => {
+            if !release_ms.is_finite() || *release_ms < 0.0 {
+                return Err(bad("limiter release_ms must be finite and >= 0.0"));
+            }
+        }
+        DspEffectParams::DeEsser {
+            freq_hz,
+            ratio,
+            max_reduction_db,
+            ..
+        } => {
+            if !freq_hz.is_finite() || *freq_hz <= 0.0 {
+                return Err(bad("de_esser freq_hz must be finite and positive"));
+            }
+            if !ratio.is_finite() || *ratio < 1.0 {
+                return Err(bad("de_esser ratio must be finite and >= 1.0"));
+            }
+            if !max_reduction_db.is_finite() || *max_reduction_db < 0.0 {
+                return Err(bad("de_esser max_reduction_db must be finite and >= 0.0"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn dsp_effect_from_table(
+    effect: &str,
+    params: &toml::Table,
+    context: &str,
+) -> Result<DspEffectParams, RpcError> {
+    let mut table = params.clone();
+    table.insert("type".to_owned(), toml::Value::String(effect.to_owned()));
+    let parsed: DspEffectParams = toml::Value::Table(table).try_into().map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!("invalid DSP {context} ({effect}): {err}"),
+        )
+    })?;
+    validate_dsp_effect(&parsed)?;
+    Ok(parsed)
+}
+
+pub(super) fn dsp_slot_to_config(slot: &DspSlot) -> Result<DspSlotConfig, RpcError> {
+    let (effect, params) = dsp_effect_to_table(&slot.effect)?;
     Ok(DspSlotConfig {
         slot_id: slot.slot_id.clone(),
         effect,
@@ -39,14 +153,8 @@ pub(super) fn dsp_slot_to_config(slot: &DspSlot) -> Result<DspSlotConfig, RpcErr
 }
 
 pub(super) fn dsp_slot_from_config(cfg: &DspSlotConfig) -> Result<DspSlot, RpcError> {
-    let mut table = cfg.params.clone();
-    table.insert("type".to_owned(), toml::Value::String(cfg.effect.clone()));
-    let effect: DspEffectParams = toml::Value::Table(table).try_into().map_err(|err| {
-        RpcError::new(
-            RpcErrorCode::INVALID_PARAMS,
-            format!("invalid DSP slot {:?} ({}): {err}", cfg.slot_id, cfg.effect),
-        )
-    })?;
+    let effect =
+        dsp_effect_from_table(&cfg.effect, &cfg.params, &format!("slot {:?}", cfg.slot_id))?;
     Ok(DspSlot {
         slot_id: cfg.slot_id.clone(),
         bypassed: cfg.bypassed,

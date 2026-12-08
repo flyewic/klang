@@ -1,21 +1,25 @@
 //! JSON-RPC method routing split by protocol namespace.
 
+use klang_config::EffectPresetConfig;
 use klang_protocol::{
     AddEffectParams, AddRuleParams, AssignAppParams, BatchParams, ClientSource,
-    CreateVirtualParams, Decibels, DeleteVirtualParams, EventNotification, EventTopic, HelloParams,
-    HelloResult, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeId, NodeInfo,
+    CreateVirtualParams, Decibels, DeleteVirtualParams, DspEffectParams, EventNotification,
+    EventTopic, HelloParams, HelloResult, ImportAutoEqParams, LinkInfo, LinkParams,
+    ListNodesParams, ListPortsParams, ListPresetsParams, LoadPresetParams, NodeId, NodeInfo,
     PROTOCOL_VERSION, PortDirection, PortInfo, ProfileNameParams, ProfileSummary,
     RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RpcError, RpcErrorCode,
-    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, methods::method, protocol_schema,
+    SavePresetParams, SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams,
+    SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, methods::method, protocol_schema,
 };
 use klang_pw::{LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection};
 use serde_json::Value;
 
+use super::autoeq::format_autoeq;
 use super::convert::{
-    apply_toggle, build_port_counts, convert_link, convert_node, convert_virtual_kind, make_event,
-    map_cfg_err, map_pw_err, parse_optional_params, parse_params, to_ok,
+    apply_toggle, build_port_counts, convert_link, convert_node, convert_virtual_kind,
+    dsp_effect_to_table, make_event, map_cfg_err, map_pw_err, parse_optional_params, parse_params,
+    to_ok, validate_dsp_effect,
 };
 use super::{GainCeilingPolicy, KlangEngine};
 use crate::state::ProfileDiskOp;
@@ -510,6 +514,114 @@ impl KlangEngine {
                     EventTopic::Dsp,
                     |engine| engine.op_remove_effect(&p),
                 )
+            }
+            method::DSP_IMPORT_AUTOEQ => {
+                let p: ImportAutoEqParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Import AutoEQ profile on {}", p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_import_autoeq(&p),
+                )
+            }
+            method::DSP_EXPORT_AUTOEQ => {
+                let p: TargetNodeParams = parse_params(params)?;
+                let node = self.find_virtual(&p.target)?;
+                let eq = node.dsp_chain.iter().find_map(|slot| match &slot.effect {
+                    DspEffectParams::ParametricEq { preamp_db, bands } => Some((*preamp_db, bands)),
+                    DspEffectParams::NoiseSuppression { .. }
+                    | DspEffectParams::NoiseGate { .. }
+                    | DspEffectParams::Compressor { .. }
+                    | DspEffectParams::Limiter { .. }
+                    | DspEffectParams::DeEsser { .. } => None,
+                });
+                let Some((preamp_db, bands)) = eq else {
+                    return Err(RpcError::new(
+                        RpcErrorCode::NOT_FOUND,
+                        format!("no parametric_eq slot found on {:?}", p.target),
+                    ));
+                };
+                to_ok(&format_autoeq(preamp_db, bands), Vec::new())
+            }
+            method::DSP_PRESETS_LIST | method::DSP_PRESETS_LOAD | method::DSP_PRESETS_SAVE => {
+                self.dispatch_dsp_presets(source, method_name, params)
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_dsp_presets(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::DSP_PRESETS_LIST => {
+                let p: ListPresetsParams = parse_optional_params(params)?;
+                let presets = if let Some(effect) = p.effect {
+                    self.store.list_presets(&effect).map_err(map_cfg_err)?
+                } else {
+                    const BUILTIN_EFFECTS: &[&str] = &[
+                        "parametric_eq",
+                        "noise_suppression",
+                        "noise_gate",
+                        "compressor",
+                        "limiter",
+                        "de_esser",
+                    ];
+                    let mut all = Vec::new();
+                    for &effect in BUILTIN_EFFECTS {
+                        for name in self.store.list_presets(effect).map_err(map_cfg_err)? {
+                            all.push(format!("{effect}/{name}"));
+                        }
+                    }
+                    all
+                };
+                to_ok(&presets, Vec::new())
+            }
+            method::DSP_PRESETS_LOAD => {
+                let p: LoadPresetParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Load DSP preset {}/{} on {}", p.effect, p.name, p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_load_preset(&p),
+                )
+            }
+            method::DSP_PRESETS_SAVE => {
+                let p: SavePresetParams = parse_params(params)?;
+                validate_dsp_effect(&p.params)?;
+                let (kind, table) = dsp_effect_to_table(&p.params)?;
+                if kind != p.effect {
+                    return Err(RpcError::new(
+                        RpcErrorCode::INVALID_PARAMS,
+                        format!(
+                            "preset effect {:?} does not match params type {:?}",
+                            p.effect, kind
+                        ),
+                    ));
+                }
+                let preset = EffectPresetConfig {
+                    effect: p.effect.clone(),
+                    description: None,
+                    params: table,
+                };
+                self.store
+                    .save_preset(&p.effect, &p.name, &preset)
+                    .map_err(map_cfg_err)?;
+                let rev = self.bump_revision();
+                Ok((
+                    Value::Null,
+                    vec![make_event(
+                        rev,
+                        EventTopic::Dsp,
+                        source,
+                        serde_json::json!({ "saved_preset": format!("{}/{}", p.effect, p.name) }),
+                    )],
+                ))
             }
             _ => unknown_method(method_name),
         }

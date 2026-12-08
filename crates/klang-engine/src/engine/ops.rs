@@ -3,16 +3,19 @@
 use std::collections::{BTreeMap, HashSet};
 
 use klang_protocol::{
-    AddEffectParams, AddRuleParams, AssignAppParams, CreateVirtualParams, Decibels, DspSlot,
-    NodeId, Pan, RemoveEffectParams, ReorderEffectsParams, RoutingRule, RpcError, RpcErrorCode,
-    RuleMatchField, SetBypassParams, SetGainParams, SetPanParams, SetSendParams,
-    ToggleTargetParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
+    AddEffectParams, AddRuleParams, AssignAppParams, CreateVirtualParams, Decibels,
+    DspEffectParams, DspSlot, ImportAutoEqParams, LoadPresetParams, NodeId, Pan,
+    RemoveEffectParams, ReorderEffectsParams, RoutingRule, RpcError, RpcErrorCode, RuleMatchField,
+    SetBypassParams, SetGainParams, SetPanParams, SetSendParams, ToggleTargetParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
 };
 use klang_pw::{NodeId as PwNodeId, VirtualNodeSpec};
 use serde_json::Value;
 
+use super::autoeq::parse_autoeq;
 use super::convert::{
-    apply_toggle, convert_virtual_kind, map_pw_err, to_json_value, virtual_pw_name,
+    apply_toggle, convert_virtual_kind, dsp_effect_from_table, map_cfg_err, map_pw_err,
+    to_json_value, validate_dsp_effect, virtual_pw_name,
 };
 use super::{KlangEngine, MixerTarget};
 
@@ -332,6 +335,7 @@ impl KlangEngine {
     }
 
     pub(super) fn op_add_effect(&mut self, p: AddEffectParams) -> Result<Value, RpcError> {
+        validate_dsp_effect(&p.effect)?;
         let slot_id = self.alloc_slot_id();
         let slot = DspSlot {
             slot_id,
@@ -348,6 +352,7 @@ impl KlangEngine {
     }
 
     pub(super) fn op_update_effect(&mut self, p: UpdateEffectParams) -> Result<Value, RpcError> {
+        validate_dsp_effect(&p.effect)?;
         let node = self.find_virtual_mut(&p.target)?;
         let slot = node
             .dsp_chain
@@ -436,6 +441,63 @@ impl KlangEngine {
                 )
             })?;
         node.dsp_chain.remove(pos);
+        Ok(Value::Null)
+    }
+
+    /// Replaces the first matching effect slot on `target` (same variant discriminant), or appends
+    /// a new slot if none exists.
+    pub(super) fn op_upsert_effect(
+        &mut self,
+        target: &str,
+        effect: DspEffectParams,
+    ) -> Result<Value, RpcError> {
+        validate_dsp_effect(&effect)?;
+        let target_disc = std::mem::discriminant(&effect);
+        let existing_idx = self
+            .find_virtual(target)?
+            .dsp_chain
+            .iter()
+            .position(|s| std::mem::discriminant(&s.effect) == target_disc);
+
+        if let Some(idx) = existing_idx {
+            let node = self.find_virtual_mut(target)?;
+            if let Some(slot) = node.dsp_chain.get_mut(idx) {
+                slot.effect = effect;
+                slot.bypassed = false;
+                return to_json_value(slot);
+            }
+        }
+
+        let slot_id = self.alloc_slot_id();
+        let slot = DspSlot {
+            slot_id,
+            bypassed: false,
+            effect,
+        };
+        let node = self.find_virtual_mut(target)?;
+        node.dsp_chain.push(slot.clone());
+        to_json_value(&slot)
+    }
+
+    pub(super) fn op_import_autoeq(&mut self, p: &ImportAutoEqParams) -> Result<Value, RpcError> {
+        let eq = parse_autoeq(&p.contents)?;
+        if let DspEffectParams::ParametricEq { preamp_db, .. } = &eq {
+            self.check_gain_ceiling(*preamp_db)?;
+        }
+        self.op_upsert_effect(&p.target, eq)
+    }
+
+    pub(super) fn op_load_preset(&mut self, p: &LoadPresetParams) -> Result<Value, RpcError> {
+        let preset = self
+            .store
+            .load_preset(&p.effect, &p.name)
+            .map_err(map_cfg_err)?;
+        let effect = dsp_effect_from_table(
+            &preset.effect,
+            &preset.params,
+            &format!("preset {}/{}", p.effect, p.name),
+        )?;
+        self.op_upsert_effect(&p.target, effect)?;
         Ok(Value::Null)
     }
 }

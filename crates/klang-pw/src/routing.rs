@@ -43,6 +43,10 @@ pub fn match_stream_to_target<'a>(stream: &PwNode, rules: &'a [MatchRule]) -> Op
 
 /// Case-insensitive ASCII/Unicode wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
 pub fn glob_matches_ignore_case(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_matches_ascii_ignore_case(pattern.as_bytes(), text.as_bytes());
+    }
+
     let pat: Vec<char> = pattern.chars().collect();
     let chars: Vec<char> = text.chars().collect();
 
@@ -78,6 +82,45 @@ pub fn glob_matches_ignore_case(pattern: &str, text: &str) -> bool {
     }
 
     while pat.get(p_idx).copied() == Some('*') {
+        p_idx += 1;
+    }
+
+    p_idx == pat.len()
+}
+
+fn glob_matches_ascii_ignore_case(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p_idx, mut t_idx) = (0_usize, 0_usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0_usize;
+
+    while let Some(&tc) = text.get(t_idx) {
+        match pat.get(p_idx).copied() {
+            Some(b'*') => {
+                star_idx = Some(p_idx);
+                match_idx = t_idx;
+                p_idx += 1;
+            }
+            Some(b'?') => {
+                p_idx += 1;
+                t_idx += 1;
+            }
+            Some(pc) if pc.eq_ignore_ascii_case(&tc) => {
+                p_idx += 1;
+                t_idx += 1;
+            }
+            _ => {
+                if let Some(star) = star_idx {
+                    p_idx = star + 1;
+                    match_idx += 1;
+                    t_idx = match_idx;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    while pat.get(p_idx).copied() == Some(b'*') {
         p_idx += 1;
     }
 
@@ -127,7 +170,11 @@ mod tests {
     fn glob_star_always_acts_as_wildcard_even_on_literal_star_text() {
         assert!(glob_matches_ignore_case("*a", "*ba"));
         assert!(glob_matches_ignore_case("*a", "***ba"));
+        assert!(glob_matches_ignore_case("**a", "ba"));
         assert!(glob_matches_ignore_case("*", "*"));
+        assert!(glob_matches_ignore_case("", ""));
+        assert!(glob_matches_ignore_case("*", ""));
+        assert!(!glob_matches_ignore_case("?*", ""));
         assert!(!glob_matches_ignore_case("*a", "*b"));
     }
 

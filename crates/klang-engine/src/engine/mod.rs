@@ -1,5 +1,6 @@
 //! Headless `KlangEngine` composing PipeWire, config persistence, RPC dispatch, and undo/redo.
 
+mod autoeq;
 mod convert;
 mod dispatch;
 mod history;

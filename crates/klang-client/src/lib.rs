@@ -14,6 +14,27 @@ pub use control::{ClientConfig, KlangClient};
 pub use error::{ClientError, Result};
 pub use telemetry::TelemetryClient;
 
+/// Verifies via `SO_PEERCRED` that the connected Unix socket peer belongs to the current user,
+/// preventing `/tmp/klang-$USER` fake-daemon hijacking when `XDG_RUNTIME_DIR` is unset.
+#[cfg(unix)]
+pub(crate) fn verify_peer_uid(stream: &tokio::net::UnixStream) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let peer = stream.peer_cred()?;
+    let self_uid = std::fs::metadata("/proc/self")?.uid();
+    if peer.uid() != self_uid {
+        return Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing connection to socket owned by uid {} (expected uid {})",
+                peer.uid(),
+                self_uid
+            ),
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
