@@ -22,7 +22,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 | **M3** | `0.2.0` | Inline PipeWire `pw_filter` real-time DSP: Parametric EQ (+ AutoEQ), Noise Suppression, Gate, Compressor, Limiter, De-Esser, `telemetry.sock` meters & off-RT FFT | done |
 | **M4** | later | `klang-gui` desktop client (CPUI thin client): mixer console, docked DSP drawer, patchbay, 60 Hz telemetry, headless visual snap tests | done |
 | **M5** | later | External control surfaces (`klang-control`): optional MIDI (`alsa::seq`), OSC, and hotkey bridge daemon over `control.sock` | done |
-| **M6** | later | Plugin ecosystem: out-of-process integration plugins (`plugin.toml` + supervisor), embedded Luau/LuaJIT automation scripts (`mlua`), and native CLAP/LV2 DSP hosting | planned |
+| **M6** | later | Plugin ecosystem: out-of-process integration plugins (`plugin.toml` + supervisor), embedded Luau automation scripts (`mlua` + `klang.d.luau`), and native CLAP/LV2 DSP discovery & hosting adapter | done |
 
 ---
 
@@ -74,4 +74,4 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 - See [Plugin Architecture](plugins.md) for the full design.
 - **Out-of-process integration plugins:** `plugin.toml` manifest, `klangd` process supervisor with backoff/logs, `plugins.*` RPC namespace, `klang plugin` CLI commands, and thin client SDKs over `control.sock`.
 - **In-daemon automation scripts:** Embedded Luau (`mlua`) on the off-RT control thread with event hooks, execution budgets, hot-reload, and generated `klang.d.luau` type definitions.
-- **Native real-time DSP plugins:** CLAP (`clack-host`) and LV2 hosting behind `klang_dsp::AudioEffect` with preset state serialization.
+- **Native real-time DSP plugins:** Pure-Rust CLAP & LV2 discovery, `DspEffectParams::External` preset/profile state serialization, and RT-safe `ExternalPluginBridge` behind `klang_dsp::AudioEffect` (currently backed by `PassthroughExternalProcessor` until native `clack-host` FFI / out-of-process hosting is attached).

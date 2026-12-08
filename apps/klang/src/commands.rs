@@ -17,7 +17,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
 use crate::cli::{
-    Command, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand,
+    Command, DspCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand,
     VirtualCommand,
 };
 use crate::output;
@@ -139,6 +139,7 @@ pub(crate) async fn dispatch(
         }
         Command::Plugin { action } => handle_plugin(client, action, mode).await?,
         Command::Script { action } => handle_script(client, action, mode).await?,
+        Command::Dsp { action } => handle_dsp(client, action, mode).await?,
         Command::Watch { topics } => handle_watch(client, topics, mode).await?,
         Command::Schema => {
             let schema = client.schema().await?;
@@ -537,6 +538,33 @@ async fn handle_plugin(
             mode.emit(&logs, |res| {
                 for line in &res.lines {
                     println!("{}", output::sanitize_terminal(line));
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_dsp(client: &KlangClient, action: DspCommand, mode: OutputMode) -> Result<()> {
+    match action {
+        DspCommand::Plugins => {
+            let plugins = client.list_dsp_plugins().await?;
+            mode.emit(&plugins, |list| {
+                if list.is_empty() {
+                    println!("no CLAP or LV2 plugins discovered");
+                    return;
+                }
+                for p in list {
+                    let fmt_str = match p.format {
+                        klang_protocol::DspPluginFormat::Clap => "clap",
+                        klang_protocol::DspPluginFormat::Lv2 => "lv2",
+                    };
+                    println!(
+                        "{fmt_str}\t{}\t{}\t{}",
+                        output::sanitize_terminal(&p.id),
+                        output::sanitize_terminal(&p.name),
+                        output::sanitize_terminal(&p.bundle_path),
+                    );
                 }
             })?;
         }

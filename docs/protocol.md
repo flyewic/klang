@@ -109,7 +109,7 @@ Built cleanly on top of virtual/hardware nodes:
 | Method | Description |
 |---|---|
 | `dsp.get_chain` | Inspect the ordered DSP chain on a Klang-managed node. |
-| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`). |
+| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `external`). |
 | `dsp.update_effect` | Update parameters of a specific effect slot (live lock-free RT update). |
 | `dsp.set_bypass` | Bypass/enable a single effect slot or the entire node chain. |
 | `dsp.reorder` | Reorder effect slots in a node's DSP chain. |
@@ -117,6 +117,7 @@ Built cleanly on top of virtual/hardware nodes:
 | `dsp.import_autoeq` | Parse and apply an AutoEQ / EqualizerAPO `.txt` filter file to a node's Parametric EQ. |
 | `dsp.export_autoeq` | Export a node's Parametric EQ to AutoEQ `.txt` format. |
 | `dsp.presets.list` / `load` / `save` | Manage reusable per-effect TOML presets. |
+| `dsp.plugins.list` | Discover installed native CLAP and LV2 DSP plugins (`DspPluginInfo[]`). |
 
 ### 7. `profile.*` — Topology Profiles
 

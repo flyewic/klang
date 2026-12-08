@@ -1578,6 +1578,7 @@ version = "0.1.0"
 dependencies = [
  "realfft",
  "rtrb",
+ "tempfile",
 ]
 
 [[package]]
@@ -1661,6 +1662,7 @@ dependencies = [
  "clap",
  "klang-client",
  "klang-config",
+ "klang-dsp",
  "klang-engine",
  "klang-protocol",
  "klang-pw",

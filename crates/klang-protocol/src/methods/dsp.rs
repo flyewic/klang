@@ -1,9 +1,40 @@
 //! RPC payloads for the `dsp.*` namespace.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{Decibels, ToggleAction};
+
+/// Native real-time DSP plugin format (Tier 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DspPluginFormat {
+    /// CLAP (`*.clap`) plugin.
+    Clap,
+    /// LV2 (`*.lv2`) plugin bundle.
+    Lv2,
+}
+
+/// Discovered native CLAP or LV2 plugin metadata returned by `dsp.plugins.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DspPluginInfo {
+    /// Stable plugin identifier (CLAP ID or LV2 URI).
+    pub id: String,
+    /// Human-readable plugin display name.
+    pub name: String,
+    /// Native plugin format (`clap` or `lv2`).
+    pub format: DspPluginFormat,
+    /// Filesystem path to the plugin binary or bundle directory.
+    pub bundle_path: String,
+    /// Optional vendor name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// Optional plugin version string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
 
 /// Biquad filter shape for Parametric EQ bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -103,6 +134,19 @@ pub enum DspEffectParams {
         ratio: f32,
         /// Maximum attenuation depth in dB.
         max_reduction_db: f32,
+    },
+    /// Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
+    External {
+        /// Stable plugin identifier (CLAP ID or LV2 URI).
+        plugin_id: String,
+        /// Native plugin format (`clap` or `lv2`).
+        format: DspPluginFormat,
+        /// Named parameter overrides.
+        #[serde(default)]
+        parameters: BTreeMap<String, f32>,
+        /// Optional opaque base64-encoded plugin state blob.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state_blob_b64: Option<String>,
     },
 }
 
@@ -214,4 +258,43 @@ pub struct SavePresetParams {
     pub name: String,
     /// Effect parameters to persist.
     pub params: DspEffectParams,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_dsp_plugin_wire_types_json_roundtrip() {
+        let info = DspPluginInfo {
+            id: "clap:MySynth".to_owned(),
+            name: "MySynth".to_owned(),
+            format: DspPluginFormat::Clap,
+            bundle_path: "/usr/lib/clap/MySynth.clap".to_owned(),
+            vendor: Some("VendorA".to_owned()),
+            version: Some("1.0.0".to_owned()),
+        };
+        let encoded = serde_json::to_string(&info).unwrap();
+        assert!(encoded.contains("\"clap\""));
+        assert_eq!(
+            serde_json::from_str::<DspPluginInfo>(&encoded).unwrap(),
+            info
+        );
+
+        let mut params = BTreeMap::new();
+        params.insert("mix".to_owned(), 0.5_f32);
+        let effect = DspEffectParams::External {
+            plugin_id: "http://example.org/reverb".to_owned(),
+            format: DspPluginFormat::Lv2,
+            parameters: params,
+            state_blob_b64: Some("SGVsbG8=".to_owned()),
+        };
+        let eff_json = serde_json::to_string(&effect).unwrap();
+        assert!(eff_json.contains("\"external\""));
+        assert!(eff_json.contains("\"lv2\""));
+        assert_eq!(
+            serde_json::from_str::<DspEffectParams>(&eff_json).unwrap(),
+            effect
+        );
+    }
 }

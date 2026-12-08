@@ -11,9 +11,9 @@ mod system;
 mod virtual_node;
 
 pub use dsp::{
-    AddEffectParams, DspEffectParams, DspSlot, EqBand, EqFilterKind, ImportAutoEqParams,
-    ListPresetsParams, LoadPresetParams, RemoveEffectParams, ReorderEffectsParams,
-    SavePresetParams, SetBypassParams, TargetNodeParams, UpdateEffectParams,
+    AddEffectParams, DspEffectParams, DspPluginFormat, DspPluginInfo, DspSlot, EqBand,
+    EqFilterKind, ImportAutoEqParams, ListPresetsParams, LoadPresetParams, RemoveEffectParams,
+    ReorderEffectsParams, SavePresetParams, SetBypassParams, TargetNodeParams, UpdateEffectParams,
 };
 pub use graph::{
     LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo, PortPair,
@@ -116,6 +116,8 @@ pub mod method {
     pub const DSP_PRESETS_LOAD: &str = "dsp.presets.load";
     /// `dsp.presets.save`
     pub const DSP_PRESETS_SAVE: &str = "dsp.presets.save";
+    /// `dsp.plugins.list`
+    pub const DSP_PLUGINS_LIST: &str = "dsp.plugins.list";
 
     /// `profile.list`
     pub const PROFILE_LIST: &str = "profile.list";

@@ -535,7 +535,8 @@ fn active_eq_params(node: &VirtualNodeInfo) -> (f32, &[klang_protocol::EqBand]) 
             | DspEffectParams::NoiseGate { .. }
             | DspEffectParams::Compressor { .. }
             | DspEffectParams::Limiter { .. }
-            | DspEffectParams::DeEsser { .. } => None,
+            | DspEffectParams::DeEsser { .. }
+            | DspEffectParams::External { .. } => None,
         })
         .unwrap_or((0.0, &[]))
 }
@@ -709,5 +710,6 @@ const fn effect_title(effect: &DspEffectParams) -> &'static str {
         DspEffectParams::Compressor { .. } => "Compressor",
         DspEffectParams::Limiter { .. } => "Limiter",
         DspEffectParams::DeEsser { .. } => "De-Esser",
+        DspEffectParams::External { .. } => "External Plugin",
     }
 }

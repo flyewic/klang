@@ -13,7 +13,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (5 methods)
 - [`mixer.*`](#mixer) (6 methods)
-- [`dsp.*`](#dsp) (11 methods)
+- [`dsp.*`](#dsp) (12 methods)
 - [`profile.*`](#profile) (4 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
@@ -512,6 +512,14 @@ Save a DSP effect slot's current parameters as a named preset.
 
 **Result:** `null`
 
+### `dsp.plugins.list`
+
+List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.
+
+**Parameters:** None
+
+**Result:** array&lt;[`DspPluginInfo`](#type-dspplugininfo)&gt;
+
 ---
 
 ## `profile.*` <a id="profile"></a>
@@ -901,6 +909,40 @@ Split-band vocal de-esser.
 | `ratio` | `float` | yes | Attenuation ratio (`1.0..=12.0`). |
 | `threshold_db` | [`Decibels`](#type-decibels) | yes | Detection threshold in dBFS. |
 | `type` | `"de_esser"` | yes |  |
+
+#### Variant `external`
+
+Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `format` | [`DspPluginFormat`](#type-dsppluginformat) | yes | Native plugin format (`clap` or `lv2`). |
+| `parameters` | map&lt;`string`, `float`&gt; | no | Named parameter overrides. |
+| `plugin_id` | `string` | yes | Stable plugin identifier (CLAP ID or LV2 URI). |
+| `state_blob_b64` | `string` \| `null` | no | Optional opaque base64-encoded plugin state blob. |
+| `type` | `"external"` | yes |  |
+
+### `DspPluginFormat` <a id="type-dsppluginformat"></a>
+
+Native real-time DSP plugin format (Tier 3).
+
+**Variants:**
+
+- `"clap"`: CLAP (`*.clap`) plugin.
+- `"lv2"`: LV2 (`*.lv2`) plugin bundle.
+
+### `DspPluginInfo` <a id="type-dspplugininfo"></a>
+
+Discovered native CLAP or LV2 plugin metadata returned by `dsp.plugins.list`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `bundle_path` | `string` | yes | Filesystem path to the plugin binary or bundle directory. |
+| `format` | [`DspPluginFormat`](#type-dsppluginformat) | yes | Native plugin format (`clap` or `lv2`). |
+| `id` | `string` | yes | Stable plugin identifier (CLAP ID or LV2 URI). |
+| `name` | `string` | yes | Human-readable plugin display name. |
+| `vendor` | `string` \| `null` | no | Optional vendor name. |
+| `version` | `string` \| `null` | no | Optional plugin version string. |
 
 ### `DspSlot` <a id="type-dspslot"></a>
 

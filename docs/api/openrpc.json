@@ -476,8 +476,104 @@
               "max_reduction_db"
             ],
             "type": "object"
+          },
+          {
+            "description": "Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.",
+            "properties": {
+              "format": {
+                "$ref": "#/components/schemas/DspPluginFormat",
+                "description": "Native plugin format (`clap` or `lv2`)."
+              },
+              "parameters": {
+                "additionalProperties": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "default": {},
+                "description": "Named parameter overrides.",
+                "type": "object"
+              },
+              "plugin_id": {
+                "description": "Stable plugin identifier (CLAP ID or LV2 URI).",
+                "type": "string"
+              },
+              "state_blob_b64": {
+                "description": "Optional opaque base64-encoded plugin state blob.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "external",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "plugin_id",
+              "format"
+            ],
+            "type": "object"
           }
         ]
+      },
+      "DspPluginFormat": {
+        "description": "Native real-time DSP plugin format (Tier 3).",
+        "oneOf": [
+          {
+            "const": "clap",
+            "description": "CLAP (`*.clap`) plugin.",
+            "type": "string"
+          },
+          {
+            "const": "lv2",
+            "description": "LV2 (`*.lv2`) plugin bundle.",
+            "type": "string"
+          }
+        ]
+      },
+      "DspPluginInfo": {
+        "description": "Discovered native CLAP or LV2 plugin metadata returned by `dsp.plugins.list`.",
+        "properties": {
+          "bundle_path": {
+            "description": "Filesystem path to the plugin binary or bundle directory.",
+            "type": "string"
+          },
+          "format": {
+            "$ref": "#/components/schemas/DspPluginFormat",
+            "description": "Native plugin format (`clap` or `lv2`)."
+          },
+          "id": {
+            "description": "Stable plugin identifier (CLAP ID or LV2 URI).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable plugin display name.",
+            "type": "string"
+          },
+          "vendor": {
+            "description": "Optional vendor name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Optional plugin version string.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "format",
+          "bundle_path"
+        ],
+        "type": "object"
       },
       "DspSlot": {
         "description": "One effect slot in a node's ordered inline DSP chain.",
@@ -2745,6 +2841,27 @@
         }
       },
       "summary": "Save a DSP effect slot's current parameters as a named preset.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.plugins.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/DspPluginInfo"
+          },
+          "title": "Array_of_DspPluginInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.",
       "tags": [
         {
           "name": "dsp"

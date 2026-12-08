@@ -133,6 +133,25 @@ fn instantiate_effect(params: &DspEffectParams) -> Box<dyn AudioEffect> {
             *ratio,
             *max_reduction_db,
         )),
+        DspEffectParams::External {
+            plugin_id,
+            format,
+            parameters,
+            state_blob_b64,
+        } => {
+            let ext_fmt = match format {
+                klang_protocol::DspPluginFormat::Clap => klang_dsp::ExternalPluginFormat::Clap,
+                klang_protocol::DspPluginFormat::Lv2 => klang_dsp::ExternalPluginFormat::Lv2,
+            };
+            Box::new(klang_dsp::ExternalPluginBridge::passthrough(
+                klang_dsp::ExternalPluginState {
+                    plugin_id: plugin_id.clone(),
+                    format: ext_fmt,
+                    parameters: parameters.clone(),
+                    state_blob_b64: state_blob_b64.clone(),
+                },
+            ))
+        }
     }
 }
 
