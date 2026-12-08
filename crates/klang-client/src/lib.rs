@@ -4,6 +4,7 @@
 
 mod control;
 mod error;
+mod rpc;
 mod telemetry;
 
 /// Re-exported protocol version supported by this client SDK.

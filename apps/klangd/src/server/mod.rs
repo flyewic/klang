@@ -1,0 +1,362 @@
+//! Tokio NDJSON JSON-RPC 2.0 Unix-domain socket server for `klangd`.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, Result, bail};
+use klang_engine::KlangEngine;
+use klang_protocol::{
+    ClientSource, EventNotification, EventTopic, HelloParams, MAX_LINE_BYTES, RpcError,
+    RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, default_runtime_dir,
+    encode_line, methods::method,
+};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, oneshot};
+use tracing::{debug, info, warn};
+
+const EVENT_BROADCAST_CAPACITY: usize = 256;
+
+/// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
+///
+/// Ensures the parent directory exists (applying `0700` only to newly created directories or the
+/// dedicated Klang runtime directory), refuses startup if another `klangd` is already listening,
+/// removes stale socket files before binding, calls [`KlangEngine::shutdown`] on exit, and unlinks
+/// the socket.
+pub(crate) async fn serve_control_socket(
+    socket_path: &Path,
+    engine: Arc<Mutex<KlangEngine>>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    prepare_socket_dir(socket_path)?;
+    ensure_socket_path_available(socket_path).await?;
+
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("binding control socket at {}", socket_path.display()))?;
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting 0600 permissions on {}", socket_path.display()))?;
+    info!(path = %socket_path.display(), "klangd control socket listening");
+
+    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => {
+                info!("klangd shutting down");
+                break;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _addr)) => {
+                        let engine_clone = Arc::clone(&engine);
+                        let events_clone = events_tx.clone();
+                        tokio::spawn(async move {
+                            handle_connection(stream, engine_clone, events_clone).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to accept client connection");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = engine.lock() {
+        guard.shutdown();
+    }
+    if socket_path.exists() {
+        drop(fs::remove_file(socket_path));
+    }
+    Ok(())
+}
+
+fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+    let created = !parent.exists();
+    if created {
+        fs::create_dir_all(&parent)
+            .with_context(|| format!("creating runtime dir {}", parent.display()))?;
+    }
+
+    if created || parent == default_runtime_dir() {
+        verify_owned_directory(&parent)?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Ensures the runtime directory is a real directory owned by the current user (not a symlink
+/// or another user's directory, preventing `/tmp/klang-$USER` pre-creation hijacking).
+fn verify_owned_directory(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("inspecting runtime dir {}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        bail!(
+            "refusing to use non-directory or symlink runtime path {}",
+            dir.display()
+        );
+    }
+    if let Ok(self_meta) = fs::metadata("/proc/self")
+        && meta.uid() != self_meta.uid()
+    {
+        bail!(
+            "runtime dir {} is owned by uid {}, expected uid {}",
+            dir.display(),
+            meta.uid(),
+            self_meta.uid()
+        );
+    }
+    Ok(())
+}
+
+async fn ensure_socket_path_available(socket_path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting existing path {}", socket_path.display()));
+        }
+    };
+
+    if !meta.file_type().is_socket() {
+        bail!(
+            "refusing to remove non-socket path at {}",
+            socket_path.display()
+        );
+    }
+
+    match UnixStream::connect(socket_path).await {
+        Ok(_) => {
+            bail!(
+                "another klangd instance is already listening at {}",
+                socket_path.display()
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+            match fs::remove_file(socket_path) {
+                Ok(()) => Ok(()),
+                Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(rm_err) => Err(rm_err)
+                    .with_context(|| format!("removing stale socket at {}", socket_path.display())),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("probing existing socket at {}", socket_path.display())),
+    }
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    engine: Arc<Mutex<KlangEngine>>,
+    events_tx: broadcast::Sender<EventNotification>,
+) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut events_rx = events_tx.subscribe();
+    let mut subscribed: HashSet<EventTopic> = HashSet::new();
+    let mut client_source = ClientSource::Script;
+
+    let max_frame_bytes = MAX_LINE_BYTES.saturating_add(1);
+    let mut buf = Vec::new();
+
+    loop {
+        if buf.len() > MAX_LINE_BYTES {
+            let resp = RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::INVALID_REQUEST, "message exceeds 4 MiB limit"),
+            );
+            drop(write_json_line(&mut write_half, &resp).await);
+            break;
+        }
+
+        let remaining =
+            u64::try_from(max_frame_bytes.saturating_sub(buf.len())).unwrap_or(u64::MAX);
+        let mut bounded = (&mut reader).take(remaining);
+        tokio::select! {
+            read_res = bounded.read_until(b'\n', &mut buf) => {
+                match read_res {
+                    Ok(0) => break,
+                    Err(err) => {
+                        debug!(error = %err, "client socket read error");
+                        break;
+                    }
+                    Ok(_) => {
+                        if buf.len() > MAX_LINE_BYTES {
+                            let resp = RpcResponse::err(
+                                None,
+                                RpcError::new(RpcErrorCode::INVALID_REQUEST, "message exceeds 4 MiB limit"),
+                            );
+                            drop(write_json_line(&mut write_half, &resp).await);
+                            break;
+                        }
+
+                        let response = process_line(
+                            &buf,
+                            &engine,
+                            &events_tx,
+                            &mut client_source,
+                            &mut subscribed,
+                        );
+                        buf.clear();
+                        if write_json_line(&mut write_half, &response).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            event_res = events_rx.recv() => {
+                match event_res {
+                    Ok(event) if subscribed.contains(&event.topic) => {
+                        if let Ok(notif) = RpcNotification::new(method::EVENTS_NOTIFY, &event)
+                            && write_json_line(&mut write_half, &notif).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(skipped)) => {
+                        if !subscribed.is_empty() {
+                            warn!(skipped, "event subscriber lagged behind; closing connection");
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+fn process_line(
+    buf: &[u8],
+    engine: &Arc<Mutex<KlangEngine>>,
+    events_tx: &broadcast::Sender<EventNotification>,
+    client_source: &mut ClientSource,
+    subscribed: &mut HashSet<EventTopic>,
+) -> RpcResponse {
+    let Ok(line) = std::str::from_utf8(buf) else {
+        return RpcResponse::err(
+            None,
+            RpcError::new(RpcErrorCode::PARSE_ERROR, "invalid UTF-8"),
+        );
+    };
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let raw_json: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(err) => {
+            return RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::PARSE_ERROR, err.to_string()),
+            );
+        }
+    };
+    let req: RpcRequest = match serde_json::from_value(raw_json) {
+        Ok(req) => req,
+        Err(err) => {
+            return RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+            );
+        }
+    };
+    if let Err(err) = req.validate() {
+        return RpcResponse::err(
+            Some(req.id),
+            RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+        );
+    }
+
+    // Handle connection-local subscription methods directly.
+    match req.method.as_str() {
+        method::EVENTS_SUBSCRIBE => {
+            return handle_subscription(&req, subscribed, SubscriptionOp::Subscribe);
+        }
+        method::EVENTS_UNSUBSCRIBE => {
+            return handle_subscription(&req, subscribed, SubscriptionOp::Unsubscribe);
+        }
+        method::SYSTEM_HELLO => {
+            if let Some(params) = &req.params
+                && let Ok(hello) = serde_json::from_value::<HelloParams>(params.clone())
+            {
+                *client_source = hello.source;
+            }
+        }
+        _ => {}
+    }
+
+    let outcome = {
+        let Ok(mut guard) = engine.lock() else {
+            return RpcResponse::err(
+                Some(req.id),
+                RpcError::new(RpcErrorCode::INTERNAL_ERROR, "engine lock poisoned"),
+            );
+        };
+        guard.handle_request(*client_source, &req)
+    };
+
+    for event in outcome.events {
+        drop(events_tx.send(event));
+    }
+    outcome.response
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionOp {
+    Subscribe,
+    Unsubscribe,
+}
+
+fn handle_subscription(
+    req: &RpcRequest,
+    subscribed: &mut HashSet<EventTopic>,
+    op: SubscriptionOp,
+) -> RpcResponse {
+    let params = req.params.clone().unwrap_or(Value::Null);
+    let parsed: SubscribeParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(err) => {
+            return RpcResponse::err(
+                Some(req.id.clone()),
+                RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()),
+            );
+        }
+    };
+    for topic in parsed.topics {
+        match op {
+            SubscriptionOp::Subscribe => {
+                subscribed.insert(topic);
+            }
+            SubscriptionOp::Unsubscribe => {
+                subscribed.remove(&topic);
+            }
+        }
+    }
+    RpcResponse::ok_null(req.id.clone())
+}
+
+async fn write_json_line<T: serde::Serialize + Sync>(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    value: &T,
+) -> Result<()> {
+    let encoded = encode_line(value)?;
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.flush().await?;
+    Ok(())
+}

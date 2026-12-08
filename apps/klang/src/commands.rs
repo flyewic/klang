@@ -1,0 +1,566 @@
+//! Subcommand execution and output dispatch for `klang`.
+
+use std::fs;
+use std::io::Read as _;
+
+use anyhow::{Context as _, Result, bail};
+use klang_client::KlangClient;
+use klang_protocol::{
+    AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateVirtualParams, Decibels,
+    DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams, NodeId,
+    ProfileNameParams, RemoveRuleParams, Revision, SetDefaultParams, SetGainParams, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
+};
+use serde::Serialize;
+use tokio::sync::broadcast::{self, error::RecvError};
+
+use crate::args::{ToggleArg, all_topics};
+use crate::cli::{Command, ProfileCommand, RouteCommand, RulesCommand, VirtualCommand};
+use crate::output;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputMode {
+    Human,
+    Json,
+}
+
+impl OutputMode {
+    const fn is_json(self) -> bool {
+        matches!(self, Self::Json)
+    }
+
+    fn emit<T: Serialize>(self, value: &T, human: impl FnOnce(&T)) -> Result<()> {
+        if self.is_json() {
+            output::print_json(value)?;
+        } else {
+            human(value);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn read_batch_operations(
+    file: Option<&std::path::Path>,
+    operations: Option<&str>,
+) -> Result<Vec<BatchOperation>> {
+    let raw = if let Some(path) = file {
+        fs::read_to_string(path)
+            .with_context(|| format!("reading batch operations from {}", path.display()))?
+    } else if let Some(inline) = operations {
+        inline.to_owned()
+    } else {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading batch operations JSON from stdin")?;
+        buf
+    };
+    serde_json::from_str(&raw).context("parsing batch operations JSON array")
+}
+
+pub(crate) async fn dispatch(
+    client: &KlangClient,
+    command: Command,
+    preloaded_batch: Option<Vec<BatchOperation>>,
+    mode: OutputMode,
+) -> Result<()> {
+    match command {
+        Command::Status => {
+            let status = client.status().await?;
+            mode.emit(&status, output::print_status)?;
+        }
+        Command::Nodes { kind, managed } => {
+            let nodes = client
+                .list_nodes(&ListNodesParams {
+                    kind: kind.map(Into::into),
+                    klang_managed_only: managed.then_some(true),
+                })
+                .await?;
+            mode.emit(&nodes, |n| output::print_nodes(n))?;
+        }
+        Command::Virtual { action } => handle_virtual(client, action, mode).await?,
+        Command::Link {
+            output_node,
+            input_node,
+        } => handle_link(client, output_node, input_node, mode).await?,
+        Command::Unlink {
+            id,
+            output_node,
+            input_node,
+        } => handle_unlink(client, id, output_node, input_node, mode).await?,
+        Command::Default { kind, node_id } => {
+            let kind = VirtualNodeKind::from(kind);
+            client
+                .set_default(&SetDefaultParams {
+                    kind,
+                    node_id: NodeId(node_id),
+                })
+                .await?;
+            mode.emit(
+                &serde_json::json!({ "kind": kind, "node_id": node_id }),
+                |_| println!("set default {kind:?} to node {node_id}"),
+            )?;
+        }
+        Command::Rules { action } => handle_rules(client, action, mode).await?,
+        Command::Route { action } => handle_route(client, action, mode).await?,
+        Command::Gain { target, db } => {
+            let gain_db = Decibels::new(db)?;
+            client
+                .set_gain(&SetGainParams {
+                    target: target.clone(),
+                    gain_db,
+                })
+                .await?;
+            mode.emit(
+                &serde_json::json!({ "target": target, "gain_db": gain_db }),
+                |_| println!("{target}: {gain_db}"),
+            )?;
+        }
+        Command::Mute { target, action } => {
+            handle_toggle(client, "mute", target, action, mode).await?;
+        }
+        Command::Solo { target, action } => {
+            handle_toggle(client, "solo", target, action, mode).await?;
+        }
+        Command::Mono { target, action } => {
+            handle_toggle(client, "mono", target, action, mode).await?;
+        }
+        Command::Profile { action } => handle_profile(client, action, mode).await?,
+        Command::Undo { count } => {
+            let entries = client.undo(&UndoRedoParams { count }).await?;
+            mode.emit(&entries, |e| output::print_history(e))?;
+        }
+        Command::Redo { count } => {
+            let entries = client.redo(&UndoRedoParams { count }).await?;
+            mode.emit(&entries, |e| output::print_history(e))?;
+        }
+        Command::History => {
+            let entries = client.history().await?;
+            mode.emit(&entries, |e| output::print_history(e))?;
+        }
+        Command::Batch {
+            label,
+            expected_revision,
+            file,
+            operations,
+        } => {
+            handle_batch(
+                client,
+                label,
+                expected_revision,
+                file.as_deref(),
+                operations.as_deref(),
+                preloaded_batch,
+                mode,
+            )
+            .await?;
+        }
+        Command::Watch { topics } => handle_watch(client, topics, mode).await?,
+        Command::Schema => {
+            let schema = client.schema().await?;
+            output::print_json(&schema)?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_link(
+    client: &KlangClient,
+    output_node: u32,
+    input_node: u32,
+    mode: OutputMode,
+) -> Result<()> {
+    let links = client
+        .link(&LinkParams {
+            output_node: NodeId(output_node),
+            input_node: NodeId(input_node),
+            port_pairs: Vec::new(),
+        })
+        .await?;
+    mode.emit(&links, |l| {
+        println!(
+            "linked node {output_node} -> {input_node} ({} link(s))",
+            l.len()
+        );
+    })
+}
+
+async fn handle_batch(
+    client: &KlangClient,
+    label: String,
+    expected_revision: Option<u64>,
+    file: Option<&std::path::Path>,
+    operations: Option<&str>,
+    preloaded_batch: Option<Vec<BatchOperation>>,
+    mode: OutputMode,
+) -> Result<()> {
+    let ops = match preloaded_batch {
+        Some(ops) => ops,
+        None => read_batch_operations(file, operations)?,
+    };
+    let entry = client
+        .batch(&BatchParams {
+            label,
+            expected_revision: expected_revision.map(Revision),
+            operations: ops,
+        })
+        .await?;
+    mode.emit(&entry, |e| {
+        println!(
+            "batch committed (rev {}): {}",
+            e.revision.0,
+            output::sanitize_terminal(&e.label)
+        );
+    })
+}
+
+async fn handle_watch(
+    client: &KlangClient,
+    topics: Vec<crate::args::TopicArg>,
+    mode: OutputMode,
+) -> Result<()> {
+    let topics = if topics.is_empty() {
+        all_topics()
+    } else {
+        topics.into_iter().map(Into::into).collect()
+    };
+    let mut rx = client.events();
+    client.subscribe(topics).await?;
+    pump_watch_events(&mut rx, mode).await
+}
+
+async fn handle_virtual(
+    client: &KlangClient,
+    action: VirtualCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        VirtualCommand::List => {
+            let nodes = client.list_virtual().await?;
+            mode.emit(&nodes, |n| output::print_virtual_nodes(n))?;
+        }
+        VirtualCommand::Create {
+            id,
+            label,
+            kind,
+            channels,
+            color,
+        } => {
+            let created = client
+                .create_virtual(&CreateVirtualParams {
+                    id,
+                    label,
+                    kind: kind.into(),
+                    channels,
+                    color,
+                    dsp: Vec::new(),
+                })
+                .await?;
+            mode.emit(&created, |c| {
+                println!(
+                    "created virtual {:?} ({})",
+                    c.id,
+                    output::sanitize_terminal(&c.label)
+                );
+            })?;
+        }
+        VirtualCommand::Update {
+            id,
+            label,
+            color,
+            position,
+        } => {
+            let updated = client
+                .update_virtual(&UpdateVirtualParams {
+                    id,
+                    label,
+                    color,
+                    position,
+                })
+                .await?;
+            mode.emit(&updated, |u| {
+                println!(
+                    "updated virtual {:?} ({})",
+                    u.id,
+                    output::sanitize_terminal(&u.label)
+                );
+            })?;
+        }
+        VirtualCommand::Delete { id } => {
+            client
+                .delete_virtual(&DeleteVirtualParams { id: id.clone() })
+                .await?;
+            mode.emit(&serde_json::json!({ "deleted": id }), |_| {
+                println!("deleted virtual {id:?}");
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_unlink(
+    client: &KlangClient,
+    id: Option<u32>,
+    output_node: Option<u32>,
+    input_node: Option<u32>,
+    mode: OutputMode,
+) -> Result<()> {
+    let params = match (id, output_node, input_node) {
+        (Some(link_id), None, None) => UnlinkParams::ById {
+            link_id: LinkId(link_id),
+        },
+        (None, Some(out_id), Some(in_id)) => UnlinkParams::ByNodes {
+            output_node: NodeId(out_id),
+            input_node: NodeId(in_id),
+        },
+        _ => bail!("specify either `--id <link_id>` or `<output_node> <input_node>`"),
+    };
+    client.unlink(&params).await?;
+    mode.emit(
+        &serde_json::json!({ "unlinked": params }),
+        |_| match params {
+            UnlinkParams::ById { link_id } => println!("removed link {}", link_id.0),
+            UnlinkParams::ByNodes {
+                output_node: out_id,
+                input_node: in_id,
+            } => println!("unlinked node {} -> {}", out_id.0, in_id.0),
+        },
+    )
+}
+
+async fn handle_rules(client: &KlangClient, action: RulesCommand, mode: OutputMode) -> Result<()> {
+    match action {
+        RulesCommand::List => {
+            let rules = client.list_rules().await?;
+            mode.emit(&rules, |r| output::print_rules(r))?;
+        }
+        RulesCommand::Add {
+            field,
+            pattern,
+            target,
+        } => {
+            let rule = client
+                .add_rule(&AddRuleParams {
+                    match_field: field.into(),
+                    pattern,
+                    target,
+                })
+                .await?;
+            mode.emit(&rule, |r| println!("added rule {}", r.id))?;
+        }
+        RulesCommand::Remove { id } => {
+            client
+                .remove_rule(&RemoveRuleParams { id: id.clone() })
+                .await?;
+            mode.emit(&serde_json::json!({ "removed": id }), |_| {
+                println!("removed rule {id}");
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_route(client: &KlangClient, action: RouteCommand, mode: OutputMode) -> Result<()> {
+    match action {
+        RouteCommand::List => {
+            let apps = client.list_apps().await?;
+            mode.emit(&apps, |a| output::print_apps(a))?;
+        }
+        RouteCommand::Assign {
+            app_node_id,
+            target,
+            remember,
+        } => {
+            client
+                .assign_app(&AssignAppParams {
+                    app_node_id: NodeId(app_node_id),
+                    target: target.clone(),
+                    remember,
+                })
+                .await?;
+            mode.emit(
+                &serde_json::json!({
+                    "app_node_id": app_node_id,
+                    "target": target,
+                    "remember": remember,
+                }),
+                |_| println!("routed app {app_node_id} -> {target}"),
+            )?;
+        }
+        RouteCommand::Rules => handle_rules(client, RulesCommand::List, mode).await?,
+        RouteCommand::AddRule {
+            field,
+            pattern,
+            target,
+        } => {
+            handle_rules(
+                client,
+                RulesCommand::Add {
+                    field,
+                    pattern,
+                    target,
+                },
+                mode,
+            )
+            .await?;
+        }
+        RouteCommand::RemoveRule { id } => {
+            handle_rules(client, RulesCommand::Remove { id }, mode).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_toggle(
+    client: &KlangClient,
+    control: &str,
+    target: String,
+    action: ToggleArg,
+    mode: OutputMode,
+) -> Result<()> {
+    let toggle_action = ToggleAction::from(action);
+    let params = ToggleTargetParams {
+        target: target.clone(),
+        action: toggle_action,
+    };
+    match control {
+        "mute" => client.set_mute(&params).await?,
+        "solo" => client.set_solo(&params).await?,
+        "mono" => client.set_mono(&params).await?,
+        other => bail!("unknown toggle control {other:?}"),
+    }
+    mode.emit(&toggle_json(control, &target, toggle_action), |_| {
+        println!("{target}: {control} updated");
+    })
+}
+
+async fn handle_profile(
+    client: &KlangClient,
+    action: ProfileCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        ProfileCommand::List => {
+            let profiles = client.list_profiles().await?;
+            mode.emit(&profiles, |p| output::print_profiles(p))?;
+        }
+        ProfileCommand::Load { name } => {
+            client
+                .load_profile(&ProfileNameParams { name: name.clone() })
+                .await?;
+            mode.emit(&serde_json::json!({ "loaded": name }), |_| {
+                println!("loaded profile {name:?}");
+            })?;
+        }
+        ProfileCommand::Save { name } => {
+            client
+                .save_profile(&ProfileNameParams { name: name.clone() })
+                .await?;
+            mode.emit(&serde_json::json!({ "saved": name }), |_| {
+                println!("saved profile {name:?}");
+            })?;
+        }
+        ProfileCommand::Delete { name } => {
+            client
+                .delete_profile(&ProfileNameParams { name: name.clone() })
+                .await?;
+            mode.emit(&serde_json::json!({ "deleted": name }), |_| {
+                println!("deleted profile {name:?}");
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn toggle_json(control: &str, target: &str, action: ToggleAction) -> serde_json::Value {
+    serde_json::json!({
+        "target": target,
+        control: action,
+    })
+}
+
+async fn pump_watch_events(
+    rx: &mut broadcast::Receiver<EventNotification>,
+    mode: OutputMode,
+) -> Result<()> {
+    let json = mode.is_json();
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                if json {
+                    output::print_json_line(&event)?;
+                } else {
+                    output::print_event(&event);
+                }
+            }
+            Err(RecvError::Lagged(skipped)) => {
+                anyhow::bail!(
+                    "event stream lagged and dropped {skipped} events; restart `klang watch` to resynchronize"
+                );
+            }
+            Err(RecvError::Closed) => {
+                anyhow::bail!("disconnected from klangd");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use klang_protocol::{ClientSource, EventTopic, Revision};
+
+    use super::*;
+
+    fn sample_event(rev: u64) -> EventNotification {
+        EventNotification {
+            topic: EventTopic::Mixer,
+            revision: Revision(rev),
+            source: ClientSource::Cli,
+            payload: serde_json::json!({ "rev": rev }),
+        }
+    }
+
+    #[test]
+    fn toggle_json_emits_requested_action() {
+        assert_eq!(
+            toggle_json("mute", "mic", ToggleAction::Disable),
+            serde_json::json!({ "target": "mic", "mute": "disable" })
+        );
+        assert_eq!(
+            toggle_json("solo", "comms", ToggleAction::Enable),
+            serde_json::json!({ "target": "comms", "solo": "enable" })
+        );
+        assert_eq!(
+            toggle_json("mono", "comms", ToggleAction::Toggle),
+            serde_json::json!({ "target": "comms", "mono": "toggle" })
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_watch_events_fails_on_lagged_receiver() {
+        let (tx, mut rx) = broadcast::channel(1);
+        tx.send(sample_event(1)).unwrap();
+        tx.send(sample_event(2)).unwrap();
+        tx.send(sample_event(3)).unwrap();
+
+        let err = pump_watch_events(&mut rx, OutputMode::Json)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("dropped 2 events"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn pump_watch_events_returns_error_on_closed_channel() {
+        let (tx, mut rx) = broadcast::channel(4);
+        drop(tx);
+
+        let err = pump_watch_events(&mut rx, OutputMode::Json)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("disconnected from klangd"),
+            "unexpected error: {err}"
+        );
+    }
+}

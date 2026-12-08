@@ -79,11 +79,11 @@ async fn main() -> Result<()> {
 
     let is_live = engine.is_live();
     let active_profile = engine.active_profile().map(str::to_owned);
-    let (proto, _cfg, _pw, rate, effects) = klang_engine::engine_banner();
+    let banner = klang_engine::engine_banner();
     info!(
-        protocol = proto,
-        sample_rate = rate,
-        effects,
+        protocol = banner.protocol,
+        sample_rate = banner.sample_rate_hz,
+        effects = banner.builtin_effects,
         live_pipewire = is_live,
         config_dir = %config_root.display(),
         active_profile = active_profile.as_deref().unwrap_or("none"),

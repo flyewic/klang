@@ -1,0 +1,189 @@
+//! Typed RPC convenience wrappers on [`KlangClient`] for all protocol namespaces.
+
+use klang_protocol::{
+    AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspSlot, EventTopic, HistoryEntry,
+    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadPresetParams, NodeInfo, PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
+    SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+};
+
+use crate::control::KlangClient;
+use crate::error::Result;
+
+macro_rules! rpc_methods {
+    (
+        $(
+            $(#[$meta:meta])*
+            $vis:vis async fn $name:ident(&self) -> Result<$ret:ty> => $method:expr;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            ///
+            /// # Errors
+            /// Returns [`crate::ClientError`] if the RPC fails.
+            $vis async fn $name(&self) -> Result<$ret> {
+                self.call_no_params($method).await
+            }
+        )*
+    };
+}
+
+macro_rules! rpc_param_methods {
+    (
+        $(
+            $(#[$meta:meta])*
+            $vis:vis async fn $name:ident(&self, params: &$params:ty) -> Result<$ret:ty> => $method:expr;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            ///
+            /// # Errors
+            /// Returns [`crate::ClientError`] if the RPC fails.
+            $vis async fn $name(&self, params: &$params) -> Result<$ret> {
+                self.call($method, params).await
+            }
+        )*
+    };
+}
+
+macro_rules! rpc_void_methods {
+    (
+        $(
+            $(#[$meta:meta])*
+            $vis:vis async fn $name:ident(&self, params: &$params:ty) -> Result<()> => $method:expr;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            ///
+            /// # Errors
+            /// Returns [`crate::ClientError`] if the RPC fails.
+            $vis async fn $name(&self, params: &$params) -> Result<()> {
+                self.call_void($method, params).await
+            }
+        )*
+    };
+}
+
+impl KlangClient {
+    rpc_methods! {
+        /// Queries `system.status`.
+        pub async fn status(&self) -> Result<AudioStatus> => method::SYSTEM_STATUS;
+        /// Queries `system.snapshot`.
+        pub async fn snapshot(&self) -> Result<DaemonSnapshot> => method::SYSTEM_SNAPSHOT;
+        /// Queries `system.schema`.
+        pub async fn schema(&self) -> Result<ProtocolSchema> => method::SYSTEM_SCHEMA;
+        /// Queries `graph.list_links`.
+        pub async fn list_links(&self) -> Result<Vec<LinkInfo>> => method::GRAPH_LIST_LINKS;
+        /// Queries `virtual.list`.
+        pub async fn list_virtual(&self) -> Result<Vec<VirtualNodeInfo>> => method::VIRTUAL_LIST;
+        /// Queries `route.list_apps`.
+        pub async fn list_apps(&self) -> Result<Vec<AppStreamInfo>> => method::ROUTE_LIST_APPS;
+        /// Queries `route.rules.list`.
+        pub async fn list_rules(&self) -> Result<Vec<RoutingRule>> => method::ROUTE_RULES_LIST;
+        /// Queries `profile.list`.
+        pub async fn list_profiles(&self) -> Result<Vec<ProfileSummary>> => method::PROFILE_LIST;
+        /// Queries `history.list`.
+        pub async fn history(&self) -> Result<Vec<HistoryEntry>> => method::HISTORY_LIST;
+    }
+
+    rpc_param_methods! {
+        /// Queries `graph.list_nodes`.
+        pub async fn list_nodes(&self, params: &ListNodesParams) -> Result<Vec<NodeInfo>> => method::GRAPH_LIST_NODES;
+        /// Queries `graph.list_ports`.
+        pub async fn list_ports(&self, params: &ListPortsParams) -> Result<Vec<PortInfo>> => method::GRAPH_LIST_PORTS;
+        /// Invokes `graph.link`.
+        pub async fn link(&self, params: &LinkParams) -> Result<Vec<LinkInfo>> => method::GRAPH_LINK;
+        /// Invokes `virtual.create`.
+        pub async fn create_virtual(&self, params: &CreateVirtualParams) -> Result<VirtualNodeInfo> => method::VIRTUAL_CREATE;
+        /// Invokes `virtual.update`.
+        pub async fn update_virtual(&self, params: &UpdateVirtualParams) -> Result<VirtualNodeInfo> => method::VIRTUAL_UPDATE;
+        /// Invokes `route.rules.add`.
+        pub async fn add_rule(&self, params: &AddRuleParams) -> Result<RoutingRule> => method::ROUTE_RULES_ADD;
+        /// Queries `dsp.get_chain`.
+        pub async fn get_dsp_chain(&self, params: &TargetNodeParams) -> Result<Vec<DspSlot>> => method::DSP_GET_CHAIN;
+        /// Invokes `dsp.add_effect`.
+        pub async fn add_effect(&self, params: &AddEffectParams) -> Result<DspSlot> => method::DSP_ADD_EFFECT;
+        /// Invokes `dsp.update_effect`.
+        pub async fn update_effect(&self, params: &UpdateEffectParams) -> Result<DspSlot> => method::DSP_UPDATE_EFFECT;
+        /// Invokes `dsp.import_autoeq`.
+        pub async fn import_autoeq(&self, params: &ImportAutoEqParams) -> Result<DspSlot> => method::DSP_IMPORT_AUTOEQ;
+        /// Invokes `dsp.export_autoeq`.
+        pub async fn export_autoeq(&self, params: &TargetNodeParams) -> Result<String> => method::DSP_EXPORT_AUTOEQ;
+        /// Queries `dsp.presets.list`.
+        pub async fn list_presets(&self, params: &ListPresetsParams) -> Result<Vec<String>> => method::DSP_PRESETS_LIST;
+        /// Invokes `history.batch`.
+        pub async fn batch(&self, params: &BatchParams) -> Result<HistoryEntry> => method::HISTORY_BATCH;
+        /// Invokes `history.undo`.
+        pub async fn undo(&self, params: &UndoRedoParams) -> Result<Vec<HistoryEntry>> => method::HISTORY_UNDO;
+        /// Invokes `history.redo`.
+        pub async fn redo(&self, params: &UndoRedoParams) -> Result<Vec<HistoryEntry>> => method::HISTORY_REDO;
+    }
+
+    rpc_void_methods! {
+        /// Invokes `graph.unlink`.
+        pub async fn unlink(&self, params: &UnlinkParams) -> Result<()> => method::GRAPH_UNLINK;
+        /// Invokes `graph.set_default`.
+        pub async fn set_default(&self, params: &SetDefaultParams) -> Result<()> => method::GRAPH_SET_DEFAULT;
+        /// Invokes `graph.set_node_volume`.
+        pub async fn set_node_volume(&self, params: &SetNodeVolumeParams) -> Result<()> => method::GRAPH_SET_NODE_VOLUME;
+        /// Invokes `virtual.delete`.
+        pub async fn delete_virtual(&self, params: &DeleteVirtualParams) -> Result<()> => method::VIRTUAL_DELETE;
+        /// Invokes `route.assign_app`.
+        pub async fn assign_app(&self, params: &AssignAppParams) -> Result<()> => method::ROUTE_ASSIGN_APP;
+        /// Invokes `route.rules.remove`.
+        pub async fn remove_rule(&self, params: &RemoveRuleParams) -> Result<()> => method::ROUTE_RULES_REMOVE;
+        /// Invokes `mixer.set_gain`.
+        pub async fn set_gain(&self, params: &SetGainParams) -> Result<()> => method::MIXER_SET_GAIN;
+        /// Invokes `mixer.set_pan`.
+        pub async fn set_pan(&self, params: &SetPanParams) -> Result<()> => method::MIXER_SET_PAN;
+        /// Invokes `mixer.set_mute`.
+        pub async fn set_mute(&self, params: &ToggleTargetParams) -> Result<()> => method::MIXER_SET_MUTE;
+        /// Invokes `mixer.set_solo`.
+        pub async fn set_solo(&self, params: &ToggleTargetParams) -> Result<()> => method::MIXER_SET_SOLO;
+        /// Invokes `mixer.set_mono`.
+        pub async fn set_mono(&self, params: &ToggleTargetParams) -> Result<()> => method::MIXER_SET_MONO;
+        /// Invokes `mixer.set_send`.
+        pub async fn set_send(&self, params: &SetSendParams) -> Result<()> => method::MIXER_SET_SEND;
+        /// Invokes `dsp.set_bypass`.
+        pub async fn set_bypass(&self, params: &SetBypassParams) -> Result<()> => method::DSP_SET_BYPASS;
+        /// Invokes `dsp.reorder`.
+        pub async fn reorder_effects(&self, params: &ReorderEffectsParams) -> Result<()> => method::DSP_REORDER;
+        /// Invokes `dsp.remove_effect`.
+        pub async fn remove_effect(&self, params: &RemoveEffectParams) -> Result<()> => method::DSP_REMOVE_EFFECT;
+        /// Invokes `dsp.presets.load`.
+        pub async fn load_preset(&self, params: &LoadPresetParams) -> Result<()> => method::DSP_PRESETS_LOAD;
+        /// Invokes `dsp.presets.save`.
+        pub async fn save_preset(&self, params: &SavePresetParams) -> Result<()> => method::DSP_PRESETS_SAVE;
+        /// Invokes `profile.load`.
+        pub async fn load_profile(&self, params: &ProfileNameParams) -> Result<()> => method::PROFILE_LOAD;
+        /// Invokes `profile.save`.
+        pub async fn save_profile(&self, params: &ProfileNameParams) -> Result<()> => method::PROFILE_SAVE;
+        /// Invokes `profile.delete`.
+        pub async fn delete_profile(&self, params: &ProfileNameParams) -> Result<()> => method::PROFILE_DELETE;
+    }
+
+    /// Subscribes to `events.notify` push deltas for `topics`.
+    ///
+    /// # Errors
+    /// Returns [`crate::ClientError`] if the RPC fails.
+    pub async fn subscribe(&self, topics: Vec<EventTopic>) -> Result<()> {
+        self.call_void(method::EVENTS_SUBSCRIBE, &SubscribeParams { topics })
+            .await
+    }
+
+    /// Unsubscribes from `events.notify` push deltas for `topics`.
+    ///
+    /// # Errors
+    /// Returns [`crate::ClientError`] if the RPC fails.
+    pub async fn unsubscribe(&self, topics: Vec<EventTopic>) -> Result<()> {
+        self.call_void(method::EVENTS_UNSUBSCRIBE, &SubscribeParams { topics })
+            .await
+    }
+}
