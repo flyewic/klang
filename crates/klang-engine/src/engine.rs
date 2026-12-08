@@ -327,7 +327,7 @@ impl KlangEngine {
                         next_mute,
                     )
                     .map_err(map_pw_err)?;
-                if let Some(vnode) = self
+                let updated_virtual_id = if let Some(vnode) = self
                     .state
                     .virtual_nodes
                     .iter_mut()
@@ -339,17 +339,26 @@ impl KlangEngine {
                     if let Some(muted) = next_mute {
                         vnode.muted = muted;
                     }
-                }
+                    Some(vnode.id.clone())
+                } else {
+                    None
+                };
                 let rev = self.bump_revision();
-                Ok((
-                    Value::Null,
-                    vec![make_event(
+                let mut events = vec![make_event(
+                    rev,
+                    EventTopic::Graph,
+                    source,
+                    serde_json::json!({ "node_id": p.node_id }),
+                )];
+                if let Some(vid) = updated_virtual_id {
+                    events.push(make_event(
                         rev,
-                        EventTopic::Graph,
+                        EventTopic::Mixer,
                         source,
-                        serde_json::json!({ "node_id": p.node_id }),
-                    )],
-                ))
+                        serde_json::json!({ "target": vid, "node_id": p.node_id }),
+                    ));
+                }
+                Ok((Value::Null, events))
             }
 
             // virtual.*

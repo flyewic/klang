@@ -1116,8 +1116,8 @@ mod tests {
             .unwrap(),
         );
 
-        // graph.set_node_volume on a virtual node must sync VirtualNodeInfo.
-        call(
+        // graph.set_node_volume on a virtual node must sync VirtualNodeInfo and emit Mixer event.
+        let vol_out = call(
             &mut engine,
             ClientSource::Cli,
             method::GRAPH_SET_NODE_VOLUME,
@@ -1128,6 +1128,10 @@ mod tests {
             })
             .unwrap(),
         );
+        assert!(matches!(vol_out.response.outcome, RpcOutcome::Result(_)));
+        let vol_topics: Vec<EventTopic> = vol_out.events.iter().map(|e| e.topic).collect();
+        assert!(vol_topics.contains(&EventTopic::Graph));
+        assert!(vol_topics.contains(&EventTopic::Mixer));
         let vlist: Vec<klang_protocol::VirtualNodeInfo> = call_ok(
             &mut engine,
             ClientSource::Cli,
@@ -1181,7 +1185,7 @@ mod tests {
             .find(|a| a.binary.as_deref() == Some("Discord"))
             .unwrap()
             .node_id;
-        call(
+        let first_assign = call(
             &mut engine,
             ClientSource::Cli,
             method::ROUTE_ASSIGN_APP,
@@ -1192,7 +1196,20 @@ mod tests {
             })
             .unwrap(),
         );
-        call(
+        assert!(matches!(
+            first_assign.response.outcome,
+            RpcOutcome::Result(_)
+        ));
+        let rules_initial: Vec<RoutingRule> = call_ok(
+            &mut engine,
+            ClientSource::Cli,
+            method::ROUTE_RULES_LIST,
+            serde_json::Value::Null,
+        );
+        assert_eq!(rules_initial.len(), 1);
+        assert_eq!(rules_initial[0].target, "comms");
+
+        let second_assign = call(
             &mut engine,
             ClientSource::Cli,
             method::ROUTE_ASSIGN_APP,
@@ -1203,6 +1220,10 @@ mod tests {
             })
             .unwrap(),
         );
+        assert!(matches!(
+            second_assign.response.outcome,
+            RpcOutcome::Result(_)
+        ));
         let rules: Vec<RoutingRule> = call_ok(
             &mut engine,
             ClientSource::Cli,
