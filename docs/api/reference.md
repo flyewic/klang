@@ -17,6 +17,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`profile.*`](#profile) (4 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
+- [`plugins.*`](#plugins) (6 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -638,6 +639,79 @@ Unsubscribe from one or more live event topics.
 
 ---
 
+## `plugins.*` <a id="plugins"></a>
+
+### `plugins.list`
+
+List discovered Tier 1 out-of-process integration plugins and their runtime state.
+
+**Parameters:** None
+
+**Result:** array&lt;[`PluginInfo`](#type-plugininfo)&gt;
+
+### `plugins.status`
+
+Return supervision status for a single integration plugin.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Plugin slug ID. |
+
+**Result:** [`PluginInfo`](#type-plugininfo)
+
+### `plugins.enable`
+
+Enable and start supervision for an integration plugin.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Plugin slug ID. |
+
+**Result:** [`PluginInfo`](#type-plugininfo)
+
+### `plugins.disable`
+
+Disable and cleanly stop a running integration plugin.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Plugin slug ID. |
+
+**Result:** [`PluginInfo`](#type-plugininfo)
+
+### `plugins.reload`
+
+Re-read plugin.toml and restart an enabled integration plugin.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Plugin slug ID. |
+
+**Result:** [`PluginInfo`](#type-plugininfo)
+
+### `plugins.logs`
+
+Return recent captured stderr log lines for an integration plugin.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Plugin slug ID. |
+| `lines` | `uint` (`>= 0`) \| `null` | no | Maximum number of recent stderr lines to return (default `100`). |
+
+**Result:** [`PluginLogsResult`](#type-pluginlogsresult)
+
+---
+
 ## Shared Types
 
 ### `AppStreamInfo` <a id="type-appstreaminfo"></a>
@@ -927,6 +1001,54 @@ High-level classification of a PipeWire node.
 Stereo balance pan in the closed range [-1.0, 1.0].
 
 **Type:** `number` (`-1..=1`)
+
+### `PluginInfo` <a id="type-plugininfo"></a>
+
+Public status summary for one discovered integration plugin.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `api_version` | `string` | yes | Declared Klang plugin API version (e.g. `"1"`). |
+| `description` | `string` | yes | Short description of the plugin's purpose. |
+| `enabled` | `boolean` | yes | Whether the plugin is currently enabled for supervision. |
+| `id` | `string` | yes | Unique lowercase slug identifier from `plugin.toml`. |
+| `last_error` | `string` \| `null` | no | Most recent spawn or exit error message, if any. |
+| `name` | `string` | yes | Human-readable display name. |
+| `pid` | `uint32` (`>= 0`) \| `null` | no | OS process ID when running. |
+| `restart` | [`PluginRestartPolicy`](#type-pluginrestartpolicy) | yes | Configured restart policy. |
+| `restarts` | `uint32` (`>= 0`) | yes | Number of restarts since last enable/reload. |
+| `state` | [`PluginRuntimeState`](#type-pluginruntimestate) | yes | Current runtime state. |
+| `version` | `string` | yes | Plugin semantic version string. |
+
+### `PluginLogsResult` <a id="type-pluginlogsresult"></a>
+
+Captured stderr log lines returned by `plugins.logs`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Plugin slug ID. |
+| `lines` | array&lt;`string`&gt; | yes | Ordered recent stderr lines (oldest to newest). |
+
+### `PluginRestartPolicy` <a id="type-pluginrestartpolicy"></a>
+
+Restart policy declared in a plugin's `plugin.toml` manifest.
+
+**Variants:**
+
+- `"never"`: Never restart automatically after exit.
+- `"on-failure"`: Restart with bounded exponential backoff only on non-zero exit.
+- `"always"`: Always restart with bounded exponential backoff unless disabled.
+
+### `PluginRuntimeState` <a id="type-pluginruntimestate"></a>
+
+Live supervision state of an out-of-process integration plugin.
+
+**Variants:**
+
+- `"stopped"`: Plugin is disabled or stopped cleanly.
+- `"running"`: Plugin child process is currently running.
+- `"backoff"`: Plugin exited and is waiting for exponential backoff before restarting.
+- `"failed"`: Plugin exceeded `max_restarts` or failed to spawn.
 
 ### `PortDirection` <a id="type-portdirection"></a>
 

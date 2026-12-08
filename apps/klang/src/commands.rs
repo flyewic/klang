@@ -8,14 +8,17 @@ use klang_client::KlangClient;
 use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateVirtualParams, Decibels,
     DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams, NodeId,
-    ProfileNameParams, RemoveRuleParams, Revision, SetDefaultParams, SetGainParams, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
+    PluginIdParams, PluginInfo, PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision,
+    SetDefaultParams, SetGainParams, ToggleAction, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
-use crate::cli::{Command, ProfileCommand, RouteCommand, RulesCommand, VirtualCommand};
+use crate::cli::{
+    Command, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, VirtualCommand,
+};
 use crate::output;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,33 +92,11 @@ pub(crate) async fn dispatch(
             input_node,
         } => handle_unlink(client, id, output_node, input_node, mode).await?,
         Command::Default { kind, node_id } => {
-            let kind = VirtualNodeKind::from(kind);
-            client
-                .set_default(&SetDefaultParams {
-                    kind,
-                    node_id: NodeId(node_id),
-                })
-                .await?;
-            mode.emit(
-                &serde_json::json!({ "kind": kind, "node_id": node_id }),
-                |_| println!("set default {kind:?} to node {node_id}"),
-            )?;
+            handle_default(client, kind.into(), node_id, mode).await?;
         }
         Command::Rules { action } => handle_rules(client, action, mode).await?,
         Command::Route { action } => handle_route(client, action, mode).await?,
-        Command::Gain { target, db } => {
-            let gain_db = Decibels::new(db)?;
-            client
-                .set_gain(&SetGainParams {
-                    target: target.clone(),
-                    gain_db,
-                })
-                .await?;
-            mode.emit(
-                &serde_json::json!({ "target": target, "gain_db": gain_db }),
-                |_| println!("{target}: {gain_db}"),
-            )?;
-        }
+        Command::Gain { target, db } => handle_gain(client, target, db, mode).await?,
         Command::Mute { target, action } => {
             handle_toggle(client, "mute", target, action, mode).await?;
         }
@@ -155,6 +136,7 @@ pub(crate) async fn dispatch(
             )
             .await?;
         }
+        Command::Plugin { action } => handle_plugin(client, action, mode).await?,
         Command::Watch { topics } => handle_watch(client, topics, mode).await?,
         Command::Schema => {
             let schema = client.schema().await?;
@@ -162,6 +144,43 @@ pub(crate) async fn dispatch(
         }
     }
     Ok(())
+}
+
+async fn handle_default(
+    client: &KlangClient,
+    kind: VirtualNodeKind,
+    node_id: u32,
+    mode: OutputMode,
+) -> Result<()> {
+    client
+        .set_default(&SetDefaultParams {
+            kind,
+            node_id: NodeId(node_id),
+        })
+        .await?;
+    mode.emit(
+        &serde_json::json!({ "kind": kind, "node_id": node_id }),
+        |_| println!("set default {kind:?} to node {node_id}"),
+    )
+}
+
+async fn handle_gain(
+    client: &KlangClient,
+    target: String,
+    db: f32,
+    mode: OutputMode,
+) -> Result<()> {
+    let gain_db = Decibels::new(db)?;
+    client
+        .set_gain(&SetGainParams {
+            target: target.clone(),
+            gain_db,
+        })
+        .await?;
+    mode.emit(
+        &serde_json::json!({ "target": target, "gain_db": gain_db }),
+        |_| println!("{target}: {gain_db}"),
+    )
 }
 
 async fn handle_link(
@@ -470,6 +489,70 @@ async fn handle_profile(
         }
     }
     Ok(())
+}
+
+async fn handle_plugin(
+    client: &KlangClient,
+    action: PluginCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        PluginCommand::List => {
+            let plugins = client.list_plugins().await?;
+            mode.emit(&plugins, |list| {
+                if list.is_empty() {
+                    println!("no plugins discovered");
+                    return;
+                }
+                for p in list {
+                    print_plugin_line(p);
+                }
+            })?;
+        }
+        PluginCommand::Status { id } => {
+            let info = client.plugin_status(&PluginIdParams { id }).await?;
+            mode.emit(&info, print_plugin_line)?;
+        }
+        PluginCommand::Enable { id } => {
+            let info = client.enable_plugin(&PluginIdParams { id }).await?;
+            mode.emit(&info, print_plugin_line)?;
+        }
+        PluginCommand::Disable { id } => {
+            let info = client.disable_plugin(&PluginIdParams { id }).await?;
+            mode.emit(&info, print_plugin_line)?;
+        }
+        PluginCommand::Reload { id } => {
+            let info = client.reload_plugin(&PluginIdParams { id }).await?;
+            mode.emit(&info, print_plugin_line)?;
+        }
+        PluginCommand::Logs { id, lines } => {
+            let logs = client
+                .plugin_logs(&PluginLogsParams {
+                    id,
+                    lines: Some(lines),
+                })
+                .await?;
+            mode.emit(&logs, |res| {
+                for line in &res.lines {
+                    println!("{}", output::sanitize_terminal(line));
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn print_plugin_line(info: &PluginInfo) {
+    let pid_str = info.pid.map_or_else(|| "-".to_owned(), |p| p.to_string());
+    let enabled = if info.enabled { "enabled" } else { "disabled" };
+    println!(
+        "{}\t{}\t{:?}\tpid={pid_str}\trestarts={}\tv{}",
+        output::sanitize_terminal(&info.id),
+        enabled,
+        info.state,
+        info.restarts,
+        output::sanitize_terminal(&info.version),
+    );
 }
 
 fn toggle_json(control: &str, target: &str, action: ToggleAction) -> serde_json::Value {

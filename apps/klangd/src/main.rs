@@ -1,6 +1,7 @@
 //! `klangd` headless PipeWire audio routing and real-time DSP daemon.
 
 mod engine_actor;
+mod plugins;
 mod server;
 mod telemetry_server;
 
@@ -74,11 +75,7 @@ async fn main() -> Result<()> {
             socket_path.display()
         );
     }
-    let store = args
-        .config_dir
-        .or_else(|| std::env::var_os("KLANG_CONFIG_DIR").map(PathBuf::from))
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(ConfigStore::default_location, ConfigStore::new);
+    let store = resolve_config_store(args.config_dir);
 
     let backend: Box<dyn PipeWireBackend> = if args.mock {
         Box::new(MockPipeWire::seeded_desktop())
@@ -124,6 +121,13 @@ async fn main() -> Result<()> {
         signal_telemetry_tx.send_replace(true);
     });
 
+    let plugins = plugins::PluginSupervisor::new(
+        klang_config::default_plugin_search_dirs(),
+        socket_path.clone(),
+        telemetry_socket_path.clone(),
+        config_root.clone(),
+    );
+
     let telemetry_task = tokio::spawn(async move {
         if let Err(err) = telemetry_server::serve_telemetry_socket(
             &telemetry_socket_path,
@@ -138,7 +142,8 @@ async fn main() -> Result<()> {
 
     let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone()));
 
-    let result = server::serve_control_socket(&socket_path, engine.clone(), shutdown_rx).await;
+    let result =
+        server::serve_control_socket(&socket_path, engine.clone(), plugins, shutdown_rx).await;
     if let Some(handle) = reconcile_task {
         handle.abort();
     }
@@ -155,6 +160,13 @@ async fn main() -> Result<()> {
         warn!(?err, "klang-engine thread panicked on shutdown");
     }
     result
+}
+
+fn resolve_config_store(cli_override: Option<PathBuf>) -> ConfigStore {
+    cli_override
+        .or_else(|| std::env::var_os("KLANG_CONFIG_DIR").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(ConfigStore::default_location, ConfigStore::new)
 }
 
 fn resolve_path(cli: Option<PathBuf>, env_key: &str, default: fn() -> PathBuf) -> PathBuf {

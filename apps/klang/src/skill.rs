@@ -71,6 +71,16 @@ klang --source agent --json undo [count]
 klang --source agent --json redo [count]
 ```
 
+### Integration Plugins
+```sh
+klang --json plugin list
+klang --json plugin status <id>
+klang --json plugin enable <id>
+klang --json plugin disable <id>
+klang --json plugin reload <id>
+klang --json plugin logs <id> [--lines 100]
+```
+
 ### Live Events
 ```sh
 klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status ...]

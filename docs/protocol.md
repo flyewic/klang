@@ -145,6 +145,17 @@ Built cleanly on top of virtual/hardware nodes:
 
 Each `events.notify` payload includes `revision`, `topic`, `source`, and a compact delta so clients stay in sync without polling.
 
+### 10. `plugins.*`: Tier 1 Out-of-Process Integration Plugins
+
+| Method | Description |
+|---|---|
+| `plugins.list` | List discovered integration plugins and their supervision status (`PluginInfo[]`). |
+| `plugins.status` | Inspect status for one plugin (`{ id }` -> `PluginInfo`). |
+| `plugins.enable` | Start supervising an integration plugin (`{ id }` -> `PluginInfo`). |
+| `plugins.disable` | Stop a supervised plugin (`{ id }` -> `PluginInfo`). |
+| `plugins.reload` | Re-read manifest and restart if enabled (`{ id }` -> `PluginInfo`). |
+| `plugins.logs` | Fetch recent captured stderr lines (`{ id, lines? }` -> `{ id, lines }`). |
+
 ---
 
 ## Standard Error Codes

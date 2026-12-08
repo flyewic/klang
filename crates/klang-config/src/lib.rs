@@ -6,6 +6,7 @@
 mod error;
 mod fs;
 mod model;
+mod plugin;
 mod store;
 
 /// Default subdirectory name under `$XDG_CONFIG_HOME`.
@@ -19,6 +20,10 @@ pub use fs::validate_slug;
 pub use model::{
     DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig, RoutingRuleConfig,
     RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
+};
+pub use plugin::{
+    DiscoveredPlugin, PLUGIN_API_VERSION, PluginConfigMeta, PluginManifest, PluginMeta,
+    PluginRestartConfig, PluginRuntimeConfig, default_plugin_search_dirs, discover_plugins,
 };
 pub use store::{ConfigStore, default_config_dir};
 

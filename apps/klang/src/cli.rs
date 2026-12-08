@@ -182,6 +182,13 @@ pub(crate) enum Command {
         operations: Option<String>,
     },
 
+    /// Manage out-of-process Tier 1 integration plugins supervised by `klangd`.
+    Plugin {
+        /// Plugin action.
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
+
     /// Stream live `events.notify` push deltas from `klangd`.
     Watch {
         /// Topics to subscribe to (defaults to all topics).
@@ -303,6 +310,40 @@ pub(crate) enum ProfileCommand {
     Delete {
         /// Profile name.
         name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum PluginCommand {
+    /// List all discovered integration plugins and their status.
+    List,
+    /// Show detailed status for a single plugin.
+    Status {
+        /// Plugin identifier.
+        id: String,
+    },
+    /// Enable and start an integration plugin.
+    Enable {
+        /// Plugin identifier.
+        id: String,
+    },
+    /// Disable and stop an integration plugin.
+    Disable {
+        /// Plugin identifier.
+        id: String,
+    },
+    /// Reload a plugin manifest and restart it if enabled.
+    Reload {
+        /// Plugin identifier.
+        id: String,
+    },
+    /// Show recent stderr log lines captured from a plugin.
+    Logs {
+        /// Plugin identifier.
+        id: String,
+        /// Maximum number of recent lines to display.
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
     },
 }
 

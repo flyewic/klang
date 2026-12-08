@@ -4,11 +4,12 @@ use klang_protocol::{
     AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
     CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspSlot, EventTopic, HistoryEntry,
     ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
-    LoadPresetParams, NodeInfo, PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult,
+    PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema, RemoveEffectParams,
+    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -91,9 +92,21 @@ impl KlangClient {
         pub async fn list_profiles(&self) -> Result<Vec<ProfileSummary>> => method::PROFILE_LIST;
         /// Queries `history.list`.
         pub async fn history(&self) -> Result<Vec<HistoryEntry>> => method::HISTORY_LIST;
+        /// Queries `plugins.list`.
+        pub async fn list_plugins(&self) -> Result<Vec<PluginInfo>> => method::PLUGINS_LIST;
     }
 
     rpc_param_methods! {
+        /// Queries `plugins.status`.
+        pub async fn plugin_status(&self, params: &PluginIdParams) -> Result<PluginInfo> => method::PLUGINS_STATUS;
+        /// Invokes `plugins.enable`.
+        pub async fn enable_plugin(&self, params: &PluginIdParams) -> Result<PluginInfo> => method::PLUGINS_ENABLE;
+        /// Invokes `plugins.disable`.
+        pub async fn disable_plugin(&self, params: &PluginIdParams) -> Result<PluginInfo> => method::PLUGINS_DISABLE;
+        /// Invokes `plugins.reload`.
+        pub async fn reload_plugin(&self, params: &PluginIdParams) -> Result<PluginInfo> => method::PLUGINS_RELOAD;
+        /// Queries `plugins.logs`.
+        pub async fn plugin_logs(&self, params: &PluginLogsParams) -> Result<PluginLogsResult> => method::PLUGINS_LOGS;
         /// Queries `graph.list_nodes`.
         pub async fn list_nodes(&self, params: &ListNodesParams) -> Result<Vec<NodeInfo>> => method::GRAPH_LIST_NODES;
         /// Queries `graph.list_ports`.
