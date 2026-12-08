@@ -10,7 +10,7 @@ use pw::node::{Node, NodeListener};
 use pw::proxy::ProxyListener;
 use pw::spa::utils::result::AsyncSeq;
 
-use crate::error::Result;
+use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId};
 
 pub(super) struct BoundNode {
@@ -109,6 +109,29 @@ impl LiveProxies {
             ready_tx: Some(ready_tx),
             ready_seq: None,
             pending_syncs: Vec::new(),
+        }
+    }
+
+    pub(super) fn fail_all_pending(&mut self, msg: &str) {
+        if let Some(tx) = self.ready_tx.take() {
+            drop(tx.send(Err(PwError::Backend(msg.to_owned()))));
+        }
+        for (_, mut pending) in self.pending_nodes.drain() {
+            if let Some(tx) = pending.reply.take() {
+                drop(tx.send(Err(PwError::Backend(msg.to_owned()))));
+            }
+        }
+        for awaiting in self.awaiting_nodes.drain(..) {
+            drop(awaiting.reply.send(Err(PwError::Backend(msg.to_owned()))));
+        }
+        for (_, reply) in self.pending_syncs.drain(..) {
+            drop(reply.send(Err(PwError::Backend(msg.to_owned()))));
+        }
+        for batch in self.pending_link_batches.drain(..) {
+            for proxy_id in &batch.proxy_ids {
+                self.pending_links.remove(proxy_id);
+            }
+            drop(batch.reply.send(Err(PwError::Backend(msg.to_owned()))));
         }
     }
 

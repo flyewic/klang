@@ -12,7 +12,7 @@ use pw::registry::{GlobalObject, RegistryRc};
 use pw::spa::utils::dict::DictRef;
 use pw::spa::utils::result::AsyncSeq;
 use pw::types::ObjectType;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::PwCommand;
 use super::bindings::{bind_audio_node, bind_default_metadata, bind_settings_metadata};
@@ -59,6 +59,7 @@ pub(super) fn run_pw_thread(
     let graph_core_info = Arc::clone(graph);
     let graph_core_done = Arc::clone(graph);
     let proxies_core_done = Rc::clone(&proxies);
+    let proxies_core_err = Rc::clone(&proxies);
 
     let _core_listener = core
         .add_listener_local()
@@ -83,6 +84,13 @@ pub(super) fn run_pw_thread(
                 return;
             }
             handle_core_done(seq, &proxies_core_done, &graph_core_done);
+        })
+        .error(move |id, seq, res, message| {
+            warn!(id, seq, res, message, "PipeWire core error");
+            if id == PW_ID_CORE {
+                let err_msg = format!("PipeWire core error ({res}): {message}");
+                proxies_core_err.borrow_mut().fail_all_pending(&err_msg);
+            }
         })
         .register();
 
@@ -246,43 +254,31 @@ fn handle_core_done(
 
     try_complete_awaiting_nodes(proxies, graph, Some(seq));
 
-    let completed_syncs: Vec<mpsc::Sender<Result<()>>> = {
-        let mut state = proxies.borrow_mut();
-        let mut done = Vec::new();
-        let mut idx = 0;
-        while idx < state.pending_syncs.len() {
-            if state.pending_syncs.get(idx).is_some_and(|(s, _)| *s == seq) {
-                done.push(state.pending_syncs.remove(idx).1);
-            } else {
-                idx += 1;
-            }
-        }
-        done
-    };
-    for reply in completed_syncs {
+    let completed_syncs =
+        drain_matching(&mut proxies.borrow_mut().pending_syncs, |(s, _)| *s == seq);
+    for (_, reply) in completed_syncs {
         drop(reply.send(Ok(())));
     }
 
-    let completed_batches: Vec<PendingLinkBatch> = {
-        let mut state = proxies.borrow_mut();
-        let mut done = Vec::new();
-        let mut idx = 0;
-        while idx < state.pending_link_batches.len() {
-            if state
-                .pending_link_batches
-                .get(idx)
-                .is_some_and(|b| b.sync_seq == seq)
-            {
-                done.push(state.pending_link_batches.remove(idx));
-            } else {
-                idx += 1;
-            }
-        }
-        done
-    };
+    let completed_batches = drain_matching(&mut proxies.borrow_mut().pending_link_batches, |b| {
+        b.sync_seq == seq
+    });
     for batch in completed_batches {
         complete_link_batch(batch, proxies);
     }
+}
+
+fn drain_matching<T>(items: &mut Vec<T>, pred: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut matched = Vec::new();
+    let mut idx = 0;
+    while idx < items.len() {
+        if items.get(idx).is_some_and(&pred) {
+            matched.push(items.remove(idx));
+        } else {
+            idx += 1;
+        }
+    }
+    matched
 }
 
 fn complete_link_batch(batch: PendingLinkBatch, proxies: &Rc<RefCell<LiveProxies>>) {
@@ -321,7 +317,7 @@ pub(super) fn try_complete_awaiting_nodes(
     let Ok(guard) = graph.read() else {
         return;
     };
-    let mut ready_replies: Vec<(mpsc::Sender<Result<NodeId>>, NodeId)> = Vec::new();
+    let mut ready_replies: Vec<(mpsc::Sender<Result<NodeId>>, Result<NodeId>)> = Vec::new();
     {
         let mut state = proxies.borrow_mut();
         if let Some(seq) = completed_seq {
@@ -333,27 +329,33 @@ pub(super) fn try_complete_awaiting_nodes(
         }
         let mut idx = 0;
         while idx < state.awaiting_nodes.len() {
-            let is_ready = state.awaiting_nodes.get(idx).is_some_and(|awaiting| {
+            let outcome = state.awaiting_nodes.get(idx).and_then(|awaiting| {
                 if guard.node(awaiting.global_id).is_none() {
-                    return false;
+                    return awaiting.synced.then(|| {
+                        Err(PwError::Backend(format!(
+                            "virtual node {} did not appear in PipeWire registry before sync",
+                            awaiting.global_id
+                        )))
+                    });
                 }
                 let port_count = guard
                     .ports
                     .iter()
                     .filter(|p| p.node_id == awaiting.global_id)
                     .count();
-                port_count >= awaiting.expected_ports || awaiting.synced
+                (port_count >= awaiting.expected_ports || awaiting.synced)
+                    .then_some(Ok(awaiting.global_id))
             });
-            if is_ready {
+            if let Some(result) = outcome {
                 let item = state.awaiting_nodes.remove(idx);
-                ready_replies.push((item.reply, item.global_id));
+                ready_replies.push((item.reply, result));
             } else {
                 idx += 1;
             }
         }
     }
     drop(guard);
-    for (reply, global_id) in ready_replies {
-        drop(reply.send(Ok(global_id)));
+    for (reply, result) in ready_replies {
+        drop(reply.send(result));
     }
 }

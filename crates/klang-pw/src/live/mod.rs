@@ -20,6 +20,7 @@ mod thread;
 use std::fmt;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self as std_thread, JoinHandle};
+use std::time::Duration;
 
 use pipewire as pw;
 use tracing::{debug, warn};
@@ -27,6 +28,8 @@ use tracing::{debug, warn};
 use crate::PipeWireBackend;
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind, VirtualNodeSpec};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) enum PwCommand {
     CreateVirtualNode {
@@ -111,7 +114,7 @@ impl LivePipeWire {
             })
             .map_err(|err| PwError::Backend(err.to_string()))?;
 
-        match ready_rx.recv() {
+        match ready_rx.recv_timeout(COMMAND_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 tx: pw_tx,
                 graph,
@@ -121,7 +124,14 @@ impl LivePipeWire {
                 drop(handle.join());
                 Err(err)
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                drop(pw_tx.send(PwCommand::Shutdown));
+                drop(handle.join());
+                Err(PwError::Backend(
+                    "timed out waiting for PipeWire initial registry sync".to_owned(),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 drop(handle.join());
                 Err(PwError::Backend(
                     "PipeWire thread exited before ready".to_owned(),
@@ -135,8 +145,14 @@ impl LivePipeWire {
         self.tx
             .send(build(reply))
             .map_err(|_err| PwError::Backend("PipeWire thread disconnected".to_owned()))?;
-        rx.recv()
-            .map_err(|_err| PwError::Backend("PipeWire thread dropped reply".to_owned()))?
+        rx.recv_timeout(COMMAND_TIMEOUT).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => {
+                PwError::Backend("PipeWire command timed out".to_owned())
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                PwError::Backend("PipeWire thread dropped reply".to_owned())
+            }
+        })?
     }
 }
 

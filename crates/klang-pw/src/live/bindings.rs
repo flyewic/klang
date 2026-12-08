@@ -53,30 +53,24 @@ pub(super) fn bind_default_metadata(
                         node.target_object = target;
                     }
                 }
-                Some("default.audio.sink") if subject == 0 => {
-                    state.metadata_state.default_sink_name =
-                        value.and_then(parse_default_node_name);
-                    if let Ok(mut guard) = graph_meta.write() {
-                        state.metadata_state.resolve_defaults(&mut guard);
+                Some(
+                    key_name @ ("default.audio.sink"
+                    | "default.configured.audio.sink"
+                    | "default.audio.source"
+                    | "default.configured.audio.source"),
+                ) if subject == 0 => {
+                    let parsed = value.and_then(parse_default_node_name);
+                    match key_name {
+                        "default.audio.sink" => state.metadata_state.default_sink_name = parsed,
+                        "default.configured.audio.sink" => {
+                            state.metadata_state.configured_sink_name = parsed;
+                        }
+                        "default.audio.source" => state.metadata_state.default_source_name = parsed,
+                        "default.configured.audio.source" => {
+                            state.metadata_state.configured_source_name = parsed;
+                        }
+                        _ => {}
                     }
-                }
-                Some("default.configured.audio.sink") if subject == 0 => {
-                    state.metadata_state.configured_sink_name =
-                        value.and_then(parse_default_node_name);
-                    if let Ok(mut guard) = graph_meta.write() {
-                        state.metadata_state.resolve_defaults(&mut guard);
-                    }
-                }
-                Some("default.audio.source") if subject == 0 => {
-                    state.metadata_state.default_source_name =
-                        value.and_then(parse_default_node_name);
-                    if let Ok(mut guard) = graph_meta.write() {
-                        state.metadata_state.resolve_defaults(&mut guard);
-                    }
-                }
-                Some("default.configured.audio.source") if subject == 0 => {
-                    state.metadata_state.configured_source_name =
-                        value.and_then(parse_default_node_name);
                     if let Ok(mut guard) = graph_meta.write() {
                         state.metadata_state.resolve_defaults(&mut guard);
                     }

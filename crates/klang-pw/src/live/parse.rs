@@ -13,25 +13,9 @@ pub(super) fn parse_nonzero_u32(raw: &str) -> Option<u32> {
 /// Extracts the `"name"` string value from PipeWire's default node metadata JSON
 /// (e.g. `{"name":"alsa_output.usb-headphones"}`).
 pub(super) fn parse_default_node_name(json: &str) -> Option<String> {
-    let key_pos = json.find("\"name\"")?;
-    let after_key = json.get(key_pos + "\"name\"".len()..)?;
-    let colon_pos = after_key.find(':')?;
-    let after_colon = after_key.get(colon_pos + 1..)?.trim_start();
-    let rest = after_colon.strip_prefix('"')?;
-
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return (!out.is_empty()).then_some(out),
-            '\\' => {
-                let escaped = chars.next()?;
-                out.push(escaped);
-            }
-            other => out.push(other),
-        }
-    }
-    None
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let name = val.get("name")?.as_str()?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn is_klang_managed_node(name: &str, managed_prop: Option<&str>) -> bool {
@@ -53,8 +37,8 @@ pub(super) fn parse_node(id: u32, props: &DictRef) -> Option<PwNode> {
     let media_class = match raw_class {
         "Audio/Sink" if klang_managed => MediaClass::VirtualSink,
         "Audio/Sink" => MediaClass::AudioSink,
-        "Audio/Source/Virtual" => MediaClass::VirtualSource,
-        "Audio/Source" => MediaClass::AudioSource,
+        "Audio/Source/Virtual" if klang_managed => MediaClass::VirtualSource,
+        "Audio/Source" | "Audio/Source/Virtual" => MediaClass::AudioSource,
         "Stream/Output/Audio" => MediaClass::StreamOutputAudio,
         "Stream/Input/Audio" => MediaClass::StreamInputAudio,
         _ => return None,
@@ -131,6 +115,10 @@ mod tests {
         assert_eq!(
             parse_default_node_name(r#"{ "name" : "klang.sink.\"comms\"" }"#).as_deref(),
             Some(r#"klang.sink."comms""#)
+        );
+        assert_eq!(
+            parse_default_node_name(r#"{"name":"line1\n\u0041"}"#).as_deref(),
+            Some("line1\nA")
         );
         assert_eq!(parse_default_node_name(r#"{"name":""}"#), None);
         assert_eq!(parse_default_node_name("{}"), None);

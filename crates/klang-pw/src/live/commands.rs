@@ -42,6 +42,14 @@ pub(super) fn handle_pw_command(
         }
         PwCommand::DestroyVirtualNode { id, reply } => {
             let res = if proxies.borrow_mut().managed_nodes.remove(&id).is_some() {
+                proxies.borrow_mut().bound_nodes.remove(&id);
+                if let Ok(mut guard) = graph.write() {
+                    guard.nodes.retain(|n| n.id != id);
+                    guard.ports.retain(|p| p.node_id != id);
+                    guard
+                        .links
+                        .retain(|l| l.output_node != id && l.input_node != id);
+                }
                 Ok(())
             } else {
                 let exists = graph.read().is_ok_and(|guard| guard.node(id).is_some());
@@ -231,6 +239,11 @@ fn create_live_links(
         let link = match core.create_object::<Link>("link-factory", &props) {
             Ok(link) => link,
             Err(err) => {
+                let mut state = proxies.borrow_mut();
+                for created_id in &proxy_ids {
+                    state.pending_links.remove(created_id);
+                }
+                drop(state);
                 drop(reply.send(Err(PwError::Backend(format!(
                     "create_object link-factory failed: {err}"
                 )))));
@@ -290,6 +303,11 @@ fn create_live_links(
                 });
         }
         Err(err) => {
+            let mut state = proxies.borrow_mut();
+            for created_id in &proxy_ids {
+                state.pending_links.remove(created_id);
+            }
+            drop(state);
             drop(reply.send(Err(PwError::Backend(format!(
                 "PipeWire sync after link creation failed: {err}"
             )))));
@@ -376,8 +394,7 @@ fn set_live_default_node(
         VirtualNodeKind::Sink => "default.configured.audio.sink",
         VirtualNodeKind::Source => "default.configured.audio.source",
     };
-    let escaped = node_name.replace('\\', "\\\\").replace('"', "\\\"");
-    let json = format!("{{\"name\":\"{escaped}\"}}");
+    let json = serde_json::json!({ "name": node_name }).to_string();
     meta.set_property(0, key, Some("Spa:String:JSON"), Some(json.as_str()));
     Ok(())
 }
