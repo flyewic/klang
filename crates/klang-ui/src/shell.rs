@@ -79,6 +79,7 @@ pub struct KlangApp {
     chrome: WindowChrome,
     applied_theme: Option<ThemeMode>,
     on_frame: Option<FrameHook>,
+    on_after_frame: Option<FrameHook>,
 }
 
 impl std::fmt::Debug for KlangApp {
@@ -98,6 +99,7 @@ impl KlangApp {
             chrome: WindowChrome::System,
             applied_theme: None,
             on_frame: None,
+            on_after_frame: None,
         }
     }
 
@@ -108,10 +110,17 @@ impl KlangApp {
         self
     }
 
-    /// Registers a per-frame callback used by `klang-gui` to bridge async `klang-client` I/O.
+    /// Registers a pre-frame callback used by `klang-gui` to apply incoming daemon updates.
     #[must_use]
     pub fn with_frame_hook(mut self, hook: FrameHook) -> Self {
         self.on_frame = Some(hook);
+        self
+    }
+
+    /// Registers a post-frame callback used by `klang-gui` to flush commands on the same frame.
+    #[must_use]
+    pub fn with_after_frame_hook(mut self, hook: FrameHook) -> Self {
+        self.on_after_frame = Some(hook);
         self
     }
 }
@@ -164,6 +173,10 @@ impl App for KlangApp {
                     });
             }
         });
+
+        if let Some(hook) = &mut self.on_after_frame {
+            hook(&mut self.state, ui);
+        }
     }
 }
 
