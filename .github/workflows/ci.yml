@@ -49,6 +49,21 @@ jobs:
       - name: Run cargo-deny
         run: cargo deny check
 
+  nix:
+    name: Nix flake check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Setup Nix cache
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+
+      - name: Check flake evaluation and builds
+        run: nix flake check
+
   commit-lint:
     name: Commit message lint
     if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
