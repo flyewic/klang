@@ -135,9 +135,24 @@ impl fmt::Display for Decibels {
 }
 
 /// Stereo balance pan in the closed range `[-1.0, 1.0]`.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct Pan(f32);
+
+impl JsonSchema for Pan {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Pan")
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "number",
+            "minimum": -1.0,
+            "maximum": 1.0,
+            "description": "Stereo balance pan in the closed range [-1.0, 1.0]."
+        })
+    }
+}
 
 impl Pan {
     /// Centered stereo pan (`0.0`).

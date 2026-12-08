@@ -334,6 +334,8 @@ mod tests {
         }
 
         let serialized = serde_json::to_string(&schema).unwrap();
+        assert!(serialized.contains("\"minimum\":-1.0"));
+        assert!(serialized.contains("\"maximum\":1.0"));
         let decoded: ProtocolSchema = serde_json::from_str(&serialized).unwrap();
         assert_eq!(decoded, schema);
     }
