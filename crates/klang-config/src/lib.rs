@@ -10,6 +10,9 @@ mod store;
 /// Default subdirectory name under `$XDG_CONFIG_HOME`.
 pub const CONFIG_DIR_NAME: &str = "klang";
 
+/// System-wide read-only fallback configuration directory.
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/klang";
+
 pub use error::{ConfigError, Result};
 pub use model::{
     DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig, RoutingRuleConfig,

@@ -57,4 +57,13 @@ pub enum ConfigError {
         /// Missing item name.
         name: String,
     },
+
+    /// Target config file or directory is read-only (e.g. Nix store symlink or `/etc/klang`).
+    #[error("config path {} is read-only: {reason}", path.display())]
+    ReadOnly {
+        /// Path that could not be modified.
+        path: PathBuf,
+        /// Human-readable explanation.
+        reason: &'static str,
+    },
 }

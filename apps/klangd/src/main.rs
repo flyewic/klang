@@ -1,18 +1,46 @@
-//! `klangd` — headless PipeWire audio routing and real-time DSP daemon.
+//! `klangd` headless PipeWire audio routing and real-time DSP daemon.
 
 mod server;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use clap::Parser;
 use klang_config::ConfigStore;
 use klang_engine::KlangEngine;
 use klang_protocol::default_control_socket_path;
-use klang_pw::MockPipeWire;
+use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock};
 use tokio::sync::oneshot;
-use tracing::info;
+use tokio::time::MissedTickBehavior;
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
+
+const LIVE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Headless PipeWire audio routing and real-time DSP daemon.
+#[derive(Debug, Parser)]
+#[command(name = "klangd", version, about = "Headless PipeWire audio daemon")]
+struct Args {
+    /// Override control socket path (defaults to `$KLANG_CONTROL_SOCKET` or
+    /// `$XDG_RUNTIME_DIR/klang/control.sock`).
+    #[arg(long)]
+    socket: Option<PathBuf>,
+
+    /// Override configuration directory (defaults to `$KLANG_CONFIG_DIR` or
+    /// `$XDG_CONFIG_HOME/klang` with `/etc/klang` fallback).
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+
+    /// Load and reconcile a specific profile on startup instead of `default_profile`.
+    #[arg(long)]
+    profile: Option<String>,
+
+    /// Force the in-memory mock PipeWire backend instead of connecting to live PipeWire.
+    #[arg(long)]
+    mock: bool,
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -22,26 +50,48 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let socket_path = std::env::var_os("KLANG_CONTROL_SOCKET")
-        .filter(|v| !v.is_empty())
-        .map_or_else(default_control_socket_path, PathBuf::from);
-    let store = std::env::var_os("KLANG_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
+    let args = Args::parse();
+    let socket_path = args
+        .socket
+        .or_else(|| std::env::var_os("KLANG_CONTROL_SOCKET").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(default_control_socket_path);
+    let store = args
+        .config_dir
+        .or_else(|| std::env::var_os("KLANG_CONFIG_DIR").map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(ConfigStore::default_location, ConfigStore::new);
 
+    let backend: Box<dyn PipeWireBackend> = if args.mock {
+        Box::new(MockPipeWire::seeded_desktop())
+    } else {
+        connect_or_mock()
+    };
+
+    let config_root = store.root().to_path_buf();
+    let engine = match KlangEngine::with_startup_profile(backend, store, args.profile.as_deref()) {
+        Ok(engine) => engine,
+        Err(err) => {
+            let name = args.profile.as_deref().unwrap_or("default");
+            bail!("failed to load startup profile {name:?}: {}", err.message);
+        }
+    };
+
+    let is_live = engine.is_live();
+    let active_profile = engine.active_profile().map(str::to_owned);
     let (proto, _cfg, _pw, rate, effects) = klang_engine::engine_banner();
     info!(
         protocol = proto,
         sample_rate = rate,
         effects,
+        live_pipewire = is_live,
+        config_dir = %config_root.display(),
+        active_profile = active_profile.as_deref().unwrap_or("none"),
         socket = %socket_path.display(),
         "starting klangd"
     );
 
-    let engine = Arc::new(Mutex::new(KlangEngine::new(
-        Box::new(MockPipeWire::seeded_desktop()),
-        store,
-    )));
+    let engine = Arc::new(Mutex::new(engine));
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -51,7 +101,38 @@ async fn main() -> Result<()> {
         }
     });
 
-    server::serve_control_socket(&socket_path, engine, shutdown_rx).await
+    let reconcile_task = is_live.then(|| {
+        let reconcile_engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(LIVE_RECONCILE_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match reconcile_engine.lock() {
+                    Ok(mut guard) => match guard.reconcile_streams() {
+                        Ok(updated) if updated > 0 => {
+                            debug!(updated, "auto-routed active streams");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err.message, code = ?err.code, "periodic stream reconciliation failed");
+                        }
+                    },
+                    Err(err) => {
+                        warn!(error = %err, "engine lock poisoned during reconciliation");
+                        break;
+                    }
+                }
+            }
+        })
+    });
+
+    let result = server::serve_control_socket(&socket_path, engine, shutdown_rx).await;
+    if let Some(handle) = reconcile_task {
+        handle.abort();
+    }
+    result
 }
 
 async fn wait_for_shutdown_signal() {
@@ -76,5 +157,30 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags_cleanly() {
+        let args = Args::try_parse_from([
+            "klangd",
+            "--socket",
+            "/tmp/klang-test.sock",
+            "--config-dir",
+            "/tmp/klang-cfg",
+            "--profile",
+            "gaming",
+            "--mock",
+        ])
+        .unwrap();
+
+        assert_eq!(args.socket, Some(PathBuf::from("/tmp/klang-test.sock")));
+        assert_eq!(args.config_dir, Some(PathBuf::from("/tmp/klang-cfg")));
+        assert_eq!(args.profile.as_deref(), Some("gaming"));
+        assert!(args.mock);
     }
 }

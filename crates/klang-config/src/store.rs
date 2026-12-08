@@ -9,9 +9,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 
-use crate::CONFIG_DIR_NAME;
 use crate::error::{ConfigError, Result};
 use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
+use crate::{CONFIG_DIR_NAME, SYSTEM_CONFIG_DIR};
 
 /// Returns the default Klang configuration root (`$XDG_CONFIG_HOME/klang` or `~/.config/klang`).
 ///
@@ -40,31 +40,58 @@ fn resolve_config_dir(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> 
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     root: PathBuf,
+    fallback_root: Option<PathBuf>,
 }
 
 impl ConfigStore {
-    /// Creates a [`ConfigStore`] rooted at `root`.
+    /// Creates a [`ConfigStore`] rooted at `root` with no fallback directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            fallback_root: None,
+        }
     }
 
-    /// Creates a [`ConfigStore`] at [`default_config_dir`].
+    /// Creates a [`ConfigStore`] rooted at `root` with a read-only `fallback_root`
+    /// (typically `/etc/klang`).
+    pub fn with_fallback(root: impl Into<PathBuf>, fallback_root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            fallback_root: Some(fallback_root.into()),
+        }
+    }
+
+    /// Creates a [`ConfigStore`] at [`default_config_dir`] with [`SYSTEM_CONFIG_DIR`] (`/etc/klang`)
+    /// as read-only fallback.
     pub fn default_location() -> Self {
-        Self::new(default_config_dir())
+        Self::with_fallback(default_config_dir(), SYSTEM_CONFIG_DIR)
     }
 
-    /// Returns the root directory of this store.
+    /// Returns the primary root directory of this store.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Loads `config.toml`, returning [`GlobalConfig::default`] when the file does not exist yet.
+    /// Returns the optional read-only fallback directory of this store.
+    pub fn fallback_root(&self) -> Option<&Path> {
+        self.fallback_root.as_deref()
+    }
+
+    /// Loads `config.toml`, checking the primary root first and then the fallback root.
+    /// Returns [`GlobalConfig::default`] when the file does not exist in either location.
     ///
     /// # Errors
     /// Returns [`ConfigError`] if reading, parsing, or validating fails.
     pub fn load_global(&self) -> Result<GlobalConfig> {
-        let path = self.root.join("config.toml");
-        let Some(cfg): Option<GlobalConfig> = read_toml_optional(&path)? else {
+        let primary = self.root.join("config.toml");
+        let parsed: Option<GlobalConfig> = match read_toml_optional(&primary)? {
+            Some(cfg) => Some(cfg),
+            None => match &self.fallback_root {
+                Some(fallback) => read_toml_optional(&fallback.join("config.toml"))?,
+                None => None,
+            },
+        };
+        let Some(cfg) = parsed else {
             return Ok(GlobalConfig::default());
         };
         cfg.validate()?;
@@ -80,22 +107,37 @@ impl ConfigStore {
         write_toml_atomic(&self.root.join("config.toml"), config)
     }
 
-    /// Lists saved profile names in sorted order.
+    /// Lists saved profile names across primary and fallback directories in sorted order.
     ///
     /// # Errors
-    /// Returns [`ConfigError::Io`] if the `profiles/` directory cannot be read.
+    /// Returns [`ConfigError::Io`] if a `profiles/` directory cannot be read.
     pub fn list_profiles(&self) -> Result<Vec<String>> {
-        list_toml_stems(&self.root.join("profiles"))
+        let mut names = list_toml_stems(&self.root.join("profiles"))?;
+        if let Some(fallback) = &self.fallback_root {
+            names.extend(list_toml_stems(&fallback.join("profiles"))?);
+            names.sort();
+            names.dedup();
+        }
+        Ok(names)
     }
 
-    /// Loads `profiles/<name>.toml`.
+    /// Loads `profiles/<name>.toml`, checking primary root first and then fallback root.
     ///
     /// # Errors
     /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or parse/validation errors.
     pub fn load_profile(&self, name: &str) -> Result<ProfileConfig> {
         validate_slug("profile", name)?;
-        let path = self.profile_path(name);
-        let Some(profile): Option<ProfileConfig> = read_toml_optional(&path)? else {
+        let primary = self.profile_path(name);
+        let parsed: Option<ProfileConfig> = match read_toml_optional(&primary)? {
+            Some(profile) => Some(profile),
+            None => match &self.fallback_root {
+                Some(fallback) => {
+                    read_toml_optional(&fallback.join("profiles").join(format!("{name}.toml")))?
+                }
+                None => None,
+            },
+        };
+        let Some(profile) = parsed else {
             return Err(ConfigError::NotFound {
                 kind: "profile",
                 name: name.to_owned(),
@@ -108,48 +150,83 @@ impl ConfigStore {
     /// Atomically saves `profiles/<name>.toml`.
     ///
     /// # Errors
-    /// Returns [`ConfigError`] if `name` or `profile` is invalid or writing fails.
+    /// Returns [`ConfigError`] if `name` or `profile` is invalid, read-only, or writing fails.
     pub fn save_profile(&self, name: &str, profile: &ProfileConfig) -> Result<()> {
         validate_slug("profile", name)?;
         profile.validate()?;
         write_toml_atomic(&self.profile_path(name), profile)
     }
 
-    /// Deletes `profiles/<name>.toml`.
+    /// Deletes `profiles/<name>.toml` from the primary root.
     ///
     /// # Errors
-    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or I/O errors.
+    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], [`ConfigError::ReadOnly`],
+    /// or I/O errors.
     pub fn delete_profile(&self, name: &str) -> Result<()> {
         validate_slug("profile", name)?;
         let path = self.profile_path(name);
+        ensure_writable_target(&path)?;
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
-            Err(source) if source.kind() == ErrorKind::NotFound => Err(ConfigError::NotFound {
-                kind: "profile",
-                name: name.to_owned(),
+            Err(source) if source.kind() == ErrorKind::NotFound => {
+                if let Some(fallback) = &self.fallback_root {
+                    let fb_path = fallback.join("profiles").join(format!("{name}.toml"));
+                    if fb_path.exists() {
+                        return Err(ConfigError::ReadOnly {
+                            path: fb_path,
+                            reason: "profile is defined in system fallback config and cannot be deleted",
+                        });
+                    }
+                }
+                Err(ConfigError::NotFound {
+                    kind: "profile",
+                    name: name.to_owned(),
+                })
+            }
+            Err(source) if is_readonly_io_error(&source) => Err(ConfigError::ReadOnly {
+                path,
+                reason: "filesystem or directory is read-only",
             }),
             Err(source) => Err(ConfigError::Io { path, source }),
         }
     }
 
-    /// Lists saved preset names for `effect` under `presets/<effect>/`.
+    /// Lists saved preset names for `effect` under `presets/<effect>/` across primary and fallback.
     ///
     /// # Errors
     /// Returns [`ConfigError::InvalidName`] or [`ConfigError::Io`].
     pub fn list_presets(&self, effect: &str) -> Result<Vec<String>> {
         validate_slug("effect", effect)?;
-        list_toml_stems(&self.root.join("presets").join(effect))
+        let mut names = list_toml_stems(&self.root.join("presets").join(effect))?;
+        if let Some(fallback) = &self.fallback_root {
+            names.extend(list_toml_stems(&fallback.join("presets").join(effect))?);
+            names.sort();
+            names.dedup();
+        }
+        Ok(names)
     }
 
-    /// Loads `presets/<effect>/<name>.toml`.
+    /// Loads `presets/<effect>/<name>.toml`, checking primary root first and then fallback root.
     ///
     /// # Errors
     /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or parse/validation errors.
     pub fn load_preset(&self, effect: &str, name: &str) -> Result<EffectPresetConfig> {
         validate_slug("effect", effect)?;
         validate_slug("preset", name)?;
-        let path = self.preset_path(effect, name);
-        let Some(preset): Option<EffectPresetConfig> = read_toml_optional(&path)? else {
+        let primary = self.preset_path(effect, name);
+        let parsed: Option<EffectPresetConfig> = match read_toml_optional(&primary)? {
+            Some(preset) => Some(preset),
+            None => match &self.fallback_root {
+                Some(fallback) => read_toml_optional(
+                    &fallback
+                        .join("presets")
+                        .join(effect)
+                        .join(format!("{name}.toml")),
+                )?,
+                None => None,
+            },
+        };
+        let Some(preset) = parsed else {
             return Err(ConfigError::NotFound {
                 kind: "preset",
                 name: format!("{effect}/{name}"),
@@ -243,17 +320,91 @@ fn read_toml_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     Ok(Some(parsed))
 }
 
+fn is_readonly_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Refuses to overwrite or unlink declaratively managed read-only symlinks (e.g. Nix store links).
+fn ensure_writable_target(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                match fs::metadata(path) {
+                    Ok(target_meta) if target_meta.permissions().readonly() => {
+                        return Err(ConfigError::ReadOnly {
+                            path: path.to_path_buf(),
+                            reason: "managed symlink points to a read-only file (e.g. Nix store)",
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(source) if source.kind() == ErrorKind::NotFound => {}
+                    Err(source) if is_readonly_io_error(&source) => {
+                        return Err(ConfigError::ReadOnly {
+                            path: path.to_path_buf(),
+                            reason: "symlink target is not accessible for writing",
+                        });
+                    }
+                    Err(source) => {
+                        return Err(ConfigError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
+                }
+            } else if meta.permissions().readonly() {
+                return Err(ConfigError::ReadOnly {
+                    path: path.to_path_buf(),
+                    reason: "target file is read-only",
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) if is_readonly_io_error(&source) => Err(ConfigError::ReadOnly {
+            path: path.to_path_buf(),
+            reason: "config directory or parent path is not writable",
+        }),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    ensure_writable_target(path)?;
+
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-        path: parent.to_path_buf(),
-        source,
+    fs::create_dir_all(parent).map_err(|source| {
+        if is_readonly_io_error(&source) {
+            ConfigError::ReadOnly {
+                path: parent.to_path_buf(),
+                reason: "config directory is read-only",
+            }
+        } else {
+            ConfigError::Io {
+                path: parent.to_path_buf(),
+                source,
+            }
+        }
     })?;
 
     let rendered = toml::to_string_pretty(value)?;
-    let mut temp = NamedTempFile::new_in(parent).map_err(|source| ConfigError::Io {
-        path: parent.to_path_buf(),
-        source,
+    let mut temp = NamedTempFile::new_in(parent).map_err(|source| {
+        if is_readonly_io_error(&source) {
+            ConfigError::ReadOnly {
+                path: parent.to_path_buf(),
+                reason: "config directory is read-only",
+            }
+        } else {
+            ConfigError::Io {
+                path: parent.to_path_buf(),
+                source,
+            }
+        }
     })?;
     temp.write_all(rendered.as_bytes())
         .map_err(|source| ConfigError::Io {
@@ -266,9 +417,18 @@ fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             path: path.to_path_buf(),
             source,
         })?;
-    temp.persist(path).map_err(|err| ConfigError::Io {
-        path: path.to_path_buf(),
-        source: err.error,
+    temp.persist(path).map_err(|err| {
+        if is_readonly_io_error(&err.error) {
+            ConfigError::ReadOnly {
+                path: path.to_path_buf(),
+                reason: "config path is read-only",
+            }
+        } else {
+            ConfigError::Io {
+                path: path.to_path_buf(),
+                source: err.error,
+            }
+        }
     })?;
     Ok(())
 }
@@ -378,6 +538,85 @@ mod tests {
         assert!(matches!(
             store.load_preset("gain", "tampered"),
             Err(ConfigError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn fallback_store_reads_system_files_and_prefers_primary() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let fallback_dir = tempfile::tempdir().unwrap();
+
+        let fallback_store = ConfigStore::new(fallback_dir.path());
+        fallback_store
+            .save_global(&GlobalConfig {
+                default_profile: "system-default".to_owned(),
+                max_gain_db: 3.0,
+                ..GlobalConfig::default()
+            })
+            .unwrap();
+        fallback_store
+            .save_profile("system-default", &ProfileConfig::default())
+            .unwrap();
+        fallback_store
+            .save_profile("shared", &ProfileConfig::default())
+            .unwrap();
+
+        let store = ConfigStore::with_fallback(primary_dir.path(), fallback_dir.path());
+        assert_eq!(
+            store.load_global().unwrap().default_profile,
+            "system-default"
+        );
+        assert_eq!(
+            store.list_profiles().unwrap(),
+            vec!["shared".to_owned(), "system-default".to_owned()]
+        );
+        assert!(store.load_profile("system-default").is_ok());
+
+        // Deleting a profile that only exists in the system fallback returns ReadOnly.
+        assert!(matches!(
+            store.delete_profile("system-default"),
+            Err(ConfigError::ReadOnly { .. })
+        ));
+
+        // Saving in primary overrides fallback on reads.
+        store
+            .save_global(&GlobalConfig {
+                default_profile: "user-override".to_owned(),
+                max_gain_db: 6.0,
+                ..GlobalConfig::default()
+            })
+            .unwrap();
+        assert_eq!(
+            store.load_global().unwrap().default_profile,
+            "user-override"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_symlink_blocks_overwrite_and_delete() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let nix_store_sim = tempfile::tempdir().unwrap();
+
+        let ro_target = nix_store_sim.path().join("gaming.toml");
+        fs::write(&ro_target, "virtual_nodes = []\nrules = []\n").unwrap();
+        fs::set_permissions(&ro_target, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let profiles_dir = store_dir.path().join("profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+        std::os::unix::fs::symlink(&ro_target, profiles_dir.join("gaming.toml")).unwrap();
+
+        let store = ConfigStore::new(store_dir.path());
+        assert!(store.load_profile("gaming").is_ok());
+        assert!(matches!(
+            store.save_profile("gaming", &ProfileConfig::default()),
+            Err(ConfigError::ReadOnly { .. })
+        ));
+        assert!(matches!(
+            store.delete_profile("gaming"),
+            Err(ConfigError::ReadOnly { .. })
         ));
     }
 }
