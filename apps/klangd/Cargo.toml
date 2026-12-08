@@ -10,6 +10,7 @@ publish = false
 anyhow.workspace = true
 clap.workspace = true
 klang-config.workspace = true
+klang-dsp.workspace = true
 klang-engine.workspace = true
 klang-protocol.workspace = true
 klang-pw.workspace = true

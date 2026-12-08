@@ -347,6 +347,9 @@ async fn process_line(
     if ScriptHost::handles_method(&req.method) {
         return scripts.handle_request(&req).await;
     }
+    if req.method == method::DSP_PLUGINS_LIST {
+        return handle_dsp_plugins_list(req.id).await;
+    }
 
     let outcome = engine.handle_request(*client_source, req).await;
 
@@ -354,6 +357,49 @@ async fn process_line(
         drop(events_tx.send(event));
     }
     outcome.response
+}
+
+async fn handle_dsp_plugins_list(id: klang_protocol::RequestId) -> RpcResponse {
+    match tokio::task::spawn_blocking(klang_dsp::discover_external_dsp_plugins).await {
+        Ok(discovered) => {
+            let list: Vec<klang_protocol::DspPluginInfo> = discovered
+                .into_iter()
+                .map(|d| klang_protocol::DspPluginInfo {
+                    id: d.id,
+                    name: d.name,
+                    format: match d.format {
+                        klang_dsp::ExternalPluginFormat::Clap => {
+                            klang_protocol::DspPluginFormat::Clap
+                        }
+                        klang_dsp::ExternalPluginFormat::Lv2 => {
+                            klang_protocol::DspPluginFormat::Lv2
+                        }
+                    },
+                    bundle_path: d.bundle_path.display().to_string(),
+                    vendor: d.vendor,
+                    version: d.version,
+                })
+                .collect();
+            match serde_json::to_value(list) {
+                Ok(val) => RpcResponse {
+                    jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+                    id: Some(id),
+                    outcome: klang_protocol::RpcOutcome::Result(val),
+                },
+                Err(err) => RpcResponse::err(
+                    Some(id),
+                    RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
+                ),
+            }
+        }
+        Err(err) => RpcResponse::err(
+            Some(id),
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("plugin discovery task failed: {err}"),
+            ),
+        ),
+    }
 }
 
 #[derive(Clone, Copy)]

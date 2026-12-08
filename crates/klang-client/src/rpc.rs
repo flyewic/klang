@@ -2,15 +2,15 @@
 
 use klang_protocol::{
     AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
-    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspSlot, EventTopic, HistoryEntry,
-    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
-    LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult,
-    PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
-    ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams, SetDefaultParams,
-    SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SubscribeParams,
-    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspPluginInfo, DspSlot, EventTopic,
+    HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
+    ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
+    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -101,6 +101,8 @@ impl KlangClient {
         pub async fn reload_scripts(&self) -> Result<Vec<ScriptInfo>> => method::SCRIPTS_RELOAD;
         /// Queries `scripts.types`.
         pub async fn script_types(&self) -> Result<ScriptTypesResult> => method::SCRIPTS_TYPES;
+        /// Queries `dsp.plugins.list`.
+        pub async fn list_dsp_plugins(&self) -> Result<Vec<DspPluginInfo>> => method::DSP_PLUGINS_LIST;
     }
 
     rpc_param_methods! {

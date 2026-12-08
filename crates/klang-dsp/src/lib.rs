@@ -8,6 +8,7 @@ mod buffer;
 mod chain;
 mod descriptor;
 mod effect;
+mod external;
 mod meter;
 mod processor;
 mod smoother;
@@ -27,6 +28,11 @@ pub use buffer::AudioBuffer;
 pub use chain::{BypassState, ChainError, DspChain, EffectSlot};
 pub use descriptor::{EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit};
 pub use effect::AudioEffect;
+pub use external::{
+    ExternalAudioProcessor, ExternalPluginBridge, ExternalPluginDescriptor, ExternalPluginFormat,
+    ExternalPluginState, PassthroughExternalProcessor, default_clap_paths, default_lv2_paths,
+    discover_clap_plugins, discover_external_dsp_plugins, discover_lv2_plugins,
+};
 pub use meter::{
     AtomicMeterSnapshot, LinearMeterReading, METER_FLOOR_DB, MeterReading, StereoMeter,
 };

@@ -7,15 +7,15 @@ use super::{MethodSchema, ProtocolSchema};
 use crate::PROTOCOL_VERSION;
 use crate::methods::{
     AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
-    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspSlot, HelloParams, HelloResult,
-    HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
-    ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
-    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
-    ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams, SetDefaultParams,
-    SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SubscribeParams,
-    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateVirtualParams, VirtualNodeInfo, method,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspPluginInfo, DspSlot, HelloParams,
+    HelloResult, HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams,
+    ListPortsParams, ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo,
+    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -296,6 +296,12 @@ fn dsp_methods() -> Vec<MethodSchema> {
             "Save a DSP effect slot's current parameters as a named preset.",
             Some(schema_value::<SavePresetParams>()),
             None,
+        ),
+        entry(
+            method::DSP_PLUGINS_LIST,
+            "List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.",
+            None,
+            Some(schema_value::<Vec<DspPluginInfo>>()),
         ),
     ]
 }

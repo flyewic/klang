@@ -534,7 +534,8 @@ impl KlangEngine {
                     | DspEffectParams::NoiseGate { .. }
                     | DspEffectParams::Compressor { .. }
                     | DspEffectParams::Limiter { .. }
-                    | DspEffectParams::DeEsser { .. } => None,
+                    | DspEffectParams::DeEsser { .. }
+                    | DspEffectParams::External { .. } => None,
                 });
                 let Some((preamp_db, bands)) = eq else {
                     return Err(RpcError::new(
@@ -544,6 +545,7 @@ impl KlangEngine {
                 };
                 to_ok(&format_autoeq(preamp_db, bands), Vec::new())
             }
+            method::DSP_PLUGINS_LIST => to_ok(&list_external_dsp_plugins(), Vec::new()),
             method::DSP_PRESETS_LIST | method::DSP_PRESETS_LOAD | method::DSP_PRESETS_SAVE => {
                 self.dispatch_dsp_presets(source, method_name, params)
             }
@@ -563,16 +565,17 @@ impl KlangEngine {
                 let presets = if let Some(effect) = p.effect {
                     self.store.list_presets(&effect).map_err(map_cfg_err)?
                 } else {
-                    const BUILTIN_EFFECTS: &[&str] = &[
+                    const SUPPORTED_EFFECTS: &[&str] = &[
                         "parametric_eq",
                         "noise_suppression",
                         "noise_gate",
                         "compressor",
                         "limiter",
                         "de_esser",
+                        "external",
                     ];
                     let mut all = Vec::new();
-                    for &effect in BUILTIN_EFFECTS {
+                    for &effect in SUPPORTED_EFFECTS {
                         for name in self.store.list_presets(effect).map_err(map_cfg_err)? {
                             all.push(format!("{effect}/{name}"));
                         }
@@ -756,6 +759,23 @@ impl KlangEngine {
             _ => unknown_method(method_name),
         }
     }
+}
+
+fn list_external_dsp_plugins() -> Vec<klang_protocol::DspPluginInfo> {
+    klang_dsp::discover_external_dsp_plugins()
+        .into_iter()
+        .map(|d| klang_protocol::DspPluginInfo {
+            id: d.id,
+            name: d.name,
+            format: match d.format {
+                klang_dsp::ExternalPluginFormat::Clap => klang_protocol::DspPluginFormat::Clap,
+                klang_dsp::ExternalPluginFormat::Lv2 => klang_protocol::DspPluginFormat::Lv2,
+            },
+            bundle_path: d.bundle_path.display().to_string(),
+            vendor: d.vendor,
+            version: d.version,
+        })
+        .collect()
 }
 
 fn unknown_method(method_name: &str) -> RpcResult {

@@ -10,5 +10,8 @@ publish = false
 realfft.workspace = true
 rtrb.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

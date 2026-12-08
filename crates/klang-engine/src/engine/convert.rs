@@ -121,8 +121,69 @@ pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcErr
                 return Err(bad("de_esser max_reduction_db must be finite and >= 0.0"));
             }
         }
+        DspEffectParams::External {
+            plugin_id,
+            format,
+            parameters,
+            state_blob_b64,
+        } => validate_external_effect(plugin_id, *format, parameters, state_blob_b64.as_deref())?,
     }
     Ok(())
+}
+
+fn validate_external_effect(
+    plugin_id: &str,
+    format: klang_protocol::DspPluginFormat,
+    parameters: &std::collections::BTreeMap<String, f32>,
+    state_blob_b64: Option<&str>,
+) -> Result<(), RpcError> {
+    let bad = |msg: &str| RpcError::new(RpcErrorCode::INVALID_PARAMS, msg);
+    if plugin_id.trim().is_empty() {
+        return Err(bad("external plugin_id must not be empty"));
+    }
+    if format == klang_protocol::DspPluginFormat::Lv2 && plugin_id.starts_with("clap:") {
+        return Err(bad("lv2 plugin_id must not use the clap: prefix"));
+    }
+    if parameters.len() > 256 {
+        return Err(bad("external plugin parameters exceed maximum of 256 keys"));
+    }
+    if parameters.values().any(|v| !v.is_finite()) {
+        return Err(bad("external plugin parameters must be finite numbers"));
+    }
+    if let Some(blob) = state_blob_b64 {
+        if blob.len() > 256 * 1024 {
+            return Err(bad("external state_blob_b64 exceeds 256 KiB limit"));
+        }
+        if !is_valid_base64(blob) {
+            return Err(bad("external state_blob_b64 is not valid base64"));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_base64(input: &str) -> bool {
+    let mut non_ws_len = 0_usize;
+    let mut pad_count = 0_usize;
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            if pad_count > 2 {
+                return false;
+            }
+        } else {
+            if pad_count > 0 {
+                return false;
+            }
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) {
+                return false;
+            }
+        }
+        non_ws_len += 1;
+    }
+    non_ws_len.is_multiple_of(4)
 }
 
 pub(super) fn dsp_effect_from_table(
@@ -313,5 +374,21 @@ pub(super) fn map_cfg_err(err: ConfigError) -> RpcError {
         ConfigError::Io { .. } | ConfigError::Parse { .. } | ConfigError::Serialize(_) => {
             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_base64_state_blobs_strictly() {
+        assert!(is_valid_base64(""));
+        assert!(is_valid_base64("SGVsbG8="));
+        assert!(is_valid_base64("SGVsbG8gd29ybGQ=\n"));
+        assert!(!is_valid_base64("abc"));
+        assert!(!is_valid_base64("SGVs=G8="));
+        assert!(!is_valid_base64("SGVs==="));
+        assert!(!is_valid_base64("SGVsbG8!"));
     }
 }

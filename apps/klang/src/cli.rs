@@ -196,6 +196,13 @@ pub(crate) enum Command {
         action: ScriptCommand,
     },
 
+    /// Inspect Tier 3 native DSP plugins (CLAP and LV2).
+    Dsp {
+        /// DSP action.
+        #[command(subcommand)]
+        action: DspCommand,
+    },
+
     /// Stream live `events.notify` push deltas from `klangd`.
     Watch {
         /// Topics to subscribe to (defaults to all topics).
@@ -371,6 +378,12 @@ pub(crate) enum ScriptCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DspCommand {
+    /// List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.
+    Plugins,
 }
 
 #[cfg(test)]
