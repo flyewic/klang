@@ -262,10 +262,26 @@ pub enum EventTopic {
 }
 
 /// Returns the default runtime directory for Klang sockets (`$XDG_RUNTIME_DIR/klang`).
+///
+/// When `XDG_RUNTIME_DIR` is unset, falls back to a per-user directory under `/tmp`
+/// (`klang-<user>`) so independent user daemons do not collide.
 pub fn default_runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
-        .join("klang")
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("klang");
+    }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".to_owned());
+    let sanitized: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let suffix = if sanitized.is_empty() {
+        "user"
+    } else {
+        sanitized.as_str()
+    };
+    PathBuf::from("/tmp").join(format!("klang-{suffix}"))
 }
 
 /// Returns the default path for the NDJSON JSON-RPC 2.0 control socket.

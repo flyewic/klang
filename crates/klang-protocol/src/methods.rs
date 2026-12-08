@@ -47,6 +47,8 @@ pub struct AudioStatus {
     pub sample_rate: u32,
     /// Active PipeWire quantum in frames (e.g. `256`).
     pub quantum: u32,
+    /// Estimated end-to-end audio latency in milliseconds (`quantum / sample_rate * 1000`).
+    pub latency_ms: f32,
     /// Cumulative xrun count since daemon start.
     pub xruns: u64,
     /// Estimated DSP CPU utilization (`0.0..=100.0`).
@@ -269,6 +271,9 @@ pub struct CreateVirtualParams {
     /// Optional accent color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Optional initial inline DSP chain attached to the new virtual node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dsp: Vec<DspEffectParams>,
 }
 
 const fn default_stereo_channels() -> u16 {
@@ -596,6 +601,29 @@ pub struct ImportAutoEqParams {
     pub contents: String,
 }
 
+/// Parameters for `dsp.presets.load` and `dsp.presets.list` (filtered by effect type).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetNameParams {
+    /// Effect type identifier (e.g. `"parametric_eq"`, `"compressor"`).
+    pub effect: String,
+    /// Preset name (stem of `<name>.toml`).
+    pub name: String,
+    /// Optional target Klang virtual node logical ID (required for `dsp.presets.load`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Parameters for `dsp.presets.save`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavePresetParams {
+    /// Effect type identifier (e.g. `"parametric_eq"`).
+    pub effect: String,
+    /// Preset name to save.
+    pub name: String,
+    /// Effect parameters to persist.
+    pub params: DspEffectParams,
+}
+
 // ---------------------------------------------------------------------------
 // 7. profile.*
 // ---------------------------------------------------------------------------
@@ -770,6 +798,12 @@ pub mod method {
     pub const DSP_IMPORT_AUTOEQ: &str = "dsp.import_autoeq";
     /// `dsp.export_autoeq`
     pub const DSP_EXPORT_AUTOEQ: &str = "dsp.export_autoeq";
+    /// `dsp.presets.list`
+    pub const DSP_PRESETS_LIST: &str = "dsp.presets.list";
+    /// `dsp.presets.load`
+    pub const DSP_PRESETS_LOAD: &str = "dsp.presets.load";
+    /// `dsp.presets.save`
+    pub const DSP_PRESETS_SAVE: &str = "dsp.presets.save";
 
     /// `profile.list`
     pub const PROFILE_LIST: &str = "profile.list";

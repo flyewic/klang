@@ -13,18 +13,19 @@ pub const PROTOCOL_VERSION: &str = "1.0";
 
 pub use error::{ProtocolError, Result, RpcError, RpcErrorCode};
 pub use jsonrpc::{
-    JSONRPC_VERSION, MAX_LINE_BYTES, RequestId, RpcNotification, RpcRequest, RpcResponse,
-    WireMessage, decode_line, encode_line, read_line, write_line,
+    JSONRPC_VERSION, MAX_LINE_BYTES, RequestId, RpcNotification, RpcOutcome, RpcRequest,
+    RpcResponse, WireMessage, decode_line, encode_line, read_line, write_line,
 };
 pub use methods::{
     AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchOperation,
-    BatchParams, CreateVirtualParams, DaemonSnapshot, DspEffectParams, DspSlot, EqBand,
-    EqFilterKind, EventNotification, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
-    LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo, PortPair,
-    ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
-    RoutingRule, SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams,
-    SetPanParams, SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams,
-    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
+    BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspEffectParams,
+    DspSlot, EqBand, EqFilterKind, EventNotification, HelloParams, HelloResult, HistoryEntry,
+    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo,
+    PortPair, PresetNameParams, ProfileNameParams, ProfileSummary, RemoveEffectParams,
+    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use types::{
     ClientSource, Decibels, EventTopic, LinkId, NodeId, NodeKind, Pan, PortDirection, PortId,

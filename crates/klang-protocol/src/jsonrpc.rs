@@ -18,15 +18,21 @@ pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestId {
-    /// Numeric request ID.
-    Number(u64),
+    /// Signed integer request ID (supports full JSON-RPC integer range).
+    Number(i64),
     /// String request ID.
     String(String),
 }
 
-impl From<u64> for RequestId {
-    fn from(value: u64) -> Self {
+impl From<i64> for RequestId {
+    fn from(value: i64) -> Self {
         Self::Number(value)
+    }
+}
+
+impl From<u32> for RequestId {
+    fn from(value: u32) -> Self {
+        Self::Number(i64::from(value))
     }
 }
 
@@ -96,6 +102,19 @@ impl RpcRequest {
     }
 }
 
+/// Mutually exclusive JSON-RPC 2.0 response payload (`result` OR `error`).
+///
+/// Preserves `"result": null` as `RpcOutcome::Result(Value::Null)` and prevents
+/// constructing or deserializing responses with neither or both fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcOutcome {
+    /// Successful result payload (including JSON `null` for void RPCs).
+    Result(Value),
+    /// Structured JSON-RPC error object.
+    Error(RpcError),
+}
+
 /// JSON-RPC 2.0 response sent from `klangd` to a client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcResponse {
@@ -103,12 +122,9 @@ pub struct RpcResponse {
     pub jsonrpc: String,
     /// Matching request correlation identifier (`None` only for parse errors).
     pub id: Option<RequestId>,
-    /// Successful result payload (mutually exclusive with `error`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    /// Error object (mutually exclusive with `result`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<RpcError>,
+    /// Mutually exclusive `result` or `error` field.
+    #[serde(flatten)]
+    pub outcome: RpcOutcome,
 }
 
 impl RpcResponse {
@@ -120,9 +136,17 @@ impl RpcResponse {
         Ok(Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
             id: Some(id.into()),
-            result: Some(serde_json::to_value(result)?),
-            error: None,
+            outcome: RpcOutcome::Result(serde_json::to_value(result)?),
         })
+    }
+
+    /// Builds a successful void JSON-RPC 2.0 response (`"result": null`).
+    pub fn ok_null(id: impl Into<RequestId>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: Some(id.into()),
+            outcome: RpcOutcome::Result(Value::Null),
+        }
     }
 
     /// Builds an error JSON-RPC 2.0 response.
@@ -130,8 +154,7 @@ impl RpcResponse {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
             id,
-            result: None,
-            error: Some(error),
+            outcome: RpcOutcome::Error(error),
         }
     }
 
@@ -147,8 +170,9 @@ impl RpcResponse {
     }
 }
 
-/// JSON-RPC 2.0 server-to-client push notification (no `id` field).
+/// JSON-RPC 2.0 server-to-client push notification (strictly rejects an `id` field).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcNotification {
     /// Always `"2.0"`.
     pub jsonrpc: String,
@@ -176,8 +200,8 @@ impl RpcNotification {
 ///
 /// Variant order is significant for `#[serde(untagged)]`:
 /// 1. `Request` requires both `id` and `method`.
-/// 2. `Notification` requires `method` (without `id`).
-/// 3. `Response` matches objects carrying `result` or `error` (without `method`).
+/// 2. `Notification` requires `method` and strictly forbids `id` (`deny_unknown_fields`).
+/// 3. `Response` requires exactly one of `result` or `error` (via [`RpcOutcome`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WireMessage {
@@ -270,8 +294,8 @@ mod tests {
 
     #[test]
     fn request_response_and_notification_roundtrip_over_ndjson() {
-        let req = RpcRequest::new(1_u64, "system.status", &serde_json::json!({})).unwrap();
-        let res = RpcResponse::ok(1_u64, &serde_json::json!({ "ok": true })).unwrap();
+        let req = RpcRequest::new(-7_i64, "system.status", &serde_json::json!({})).unwrap();
+        let res = RpcResponse::ok(-7_i64, &serde_json::json!({ "ok": true })).unwrap();
         let notif = RpcNotification::new("events.notify", &serde_json::json!({ "topic": "graph" }))
             .unwrap();
 
@@ -292,6 +316,23 @@ mod tests {
             read_line::<_, WireMessage>(&mut cursor),
             Err(ProtocolError::UnexpectedEof)
         ));
+    }
+
+    #[test]
+    fn preserves_null_result_and_rejects_empty_response() {
+        let null_res = RpcResponse::ok_null(42_i64);
+        let line = encode_line(&null_res).unwrap();
+        assert!(line.contains("\"result\":null"));
+        let decoded: RpcResponse = decode_line(&line).unwrap();
+        assert_eq!(decoded, null_res);
+
+        // Response with neither result nor error must fail to deserialize.
+        let invalid = r#"{"jsonrpc":"2.0","id":1}"#;
+        assert!(decode_line::<RpcResponse>(invalid).is_err());
+
+        // Request with null id must not silently fall through to Notification.
+        let null_id_req = r#"{"jsonrpc":"2.0","id":null,"method":"system.status","params":{}}"#;
+        assert!(decode_line::<WireMessage>(null_id_req).is_err());
     }
 
     #[test]

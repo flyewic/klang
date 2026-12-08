@@ -61,7 +61,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 
 | Method | Description |
 |---|---|
-| `graph.list_nodes` | List all PipeWire nodes (filterable by `kind`: `sink`, `source`, `stream_out`, `stream_in`, `virtual_sink`, `virtual_source`, `klang_managed`). |
+| `graph.list_nodes` | List all PipeWire nodes (filterable by `kind`: `sink`, `source`, `stream_out`, `stream_in`, `virtual_sink`, `virtual_source`, and optional `klang_managed_only: true`). |
 | `graph.list_ports` | List ports for a node or the entire graph. |
 | `graph.list_links` | List active PipeWire links. |
 | `graph.link` | Create a channel-matched link between `output_node` and `input_node` (or explicit port pairs). |
