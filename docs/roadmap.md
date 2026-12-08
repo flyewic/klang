@@ -11,6 +11,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a rock-solid socket
 | **M4** | `klang mcp` server: read/write MCP tools, resources, safety rails (`--max-gain-db`, `--read-only`, atomic `history.batch` undo) | planned |
 | **M5** | `klang-gui` desktop client (CPUI thin client): mixer console, docked DSP drawer, patchbay, 60 Hz telemetry, headless visual snap tests | parked |
 | **M6** | External control surfaces (`klang-control`): optional MIDI (`alsa::seq`), OSC, and hotkey bridge daemon over `control.sock` | planned |
+| **M7** | Plugin ecosystem: out-of-process integration plugins (`plugin.toml` + supervisor), embedded Luau/LuaJIT automation scripts (`mlua`), and native CLAP/LV2 DSP hosting | planned |
 
 ---
 
@@ -51,3 +52,9 @@ Klang is built **daemon-first**: solid PipeWire integration, a rock-solid socket
 ### M6 — External Control Surfaces (`klang-control`)
 - Separate optional client daemon (`klang-control`) talking to `klangd` over `control.sock`.
 - ALSA MIDI controller bindings with soft-takeover pickup and MIDI Learn, OSC listener, and global hotkey bindings.
+
+### M7: Plugin Ecosystem & Extensibility
+- See [Plugin Architecture](plugins.md) for the full design.
+- **Out-of-process integration plugins:** `plugin.toml` manifest, `klangd` process supervisor with backoff/logs, `plugins.*` RPC namespace, `klang plugin` CLI commands, and thin client SDKs over `control.sock`.
+- **In-daemon automation scripts:** Embedded Luau or LuaJIT (`mlua`) on the off-RT control thread with event hooks, execution budgets, hot-reload, and generated editor type definitions.
+- **Native real-time DSP plugins:** CLAP (`clack-host`) and LV2 hosting behind `klang_dsp::AudioEffect` with preset state serialization.
