@@ -25,4 +25,4 @@ Validated by `.githooks/commit-msg` (`cargo xtask commit-msg`):
   1. Update version in `Cargo.toml` and `flake.nix`, and move `[Unreleased]` entries in `CHANGELOG.md` under `[X.Y.Z] - YYYY-MM-DD`.
   2. Merge the release prep PR into `main`.
   3. Tag `vX.Y.Z` on `main` and push the tag (`git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`).
-  4. GitHub Actions builds Linux `x86_64` and `aarch64` release tarballs (`klangd`, `klang`, `klangd.service`, `LICENSE`, `README.md`), generates `SHA256SUMS.txt`, and publishes the GitHub Release.
+  4. GitHub Actions builds Linux `x86_64` and `aarch64` release tarballs (`klangd`, `klang`, `klangd.service`, `LICENSE`, `README.md`), runs `nix flake check`, generates `SHA256SUMS.txt`, and publishes the GitHub Release.
