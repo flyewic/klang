@@ -200,14 +200,20 @@ impl KlangClient {
             guard.insert(id.clone(), tx);
         }
 
-        if self.outbound.send(encoded).await.is_err() {
-            self.remove_pending(&id);
-            return Err(ClientError::Disconnected);
-        }
-
-        let response = match tokio::time::timeout(self.request_timeout, rx).await {
+        let response = match tokio::time::timeout(self.request_timeout, async {
+            self.outbound
+                .send(encoded)
+                .await
+                .map_err(|_err| ClientError::Disconnected)?;
+            rx.await.map_err(|_closed| ClientError::Disconnected)
+        })
+        .await
+        {
             Ok(Ok(response)) => response,
-            Ok(Err(_closed)) => return Err(ClientError::Disconnected),
+            Ok(Err(err)) => {
+                self.remove_pending(&id);
+                return Err(err);
+            }
             Err(_elapsed) => {
                 self.remove_pending(&id);
                 return Err(ClientError::Timeout(self.request_timeout));
@@ -667,5 +673,41 @@ async fn reader_task(
     // Wake all in-flight callers immediately with Disconnected.
     if let Ok(mut guard) = pending.lock() {
         guard.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_request_times_out_when_outbound_queue_is_full() {
+        let (outbound_tx, _outbound_rx) = mpsc::channel::<String>(1);
+        outbound_tx.try_send("occupied\n".to_owned()).unwrap();
+
+        let (events_tx, _) = broadcast::channel::<EventNotification>(1);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let timeout = Duration::from_millis(50);
+
+        let client = KlangClient {
+            outbound: outbound_tx,
+            pending: Arc::clone(&pending),
+            events: events_tx,
+            next_id: Arc::new(AtomicI64::new(1)),
+            request_timeout: timeout,
+            hello: HelloResult {
+                protocol: PROTOCOL_VERSION.to_owned(),
+                daemon_version: String::new(),
+                revision: klang_protocol::Revision::default(),
+                capabilities: Vec::new(),
+            },
+        };
+
+        let err = tokio::time::timeout(Duration::from_secs(1), client.status())
+            .await
+            .expect("RPC call should honor request_timeout even when outbound queue is full")
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Timeout(d) if d == timeout));
+        assert!(pending.lock().unwrap().is_empty());
     }
 }

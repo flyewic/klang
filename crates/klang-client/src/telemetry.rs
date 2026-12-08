@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use klang_protocol::{
-    MAX_FFT_BINS, MAX_TELEMETRY_NODES, METER_RECORD_BYTES, ProtocolError, TELEMETRY_HEADER_BYTES,
-    TELEMETRY_MAGIC, TELEMETRY_VERSION, TelemetryFrame, TelemetrySubscribe, decode_telemetry_frame,
-    default_telemetry_socket_path,
+    FLAG_HAS_FFT, MAX_FFT_BINS, MAX_TELEMETRY_NODES, METER_RECORD_BYTES, ProtocolError,
+    TELEMETRY_HEADER_BYTES, TELEMETRY_MAGIC, TELEMETRY_VERSION, TelemetryFrame, TelemetrySubscribe,
+    decode_telemetry_frame, default_telemetry_socket_path,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -82,6 +82,7 @@ impl TelemetryClient {
             ));
         }
 
+        let flags = header[3];
         let node_count = u16::from_le_bytes([header[8], header[9]]);
         let fft_bins = u16::from_le_bytes([header[10], header[11]]);
         if node_count > MAX_TELEMETRY_NODES {
@@ -94,6 +95,12 @@ impl TelemetryClient {
             return Err(ClientError::Protocol(ProtocolError::InvalidValue {
                 field: "fft_bins",
                 reason: format!("fft_bins count {fft_bins} exceeds max {MAX_FFT_BINS}"),
+            }));
+        }
+        if (flags & FLAG_HAS_FFT) == 0 && fft_bins > 0 {
+            return Err(ClientError::Protocol(ProtocolError::InvalidValue {
+                field: "flags",
+                reason: "fft_bins > 0 without FLAG_HAS_FFT set".to_owned(),
             }));
         }
 
@@ -136,4 +143,65 @@ async fn read_up_to(stream: &mut UnixStream, buf: &mut [u8]) -> Result<usize> {
         total += n;
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use klang_protocol::TELEMETRY_SUBSCRIBE_BYTES;
+    use tokio::net::UnixListener;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_fft_bins_without_flag_before_reading_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("telemetry.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut sub = [0_u8; TELEMETRY_SUBSCRIBE_BYTES];
+            stream.read_exact(&mut sub).await.unwrap();
+
+            // Send header with fft_bins = 4 but flags = 0 (no FLAG_HAS_FFT),
+            // and keep the stream open without sending any payload bytes.
+            let mut header = [0_u8; TELEMETRY_HEADER_BYTES];
+            header[0..2].copy_from_slice(&TELEMETRY_MAGIC.to_le_bytes());
+            header[2] = TELEMETRY_VERSION;
+            header[3] = 0; // FLAG_HAS_FFT intentionally unset
+            header[4..8].copy_from_slice(&1_u32.to_le_bytes());
+            header[8..10].copy_from_slice(&0_u16.to_le_bytes());
+            header[10..12].copy_from_slice(&4_u16.to_le_bytes());
+            stream.write_all(&header).await.unwrap();
+            stream.flush().await.unwrap();
+
+            done_rx.await.unwrap();
+        });
+
+        let mut client = TelemetryClient::connect(
+            &sock,
+            TelemetrySubscribe {
+                fps: 60,
+                fft_node_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), client.next_frame())
+            .await
+            .expect("next_frame should fail immediately without waiting for absent FFT bytes")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Protocol(ProtocolError::InvalidValue { field: "flags", .. })
+        ));
+
+        done_tx.send(()).unwrap();
+        server.await.unwrap();
+    }
 }
