@@ -83,19 +83,7 @@ impl KlangEngine {
     /// Loads `config.toml` (falling back to defaults if absent) and, if the configured
     /// `default_profile` exists on disk, loads and reconciles it into PipeWire.
     pub fn new(backend: Box<dyn PipeWireBackend>, store: ConfigStore) -> Self {
-        let global = store.load_global().unwrap_or_default();
-        let history = HistoryStack::new(global.undo_limit);
-        let mut engine = Self {
-            backend,
-            store,
-            global,
-            state: EngineState::default(),
-            revision: Revision::default(),
-            history,
-            next_rule_seq: 1,
-            next_slot_seq: 1,
-        };
-
+        let mut engine = Self::init_empty(backend, store);
         let default_profile = engine.global.default_profile.clone();
         if let Ok(profile) = engine.store.load_profile(&default_profile) {
             drop(engine.apply_profile_config(
@@ -107,9 +95,55 @@ impl KlangEngine {
         engine
     }
 
+    /// Initializes a [`KlangEngine`] with an optional explicit startup profile override.
+    ///
+    /// When `startup_profile` is `Some(name)`, `global.default_profile` is skipped and `name`
+    /// must exist and reconcile cleanly. When `None`, behaves identically to [`Self::new`].
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if an explicit `startup_profile` cannot be loaded or reconciled.
+    pub fn with_startup_profile(
+        backend: Box<dyn PipeWireBackend>,
+        store: ConfigStore,
+        startup_profile: Option<&str>,
+    ) -> Result<Self, RpcError> {
+        let Some(name) = startup_profile else {
+            return Ok(Self::new(backend, store));
+        };
+        let mut engine = Self::init_empty(backend, store);
+        let profile = engine.store.load_profile(name).map_err(map_cfg_err)?;
+        engine.apply_profile_config(Some(name.to_owned()), &profile, GainCeilingPolicy::Clamp)?;
+        Ok(engine)
+    }
+
+    fn init_empty(backend: Box<dyn PipeWireBackend>, store: ConfigStore) -> Self {
+        let global = store.load_global().unwrap_or_default();
+        let history = HistoryStack::new(global.undo_limit);
+        Self {
+            backend,
+            store,
+            global,
+            state: EngineState::default(),
+            revision: Revision::default(),
+            history,
+            next_rule_seq: 1,
+            next_slot_seq: 1,
+        }
+    }
+
     /// Returns the current authoritative [`Revision`].
     pub const fn revision(&self) -> Revision {
         self.revision
+    }
+
+    /// Returns `true` when backed by a live PipeWire daemon.
+    pub fn is_live(&self) -> bool {
+        self.backend.is_live()
+    }
+
+    /// Returns the name of the currently active profile, if any.
+    pub fn active_profile(&self) -> Option<&str> {
+        self.state.active_profile.as_deref()
     }
 
     /// Applies stored auto-routing rules to all active PipeWire application streams.
@@ -2134,7 +2168,9 @@ fn map_pw_err(err: PwError) -> RpcError {
 fn map_cfg_err(err: ConfigError) -> RpcError {
     match err {
         ConfigError::NotFound { .. } => RpcError::new(RpcErrorCode::NOT_FOUND, err.to_string()),
-        ConfigError::InvalidName { .. } | ConfigError::Validation(_) => {
+        ConfigError::InvalidName { .. }
+        | ConfigError::Validation(_)
+        | ConfigError::ReadOnly { .. } => {
             RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string())
         }
         ConfigError::Io { .. } | ConfigError::Parse { .. } | ConfigError::Serialize(_) => {
