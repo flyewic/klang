@@ -1,0 +1,127 @@
+//! Thread-local proxy and pending-operation state owned by the PipeWire main-loop thread.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+
+use pipewire as pw;
+use pw::link::Link;
+use pw::metadata::{Metadata, MetadataListener};
+use pw::node::{Node, NodeListener};
+use pw::proxy::ProxyListener;
+use pw::spa::utils::result::AsyncSeq;
+
+use crate::error::Result;
+use crate::model::{GraphSnapshot, LinkId, NodeId};
+
+pub(super) struct BoundNode {
+    pub(super) node: Node,
+    pub(super) _listener: NodeListener,
+}
+
+pub(super) struct ManagedNode {
+    pub(super) _node: Node,
+    pub(super) _listener: ProxyListener,
+}
+
+pub(super) struct PendingVirtualNode {
+    pub(super) node: Node,
+    pub(super) listener: ProxyListener,
+    pub(super) expected_ports: usize,
+    pub(super) reply: Option<mpsc::Sender<Result<NodeId>>>,
+}
+
+pub(super) struct AwaitingNode {
+    pub(super) global_id: NodeId,
+    pub(super) expected_ports: usize,
+    pub(super) sync_seq: Option<AsyncSeq>,
+    pub(super) synced: bool,
+    pub(super) reply: mpsc::Sender<Result<NodeId>>,
+}
+
+pub(super) struct ManagedLink {
+    pub(super) _link: Link,
+    pub(super) _listener: ProxyListener,
+}
+
+pub(super) struct PendingLinkBatch {
+    pub(super) sync_seq: AsyncSeq,
+    pub(super) existing_ids: Vec<LinkId>,
+    pub(super) proxy_ids: Vec<u32>,
+    pub(super) resolved_ids: HashMap<u32, LinkId>,
+    pub(super) error: Option<String>,
+    pub(super) reply: mpsc::Sender<Result<Vec<LinkId>>>,
+}
+
+#[derive(Default)]
+pub(super) struct MetadataState {
+    pub(super) target_objects: HashMap<u32, String>,
+    pub(super) default_sink_name: Option<String>,
+    pub(super) configured_sink_name: Option<String>,
+    pub(super) default_source_name: Option<String>,
+    pub(super) configured_source_name: Option<String>,
+}
+
+impl MetadataState {
+    pub(super) fn resolve_defaults(&self, guard: &mut GraphSnapshot) {
+        let sink_name = self
+            .default_sink_name
+            .as_deref()
+            .or(self.configured_sink_name.as_deref());
+        guard.default_sink = sink_name.and_then(|name| guard.node_by_name(name).map(|n| n.id));
+
+        let source_name = self
+            .default_source_name
+            .as_deref()
+            .or(self.configured_source_name.as_deref());
+        guard.default_source = source_name.and_then(|name| guard.node_by_name(name).map(|n| n.id));
+    }
+}
+
+pub(super) struct LiveProxies {
+    pub(super) managed_nodes: HashMap<NodeId, ManagedNode>,
+    pub(super) pending_nodes: HashMap<u32, PendingVirtualNode>,
+    pub(super) awaiting_nodes: Vec<AwaitingNode>,
+    pub(super) bound_nodes: HashMap<NodeId, BoundNode>,
+    pub(super) links: HashMap<LinkId, ManagedLink>,
+    pub(super) pending_links: HashMap<u32, ManagedLink>,
+    pub(super) pending_link_batches: Vec<PendingLinkBatch>,
+    pub(super) default_metadata: Option<(Metadata, MetadataListener)>,
+    pub(super) settings_metadata: Option<(Metadata, MetadataListener)>,
+    pub(super) metadata_state: MetadataState,
+    pub(super) ready_tx: Option<mpsc::Sender<Result<()>>>,
+    pub(super) ready_seq: Option<AsyncSeq>,
+    pub(super) pending_syncs: Vec<(AsyncSeq, mpsc::Sender<Result<()>>)>,
+}
+
+impl LiveProxies {
+    pub(super) fn new(ready_tx: mpsc::Sender<Result<()>>) -> Self {
+        Self {
+            managed_nodes: HashMap::new(),
+            pending_nodes: HashMap::new(),
+            awaiting_nodes: Vec::new(),
+            bound_nodes: HashMap::new(),
+            links: HashMap::new(),
+            pending_links: HashMap::new(),
+            pending_link_batches: Vec::new(),
+            default_metadata: None,
+            settings_metadata: None,
+            metadata_state: MetadataState::default(),
+            ready_tx: Some(ready_tx),
+            ready_seq: None,
+            pending_syncs: Vec::new(),
+        }
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.pending_syncs.clear();
+        self.pending_link_batches.clear();
+        self.pending_links.clear();
+        self.links.clear();
+        self.awaiting_nodes.clear();
+        self.pending_nodes.clear();
+        self.managed_nodes.clear();
+        self.bound_nodes.clear();
+        self.default_metadata = None;
+        self.settings_metadata = None;
+    }
+}

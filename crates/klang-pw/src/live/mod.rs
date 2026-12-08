@@ -1,0 +1,297 @@
+//! Live PipeWire backend running on a dedicated `MainLoop` thread (`pipewire-rs`).
+//!
+//! All `pipewire-rs` FFI proxies stay confined to the PipeWire thread. Callers interact
+//! safely via a `pipewire::channel` command queue and a shared [`GraphSnapshot`] lock.
+//!
+//! WirePlumber coexistence:
+//! - Virtual nodes are created with `klang.managed = "true"` and `node.passive = "true"`.
+//! - App routing writes `target.object` on PipeWire's `default` `Metadata` object so
+//!   WirePlumber honors Klang's routing instead of re-linking streams behind our back.
+//! - Default sink/source selection writes `default.configured.audio.sink` /
+//!   `default.configured.audio.source` on the `default` `Metadata` object.
+
+mod bindings;
+mod commands;
+mod parse;
+mod pod;
+mod state;
+mod thread;
+
+use std::fmt;
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread::{self as std_thread, JoinHandle};
+
+use pipewire as pw;
+use tracing::{debug, warn};
+
+use crate::PipeWireBackend;
+use crate::error::{PwError, Result};
+use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind, VirtualNodeSpec};
+
+pub(super) enum PwCommand {
+    CreateVirtualNode {
+        spec: VirtualNodeSpec,
+        reply: mpsc::Sender<Result<NodeId>>,
+    },
+    DestroyVirtualNode {
+        id: NodeId,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    LinkPorts {
+        output_node: NodeId,
+        input_node: NodeId,
+        existing_ids: Vec<LinkId>,
+        pairs: Vec<(PortId, PortId)>,
+        reply: mpsc::Sender<Result<Vec<LinkId>>>,
+    },
+    DestroyLink {
+        id: LinkId,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    SetTargetObject {
+        stream_node: NodeId,
+        target_object: Option<String>,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    SetDefaultNode {
+        kind: VirtualNodeKind,
+        node_name: String,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    SetNodeVolume {
+        node_id: NodeId,
+        gain_db: Option<f32>,
+        muted: Option<bool>,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    Shutdown,
+}
+
+/// Live connection to a running PipeWire daemon.
+pub struct LivePipeWire {
+    tx: pw::channel::Sender<PwCommand>,
+    graph: Arc<RwLock<GraphSnapshot>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for LivePipeWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LivePipeWire")
+            .field("active", &self.thread.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LivePipeWire {
+    /// Spawns a dedicated PipeWire main-loop thread and connects to the local PipeWire daemon.
+    ///
+    /// Waits for an initial registry sync before returning so `snapshot()` immediately reflects
+    /// existing nodes, ports, links, clock format, and metadata.
+    ///
+    /// # Errors
+    /// Returns [`PwError::Backend`] if PipeWire is unavailable or connection fails.
+    pub fn connect() -> Result<Self> {
+        let graph = Arc::new(RwLock::new(GraphSnapshot {
+            sample_rate: 48_000,
+            quantum: 256,
+            default_sink: None,
+            default_source: None,
+            nodes: Vec::new(),
+            ports: Vec::new(),
+            links: Vec::new(),
+        }));
+        let (pw_tx, pw_rx) = pw::channel::channel::<PwCommand>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let graph_bg = Arc::clone(&graph);
+
+        let handle = std_thread::Builder::new()
+            .name("klang-pw".to_owned())
+            .spawn(move || {
+                thread::run_pw_thread(pw_rx, &graph_bg, ready_tx);
+            })
+            .map_err(|err| PwError::Backend(err.to_string()))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: pw_tx,
+                graph,
+                thread: Some(handle),
+            }),
+            Ok(Err(err)) => {
+                drop(handle.join());
+                Err(err)
+            }
+            Err(_) => {
+                drop(handle.join());
+                Err(PwError::Backend(
+                    "PipeWire thread exited before ready".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn send_cmd<T>(&self, build: impl FnOnce(mpsc::Sender<Result<T>>) -> PwCommand) -> Result<T> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(build(reply))
+            .map_err(|_err| PwError::Backend("PipeWire thread disconnected".to_owned()))?;
+        rx.recv()
+            .map_err(|_err| PwError::Backend("PipeWire thread dropped reply".to_owned()))?
+    }
+}
+
+impl Drop for LivePipeWire {
+    fn drop(&mut self) {
+        if self.tx.send(PwCommand::Shutdown).is_err() {
+            debug!("PipeWire main loop already exited");
+        }
+        if let Some(handle) = self.thread.take()
+            && let Err(err) = handle.join()
+        {
+            warn!(?err, "PipeWire background thread panicked on shutdown");
+        }
+    }
+}
+
+impl PipeWireBackend for LivePipeWire {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn snapshot(&self) -> Result<GraphSnapshot> {
+        self.graph
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))
+    }
+
+    fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
+        if spec.node_name.trim().is_empty() {
+            return Err(PwError::InvalidSpec(
+                "node_name must not be empty".to_owned(),
+            ));
+        }
+        if spec.channels == 0 || spec.channels > 2 {
+            return Err(PwError::InvalidSpec(format!(
+                "unsupported channel count {}; expected 1 or 2",
+                spec.channels
+            )));
+        }
+        let spec_owned = spec.clone();
+        self.send_cmd(|reply| PwCommand::CreateVirtualNode {
+            spec: spec_owned,
+            reply,
+        })
+    }
+
+    fn destroy_virtual_node(&mut self, id: NodeId) -> Result<()> {
+        self.send_cmd(|reply| PwCommand::DestroyVirtualNode { id, reply })
+    }
+
+    fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>> {
+        let snap = self.snapshot()?;
+        if snap.node(output_node).is_none() {
+            return Err(PwError::UnknownNode(output_node));
+        }
+        if snap.node(input_node).is_none() {
+            return Err(PwError::UnknownNode(input_node));
+        }
+        let pairs = snap.match_port_pairs(output_node, input_node);
+        if pairs.is_empty() {
+            return Err(PwError::IncompatiblePorts {
+                output: output_node,
+                input: input_node,
+            });
+        }
+        let mut existing_ids = Vec::new();
+        let mut missing_pairs = Vec::new();
+        for (output_port, input_port) in pairs {
+            if let Some(existing) = snap
+                .links
+                .iter()
+                .find(|l| l.output_port == output_port && l.input_port == input_port)
+            {
+                existing_ids.push(existing.id);
+            } else {
+                missing_pairs.push((output_port, input_port));
+            }
+        }
+        if missing_pairs.is_empty() {
+            return Ok(existing_ids);
+        }
+        self.send_cmd(|reply| PwCommand::LinkPorts {
+            output_node,
+            input_node,
+            existing_ids,
+            pairs: missing_pairs,
+            reply,
+        })
+    }
+
+    fn unlink_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<()> {
+        let snap = self.snapshot()?;
+        let matching: Vec<LinkId> = snap
+            .links
+            .iter()
+            .filter(|l| l.output_node == output_node && l.input_node == input_node)
+            .map(|l| l.id)
+            .collect();
+        for link_id in matching {
+            self.destroy_link(link_id)?;
+        }
+        Ok(())
+    }
+
+    fn destroy_link(&mut self, id: LinkId) -> Result<()> {
+        self.send_cmd(|reply| PwCommand::DestroyLink { id, reply })
+    }
+
+    fn set_stream_target_object(
+        &mut self,
+        stream_node: NodeId,
+        target_object: Option<&str>,
+    ) -> Result<()> {
+        let target_owned = target_object.map(ToOwned::to_owned);
+        self.send_cmd(|reply| PwCommand::SetTargetObject {
+            stream_node,
+            target_object: target_owned,
+            reply,
+        })
+    }
+
+    fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()> {
+        let snap = self.snapshot()?;
+        let node = snap.node(node_id).ok_or(PwError::UnknownNode(node_id))?;
+        if !kind.matches_media_class(node.media_class) {
+            return Err(PwError::InvalidSpec(format!(
+                "node {node_id} with media class {:?} cannot be set as default {kind:?}",
+                node.media_class
+            )));
+        }
+        let node_name = node.name.clone();
+        self.send_cmd(|reply| PwCommand::SetDefaultNode {
+            kind,
+            node_name,
+            reply,
+        })
+    }
+
+    fn set_node_volume(
+        &mut self,
+        node_id: NodeId,
+        gain_db: Option<f32>,
+        muted: Option<bool>,
+    ) -> Result<()> {
+        if let Some(db) = gain_db
+            && !db.is_finite()
+        {
+            return Err(PwError::InvalidSpec("gain_db must be finite".to_owned()));
+        }
+        self.send_cmd(|reply| PwCommand::SetNodeVolume {
+            node_id,
+            gain_db,
+            muted,
+            reply,
+        })
+    }
+}
