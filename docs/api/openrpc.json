@@ -1147,6 +1147,99 @@
           }
         ]
       },
+      "ScriptCheckResult": {
+        "description": "Diagnostic result returned by `scripts.check`.",
+        "properties": {
+          "errors": {
+            "description": "Blocking syntax, sandbox, or hook validation errors.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hooks": {
+            "description": "Event hooks registered during dry-run load.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "description": "`true` when the script compiled and passed sandbox/lint validation without errors.",
+            "type": "boolean"
+          },
+          "warnings": {
+            "description": "Non-blocking lint warnings (e.g. missing `--!strict` header).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "errors",
+          "warnings",
+          "hooks"
+        ],
+        "type": "object"
+      },
+      "ScriptInfo": {
+        "description": "Summary of a discovered Luau automation script in `klangd`.",
+        "properties": {
+          "hooks": {
+            "description": "Event hooks registered via `klang.on(...)`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "last_error": {
+            "description": "Most recent load, lint, or runtime error (if any).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loaded": {
+            "description": "Whether the script compiled and loaded cleanly in the Luau sandbox.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Script filename stem (e.g. `\"auto-duck\"`).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path to the `.luau` script file on disk.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "loaded",
+          "hooks"
+        ],
+        "type": "object"
+      },
+      "ScriptTypesResult": {
+        "description": "Canonical `.d.luau` type definition file returned by `scripts.types`.",
+        "properties": {
+          "content": {
+            "description": "Full Luau type definition contents for `luau-lsp` and `--!strict` checking.",
+            "type": "string"
+          },
+          "filename": {
+            "description": "Recommended filename (`\"klang.d.luau\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "filename",
+          "content"
+        ],
+        "type": "object"
+      },
       "ToggleAction": {
         "description": "Explicit state action for mute/solo/mono/bypass controls (avoids bare `bool` params).",
         "oneOf": [
@@ -3115,6 +3208,105 @@
       "tags": [
         {
           "name": "plugins"
+        }
+      ]
+    },
+    {
+      "name": "scripts.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ScriptInfo"
+          },
+          "title": "Array_of_ScriptInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List discovered Tier 2 Luau automation scripts and their registered hooks.",
+      "tags": [
+        {
+          "name": "scripts"
+        }
+      ]
+    },
+    {
+      "name": "scripts.reload",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ScriptInfo"
+          },
+          "title": "Array_of_ScriptInfo",
+          "type": "array"
+        }
+      },
+      "summary": "Reload all Luau automation scripts from the scripts directory.",
+      "tags": [
+        {
+          "name": "scripts"
+        }
+      ]
+    },
+    {
+      "name": "scripts.check",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional filename/path label used in diagnostics (and read from disk if `source` is omitted).",
+          "name": "path",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional inline Luau source code to syntax/lint/sandbox-check.",
+          "name": "source",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScriptCheckResult"
+        }
+      },
+      "summary": "Validate and lint a Luau automation script inside the sandbox without applying mutations.",
+      "tags": [
+        {
+          "name": "scripts"
+        }
+      ]
+    },
+    {
+      "name": "scripts.types",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScriptTypesResult"
+        }
+      },
+      "summary": "Return the canonical klang.d.luau type definition file for --!strict checking and luau-lsp.",
+      "tags": [
+        {
+          "name": "scripts"
         }
       ]
     }

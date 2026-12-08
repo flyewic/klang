@@ -6,10 +6,11 @@ use klang_protocol::{
     ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
     LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult,
     PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
+    ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams, SetDefaultParams,
+    SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SubscribeParams,
+    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -94,9 +95,17 @@ impl KlangClient {
         pub async fn history(&self) -> Result<Vec<HistoryEntry>> => method::HISTORY_LIST;
         /// Queries `plugins.list`.
         pub async fn list_plugins(&self) -> Result<Vec<PluginInfo>> => method::PLUGINS_LIST;
+        /// Queries `scripts.list`.
+        pub async fn list_scripts(&self) -> Result<Vec<ScriptInfo>> => method::SCRIPTS_LIST;
+        /// Invokes `scripts.reload`.
+        pub async fn reload_scripts(&self) -> Result<Vec<ScriptInfo>> => method::SCRIPTS_RELOAD;
+        /// Queries `scripts.types`.
+        pub async fn script_types(&self) -> Result<ScriptTypesResult> => method::SCRIPTS_TYPES;
     }
 
     rpc_param_methods! {
+        /// Invokes `scripts.check`.
+        pub async fn check_script(&self, params: &ScriptCheckParams) -> Result<ScriptCheckResult> => method::SCRIPTS_CHECK;
         /// Queries `plugins.status`.
         pub async fn plugin_status(&self, params: &PluginIdParams) -> Result<PluginInfo> => method::PLUGINS_STATUS;
         /// Invokes `plugins.enable`.

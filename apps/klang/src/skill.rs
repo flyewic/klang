@@ -71,7 +71,7 @@ klang --source agent --json undo [count]
 klang --source agent --json redo [count]
 ```
 
-### Integration Plugins
+### Integration Plugins & Luau Scripts
 ```sh
 klang --json plugin list
 klang --json plugin status <id>
@@ -79,6 +79,11 @@ klang --json plugin enable <id>
 klang --json plugin disable <id>
 klang --json plugin reload <id>
 klang --json plugin logs <id> [--lines 100]
+
+klang --json script list
+klang --json script reload
+klang --json script check <file.luau>
+klang script types [--out ~/.config/klang/scripts/klang.d.luau]
 ```
 
 ### Live Events

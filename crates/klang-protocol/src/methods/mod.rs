@@ -6,6 +6,7 @@ mod mixer;
 mod plugins;
 mod profile_history;
 mod routing;
+mod scripts;
 mod system;
 mod virtual_node;
 
@@ -28,6 +29,7 @@ pub use profile_history::{
     ProfileSummary, SubscribeParams, UndoRedoParams,
 };
 pub use routing::{AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule};
+pub use scripts::{ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult};
 pub use system::{AudioStatus, DaemonSnapshot, HelloParams, HelloResult};
 pub use virtual_node::{
     CreateVirtualParams, DeleteVirtualParams, UpdateVirtualParams, VirtualNodeInfo,
@@ -152,6 +154,15 @@ pub mod method {
     pub const PLUGINS_RELOAD: &str = "plugins.reload";
     /// `plugins.logs`
     pub const PLUGINS_LOGS: &str = "plugins.logs";
+
+    /// `scripts.list`
+    pub const SCRIPTS_LIST: &str = "scripts.list";
+    /// `scripts.reload`
+    pub const SCRIPTS_RELOAD: &str = "scripts.reload";
+    /// `scripts.check`
+    pub const SCRIPTS_CHECK: &str = "scripts.check";
+    /// `scripts.types`
+    pub const SCRIPTS_TYPES: &str = "scripts.types";
 }
 
 #[cfg(test)]

@@ -156,6 +156,15 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 | `plugins.reload` | Re-read manifest and restart if enabled (`{ id }` -> `PluginInfo`). |
 | `plugins.logs` | Fetch recent captured stderr lines (`{ id, lines? }` -> `{ id, lines }`). |
 
+### 11. `scripts.*`: Tier 2 Luau Automation Scripts
+
+| Method | Description |
+|---|---|
+| `scripts.list` | List discovered `.luau` scripts, loaded status, registered hooks, and last error (`ScriptInfo[]`). |
+| `scripts.reload` | Re-scan `<config_root>/scripts/` and reload all scripts inside fresh sandboxes (`ScriptInfo[]`). |
+| `scripts.check` | Static `--!strict` lint and sandboxed dry-run load (`{ path?, source? }` -> `ScriptCheckResult`). |
+| `scripts.types` | Return canonical `klang.d.luau` type definitions (`{ filename, content }`). |
+
 ---
 
 ## Standard Error Codes

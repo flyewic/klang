@@ -2,6 +2,7 @@
 
 mod engine_actor;
 mod plugins;
+mod scripts;
 mod server;
 mod telemetry_server;
 
@@ -13,9 +14,12 @@ use clap::Parser;
 use engine_actor::EngineHandle;
 use klang_config::ConfigStore;
 use klang_engine::KlangEngine;
-use klang_protocol::{default_control_socket_path, default_telemetry_socket_path};
+use klang_protocol::{
+    ClientSource, EventNotification, EventTopic, Revision, default_control_socket_path,
+    default_telemetry_socket_path,
+};
 use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -110,16 +114,7 @@ async fn main() -> Result<()> {
 
     let (engine, engine_thread) = EngineHandle::spawn(engine)?;
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let (telemetry_shutdown_tx, telemetry_shutdown_rx) = watch::channel(false);
-    let signal_telemetry_tx = telemetry_shutdown_tx.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        if shutdown_tx.send(()).is_err() {
-            // Control server already exited.
-        }
-        signal_telemetry_tx.send_replace(true);
-    });
+    let (shutdown_rx, telemetry_shutdown_tx, telemetry_shutdown_rx) = spawn_shutdown_channels();
 
     let plugins = plugins::PluginSupervisor::new(
         klang_config::default_plugin_search_dirs(),
@@ -127,6 +122,7 @@ async fn main() -> Result<()> {
         telemetry_socket_path.clone(),
         config_root.clone(),
     );
+    let scripts = scripts::ScriptHost::new(config_root.join("scripts"));
 
     let telemetry_task = tokio::spawn(async move {
         if let Err(err) = telemetry_server::serve_telemetry_socket(
@@ -140,10 +136,18 @@ async fn main() -> Result<()> {
         }
     });
 
-    let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone()));
+    let (events_tx, _) = broadcast::channel::<EventNotification>(server::EVENT_BROADCAST_CAPACITY);
+    let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone(), events_tx.clone()));
 
-    let result =
-        server::serve_control_socket(&socket_path, engine.clone(), plugins, shutdown_rx).await;
+    let result = server::serve_control_socket(
+        &socket_path,
+        engine.clone(),
+        plugins,
+        scripts,
+        events_tx,
+        shutdown_rx,
+    )
+    .await;
     if let Some(handle) = reconcile_task {
         handle.abort();
     }
@@ -169,13 +173,34 @@ fn resolve_config_store(cli_override: Option<PathBuf>) -> ConfigStore {
         .map_or_else(ConfigStore::default_location, ConfigStore::new)
 }
 
+fn spawn_shutdown_channels() -> (
+    oneshot::Receiver<()>,
+    watch::Sender<bool>,
+    watch::Receiver<bool>,
+) {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (telemetry_shutdown_tx, telemetry_shutdown_rx) = watch::channel(false);
+    let signal_telemetry_tx = telemetry_shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        if shutdown_tx.send(()).is_err() {
+            // Control server already exited.
+        }
+        signal_telemetry_tx.send_replace(true);
+    });
+    (shutdown_rx, telemetry_shutdown_tx, telemetry_shutdown_rx)
+}
+
 fn resolve_path(cli: Option<PathBuf>, env_key: &str, default: fn() -> PathBuf) -> PathBuf {
     cli.or_else(|| std::env::var_os(env_key).map(PathBuf::from))
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(default)
 }
 
-fn spawn_reconcile_task(reconcile_engine: EngineHandle) -> tokio::task::JoinHandle<()> {
+fn spawn_reconcile_task(
+    reconcile_engine: EngineHandle,
+    events_tx: broadcast::Sender<EventNotification>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(LIVE_RECONCILE_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -185,6 +210,15 @@ fn spawn_reconcile_task(reconcile_engine: EngineHandle) -> tokio::task::JoinHand
             match reconcile_engine.reconcile_streams().await {
                 Ok(updated) if updated > 0 => {
                     debug!(updated, "auto-routed active streams");
+                    drop(events_tx.send(EventNotification {
+                        revision: Revision(0),
+                        topic: EventTopic::Route,
+                        source: ClientSource::Internal,
+                        payload: serde_json::json!({
+                            "action": "reconcile_streams",
+                            "updated": updated,
+                        }),
+                    }));
                 }
                 Ok(_) => {}
                 Err(err) => {

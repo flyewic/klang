@@ -18,6 +18,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
 - [`plugins.*`](#plugins) (6 methods)
+- [`scripts.*`](#scripts) (4 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -712,6 +713,47 @@ Return recent captured stderr log lines for an integration plugin.
 
 ---
 
+## `scripts.*` <a id="scripts"></a>
+
+### `scripts.list`
+
+List discovered Tier 2 Luau automation scripts and their registered hooks.
+
+**Parameters:** None
+
+**Result:** array&lt;[`ScriptInfo`](#type-scriptinfo)&gt;
+
+### `scripts.reload`
+
+Reload all Luau automation scripts from the scripts directory.
+
+**Parameters:** None
+
+**Result:** array&lt;[`ScriptInfo`](#type-scriptinfo)&gt;
+
+### `scripts.check`
+
+Validate and lint a Luau automation script inside the sandbox without applying mutations.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `path` | `string` \| `null` | no | Optional filename/path label used in diagnostics (and read from disk if `source` is omitted). |
+| `source` | `string` \| `null` | no | Optional inline Luau source code to syntax/lint/sandbox-check. |
+
+**Result:** [`ScriptCheckResult`](#type-scriptcheckresult)
+
+### `scripts.types`
+
+Return the canonical klang.d.luau type definition file for --!strict checking and luau-lsp.
+
+**Parameters:** None
+
+**Result:** [`ScriptTypesResult`](#type-scripttypesresult)
+
+---
+
 ## Shared Types
 
 ### `AppStreamInfo` <a id="type-appstreaminfo"></a>
@@ -1130,6 +1172,38 @@ Stream property matched by persistent auto-routing rules.
 - `"binary"`: Matches `application.process.binary`.
 - `"app_name"`: Matches `application.name`.
 - `"media_role"`: Matches `media.role`.
+
+### `ScriptCheckResult` <a id="type-scriptcheckresult"></a>
+
+Diagnostic result returned by `scripts.check`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `errors` | array&lt;`string`&gt; | yes | Blocking syntax, sandbox, or hook validation errors. |
+| `hooks` | array&lt;`string`&gt; | yes | Event hooks registered during dry-run load. |
+| `ok` | `boolean` | yes | `true` when the script compiled and passed sandbox/lint validation without errors. |
+| `warnings` | array&lt;`string`&gt; | yes | Non-blocking lint warnings (e.g. missing `--!strict` header). |
+
+### `ScriptInfo` <a id="type-scriptinfo"></a>
+
+Summary of a discovered Luau automation script in `klangd`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `hooks` | array&lt;`string`&gt; | yes | Event hooks registered via `klang.on(...)`. |
+| `last_error` | `string` \| `null` | no | Most recent load, lint, or runtime error (if any). |
+| `loaded` | `boolean` | yes | Whether the script compiled and loaded cleanly in the Luau sandbox. |
+| `name` | `string` | yes | Script filename stem (e.g. `"auto-duck"`). |
+| `path` | `string` | yes | Absolute path to the `.luau` script file on disk. |
+
+### `ScriptTypesResult` <a id="type-scripttypesresult"></a>
+
+Canonical `.d.luau` type definition file returned by `scripts.types`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `content` | `string` | yes | Full Luau type definition contents for `luau-lsp` and `--!strict` checking. |
+| `filename` | `string` | yes | Recommended filename (`"klang.d.luau"`). |
 
 ### `ToggleAction` <a id="type-toggleaction"></a>
 

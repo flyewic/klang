@@ -9,15 +9,16 @@ use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateVirtualParams, Decibels,
     DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams, NodeId,
     PluginIdParams, PluginInfo, PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision,
-    SetDefaultParams, SetGainParams, ToggleAction, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
+    ScriptCheckParams, ScriptInfo, SetDefaultParams, SetGainParams, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
 use crate::cli::{
-    Command, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, VirtualCommand,
+    Command, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand,
+    VirtualCommand,
 };
 use crate::output;
 
@@ -137,6 +138,7 @@ pub(crate) async fn dispatch(
             .await?;
         }
         Command::Plugin { action } => handle_plugin(client, action, mode).await?,
+        Command::Script { action } => handle_script(client, action, mode).await?,
         Command::Watch { topics } => handle_watch(client, topics, mode).await?,
         Command::Schema => {
             let schema = client.schema().await?;
@@ -540,6 +542,104 @@ async fn handle_plugin(
         }
     }
     Ok(())
+}
+
+async fn handle_script(
+    client: &KlangClient,
+    action: ScriptCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        ScriptCommand::List => {
+            let scripts = client.list_scripts().await?;
+            mode.emit(&scripts, |list| {
+                if list.is_empty() {
+                    println!("no Luau scripts discovered");
+                    return;
+                }
+                for s in list {
+                    print_script_line(s);
+                }
+            })?;
+        }
+        ScriptCommand::Reload => {
+            let scripts = client.reload_scripts().await?;
+            mode.emit(&scripts, |list| {
+                println!("reloaded {} Luau script(s)", list.len());
+                for s in list {
+                    print_script_line(s);
+                }
+            })?;
+        }
+        ScriptCommand::Check { file } => {
+            let source = fs::read_to_string(&file)
+                .with_context(|| format!("reading Luau script {}", file.display()))?;
+            let result = client
+                .check_script(&ScriptCheckParams {
+                    path: Some(file.display().to_string()),
+                    source: Some(source),
+                })
+                .await?;
+            mode.emit(&result, |res| {
+                for w in &res.warnings {
+                    println!("warning: {}", output::sanitize_terminal(w));
+                }
+                for e in &res.errors {
+                    println!("error: {}", output::sanitize_terminal(e));
+                }
+                if res.ok {
+                    let hooks = if res.hooks.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        res.hooks.join(", ")
+                    };
+                    let path_str = file.display().to_string();
+                    println!(
+                        "ok: {} (hooks: {})",
+                        output::sanitize_terminal(&path_str),
+                        output::sanitize_terminal(&hooks),
+                    );
+                }
+            })?;
+            if !result.ok {
+                bail!("script check failed for {}", file.display());
+            }
+        }
+        ScriptCommand::Types { out } => {
+            let types = client.script_types().await?;
+            if let Some(path) = out {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, &types.content)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                mode.emit(
+                    &serde_json::json!({ "written": path.display().to_string() }),
+                    |_| println!("wrote {}", path.display()),
+                )?;
+            } else {
+                mode.emit(&types, |t| print!("{}", t.content))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_script_line(info: &ScriptInfo) {
+    let status = if info.loaded { "loaded" } else { "error" };
+    let hooks = if info.hooks.is_empty() {
+        "-".to_owned()
+    } else {
+        info.hooks.join(",")
+    };
+    println!(
+        "{}\t{status}\thooks=[{}]\t{}",
+        output::sanitize_terminal(&info.name),
+        output::sanitize_terminal(&hooks),
+        output::sanitize_terminal(&info.path),
+    );
 }
 
 fn print_plugin_line(info: &PluginInfo) {

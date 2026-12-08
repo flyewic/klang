@@ -13,6 +13,7 @@ klang-config.workspace = true
 klang-engine.workspace = true
 klang-protocol.workspace = true
 klang-pw.workspace = true
+mlua.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
