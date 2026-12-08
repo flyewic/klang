@@ -53,7 +53,7 @@ impl KlangEngine {
         match method_name {
             method::SYSTEM_HELLO => {
                 let _hello: HelloParams = parse_params(params)?;
-                let mut caps = vec!["history.undo".to_owned()];
+                let mut caps = vec!["history.undo".to_owned(), "telemetry.v1".to_owned()];
                 if self.backend.is_live() {
                     caps.push("pipewire.live".to_owned());
                 }

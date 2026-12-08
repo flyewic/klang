@@ -11,7 +11,7 @@ All sockets live in `$XDG_RUNTIME_DIR/klang/` (with `0700` directory permissions
 | Socket | Format | Purpose |
 |---|---|---|
 | `$XDG_RUNTIME_DIR/klang/control.sock` | **NDJSON JSON-RPC 2.0** (UTF-8, `\n`-delimited) | Control commands, graph/state queries, schema discovery, and push event subscriptions |
-| `$XDG_RUNTIME_DIR/klang/telemetry.sock` | **Compact Binary Frames** (little-endian, length-prefixed) | Opt-in 60 Hz stereo Peak/RMS meters, clip flags, gain reduction, and on-demand FFT bins |
+| `$XDG_RUNTIME_DIR/klang/telemetry.sock` | **Compact Binary Frames** (little-endian, count-delimited) | Opt-in 60 Hz stereo Peak/RMS meters, gain reduction, and on-demand FFT bins |
 
 ### Why Split Control (NDJSON) and Telemetry (Binary)?
 
@@ -67,10 +67,10 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 | `graph.list_nodes` | List all PipeWire nodes (filterable by `kind`: `sink`, `source`, `stream_out`, `stream_in`, `virtual_sink`, `virtual_source`, and optional `klang_managed_only: true`). |
 | `graph.list_ports` | List ports for a node or the entire graph. |
 | `graph.list_links` | List active PipeWire links. |
-| `graph.link` | Create a channel-matched link between `output_node` and `input_node` (or explicit port pairs). |
+| `graph.link` | Create a channel-matched link between `output_node` and `input_node` (explicit `port_pairs` is currently rejected unless empty). |
 | `graph.unlink` | Remove links between two nodes or by `link_id`. |
 | `graph.set_default` | Set the system default hardware/virtual sink or source (via PipeWire `default` metadata). |
-| `graph.set_node_volume` | Set volume (dB or linear) / mute on any PipeWire node. |
+| `graph.set_node_volume` | Set volume (`gain_db`) and/or `mute` on any PipeWire node. |
 
 ### 3. `virtual.*` — Klang-Managed Virtual Sinks & Sources
 
@@ -151,7 +151,7 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 
 | Code | Name | Meaning |
 |---|---|---|
-| `-32600`..`-32603` | Standard JSON-RPC | Invalid request, method not found, invalid params, internal error |
+| `-32700`, `-32600`..`-32603` | Standard JSON-RPC | Parse error, invalid request, method not found, invalid params, internal error |
 | `-32001` | `NOT_FOUND` | Unknown node, port, link, effect slot, rule, or profile |
 | `-32002` | `REVISION_CONFLICT` | `expected_revision` did not match current daemon revision |
 | `-32003` | `SAFETY_LIMIT` | Parameter exceeded safety guardrails (e.g. gain above ceiling) |
@@ -162,9 +162,15 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 
 ## Telemetry Plane (`telemetry.sock`)
 
-Clients that need 60 Hz visual metering connect to `$XDG_RUNTIME_DIR/klang/telemetry.sock` and send a small subscription header specifying:
-- `fps`: requested frame rate (e.g. `30` or `60`)
-- `fft_node_id`: optional single node ID for live spectrum bins (`0` = none)
+Clients that need 60 Hz visual metering connect to `$XDG_RUNTIME_DIR/klang/telemetry.sock` and send an 8-byte little-endian subscription header:
+
+```text
+Subscription Header (8 bytes):
+  magic:       u16   (0x4B4C = "KL")
+  version:     u8    (1)
+  fps:         u8    (requested frame rate, e.g. 30 or 60)
+  fft_node_id: u32   (optional single node ID for live spectrum bins; 0 = none)
+```
 
 `klangd` streams compact little-endian binary frames:
 
@@ -189,4 +195,4 @@ Optional FFT payload (4 bytes × fft_bins):
   magnitudes:  [f32; fft_bins]   (dBFS per log-spaced display bin)
 ```
 
-If a telemetry client falls behind (socket buffer full), `klangd` drops the stale frame rather than blocking the audio or control plane.
+If a telemetry client falls behind, `klangd` skips missed ticks and disconnects subscribers whose socket write blocks past the frame write timeout (2 s) rather than blocking the audio or control plane.

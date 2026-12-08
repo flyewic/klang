@@ -78,7 +78,7 @@ Instead, `klangd` **co-exists cleanly** with WirePlumber:
 
 ## Inline Real-Time DSP (`pw_filter`)
 
-DSP runs **inline inside PipeWire's real-time graph** rather than in a detached buffer loop:
+DSP runs **inline inside PipeWire's real-time graph** rather than in a detached buffer loop (currently active via `DspNodeProcessor` in `MockPipeWire`; live PipeWire virtual nodes currently use `support.null-audio-sink` adapters until `pw_filter` attachment is wired):
 
 ```text
 [App Stream] ──▶ [klang.sink.comms (pw_filter: Gain + EQ + Comp + Meter)] ──▶ [Hardware Sink / Bus]
@@ -111,7 +111,7 @@ Because multiple clients (`klang-gui`, `klang` CLI, scripts/agents, `klang-contr
 - Every mutation executes as an atomic **Transaction** inside `klang-engine`, advancing a monotonic `revision: u64`.
 - Transactions support optional **optimistic concurrency** (`expected_revision`) so multi-step edits never silently clobber each other.
 - Each transaction records:
-  - `id: u64` & `revision: u64`
+  - `revision: u64` & `timestamp_ms: u64`
   - `source`: client identifier (`gui`, `cli`, `agent`, `control`, `script`, `internal`)
   - `label`: human-readable description (e.g. `"Agent: Cut 250 Hz -3.0 dB on Mic"`)
   - `inverse`: exact reverse patch pushed onto a bounded undo/redo ring buffer (default 100 entries)

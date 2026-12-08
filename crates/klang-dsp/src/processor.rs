@@ -1,0 +1,284 @@
+//! Real-time audio node processor and off-RT lock-free controller.
+//!
+//! [`DspNodeProcessor`] runs inside a PipeWire `pw_filter` RT callback (zero allocs, zero locks).
+//! [`DspNodeController`] sends chain swaps and parameter changes over a lock-free SPSC ring
+//! buffer (`rtrb`) and drops replaced [`DspChain`]s back on the off-RT thread.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::buffer::AudioBuffer;
+use crate::chain::{BypassState, DspChain};
+use crate::meter::{AtomicMeterSnapshot, StereoMeter};
+use crate::smoother::OnePoleSmoother;
+use crate::spectrum::{AudioTapConsumer, AudioTapProducer, DEFAULT_TAP_CAPACITY, audio_tap};
+use crate::{db_to_linear, sanitize_sample, sanitize_sample_rate};
+
+const COMMAND_QUEUE_CAPACITY: usize = 32;
+const TRASH_QUEUE_CAPACITY: usize = 32;
+
+/// Lock-free command sent from the off-RT engine thread to an RT [`DspNodeProcessor`].
+#[derive(Debug)]
+pub enum DspCommand {
+    /// Atomically swaps in a freshly prepared [`DspChain`]. The replaced chain is pushed
+    /// onto the trash ring buffer so it is never dropped on the RT thread.
+    SwapChain(DspChain),
+    /// Updates the node's post-DSP trim gain in dB (smoothed per sample).
+    SetGainDb(f32),
+    /// Updates the node's mute state (smoothed to silence when muted).
+    SetMuted(bool),
+    /// Updates the chain-wide bypass state.
+    SetChainBypass(BypassState),
+}
+
+/// Real-time stereo processor owned by a PipeWire filter callback or mock audio pump.
+pub struct DspNodeProcessor {
+    chain: DspChain,
+    chain_bypass: BypassState,
+    gain_db: f32,
+    muted: bool,
+    gain_smoother: OnePoleSmoother,
+    meter: StereoMeter,
+    atomic_meter: Arc<AtomicMeterSnapshot>,
+    tap: AudioTapProducer,
+    cmd_rx: rtrb::Consumer<DspCommand>,
+    trash_tx: rtrb::Producer<DspChain>,
+}
+
+impl fmt::Debug for DspNodeProcessor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DspNodeProcessor")
+            .field("gain_db", &self.gain_db)
+            .field("muted", &self.muted)
+            .field("chain_bypass", &self.chain_bypass)
+            .field("chain_slots", &self.chain.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DspNodeProcessor {
+    /// Processes one stereo block in-place on the real-time audio thread (zero allocs, zero locks).
+    pub fn process_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.drain_commands();
+
+        let len = left.len().min(right.len());
+        if len == 0 {
+            return;
+        }
+        let (Some(l_slice), Some(r_slice)) = (left.get_mut(..len), right.get_mut(..len)) else {
+            return;
+        };
+
+        let mut buf = AudioBuffer::new(l_slice, r_slice);
+        self.chain.process(&mut buf);
+
+        for (l, r) in buf.iter_frames_mut() {
+            let g = self.gain_smoother.next_sample();
+            *l = sanitize_sample(*l) * g;
+            *r = sanitize_sample(*r) * g;
+        }
+
+        let gr_db = self.chain.gain_reduction_db();
+        self.meter.analyze(&buf, gr_db);
+        self.atomic_meter.store_linear(self.meter.linear_reading());
+        self.tap.push_if_enabled(&buf);
+    }
+
+    fn drain_commands(&mut self) {
+        while let Ok(next) = self.cmd_rx.peek() {
+            // Never pop a SwapChain if the off-RT trash ring is full, so we never drop
+            // a DspChain (and its heap allocations) on the RT audio thread.
+            if matches!(next, DspCommand::SwapChain(_)) && self.trash_tx.is_full() {
+                break;
+            }
+            let Ok(cmd) = self.cmd_rx.pop() else {
+                break;
+            };
+            match cmd {
+                DspCommand::SwapChain(mut new_chain) => {
+                    new_chain.set_bypass(self.chain_bypass);
+                    let old_chain = std::mem::replace(&mut self.chain, new_chain);
+                    // Checked !is_full() above; single-producer ring guarantees push succeeds.
+                    drop(self.trash_tx.push(old_chain));
+                }
+                DspCommand::SetGainDb(db) => {
+                    if db.is_finite() {
+                        self.gain_db = db.clamp(-96.0, 24.0);
+                        self.update_target_gain();
+                    }
+                }
+                DspCommand::SetMuted(muted) => {
+                    self.muted = muted;
+                    self.update_target_gain();
+                }
+                DspCommand::SetChainBypass(bypass) => {
+                    self.chain_bypass = bypass;
+                    self.chain.set_bypass(bypass);
+                }
+            }
+        }
+    }
+
+    fn update_target_gain(&mut self) {
+        let target = if self.muted {
+            0.0
+        } else {
+            db_to_linear(self.gain_db)
+        };
+        self.gain_smoother.set_target(target);
+    }
+}
+
+/// Off-RT engine handle controlling a live [`DspNodeProcessor`].
+pub struct DspNodeController {
+    cmd_tx: rtrb::Producer<DspCommand>,
+    trash_rx: rtrb::Consumer<DspChain>,
+    atomic_meter: Arc<AtomicMeterSnapshot>,
+}
+
+impl fmt::Debug for DspNodeController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DspNodeController")
+            .field("meter", &self.atomic_meter.load())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DspNodeController {
+    /// Drops any old [`DspChain`] instances returned by the RT thread after chain swaps.
+    pub fn drain_trash(&mut self) {
+        while self.trash_rx.pop().is_ok() {}
+    }
+
+    /// Sends a [`DspCommand`] to the RT processor without blocking.
+    ///
+    /// Returns `true` if queued, `false` if the RT command ring is full.
+    pub fn send(&mut self, cmd: DspCommand) -> bool {
+        self.drain_trash();
+        self.cmd_tx.push(cmd).is_ok()
+    }
+
+    /// Returns the shared wait-free atomic meter snapshot for this node.
+    pub fn meter_snapshot(&self) -> Arc<AtomicMeterSnapshot> {
+        Arc::clone(&self.atomic_meter)
+    }
+}
+
+/// Initial gain and mute configuration for a newly constructed [`DspNodeProcessor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InitialNodeGain {
+    /// Initial post-DSP gain in dB.
+    pub gain_db: f32,
+    /// Initial mute state.
+    pub muted: bool,
+}
+
+impl Default for InitialNodeGain {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.0,
+            muted: false,
+        }
+    }
+}
+
+/// Creates a coupled `(DspNodeProcessor, DspNodeController, AudioTapConsumer)` triple for one
+/// virtual audio node with initial gain/mute snapped immediately (zero startup burst).
+pub fn dsp_node_channel(
+    sample_rate_hz: f32,
+    max_block_size: usize,
+    initial: InitialNodeGain,
+) -> (DspNodeProcessor, DspNodeController, AudioTapConsumer) {
+    let sr = sanitize_sample_rate(sample_rate_hz);
+    let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(COMMAND_QUEUE_CAPACITY);
+    let (trash_tx, trash_rx) = rtrb::RingBuffer::new(TRASH_QUEUE_CAPACITY);
+    let (tap_tx, tap_rx) = audio_tap(DEFAULT_TAP_CAPACITY);
+    let atomic_meter = Arc::new(AtomicMeterSnapshot::new());
+
+    let gain_db = if initial.gain_db.is_finite() {
+        initial.gain_db.clamp(-96.0, 24.0)
+    } else {
+        0.0
+    };
+    let initial_linear = if initial.muted {
+        0.0
+    } else {
+        db_to_linear(gain_db)
+    };
+    let mut gain_smoother = OnePoleSmoother::new(initial_linear, 5.0);
+    gain_smoother.prepare(sr);
+
+    let mut meter = StereoMeter::default();
+    meter.prepare(sr);
+
+    let processor = DspNodeProcessor {
+        chain: DspChain::new(sr, max_block_size),
+        chain_bypass: BypassState::Active,
+        gain_db,
+        muted: initial.muted,
+        gain_smoother,
+        meter,
+        atomic_meter: Arc::clone(&atomic_meter),
+        tap: tap_tx,
+        cmd_rx,
+        trash_tx,
+    };
+
+    let controller = DspNodeController {
+        cmd_tx,
+        trash_rx,
+        atomic_meter,
+    };
+
+    (processor, controller, tap_rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsp_node_channel_swaps_chain_applies_gain_and_updates_meters_and_tap() {
+        let (mut proc, mut ctrl, mut tap) =
+            dsp_node_channel(48_000.0, 256, InitialNodeGain::default());
+        tap.enable();
+
+        assert!(ctrl.send(DspCommand::SetGainDb(-6.0206)));
+        let mut l = [1.0_f32; 256];
+        let mut r = [1.0_f32; 256];
+        for _ in 0..80 {
+            l.fill(1.0);
+            r.fill(1.0);
+            proc.process_planar(&mut l, &mut r);
+        }
+
+        assert!((l[255] - 0.5).abs() < 0.02, "l={}", l[255]);
+        let reading = ctrl.meter_snapshot().load();
+        assert!((reading.peak_l_db - (-6.02)).abs() < 0.5);
+
+        let mut tapped = Vec::new();
+        assert!(tap.drain_into(&mut tapped) > 0);
+
+        // Swap in a fresh empty chain and verify old chain is returned to trash queue off-RT.
+        assert!(ctrl.send(DspCommand::SwapChain(DspChain::default())));
+        proc.process_planar(&mut l, &mut r);
+        ctrl.drain_trash();
+    }
+
+    #[test]
+    fn initial_muted_node_outputs_silence_on_first_sample() {
+        let (mut proc, _ctrl, _tap) = dsp_node_channel(
+            48_000.0,
+            256,
+            InitialNodeGain {
+                gain_db: 0.0,
+                muted: true,
+            },
+        );
+        let mut l = [1.0_f32; 16];
+        let mut r = [-1.0_f32; 16];
+        proc.process_planar(&mut l, &mut r);
+        assert!(l.iter().all(|&s| s == 0.0));
+        assert!(r.iter().all(|&s| s == 0.0));
+    }
+}

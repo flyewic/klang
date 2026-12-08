@@ -1,19 +1,32 @@
 //! Deterministic in-memory PipeWire backend for headless unit and integration tests.
 
-use crate::PipeWireBackend;
+use std::collections::HashMap;
+use std::fmt;
+
 use crate::error::{PwError, Result};
 use crate::model::{
     GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwLink, PwNode, PwPort,
     VirtualNodeKind, VirtualNodeSpec,
 };
+use crate::{AudioProcessor, PipeWireBackend};
 
 /// Deterministic in-memory [`PipeWireBackend`] requiring no live PipeWire daemon.
-#[derive(Debug, Clone)]
 pub struct MockPipeWire {
     next_node_id: u32,
     next_port_id: u32,
     next_link_id: u32,
     graph: GraphSnapshot,
+    processors: HashMap<NodeId, Box<dyn AudioProcessor>>,
+}
+
+impl fmt::Debug for MockPipeWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockPipeWire")
+            .field("next_node_id", &self.next_node_id)
+            .field("graph", &self.graph)
+            .field("attached_processors", &self.processors.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for MockPipeWire {
@@ -24,7 +37,7 @@ impl Default for MockPipeWire {
 
 impl MockPipeWire {
     /// Creates an empty mock PipeWire graph at 48 kHz / 256 quantum.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_node_id: 1,
             next_port_id: 100,
@@ -38,6 +51,7 @@ impl MockPipeWire {
                 ports: Vec::new(),
                 links: Vec::new(),
             },
+            processors: HashMap::new(),
         }
     }
 
@@ -266,6 +280,7 @@ impl PipeWireBackend for MockPipeWire {
             return Err(PwError::NotKlangManaged(id));
         }
         self.graph.nodes.remove(pos);
+        self.processors.remove(&id);
         self.graph.ports.retain(|p| p.node_id != id);
         self.graph
             .links
@@ -416,6 +431,35 @@ impl PipeWireBackend for MockPipeWire {
         }
         if let Some(m) = muted {
             node.muted = m;
+        }
+        Ok(())
+    }
+
+    fn attach_audio_processor(
+        &mut self,
+        node_id: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        let Some(node) = self.graph.node(node_id) else {
+            return Err(PwError::UnknownNode(node_id));
+        };
+        if !node.klang_managed {
+            return Err(PwError::NotKlangManaged(node_id));
+        }
+        if let Some(proc) = processor {
+            self.processors.insert(node_id, proc);
+        } else {
+            self.processors.remove(&node_id);
+        }
+        Ok(())
+    }
+
+    fn pump_audio(&mut self, node_id: NodeId, left: &mut [f32], right: &mut [f32]) -> Result<()> {
+        if self.graph.node(node_id).is_none() {
+            return Err(PwError::UnknownNode(node_id));
+        }
+        if let Some(proc) = self.processors.get_mut(&node_id) {
+            proc.process_stereo(left, right);
         }
         Ok(())
     }
