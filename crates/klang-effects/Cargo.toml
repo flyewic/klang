@@ -7,11 +7,26 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["gain"]
+default = [
+  "gain",
+  "parametric-eq",
+  "noise-suppression",
+  "noise-gate",
+  "compressor",
+  "limiter",
+  "de-esser",
+]
 gain = []
+parametric-eq = []
+noise-suppression = ["dep:nnnoiseless"]
+noise-gate = []
+compressor = []
+limiter = []
+de-esser = []
 
 [dependencies]
 klang-dsp.workspace = true
+nnnoiseless = { workspace = true, optional = true }
 
 [lints]
 workspace = true

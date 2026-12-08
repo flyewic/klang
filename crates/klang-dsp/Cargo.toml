@@ -7,6 +7,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+realfft.workspace = true
+rtrb.workspace = true
 
 [lints]
 workspace = true
