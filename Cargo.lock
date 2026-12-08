@@ -1545,6 +1545,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "klang-gui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cpui",
+ "klang-client",
+ "klang-protocol",
+ "klang-ui",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "klang-protocol"
 version = "0.1.0"
 dependencies = [

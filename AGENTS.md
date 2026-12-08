@@ -8,7 +8,7 @@ Klang is a daemon-first Linux PipeWire audio router, virtual device manager, and
 
 - **`klangd`** (`apps/klangd`) — central headless daemon owning PipeWire virtual sinks/sources, inline `pw_filter` DSP, authoritative state, unified undo/redo, and the Unix socket API (`control.sock` + `telemetry.sock`).
 - **`klang`** (`apps/klang`) — CLI (`--json`, `--skill` agent manual; thin client over `klang-client`).
-- **`klang-gui`** *(parked until M4)* — thin CPUI desktop client.
+- **`klang-gui`** (`apps/klang-gui`) — thin CPUI desktop client over `klang-client` + `klang-ui`.
 - **`klang-control`** *(planned M5)* — optional external MIDI/OSC/hotkey client daemon.
 
 ## Required Reading
