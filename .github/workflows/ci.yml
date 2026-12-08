@@ -47,3 +47,29 @@ jobs:
 
       - name: Run cargo-deny
         run: cargo deny check
+
+  commit-lint:
+    name: Commit message lint
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate PR commit messages
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          for sha in $(git rev-list "${base}..${head}"); do
+            tmp="$(mktemp)"
+            git log -n 1 --format=%B "$sha" > "$tmp"
+            cargo xtask commit-msg "$tmp"
+            rm -f "$tmp"
+          done

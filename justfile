@@ -42,3 +42,31 @@ fmt:
 # Run tests via cargo-nextest
 test *args:
     cargo nextest run {{ if args == "" { "--workspace" } else { "" } }} --no-tests=pass --build-jobs {{jobs}} --test-threads {{jobs}} {{args}}
+
+# Build optimized release binaries and install klangd, klang, and systemd --user unit
+install prefix=(env("HOME") + "/.local"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin_dir="{{prefix}}/bin"
+    systemd_dir="${HOME}/.config/systemd/user"
+    cargo build --locked --release -p klangd --bin klangd -p klang --bin klang
+    install -Dm755 target/release/klangd "${bin_dir}/klangd"
+    install -Dm755 target/release/klang  "${bin_dir}/klang"
+    sed "s|%h/.local/bin/klangd|${bin_dir}/klangd|" assets/systemd/klangd.service \
+      | install -Dm644 /dev/stdin "${systemd_dir}/klangd.service"
+    printf 'Installed klangd & klang to %s\n' "${bin_dir}"
+    printf 'Enable daemon: systemctl --user enable --now klangd.service\n'
+
+# Remove installed klangd, klang, and systemd --user unit
+uninstall prefix=(env("HOME") + "/.local"):
+    rm -f "{{prefix}}/bin/klangd" "{{prefix}}/bin/klang" "${HOME}/.config/systemd/user/klangd.service"
+
+# Bump workspace version in Cargo.toml and flake.nix (e.g. `just bump 2.0.0`)
+bump version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sed -i 's/^version = ".*"/version = "{{version}}"/' Cargo.toml
+    sed -i 's/version = ".*";/version = "{{version}}";/' flake.nix
+    sed -i 's/name = "klang-.*";/name = "klang-{{version}}";/' flake.nix
+    cargo check --workspace >/dev/null
+    printf 'Bumped version to %s. Update CHANGELOG.md, merge PR to main, then tag v%s.\n' "{{version}}" "{{version}}"
