@@ -1,0 +1,257 @@
+//! Headless `KlangEngine` composing PipeWire, config persistence, RPC dispatch, and undo/redo.
+
+mod convert;
+mod dispatch;
+mod history;
+mod ops;
+mod query;
+mod reconcile;
+
+use klang_config::{ConfigStore, GlobalConfig};
+use klang_protocol::{
+    ClientSource, Decibels, EventNotification, Revision, RpcError, RpcErrorCode, RpcRequest,
+    RpcResponse, VirtualNodeInfo,
+};
+use klang_pw::{NodeId as PwNodeId, PipeWireBackend};
+use serde_json::Value;
+
+use crate::state::{EngineState, HistoryStack};
+use convert::map_cfg_err;
+
+/// Policy for handling gains above the configured safety ceiling when loading a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GainCeilingPolicy {
+    /// Reject the profile with [`RpcErrorCode::SAFETY_LIMIT`] (used by `profile.load`).
+    Reject,
+    /// Clamp gains down to the configured ceiling (used on daemon startup).
+    Clamp,
+}
+
+/// Error-handling mode during PipeWire state reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReconcileErrorMode {
+    /// Propagate PipeWire node creation errors (used by `profile.load`).
+    Strict,
+    /// Best-effort reconciliation (used during undo, redo, rollback, and startup).
+    BestEffort,
+}
+
+/// Resolved target for `mixer.set_gain` and `mixer.set_mute`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MixerTarget {
+    /// Index into `self.state.virtual_nodes`.
+    Virtual(usize),
+    /// Non-virtual PipeWire node ID.
+    Hardware(klang_protocol::NodeId),
+}
+
+/// Output of handling a single JSON-RPC 2.0 request.
+#[derive(Debug)]
+pub struct DispatchOutcome {
+    /// JSON-RPC response to send back to the requesting client.
+    pub response: RpcResponse,
+    /// Push event deltas to broadcast to subscribed clients.
+    pub events: Vec<EventNotification>,
+}
+
+/// Authoritative headless daemon engine for `klangd`.
+#[derive(Debug)]
+pub struct KlangEngine {
+    pub(super) backend: Box<dyn PipeWireBackend>,
+    pub(super) store: ConfigStore,
+    pub(super) global: GlobalConfig,
+    pub(super) state: EngineState,
+    pub(super) revision: Revision,
+    pub(super) history: HistoryStack,
+    next_rule_seq: u64,
+    next_slot_seq: u64,
+}
+
+impl KlangEngine {
+    /// Initializes a [`KlangEngine`] backed by `backend` and `store`.
+    ///
+    /// Loads `config.toml` (falling back to defaults if absent) and, if the configured
+    /// `default_profile` exists on disk, loads and reconciles it into PipeWire.
+    pub fn new(backend: Box<dyn PipeWireBackend>, store: ConfigStore) -> Self {
+        let mut engine = Self::init_empty(backend, store);
+        let default_profile = engine.global.default_profile.clone();
+        if let Ok(profile) = engine.store.load_profile(&default_profile) {
+            drop(engine.apply_profile_config(
+                Some(default_profile),
+                &profile,
+                GainCeilingPolicy::Clamp,
+            ));
+        }
+        engine
+    }
+
+    /// Initializes a [`KlangEngine`] with an optional explicit startup profile override.
+    ///
+    /// When `startup_profile` is `Some(name)`, `global.default_profile` is skipped and `name`
+    /// must exist and reconcile cleanly. When `None`, behaves identically to [`Self::new`].
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if an explicit `startup_profile` cannot be loaded or reconciled.
+    pub fn with_startup_profile(
+        backend: Box<dyn PipeWireBackend>,
+        store: ConfigStore,
+        startup_profile: Option<&str>,
+    ) -> Result<Self, RpcError> {
+        let Some(name) = startup_profile else {
+            return Ok(Self::new(backend, store));
+        };
+        let mut engine = Self::init_empty(backend, store);
+        let profile = engine.store.load_profile(name).map_err(map_cfg_err)?;
+        engine.apply_profile_config(Some(name.to_owned()), &profile, GainCeilingPolicy::Clamp)?;
+        Ok(engine)
+    }
+
+    fn init_empty(backend: Box<dyn PipeWireBackend>, store: ConfigStore) -> Self {
+        let global = store.load_global().unwrap_or_default();
+        let history = HistoryStack::new(global.undo_limit);
+        Self {
+            backend,
+            store,
+            global,
+            state: EngineState::default(),
+            revision: Revision::default(),
+            history,
+            next_rule_seq: 1,
+            next_slot_seq: 1,
+        }
+    }
+
+    /// Returns the current authoritative [`Revision`].
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// Returns `true` when backed by a live PipeWire daemon.
+    pub fn is_live(&self) -> bool {
+        self.backend.is_live()
+    }
+
+    /// Returns the name of the currently active profile, if any.
+    pub fn active_profile(&self) -> Option<&str> {
+        self.state.active_profile.as_deref()
+    }
+
+    /// Applies stored auto-routing rules to all active PipeWire application streams.
+    ///
+    /// Returns the number of streams whose `target.object` metadata was updated.
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if reading the PipeWire graph or updating stream metadata fails.
+    pub fn reconcile_streams(&mut self) -> Result<usize, RpcError> {
+        self.apply_routing_rules()
+    }
+
+    /// Destroys all Klang-managed virtual nodes cleanly in PipeWire during daemon shutdown.
+    pub fn shutdown(&mut self) {
+        for vnode in &mut self.state.virtual_nodes {
+            if let Some(node_id) = vnode.node_id.take() {
+                drop(self.backend.destroy_virtual_node(PwNodeId(node_id.0)));
+            }
+        }
+    }
+
+    /// Dispatches one JSON-RPC 2.0 request attributed to `source`.
+    pub fn handle_request(&mut self, source: ClientSource, req: &RpcRequest) -> DispatchOutcome {
+        if let Err(err) = req.validate() {
+            return DispatchOutcome {
+                response: RpcResponse::err(
+                    Some(req.id.clone()),
+                    RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+                ),
+                events: Vec::new(),
+            };
+        }
+
+        let params = req.params.clone().unwrap_or(Value::Null);
+        match self.dispatch_method(source, req.method.as_str(), params) {
+            Ok((value, events)) => DispatchOutcome {
+                response: RpcResponse {
+                    jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+                    id: Some(req.id.clone()),
+                    outcome: klang_protocol::RpcOutcome::Result(value),
+                },
+                events,
+            },
+            Err(err) => DispatchOutcome {
+                response: RpcResponse::err(Some(req.id.clone()), err),
+                events: Vec::new(),
+            },
+        }
+    }
+
+    pub(super) fn gain_ceiling(&self) -> f32 {
+        self.global.max_gain_db.min(Decibels::HARD_MAX_GAIN.get())
+    }
+
+    pub(super) fn check_gain_ceiling(&self, gain: Decibels) -> Result<(), RpcError> {
+        let ceiling = self.gain_ceiling();
+        if gain.get() > ceiling {
+            return Err(RpcError::new(
+                RpcErrorCode::SAFETY_LIMIT,
+                format!("gain {gain} exceeds safety ceiling +{ceiling:.1} dB"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn find_virtual(&self, id: &str) -> Result<&VirtualNodeInfo, RpcError> {
+        self.state
+            .virtual_nodes
+            .iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::NOT_FOUND,
+                    format!("virtual node {id:?} not found"),
+                )
+            })
+    }
+
+    pub(super) fn find_virtual_mut(&mut self, id: &str) -> Result<&mut VirtualNodeInfo, RpcError> {
+        self.state
+            .virtual_nodes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::NOT_FOUND,
+                    format!("virtual node {id:?} not found"),
+                )
+            })
+    }
+
+    pub(super) fn bump_revision(&mut self) -> Revision {
+        self.revision = self.revision.next();
+        self.revision
+    }
+
+    pub(super) fn alloc_rule_id(&mut self) -> String {
+        loop {
+            let id = format!("rule-{}", self.next_rule_seq);
+            self.next_rule_seq += 1;
+            if !self.state.rules.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
+    }
+
+    pub(super) fn alloc_slot_id(&mut self) -> String {
+        loop {
+            let id = format!("slot-{}", self.next_slot_seq);
+            self.next_slot_seq += 1;
+            if !self
+                .state
+                .virtual_nodes
+                .iter()
+                .any(|n| n.dsp_chain.iter().any(|s| s.slot_id == id))
+            {
+                return id;
+            }
+        }
+    }
+}

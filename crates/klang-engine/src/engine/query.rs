@@ -1,0 +1,93 @@
+//! Read-only status, snapshot, and active stream query builders.
+
+use klang_protocol::{
+    AppStreamInfo, AudioStatus, DaemonSnapshot, NodeId, ProfileSummary, RpcError,
+};
+use klang_pw::{GraphSnapshot, MediaClass};
+
+use super::KlangEngine;
+use super::convert::{convert_link, convert_node, map_pw_err};
+
+impl KlangEngine {
+    pub(super) fn build_status(&self) -> Result<AudioStatus, RpcError> {
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        Ok(AudioStatus {
+            pipewire_connected: self.backend.is_live(),
+            sample_rate: snap.sample_rate,
+            quantum: snap.quantum,
+            latency_ms: snap.latency_ms(),
+            xruns: 0,
+            dsp_cpu_percent: 0.0,
+            active_profile: self.state.active_profile.clone(),
+            revision: self.revision,
+        })
+    }
+
+    pub(super) fn build_snapshot(&self) -> Result<DaemonSnapshot, RpcError> {
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let profiles = self
+            .store
+            .list_profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| ProfileSummary {
+                active: self.state.active_profile.as_deref() == Some(name.as_str()),
+                name,
+            })
+            .collect();
+        Ok(DaemonSnapshot {
+            revision: self.revision,
+            status: self.build_status()?,
+            nodes: snap
+                .nodes
+                .iter()
+                .map(|n| convert_node(n, &snap.ports))
+                .collect(),
+            links: snap.links.iter().map(convert_link).collect(),
+            virtual_nodes: self.state.virtual_nodes.clone(),
+            apps: self.collect_apps(&snap),
+            rules: self.state.rules.clone(),
+            profiles,
+        })
+    }
+
+    pub(super) fn collect_apps(&self, snap: &GraphSnapshot) -> Vec<AppStreamInfo> {
+        snap.nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.media_class,
+                    MediaClass::StreamOutputAudio | MediaClass::StreamInputAudio
+                )
+            })
+            .map(|n| {
+                let target_node_id = if n.media_class == MediaClass::StreamInputAudio {
+                    snap.links
+                        .iter()
+                        .find(|l| l.input_node == n.id)
+                        .map(|l| NodeId(l.output_node.0))
+                } else {
+                    snap.links
+                        .iter()
+                        .find(|l| l.output_node == n.id)
+                        .map(|l| NodeId(l.input_node.0))
+                };
+                let target_virtual_id = target_node_id.and_then(|tid| {
+                    self.state
+                        .virtual_nodes
+                        .iter()
+                        .find(|v| v.node_id == Some(tid))
+                        .map(|v| v.id.clone())
+                });
+                AppStreamInfo {
+                    node_id: NodeId(n.id.0),
+                    app_name: n.application_name.clone().unwrap_or_else(|| n.name.clone()),
+                    binary: n.binary.clone(),
+                    media_role: n.media_role.clone(),
+                    target_node_id,
+                    target_virtual_id,
+                }
+            })
+            .collect()
+    }
+}

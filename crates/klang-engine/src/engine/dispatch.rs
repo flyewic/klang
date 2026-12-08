@@ -1,0 +1,629 @@
+//! JSON-RPC method routing split by protocol namespace.
+
+use klang_protocol::{
+    AddEffectParams, AddRuleParams, AssignAppParams, BatchParams, ClientSource,
+    CreateVirtualParams, Decibels, DeleteVirtualParams, EventNotification, EventTopic, HelloParams,
+    HelloResult, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeId, NodeInfo,
+    PROTOCOL_VERSION, PortDirection, PortInfo, ProfileNameParams, ProfileSummary,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RpcError, RpcErrorCode,
+    SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams,
+    SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, methods::method, protocol_schema,
+};
+use klang_pw::{LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection};
+use serde_json::Value;
+
+use super::convert::{
+    apply_toggle, convert_link, convert_node, convert_virtual_kind, make_event, map_cfg_err,
+    map_pw_err, parse_optional_params, parse_params, to_ok,
+};
+use super::{GainCeilingPolicy, KlangEngine};
+use crate::state::ProfileDiskOp;
+
+type RpcResult = Result<(Value, Vec<EventNotification>), RpcError>;
+
+impl KlangEngine {
+    pub(super) fn dispatch_method(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        if let Some(prefix) = method_name.split('.').next() {
+            match prefix {
+                "system" => return self.dispatch_system(method_name, params),
+                "graph" => return self.dispatch_graph(source, method_name, params),
+                "virtual" => return self.dispatch_virtual(source, method_name, params),
+                "route" => return self.dispatch_route(source, method_name, params),
+                "mixer" => return self.dispatch_mixer(source, method_name, params),
+                "dsp" => return self.dispatch_dsp(source, method_name, params),
+                "profile" => return self.dispatch_profile(source, method_name, params),
+                "history" => return self.dispatch_history(source, method_name, params),
+                _ => {}
+            }
+        }
+        unknown_method(method_name)
+    }
+
+    fn dispatch_system(&self, method_name: &str, params: Value) -> RpcResult {
+        match method_name {
+            method::SYSTEM_HELLO => {
+                let _hello: HelloParams = parse_params(params)?;
+                let mut caps = vec!["history.undo".to_owned(), "telemetry.v1".to_owned()];
+                if self.backend.is_live() {
+                    caps.push("pipewire.live".to_owned());
+                }
+                to_ok(
+                    &HelloResult {
+                        protocol: PROTOCOL_VERSION.to_owned(),
+                        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        revision: self.revision,
+                        capabilities: caps,
+                    },
+                    Vec::new(),
+                )
+            }
+            method::SYSTEM_STATUS => to_ok(&self.build_status()?, Vec::new()),
+            method::SYSTEM_SCHEMA => to_ok(&protocol_schema(), Vec::new()),
+            method::SYSTEM_SNAPSHOT => to_ok(&self.build_snapshot()?, Vec::new()),
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_graph(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::GRAPH_LIST_NODES => {
+                let filter: ListNodesParams = parse_optional_params(params)?;
+                let snap = self.backend.snapshot().map_err(map_pw_err)?;
+                let mut nodes: Vec<NodeInfo> = snap
+                    .nodes
+                    .iter()
+                    .map(|n| convert_node(n, &snap.ports))
+                    .collect();
+                if let Some(kind) = filter.kind {
+                    nodes.retain(|n| n.kind == kind);
+                }
+                if filter.klang_managed_only == Some(true) {
+                    nodes.retain(|n| n.klang_managed);
+                }
+                to_ok(&nodes, Vec::new())
+            }
+            method::GRAPH_LIST_PORTS => {
+                let filter: ListPortsParams = parse_optional_params(params)?;
+                let snap = self.backend.snapshot().map_err(map_pw_err)?;
+                let ports: Vec<PortInfo> = snap
+                    .ports
+                    .iter()
+                    .filter(|p| filter.node_id.is_none_or(|id| id.0 == p.node_id.0))
+                    .map(|p| PortInfo {
+                        id: klang_protocol::PortId(p.id.0),
+                        node_id: NodeId(p.node_id.0),
+                        name: p.name.clone(),
+                        direction: match p.direction {
+                            PwPortDirection::Input => PortDirection::Input,
+                            PwPortDirection::Output => PortDirection::Output,
+                        },
+                        channel: p.channel.clone(),
+                    })
+                    .collect();
+                to_ok(&ports, Vec::new())
+            }
+            method::GRAPH_LIST_LINKS => {
+                let snap = self.backend.snapshot().map_err(map_pw_err)?;
+                let links: Vec<LinkInfo> = snap.links.iter().map(convert_link).collect();
+                to_ok(&links, Vec::new())
+            }
+            method::GRAPH_LINK => self.handle_graph_link(source, &parse_params(params)?),
+            method::GRAPH_UNLINK => self.handle_graph_unlink(source, &parse_params(params)?),
+            method::GRAPH_SET_DEFAULT => {
+                let p: SetDefaultParams = parse_params(params)?;
+                self.backend
+                    .set_default_node(convert_virtual_kind(p.kind), PwNodeId(p.node_id.0))
+                    .map_err(map_pw_err)?;
+                let rev = self.bump_revision();
+                Ok((
+                    Value::Null,
+                    vec![make_event(
+                        rev,
+                        EventTopic::Graph,
+                        source,
+                        serde_json::json!({ "default_node": p.node_id }),
+                    )],
+                ))
+            }
+            method::GRAPH_SET_NODE_VOLUME => {
+                self.handle_graph_set_node_volume(source, parse_params(params)?)
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn handle_graph_link(&mut self, source: ClientSource, p: &LinkParams) -> RpcResult {
+        if !p.port_pairs.is_empty() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "explicit port_pairs linking is not supported by the current PipeWire backend",
+            ));
+        }
+        let ids = self
+            .backend
+            .link_nodes(PwNodeId(p.output_node.0), PwNodeId(p.input_node.0))
+            .map_err(map_pw_err)?;
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let created: Vec<LinkInfo> = snap
+            .links
+            .iter()
+            .filter(|l| ids.contains(&l.id))
+            .map(convert_link)
+            .collect();
+        let rev = self.bump_revision();
+        let evt = make_event(
+            rev,
+            EventTopic::Graph,
+            source,
+            serde_json::json!({ "linked": created }),
+        );
+        to_ok(&created, vec![evt])
+    }
+
+    fn handle_graph_unlink(&mut self, source: ClientSource, p: &UnlinkParams) -> RpcResult {
+        match *p {
+            UnlinkParams::ById { link_id } => self
+                .backend
+                .destroy_link(PwLinkId(link_id.0))
+                .map_err(map_pw_err)?,
+            UnlinkParams::ByNodes {
+                output_node,
+                input_node,
+            } => self
+                .backend
+                .unlink_nodes(PwNodeId(output_node.0), PwNodeId(input_node.0))
+                .map_err(map_pw_err)?,
+        }
+        let rev = self.bump_revision();
+        Ok((
+            Value::Null,
+            vec![make_event(
+                rev,
+                EventTopic::Graph,
+                source,
+                serde_json::json!({ "unlinked": true }),
+            )],
+        ))
+    }
+
+    fn handle_graph_set_node_volume(
+        &mut self,
+        source: ClientSource,
+        p: SetNodeVolumeParams,
+    ) -> RpcResult {
+        if let Some(gain) = p.gain_db {
+            self.check_gain_ceiling(gain)?;
+        }
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let current_muted = snap
+            .node(PwNodeId(p.node_id.0))
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::NOT_FOUND,
+                    format!("node {} not found", p.node_id),
+                )
+            })?
+            .muted;
+        let next_mute = p.mute.map(|act| apply_toggle(current_muted, act));
+        self.backend
+            .set_node_volume(
+                PwNodeId(p.node_id.0),
+                p.gain_db.map(Decibels::get),
+                next_mute,
+            )
+            .map_err(map_pw_err)?;
+        let updated_virtual_id = if let Some(vnode) = self
+            .state
+            .virtual_nodes
+            .iter_mut()
+            .find(|v| v.node_id == Some(p.node_id))
+        {
+            if let Some(gain) = p.gain_db {
+                vnode.gain_db = gain;
+            }
+            if let Some(muted) = next_mute {
+                vnode.muted = muted;
+            }
+            Some(vnode.id.clone())
+        } else {
+            None
+        };
+        let rev = self.bump_revision();
+        let mut events = vec![make_event(
+            rev,
+            EventTopic::Graph,
+            source,
+            serde_json::json!({ "node_id": p.node_id }),
+        )];
+        if let Some(vid) = updated_virtual_id {
+            events.push(make_event(
+                rev,
+                EventTopic::Mixer,
+                source,
+                serde_json::json!({ "target": vid, "node_id": p.node_id }),
+            ));
+        }
+        Ok((Value::Null, events))
+    }
+
+    fn dispatch_virtual(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::VIRTUAL_LIST => to_ok(&self.state.virtual_nodes, Vec::new()),
+            method::VIRTUAL_CREATE => {
+                let p: CreateVirtualParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Create virtual node {:?}", p.id),
+                    None,
+                    EventTopic::Virtual,
+                    |engine| engine.op_create_virtual(p),
+                )
+            }
+            method::VIRTUAL_UPDATE => {
+                let p: UpdateVirtualParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Update virtual node {:?}", p.id),
+                    None,
+                    EventTopic::Virtual,
+                    |engine| engine.op_update_virtual(p),
+                )
+            }
+            method::VIRTUAL_DELETE => {
+                let p: DeleteVirtualParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Delete virtual node {:?}", p.id),
+                    None,
+                    EventTopic::Virtual,
+                    |engine| engine.op_delete_virtual(&p.id),
+                )
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_route(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::ROUTE_LIST_APPS => {
+                let snap = self.backend.snapshot().map_err(map_pw_err)?;
+                let apps = self.collect_apps(&snap);
+                to_ok(&apps, Vec::new())
+            }
+            method::ROUTE_ASSIGN_APP => {
+                let p: AssignAppParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Route app {} to {}", p.app_node_id, p.target),
+                    None,
+                    EventTopic::Route,
+                    |engine| engine.op_assign_app(&p),
+                )
+            }
+            method::ROUTE_RULES_LIST => to_ok(&self.state.rules, Vec::new()),
+            method::ROUTE_RULES_ADD => {
+                let p: AddRuleParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Add routing rule {:?} -> {}", p.pattern, p.target),
+                    None,
+                    EventTopic::Route,
+                    |engine| engine.op_add_rule(p),
+                )
+            }
+            method::ROUTE_RULES_REMOVE => {
+                let p: RemoveRuleParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Remove routing rule {:?}", p.id),
+                    None,
+                    EventTopic::Route,
+                    |engine| engine.op_remove_rule(&p.id),
+                )
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_mixer(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::MIXER_SET_GAIN => {
+                let p: SetGainParams = parse_params(params)?;
+                self.check_gain_ceiling(p.gain_db)?;
+                let key = format!("mixer.gain:{}", p.target);
+                self.mutate(
+                    source,
+                    format!("Set gain on {} to {}", p.target, p.gain_db),
+                    Some(key),
+                    EventTopic::Mixer,
+                    |engine| engine.op_set_gain(&p),
+                )
+            }
+            method::MIXER_SET_PAN => {
+                let p: SetPanParams = parse_params(params)?;
+                let key = format!("mixer.pan:{}", p.target);
+                self.mutate(
+                    source,
+                    format!("Set pan on {}", p.target),
+                    Some(key),
+                    EventTopic::Mixer,
+                    |engine| engine.op_set_pan(&p),
+                )
+            }
+            method::MIXER_SET_MUTE => {
+                let p: ToggleTargetParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Update mute on {}", p.target),
+                    None,
+                    EventTopic::Mixer,
+                    |engine| engine.op_set_mute(&p),
+                )
+            }
+            method::MIXER_SET_SOLO => {
+                let p: ToggleTargetParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Update solo on {}", p.target),
+                    None,
+                    EventTopic::Mixer,
+                    |engine| engine.op_set_solo(&p),
+                )
+            }
+            method::MIXER_SET_MONO => {
+                let p: ToggleTargetParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Update mono on {}", p.target),
+                    None,
+                    EventTopic::Mixer,
+                    |engine| engine.op_set_mono(&p),
+                )
+            }
+            method::MIXER_SET_SEND => {
+                let p: SetSendParams = parse_params(params)?;
+                if let Some(gain) = p.gain_db {
+                    self.check_gain_ceiling(gain)?;
+                }
+                self.mutate(
+                    source,
+                    format!("Update send {} -> {}", p.source, p.destination),
+                    None,
+                    EventTopic::Mixer,
+                    |engine| engine.op_set_send(&p),
+                )
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_dsp(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::DSP_GET_CHAIN => {
+                let p: TargetNodeParams = parse_params(params)?;
+                let node = self.find_virtual(&p.target)?;
+                to_ok(&node.dsp_chain, Vec::new())
+            }
+            method::DSP_ADD_EFFECT => {
+                let p: AddEffectParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Add DSP effect on {}", p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_add_effect(p),
+                )
+            }
+            method::DSP_UPDATE_EFFECT => {
+                let p: UpdateEffectParams = parse_params(params)?;
+                let key = format!("dsp.update:{}:{}", p.target, p.slot_id);
+                self.mutate(
+                    source,
+                    format!("Update DSP slot {} on {}", p.slot_id, p.target),
+                    Some(key),
+                    EventTopic::Dsp,
+                    |engine| engine.op_update_effect(p),
+                )
+            }
+            method::DSP_SET_BYPASS => {
+                let p: SetBypassParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Toggle DSP bypass on {}", p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_set_bypass(&p),
+                )
+            }
+            method::DSP_REORDER => {
+                let p: ReorderEffectsParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Reorder DSP chain on {}", p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_reorder_effects(&p),
+                )
+            }
+            method::DSP_REMOVE_EFFECT => {
+                let p: RemoveEffectParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Remove DSP slot {} on {}", p.slot_id, p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_remove_effect(&p),
+                )
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_profile(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::PROFILE_LIST => {
+                let names = self.store.list_profiles().map_err(map_cfg_err)?;
+                let summaries: Vec<ProfileSummary> = names
+                    .into_iter()
+                    .map(|name| ProfileSummary {
+                        active: self.state.active_profile.as_deref() == Some(name.as_str()),
+                        name,
+                    })
+                    .collect();
+                to_ok(&summaries, Vec::new())
+            }
+            method::PROFILE_SAVE => {
+                let p: ProfileNameParams = parse_params(params)?;
+                let cfg = self.export_profile_config()?;
+                self.store
+                    .save_profile(&p.name, &cfg)
+                    .map_err(map_cfg_err)?;
+                self.state.active_profile = Some(p.name.clone());
+                let rev = self.bump_revision();
+                Ok((
+                    Value::Null,
+                    vec![make_event(
+                        rev,
+                        EventTopic::Profile,
+                        source,
+                        serde_json::json!({ "saved": p.name }),
+                    )],
+                ))
+            }
+            method::PROFILE_LOAD => {
+                let p: ProfileNameParams = parse_params(params)?;
+                let profile = self.store.load_profile(&p.name).map_err(map_cfg_err)?;
+                self.mutate(
+                    source,
+                    format!("Load profile {:?}", p.name),
+                    None,
+                    EventTopic::Profile,
+                    |engine| {
+                        engine.apply_profile_config(
+                            Some(p.name.clone()),
+                            &profile,
+                            GainCeilingPolicy::Reject,
+                        )?;
+                        Ok(Value::Null)
+                    },
+                )
+            }
+            method::PROFILE_DELETE => {
+                let p: ProfileNameParams = parse_params(params)?;
+                let deleted_config = self.store.load_profile(&p.name).map_err(map_cfg_err)?;
+                let before = self.snapshot_engine_state();
+                self.store.delete_profile(&p.name).map_err(map_cfg_err)?;
+                if self.state.active_profile.as_deref() == Some(p.name.as_str()) {
+                    self.state.active_profile = None;
+                }
+                let after = self.state.clone();
+                let rev = self.bump_revision();
+                let entry = self.history.record(
+                    rev,
+                    source,
+                    format!("Delete profile {:?}", p.name),
+                    before,
+                    after,
+                    None,
+                    Some(ProfileDiskOp::Deleted {
+                        name: p.name.clone(),
+                        config: Box::new(deleted_config),
+                    }),
+                );
+                Ok((
+                    Value::Null,
+                    vec![
+                        make_event(
+                            rev,
+                            EventTopic::Profile,
+                            source,
+                            serde_json::json!({ "deleted": p.name }),
+                        ),
+                        make_event(
+                            rev,
+                            EventTopic::History,
+                            source,
+                            serde_json::to_value(&entry).unwrap_or(Value::Null),
+                        ),
+                    ],
+                ))
+            }
+            _ => unknown_method(method_name),
+        }
+    }
+
+    fn dispatch_history(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::HISTORY_BATCH => {
+                let p: BatchParams = parse_params(params)?;
+                self.execute_batch(source, p)
+            }
+            method::HISTORY_UNDO => {
+                let p: UndoRedoParams = if params.is_null() {
+                    UndoRedoParams { count: 1 }
+                } else {
+                    parse_params(params)?
+                };
+                self.execute_undo(source, p.count)
+            }
+            method::HISTORY_REDO => {
+                let p: UndoRedoParams = if params.is_null() {
+                    UndoRedoParams { count: 1 }
+                } else {
+                    parse_params(params)?
+                };
+                self.execute_redo(source, p.count)
+            }
+            method::HISTORY_LIST => to_ok(&self.history.entries(), Vec::new()),
+            _ => unknown_method(method_name),
+        }
+    }
+}
+
+fn unknown_method(method_name: &str) -> RpcResult {
+    Err(RpcError::new(
+        RpcErrorCode::METHOD_NOT_FOUND,
+        format!("unknown method {method_name:?}"),
+    ))
+}

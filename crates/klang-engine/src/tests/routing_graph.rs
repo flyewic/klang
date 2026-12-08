@@ -1,0 +1,425 @@
+//! Integration tests for graph linking, app routing, and routing rules.
+
+use crate::KlangEngine;
+use klang_config::ConfigStore;
+use klang_protocol::{
+    AddRuleParams, AppStreamInfo, AssignAppParams, BatchOperation, BatchParams, ClientSource,
+    CreateVirtualParams, Decibels, EventTopic, LinkInfo, LinkParams, NodeId, NodeInfo, PortId,
+    PortPair, RoutingRule, RpcErrorCode, RpcOutcome, RuleMatchField, SetGainParams,
+    SetNodeVolumeParams, ToggleAction, UndoRedoParams, VirtualNodeInfo, VirtualNodeKind,
+    methods::method,
+};
+use klang_pw::{MediaClass, MockPipeWire, PipeWireBackend as _};
+
+use super::{call, call_ok, test_engine};
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end routing, undo, and batch rollback test"
+)]
+fn assign_app_resolves_hardware_id_and_restores_on_undo_and_batch_rollback() {
+    let (_dir, mut engine) = test_engine();
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let headphones_id = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+    let speakers_id = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.pci-speakers")
+        .unwrap()
+        .id;
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap()
+        .node_id;
+
+    let routed = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: speakers_id.to_string(),
+            remember: false,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(routed.response.outcome, RpcOutcome::Result(_)));
+
+    let apps_after: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_after
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_node_id,
+        Some(speakers_id)
+    );
+
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let apps_undone: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_undone
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_node_id,
+        Some(headphones_id)
+    );
+
+    let failed = call(
+        &mut engine,
+        ClientSource::Agent,
+        method::HISTORY_BATCH,
+        serde_json::to_value(BatchParams {
+            label: "route then fail".to_owned(),
+            expected_revision: None,
+            operations: vec![
+                BatchOperation {
+                    method: method::ROUTE_ASSIGN_APP.to_owned(),
+                    params: serde_json::to_value(AssignAppParams {
+                        app_node_id: discord_id,
+                        target: speakers_id.to_string(),
+                        remember: false,
+                    })
+                    .unwrap(),
+                },
+                BatchOperation {
+                    method: method::MIXER_SET_GAIN.to_owned(),
+                    params: serde_json::to_value(SetGainParams {
+                        target: "nonexistent".to_owned(),
+                        gain_db: Decibels::ZERO,
+                    })
+                    .unwrap(),
+                },
+            ],
+        })
+        .unwrap(),
+    );
+    assert!(matches!(failed.response.outcome, RpcOutcome::Error(_)));
+    let apps_rolled_back: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_rolled_back
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_node_id,
+        Some(headphones_id)
+    );
+}
+
+#[test]
+fn routing_rules_auto_route_matching_streams_and_undo_restores_them() {
+    let (_dir, mut engine) = test_engine();
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    let added = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::Binary,
+            pattern: "discord*".to_owned(),
+            target: "comms".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(added.response.outcome, RpcOutcome::Result(_)));
+
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap();
+    assert_eq!(discord.target_virtual_id.as_deref(), Some("comms"));
+
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let apps_after: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_after = apps_after
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap();
+    assert_eq!(discord_after.target_virtual_id, None);
+}
+
+#[test]
+fn capture_stream_reports_linked_source_and_explicit_port_pairs_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+    let mut pw = MockPipeWire::seeded_desktop();
+    let mic_id = pw.snapshot().unwrap().default_source.unwrap();
+    let obs_capture = pw.add_hardware_node(
+        "obs-capture",
+        "OBS Capture",
+        MediaClass::StreamInputAudio,
+        1,
+    );
+    pw.link_nodes(mic_id, obs_capture).unwrap();
+
+    let mut engine = KlangEngine::new(Box::new(pw), store);
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let obs = apps
+        .iter()
+        .find(|a| a.node_id == NodeId(obs_capture.0))
+        .unwrap();
+    assert_eq!(obs.target_node_id, Some(NodeId(mic_id.0)));
+
+    let link_res = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LINK,
+        serde_json::to_value(LinkParams {
+            output_node: NodeId(mic_id.0),
+            input_node: NodeId(obs_capture.0),
+            port_pairs: vec![PortPair {
+                output_port: PortId(1),
+                input_port: PortId(2),
+            }],
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        link_res.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers channel count, graph volume sync, rule update, link restore, and node spec change"
+)]
+fn graph_volume_sync_remember_update_link_restore_and_channel_count() {
+    let (_dir, mut engine) = test_engine();
+
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let mic = nodes
+        .iter()
+        .find(|n| n.name == "alsa_input.usb-mic")
+        .unwrap();
+    assert_eq!(mic.channels, 1);
+    let headphones_id = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+    let speakers_id = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.pci-speakers")
+        .unwrap()
+        .id;
+
+    let vnode: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let comms_pw_id = vnode.node_id.unwrap();
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LINK,
+        serde_json::to_value(LinkParams {
+            output_node: comms_pw_id,
+            input_node: headphones_id,
+            port_pairs: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    let vol_out = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_SET_NODE_VOLUME,
+        serde_json::to_value(SetNodeVolumeParams {
+            node_id: comms_pw_id,
+            gain_db: Some(Decibels::new(-3.0).unwrap()),
+            mute: Some(ToggleAction::Enable),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(vol_out.response.outcome, RpcOutcome::Result(_)));
+    let vol_topics: Vec<EventTopic> = vol_out.events.iter().map(|e| e.topic).collect();
+    assert!(vol_topics.contains(&EventTopic::Graph));
+    assert!(vol_topics.contains(&EventTopic::Mixer));
+    let vlist: Vec<VirtualNodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_LIST,
+        serde_json::Value::Null,
+    );
+    assert!((vlist[0].gain_db.get() - (-3.0)).abs() < 1e-4);
+    assert!(vlist[0].muted);
+
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_DELETE,
+        serde_json::json!({ "id": "comms" }),
+    );
+    call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let vlist_after: Vec<VirtualNodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_LIST,
+        serde_json::Value::Null,
+    );
+    let recreated_id = vlist_after[0].node_id.unwrap();
+    let links: Vec<LinkInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_LINKS,
+        serde_json::Value::Null,
+    );
+    assert!(
+        links
+            .iter()
+            .any(|l| l.output_node == recreated_id && l.input_node == headphones_id)
+    );
+
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap()
+        .node_id;
+    let first_assign = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "comms".to_owned(),
+            remember: true,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        first_assign.response.outcome,
+        RpcOutcome::Result(_)
+    ));
+    let rules_initial: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_initial.len(), 1);
+    assert_eq!(rules_initial[0].target, "comms");
+
+    let second_assign = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: speakers_id.to_string(),
+            remember: true,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        second_assign.response.outcome,
+        RpcOutcome::Result(_)
+    ));
+    let rules: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].target, speakers_id.to_string());
+}
