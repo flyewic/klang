@@ -214,7 +214,7 @@ async fn handle_connection(
                         )
                         .await;
                         buf.clear();
-                        if write_json_line(&mut write_half, &response).await.is_err() {
+                        if write_response_line(&mut write_half, &response).await.is_err() {
                             break;
                         }
                     }
@@ -340,6 +340,29 @@ fn handle_subscription(
         }
     }
     RpcResponse::ok_null(req.id.clone())
+}
+
+async fn write_response_line(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    response: &RpcResponse,
+) -> Result<()> {
+    match encode_line(response) {
+        Ok(encoded) => {
+            writer.write_all(encoded.as_bytes()).await?;
+            writer.flush().await?;
+            Ok(())
+        }
+        Err(err) => {
+            let fallback = RpcResponse::err(
+                response.id.clone(),
+                RpcError::new(
+                    RpcErrorCode::INTERNAL_ERROR,
+                    format!("failed to encode response: {err}"),
+                ),
+            );
+            write_json_line(writer, &fallback).await
+        }
+    }
 }
 
 async fn write_json_line<T: serde::Serialize + Sync>(
