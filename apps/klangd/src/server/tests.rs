@@ -6,7 +6,7 @@ use klang_client::{ClientConfig, KlangClient};
 use klang_config::ConfigStore;
 use klang_protocol::{
     CreateVirtualParams, Decibels, RequestId, Revision, RpcOutcome, SetGainParams, UndoRedoParams,
-    VirtualNodeKind,
+    VirtualNodeKind, decode_line,
 };
 use klang_pw::MockPipeWire;
 
@@ -321,4 +321,49 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = test_engine(dir.path());
+    let (events_tx, _) = broadcast::channel::<EventNotification>(4);
+    let mut client_source = ClientSource::Script;
+    let mut subscribed = HashSet::new();
+
+    let malformed_req = process_line(
+        b"{\"foo\":1}\n",
+        &engine,
+        &events_tx,
+        &mut client_source,
+        &mut subscribed,
+    );
+    assert!(matches!(
+        malformed_req.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
+    ));
+
+    let syntax_err = process_line(
+        b"{not json\n",
+        &engine,
+        &events_tx,
+        &mut client_source,
+        &mut subscribed,
+    );
+    assert!(matches!(
+        syntax_err.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::PARSE_ERROR
+    ));
+}
+
+#[test]
+fn verify_owned_directory_rejects_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    assert!(verify_owned_directory(&real).is_ok());
+    assert!(verify_owned_directory(&link).is_err());
 }

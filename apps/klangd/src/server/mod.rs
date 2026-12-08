@@ -6,7 +6,7 @@ mod tests;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,8 +14,8 @@ use anyhow::{Context as _, Result, bail};
 use klang_engine::KlangEngine;
 use klang_protocol::{
     ClientSource, EventNotification, EventTopic, HelloParams, MAX_LINE_BYTES, RpcError,
-    RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, decode_line,
-    default_runtime_dir, encode_line, methods::method,
+    RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, default_runtime_dir,
+    encode_line, methods::method,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -93,8 +93,33 @@ fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
     }
 
     if created || parent == default_runtime_dir() {
+        verify_owned_directory(&parent)?;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("setting 0700 permissions on {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Ensures the runtime directory is a real directory owned by the current user (not a symlink
+/// or another user's directory, preventing `/tmp/klang-$USER` pre-creation hijacking).
+fn verify_owned_directory(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("inspecting runtime dir {}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        bail!(
+            "refusing to use non-directory or symlink runtime path {}",
+            dir.display()
+        );
+    }
+    if let Ok(self_meta) = fs::metadata("/proc/self")
+        && meta.uid() != self_meta.uid()
+    {
+        bail!(
+            "runtime dir {} is owned by uid {}, expected uid {}",
+            dir.display(),
+            meta.uid(),
+            self_meta.uid()
+        );
     }
     Ok(())
 }
@@ -232,12 +257,22 @@ fn process_line(
             RpcError::new(RpcErrorCode::PARSE_ERROR, "invalid UTF-8"),
         );
     };
-    let req: RpcRequest = match decode_line(line) {
-        Ok(req) => req,
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let raw_json: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
         Err(err) => {
             return RpcResponse::err(
                 None,
                 RpcError::new(RpcErrorCode::PARSE_ERROR, err.to_string()),
+            );
+        }
+    };
+    let req: RpcRequest = match serde_json::from_value(raw_json) {
+        Ok(req) => req,
+        Err(err) => {
+            return RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
             );
         }
     };
