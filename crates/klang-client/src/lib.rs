@@ -168,6 +168,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_receivers_close_when_daemon_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: RpcRequest = decode_line(&line).unwrap();
+            let res = RpcResponse::ok(
+                req.id,
+                &HelloResult {
+                    protocol: PROTOCOL_VERSION.to_owned(),
+                    daemon_version: "0.1.0-test".to_owned(),
+                    revision: Revision(1),
+                    capabilities: Vec::new(),
+                },
+            )
+            .unwrap();
+            write_half
+                .write_all(encode_line(&res).unwrap().as_bytes())
+                .await
+                .unwrap();
+            write_half.flush().await.unwrap();
+            // Drop the socket immediately to simulate daemon disconnect.
+        });
+
+        let config = ClientConfig::new("test-cli", ClientSource::Cli)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2));
+        let client = KlangClient::connect(config).await.unwrap();
+        let mut events = client.events();
+
+        server.await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("events.recv() should not hang after daemon disconnects")
+            .unwrap_err();
+        assert_eq!(err, tokio::sync::broadcast::error::RecvError::Closed);
+
+        // Subsequent subscribers after disconnect also observe a closed channel immediately.
+        let mut late_events = client.events();
+        assert_eq!(
+            late_events.recv().await.unwrap_err(),
+            tokio::sync::broadcast::error::RecvError::Closed
+        );
+    }
+
+    #[tokio::test]
     async fn telemetry_client_subscribes_and_streams_frames() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("telemetry.sock");

@@ -1,12 +1,31 @@
 //! Human-readable and `--json` output formatting for `klang` CLI.
 #![expect(clippy::print_stdout, reason = "CLI stdout rendering")]
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use klang_protocol::{
     AppStreamInfo, AudioStatus, EventNotification, HistoryEntry, NodeInfo, ProfileSummary,
     RoutingRule, VirtualNodeInfo,
 };
 use serde::Serialize;
+
+pub(crate) fn sanitize_terminal(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut sanitized = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                sanitized.push(escaped);
+            }
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    Cow::Owned(sanitized)
+}
 
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -24,7 +43,7 @@ pub(crate) fn print_status(status: &AudioStatus) {
     } else {
         "mock"
     };
-    let profile = status.active_profile.as_deref().unwrap_or("none");
+    let profile = sanitize_terminal(status.active_profile.as_deref().unwrap_or("none"));
     println!(
         "pipewire: {pw} | rate: {} Hz | quantum: {} ({:.2} ms) | xruns: {} | dsp: {:.1}% | profile: {profile} | rev: {}",
         status.sample_rate,
@@ -46,7 +65,11 @@ pub(crate) fn print_nodes(nodes: &[NodeInfo]) {
         let managed = if node.klang_managed { " *" } else { "" };
         println!(
             "{:>4}  {:<14?}  {:<24}  {:>8}{mute}{managed}  ({})",
-            node.id, node.kind, node.name, node.gain_db, node.label
+            node.id,
+            node.kind,
+            sanitize_terminal(&node.name),
+            node.gain_db,
+            sanitize_terminal(&node.label)
         );
     }
 }
@@ -61,11 +84,11 @@ pub(crate) fn print_virtual_nodes(nodes: &[VirtualNodeInfo]) {
         let solo = if node.solo { " [S]" } else { "" };
         println!(
             "{:<16}  {:<6?}  {:>8}{mute}{solo}  fx={}  ({})",
-            node.id,
+            sanitize_terminal(&node.id),
             node.kind,
             node.gain_db,
             node.dsp_chain.len(),
-            node.label
+            sanitize_terminal(&node.label)
         );
     }
 }
@@ -77,18 +100,25 @@ fn format_app_target(app: &AppStreamInfo) -> String {
         .unwrap_or_else(|| "unassigned".to_owned())
 }
 
+fn format_app_line(app: &AppStreamInfo) -> String {
+    let target = format_app_target(app);
+    let bin = app.binary.as_deref().unwrap_or("-");
+    format!(
+        "{:>4}  {:<20}  ({}) -> {}",
+        app.node_id,
+        sanitize_terminal(&app.app_name),
+        sanitize_terminal(bin),
+        sanitize_terminal(&target)
+    )
+}
+
 pub(crate) fn print_apps(apps: &[AppStreamInfo]) {
     if apps.is_empty() {
         println!("(no active app streams)");
         return;
     }
     for app in apps {
-        let target = format_app_target(app);
-        let bin = app.binary.as_deref().unwrap_or("-");
-        println!(
-            "{:>4}  {:<20}  ({bin}) -> {target}",
-            app.node_id, app.app_name
-        );
+        println!("{}", format_app_line(app));
     }
 }
 
@@ -100,7 +130,10 @@ pub(crate) fn print_rules(rules: &[RoutingRule]) {
     for rule in rules {
         println!(
             "{:<12}  [{:?}] {} -> {}",
-            rule.id, rule.match_field, rule.pattern, rule.target
+            sanitize_terminal(&rule.id),
+            rule.match_field,
+            sanitize_terminal(&rule.pattern),
+            sanitize_terminal(&rule.target)
         );
     }
 }
@@ -112,7 +145,7 @@ pub(crate) fn print_profiles(profiles: &[ProfileSummary]) {
     }
     for profile in profiles {
         let marker = if profile.active { "*" } else { " " };
-        println!("{marker} {}", profile.name);
+        println!("{marker} {}", sanitize_terminal(&profile.name));
     }
 }
 
@@ -124,15 +157,21 @@ pub(crate) fn print_history(entries: &[HistoryEntry]) {
     for entry in entries {
         println!(
             "rev {:<5}  [{:?}]  {}",
-            entry.revision, entry.source, entry.label
+            entry.revision,
+            entry.source,
+            sanitize_terminal(&entry.label)
         );
     }
 }
 
 pub(crate) fn print_event(event: &EventNotification) {
+    let payload = event.payload.to_string();
     println!(
         "rev {} [{:?} / {:?}] {}",
-        event.revision, event.topic, event.source, event.payload
+        event.revision,
+        event.topic,
+        event.source,
+        sanitize_terminal(&payload)
     );
 }
 
@@ -164,5 +203,36 @@ mod tests {
         );
         assert_eq!(format_app_target(&sample_app(Some(NodeId(42)), None)), "42");
         assert_eq!(format_app_target(&sample_app(None, None)), "unassigned");
+    }
+
+    #[test]
+    fn sanitize_terminal_borrows_clean_text_and_escapes_control_chars() {
+        let clean = sanitize_terminal("Firefox Nightly - 日本語");
+        assert!(matches!(clean, Cow::Borrowed("Firefox Nightly - 日本語")));
+
+        let ansi = sanitize_terminal("App\x1b[31mRed\x1b]0;title\x07\r\n\u{009b}2J\x7f");
+        assert_eq!(
+            ansi,
+            r"App\u{1b}[31mRed\u{1b}]0;title\u{7}\r\n\u{9b}2J\u{7f}"
+        );
+        assert!(!ansi.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn format_app_line_escapes_control_sequences_in_metadata() {
+        let app = AppStreamInfo {
+            node_id: NodeId(7),
+            app_name: "Evil\x1b[2JApp".to_owned(),
+            binary: Some("evil\rbin".to_owned()),
+            media_role: None,
+            target_node_id: None,
+            target_virtual_id: Some("sink\nfake".to_owned()),
+        };
+
+        let line = format_app_line(&app);
+        assert!(!line.chars().any(char::is_control));
+        assert!(line.contains(r"Evil\u{1b}[2JApp"));
+        assert!(line.contains(r"(evil\rbin)"));
+        assert!(line.contains(r"-> sink\nfake"));
     }
 }

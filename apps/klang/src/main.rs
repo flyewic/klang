@@ -102,7 +102,11 @@ async fn dispatch(client: &KlangClient, command: Command, mode: OutputMode) -> R
                 if json {
                     output::print_json(&created)?;
                 } else {
-                    println!("created virtual {:?} ({})", created.id, created.label);
+                    println!(
+                        "created virtual {:?} ({})",
+                        created.id,
+                        output::sanitize_terminal(&created.label)
+                    );
                 }
             }
             VirtualCommand::Delete { id } => {
@@ -348,10 +352,11 @@ async fn pump_watch_events(
                     "event stream lagged and dropped {skipped} events; restart `klang watch` to resynchronize"
                 );
             }
-            Err(RecvError::Closed) => break,
+            Err(RecvError::Closed) => {
+                anyhow::bail!("disconnected from klangd");
+            }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -400,10 +405,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pump_watch_events_exits_cleanly_on_closed_channel() {
+    async fn pump_watch_events_returns_error_on_closed_channel() {
         let (tx, mut rx) = broadcast::channel(4);
         drop(tx);
 
-        pump_watch_events(&mut rx, OutputMode::Json).await.unwrap();
+        let err = pump_watch_events(&mut rx, OutputMode::Json)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("disconnected from klangd"),
+            "unexpected error: {err}"
+        );
     }
 }
