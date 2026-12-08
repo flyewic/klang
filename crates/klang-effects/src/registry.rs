@@ -38,13 +38,45 @@ impl EffectRegistry {
     /// Builds a registry pre-populated with all enabled built-in Klang effects.
     pub fn with_builtins() -> Self {
         #[cfg_attr(
-            not(feature = "gain"),
+            not(any(
+                feature = "gain",
+                feature = "parametric-eq",
+                feature = "noise-suppression",
+                feature = "noise-gate",
+                feature = "compressor",
+                feature = "limiter",
+                feature = "de-esser",
+            )),
             expect(unused_mut, reason = "no built-in effect features enabled")
         )]
         let mut registry = Self::new();
         #[cfg(feature = "gain")]
         registry.register(&crate::gain::DESCRIPTOR, || {
             Box::new(crate::gain::GainEffect::default())
+        });
+        #[cfg(feature = "parametric-eq")]
+        registry.register(&crate::parametric_eq::DESCRIPTOR, || {
+            Box::new(crate::parametric_eq::ParametricEqEffect::default())
+        });
+        #[cfg(feature = "noise-suppression")]
+        registry.register(&crate::noise_suppression::DESCRIPTOR, || {
+            Box::new(crate::noise_suppression::NoiseSuppressionEffect::default())
+        });
+        #[cfg(feature = "noise-gate")]
+        registry.register(&crate::noise_gate::DESCRIPTOR, || {
+            Box::new(crate::noise_gate::NoiseGateEffect::default())
+        });
+        #[cfg(feature = "compressor")]
+        registry.register(&crate::compressor::DESCRIPTOR, || {
+            Box::new(crate::compressor::CompressorEffect::default())
+        });
+        #[cfg(feature = "limiter")]
+        registry.register(&crate::limiter::DESCRIPTOR, || {
+            Box::new(crate::limiter::LimiterEffect::default())
+        });
+        #[cfg(feature = "de-esser")]
+        registry.register(&crate::de_esser::DESCRIPTOR, || {
+            Box::new(crate::de_esser::DeEsserEffect::default())
         });
         registry
     }

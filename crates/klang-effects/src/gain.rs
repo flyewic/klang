@@ -4,8 +4,9 @@
 //! new effects in `klang-effects`.
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit,
-    db_to_linear,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
+    OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear, sanitize_param,
+    sanitize_sample,
 };
 
 const PARAMETERS: &[ParameterDescriptor] = &[ParameterDescriptor {
@@ -25,13 +26,11 @@ pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
     parameters: PARAMETERS,
 };
 
-/// Real-time safe stereo trim gain with one-pole parameter smoothing to prevent zipper noise.
+/// Real-time safe stereo trim gain using [`OnePoleSmoother`] to prevent zipper noise.
 #[derive(Debug, Clone)]
 pub struct GainEffect {
     gain_db: f32,
-    target_linear: f32,
-    current_linear: f32,
-    smooth_coeff: f32,
+    smoother: OnePoleSmoother,
 }
 
 impl Default for GainEffect {
@@ -44,28 +43,21 @@ impl GainEffect {
     /// Creates a [`GainEffect`] initialized to `gain_db` (clamped to `[-60.0, 18.0] dB`,
     /// defaulting to `0.0 dB` if `gain_db` is non-finite).
     pub fn new(gain_db: f32) -> Self {
-        let clamped = if gain_db.is_finite() {
-            gain_db.clamp(-60.0, 18.0)
-        } else {
-            0.0
-        };
-        let linear = db_to_linear(clamped);
+        let clamped = sanitize_param(gain_db, 0.0, -60.0, 18.0);
+        let mut smoother = OnePoleSmoother::new(db_to_linear(clamped), 5.0);
+        smoother.prepare(DEFAULT_SAMPLE_RATE_F32);
         Self {
             gain_db: clamped,
-            target_linear: linear,
-            current_linear: linear,
-            smooth_coeff: 0.01,
+            smoother,
         }
     }
 
     /// Updates the target gain in dB (smoothed sample-by-sample in [`Self::process`]).
-    ///
-    /// Non-finite values are ignored.
     pub fn set_gain_db(&mut self, gain_db: f32) {
         if gain_db.is_finite() {
             let clamped = gain_db.clamp(-60.0, 18.0);
             self.gain_db = clamped;
-            self.target_linear = db_to_linear(clamped);
+            self.smoother.set_target(db_to_linear(clamped));
         }
     }
 }
@@ -76,26 +68,19 @@ impl AudioEffect for GainEffect {
     }
 
     fn prepare(&mut self, sample_rate_hz: f32, _max_block_size: usize) {
-        // ~5 ms one-pole smoothing time constant.
-        let sr = sample_rate_hz.max(8_000.0);
-        self.smooth_coeff = 1.0 - (-1.0 / (0.005 * sr)).exp();
+        self.smoother.prepare(sample_rate_hz);
     }
 
     fn reset(&mut self) {
-        self.current_linear = self.target_linear;
+        self.smoother.reset();
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer<'_>) {
-        let coeff = self.smooth_coeff;
-        let target = self.target_linear;
-        let mut current = self.current_linear;
-
         for (left, right) in buffer.iter_frames_mut() {
-            current += (target - current) * coeff;
-            *left *= current;
-            *right *= current;
+            let g = self.smoother.next_sample();
+            *left = sanitize_sample(*left) * g;
+            *right = sanitize_sample(*right) * g;
         }
-        self.current_linear = current;
     }
 
     fn set_parameter(&mut self, id: &str, value: f32) -> bool {

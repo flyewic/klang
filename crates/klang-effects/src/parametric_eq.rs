@@ -1,0 +1,240 @@
+//! AutoEQ-compatible multi-band Parametric EQ implementing [`AudioEffect`].
+
+use klang_dsp::{
+    AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
+    EffectCategory, EffectDescriptor, OnePoleSmoother, ParameterDescriptor, ParameterUnit,
+    db_to_linear, sanitize_param, sanitize_sample, sanitize_sample_rate,
+};
+
+/// Maximum number of pre-allocated biquad filter bands per [`ParametricEqEffect`].
+pub const MAX_EQ_BANDS: usize = 32;
+
+const PARAMETERS: &[ParameterDescriptor] = &[ParameterDescriptor {
+    id: "preamp_db",
+    name: "Preamp",
+    min: -24.0,
+    max: 24.0,
+    default: 0.0,
+    unit: ParameterUnit::Decibels,
+}];
+
+/// Static descriptor for [`ParametricEqEffect`].
+pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
+    id: "parametric_eq",
+    name: "Parametric EQ",
+    category: EffectCategory::Eq,
+    parameters: PARAMETERS,
+};
+
+/// Configuration for a single Parametric EQ band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EqBandConfig {
+    /// Whether this band is active.
+    pub enabled: bool,
+    /// Biquad filter shape.
+    pub kind: BiquadKind,
+    /// Center or corner frequency in Hz.
+    pub freq_hz: f32,
+    /// Band gain in dB (used by peaking and shelf filters).
+    pub gain_db: f32,
+    /// Quality factor (`Q`).
+    pub q: f32,
+}
+
+impl Default for EqBandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kind: BiquadKind::Peaking,
+            freq_hz: 1_000.0,
+            gain_db: 0.0,
+            q: 0.707,
+        }
+    }
+}
+
+impl EqBandConfig {
+    fn sanitized(self, sample_rate_hz: f32) -> Self {
+        let nyquist_cap = (sample_rate_hz * 0.49).max(20.0);
+        Self {
+            enabled: self.enabled,
+            kind: self.kind,
+            freq_hz: sanitize_param(self.freq_hz, 1_000.0, 10.0, nyquist_cap),
+            gain_db: sanitize_param(self.gain_db, 0.0, -30.0, 30.0),
+            q: sanitize_param(self.q, 0.707, 0.05, 30.0),
+        }
+    }
+}
+
+/// Real-time safe N-band Parametric EQ (up to [`MAX_EQ_BANDS`] pre-allocated biquads)
+/// with smoothed preamp trim and frequency-response evaluation for UI curves.
+#[derive(Debug, Clone)]
+pub struct ParametricEqEffect {
+    preamp_db: f32,
+    preamp_smoother: OnePoleSmoother,
+    sample_rate_hz: f32,
+    band_count: usize,
+    configs: [EqBandConfig; MAX_EQ_BANDS],
+    filters: [BiquadFilter; MAX_EQ_BANDS],
+}
+
+impl Default for ParametricEqEffect {
+    fn default() -> Self {
+        Self::new(0.0, &[])
+    }
+}
+
+impl ParametricEqEffect {
+    /// Creates a [`ParametricEqEffect`] with `preamp_db` and initial `bands` (up to [`MAX_EQ_BANDS`]).
+    pub fn new(preamp_db: f32, bands: &[EqBandConfig]) -> Self {
+        let clamped_preamp = sanitize_param(preamp_db, 0.0, -24.0, 24.0);
+        let mut eq = Self {
+            preamp_db: clamped_preamp,
+            preamp_smoother: OnePoleSmoother::new(db_to_linear(clamped_preamp), 5.0),
+            sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
+            band_count: 0,
+            configs: [EqBandConfig::default(); MAX_EQ_BANDS],
+            filters: [BiquadFilter::default(); MAX_EQ_BANDS],
+        };
+        eq.preamp_smoother.prepare(DEFAULT_SAMPLE_RATE_F32);
+        eq.set_bands(bands);
+        eq
+    }
+
+    /// Replaces the active band list (truncated to [`MAX_EQ_BANDS`]) without allocating.
+    pub fn set_bands(&mut self, bands: &[EqBandConfig]) {
+        let count = bands.len().min(MAX_EQ_BANDS);
+        self.band_count = count;
+        for (idx, (dst_cfg, dst_filter)) in self
+            .configs
+            .iter_mut()
+            .zip(self.filters.iter_mut())
+            .enumerate()
+        {
+            if let Some(&src) = bands.get(idx) {
+                let clean = src.sanitized(self.sample_rate_hz);
+                *dst_cfg = clean;
+                if clean.enabled {
+                    let coeffs = BiquadCoeffs::design(
+                        clean.kind,
+                        self.sample_rate_hz,
+                        clean.freq_hz,
+                        clean.q,
+                        clean.gain_db,
+                    );
+                    dst_filter.set_coeffs(coeffs);
+                } else {
+                    dst_filter.set_coeffs(BiquadCoeffs::IDENTITY);
+                    dst_filter.reset();
+                }
+            } else {
+                *dst_cfg = EqBandConfig::default();
+                dst_filter.set_coeffs(BiquadCoeffs::IDENTITY);
+                dst_filter.reset();
+            }
+        }
+    }
+
+    /// Returns the configured band slice.
+    pub fn bands(&self) -> &[EqBandConfig] {
+        self.configs.get(..self.band_count).unwrap_or(&[])
+    }
+
+    /// Updates global preamp gain in dB (smoothed per-sample).
+    pub fn set_preamp_db(&mut self, preamp_db: f32) {
+        if preamp_db.is_finite() {
+            let clamped = preamp_db.clamp(-24.0, 24.0);
+            self.preamp_db = clamped;
+            self.preamp_smoother.set_target(db_to_linear(clamped));
+        }
+    }
+
+    /// Evaluates the combined magnitude response (preamp + all enabled bands) in dB at `freq_hz`.
+    pub fn magnitude_db(&self, freq_hz: f32) -> f32 {
+        let mut total_db = self.preamp_db;
+        let active_configs = self.configs.get(..self.band_count).unwrap_or(&[]);
+        let active_filters = self.filters.get(..self.band_count).unwrap_or(&[]);
+        for (cfg, filter) in active_configs.iter().zip(active_filters.iter()) {
+            if cfg.enabled {
+                total_db += filter.coeffs().magnitude_db(freq_hz, self.sample_rate_hz);
+            }
+        }
+        total_db
+    }
+
+    fn redesign_all(&mut self) {
+        let active_configs = self.configs.get_mut(..self.band_count).unwrap_or(&mut []);
+        let active_filters = self.filters.get_mut(..self.band_count).unwrap_or(&mut []);
+        for (cfg, filter) in active_configs.iter_mut().zip(active_filters.iter_mut()) {
+            *cfg = cfg.sanitized(self.sample_rate_hz);
+            let coeffs = if cfg.enabled {
+                BiquadCoeffs::design(
+                    cfg.kind,
+                    self.sample_rate_hz,
+                    cfg.freq_hz,
+                    cfg.q,
+                    cfg.gain_db,
+                )
+            } else {
+                BiquadCoeffs::IDENTITY
+            };
+            filter.set_coeffs(coeffs);
+        }
+    }
+}
+
+impl AudioEffect for ParametricEqEffect {
+    fn descriptor(&self) -> &'static EffectDescriptor {
+        &DESCRIPTOR
+    }
+
+    fn prepare(&mut self, sample_rate_hz: f32, _max_block_size: usize) {
+        self.sample_rate_hz = sanitize_sample_rate(sample_rate_hz);
+        self.preamp_smoother.prepare(self.sample_rate_hz);
+        self.redesign_all();
+    }
+
+    fn reset(&mut self) {
+        self.preamp_smoother.reset();
+        for filter in &mut self.filters {
+            filter.reset();
+        }
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer<'_>) {
+        if buffer.is_empty() {
+            return;
+        }
+        // Pass 1: sanitize inputs and apply smoothed preamp trim.
+        for (left, right) in buffer.iter_frames_mut() {
+            let preamp = self.preamp_smoother.next_sample();
+            *left = sanitize_sample(*left) * preamp;
+            *right = sanitize_sample(*right) * preamp;
+        }
+
+        // Pass 2: outer-band / inner-frame keeps each biquad's state in registers.
+        let active_configs = self.configs.get(..self.band_count).unwrap_or(&[]);
+        let active_filters = self.filters.get_mut(..self.band_count).unwrap_or(&mut []);
+        for (cfg, filter) in active_configs.iter().zip(active_filters.iter_mut()) {
+            if !cfg.enabled {
+                continue;
+            }
+            for (left, right) in buffer.iter_frames_mut() {
+                filter.process_stereo(left, right);
+            }
+        }
+    }
+
+    fn set_parameter(&mut self, id: &str, value: f32) -> bool {
+        if id == "preamp_db" && value.is_finite() {
+            self.set_preamp_db(value);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parameter(&self, id: &str) -> Option<f32> {
+        (id == "preamp_db").then_some(self.preamp_db)
+    }
+}

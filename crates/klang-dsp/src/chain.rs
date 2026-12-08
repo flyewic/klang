@@ -72,7 +72,7 @@ impl DspChain {
         Self {
             slots: Vec::new(),
             bypass: BypassState::Active,
-            sample_rate_hz: sample_rate_hz.max(8_000.0),
+            sample_rate_hz: crate::sanitize_sample_rate(sample_rate_hz),
             max_block_size: max_block_size.max(1),
         }
     }
@@ -150,7 +150,7 @@ impl DspChain {
 
     /// Prepares all slots for a new sample rate or maximum block size (off-RT).
     pub fn prepare(&mut self, sample_rate_hz: f32, max_block_size: usize) {
-        self.sample_rate_hz = sample_rate_hz.max(8_000.0);
+        self.sample_rate_hz = crate::sanitize_sample_rate(sample_rate_hz);
         self.max_block_size = max_block_size.max(1);
         for slot in &mut self.slots {
             slot.effect
@@ -175,6 +175,23 @@ impl DspChain {
             .filter(|s| s.bypass == BypassState::Active)
             .map(|s| s.effect.latency_samples())
             .sum()
+    }
+
+    /// Returns the most negative gain reduction (in dB, `<= 0.0`) across all active slots.
+    pub fn gain_reduction_db(&self) -> f32 {
+        if self.bypass == BypassState::Bypassed {
+            return 0.0;
+        }
+        self.slots
+            .iter()
+            .filter(|s| s.bypass == BypassState::Active)
+            .map(|s| s.effect.gain_reduction_db())
+            .fold(0.0_f32, f32::min)
+    }
+
+    /// Returns a read-only slice of all slots in the chain.
+    pub fn slots(&self) -> &[EffectSlot] {
+        &self.slots
     }
 
     /// Processes `buffer` through every active slot in order (RT-safe, zero allocations).
