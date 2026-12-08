@@ -88,6 +88,7 @@ impl KlangClient {
     /// Returns [`ClientError`] if the socket cannot be opened or the handshake fails.
     pub async fn connect(config: ClientConfig) -> Result<Self> {
         let stream = UnixStream::connect(&config.socket_path).await?;
+        crate::verify_peer_uid(&stream)?;
         let (read_half, write_half) = stream.into_split();
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);

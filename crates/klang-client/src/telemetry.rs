@@ -34,6 +34,7 @@ impl TelemetryClient {
     /// Returns [`ClientError`] if connecting or writing the header fails.
     pub async fn connect(socket_path: &Path, subscribe: TelemetrySubscribe) -> Result<Self> {
         let mut stream = UnixStream::connect(socket_path).await?;
+        crate::verify_peer_uid(&stream)?;
         let header = subscribe.encode();
         stream.write_all(&header).await?;
         stream.flush().await?;
