@@ -1,0 +1,239 @@
+//! Human-editable TOML schemas for global config, topology profiles, and DSP presets.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConfigError, Result};
+
+/// Global daemon configuration stored at `$XDG_CONFIG_HOME/klang/config.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    /// Name of the profile loaded automatically on `klangd` startup.
+    #[serde(default = "default_profile_name")]
+    pub default_profile: String,
+    /// Maximum allowed gain in dB enforced by `klangd` (clamped to `<= 18.0`).
+    #[serde(default = "default_max_gain_db")]
+    pub max_gain_db: f32,
+    /// Maximum undo/redo history depth kept in memory by `klangd`.
+    #[serde(default = "default_undo_limit")]
+    pub undo_limit: usize,
+    /// Preferred telemetry frame rate in Hz for clients that do not specify one.
+    #[serde(default = "default_telemetry_fps")]
+    pub telemetry_fps: u8,
+    /// Whether dragging/routing an app automatically creates a persistent auto-routing rule.
+    #[serde(default = "default_true")]
+    pub remember_app_routes: bool,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: default_profile_name(),
+            max_gain_db: default_max_gain_db(),
+            undo_limit: default_undo_limit(),
+            telemetry_fps: default_telemetry_fps(),
+            remember_app_routes: true,
+        }
+    }
+}
+
+impl GlobalConfig {
+    /// Validates semantic constraints on global settings.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Validation`] if any setting is out of bounds.
+    pub fn validate(&self) -> Result<()> {
+        if !self.max_gain_db.is_finite() || !(0.0..=18.0).contains(&self.max_gain_db) {
+            return Err(ConfigError::Validation(format!(
+                "max_gain_db must be finite and in [0.0, 18.0], got {}",
+                self.max_gain_db
+            )));
+        }
+        if self.telemetry_fps == 0 || self.telemetry_fps > 120 {
+            return Err(ConfigError::Validation(format!(
+                "telemetry_fps must be in 1..=120, got {}",
+                self.telemetry_fps
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Kind of Klang-managed virtual node persisted in a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualNodeKindConfig {
+    /// Virtual sink accepting application playback streams.
+    Sink,
+    /// Virtual source exposing processed audio to capture apps.
+    Source,
+}
+
+/// Stream metadata field matched by a persisted auto-routing rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleMatchFieldConfig {
+    /// Matches `application.process.binary`.
+    Binary,
+    /// Matches `application.name`.
+    AppName,
+    /// Matches `media.role`.
+    MediaRole,
+}
+
+/// Persistent auto-routing rule stored inside a [`ProfileConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRuleConfig {
+    /// Unique rule identifier.
+    pub id: String,
+    /// Stream metadata field to match against.
+    pub match_field: RuleMatchFieldConfig,
+    /// Case-insensitive glob pattern.
+    pub pattern: String,
+    /// Target virtual or hardware node ID.
+    pub target: String,
+}
+
+/// Persisted DSP effect slot inside a virtual node's chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DspSlotConfig {
+    /// Stable slot identifier within the chain.
+    pub slot_id: String,
+    /// Effect type ID matching `klang_effects` registry (e.g. `"parametric_eq"`, `"gain"`).
+    pub effect: String,
+    /// Whether this slot is bypassed.
+    #[serde(default)]
+    pub bypassed: bool,
+    /// Effect-specific TOML parameter table.
+    #[serde(default)]
+    pub params: toml::Table,
+}
+
+/// Persisted Klang-managed virtual sink or source inside a [`ProfileConfig`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VirtualNodeConfig {
+    /// Stable logical identifier (e.g. `"comms"`, `"stream-mic"`).
+    pub id: String,
+    /// Human-readable display label.
+    pub label: String,
+    /// Virtual sink or virtual source.
+    pub kind: VirtualNodeKindConfig,
+    /// Audio channel count (`1` or `2`).
+    #[serde(default = "default_stereo")]
+    pub channels: u16,
+    /// Optional accent color token/hex for UI clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Mixer gain in dB.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// Stereo balance pan in `[-1.0, 1.0]`.
+    #[serde(default)]
+    pub pan: f32,
+    /// Mute flag.
+    #[serde(default)]
+    pub muted: bool,
+    /// Solo flag.
+    #[serde(default)]
+    pub solo: bool,
+    /// Mono sum flag.
+    #[serde(default)]
+    pub mono: bool,
+    /// Per-destination send gains (`target_id -> gain_db`).
+    #[serde(default)]
+    pub sends: BTreeMap<String, f32>,
+    /// Ordered inline DSP chain attached to this node.
+    #[serde(default)]
+    pub dsp_chain: Vec<DspSlotConfig>,
+}
+
+/// Full topology profile persisted at `$XDG_CONFIG_HOME/klang/profiles/<name>.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// Ordered Klang-managed virtual sinks and sources.
+    #[serde(default)]
+    pub virtual_nodes: Vec<VirtualNodeConfig>,
+    /// Persistent application auto-routing rules.
+    #[serde(default)]
+    pub rules: Vec<RoutingRuleConfig>,
+}
+
+impl ProfileConfig {
+    /// Validates node IDs, channel counts, gains, and pans in this profile.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Validation`] if any virtual node has invalid settings.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen_ids = std::collections::HashSet::new();
+        for node in &self.virtual_nodes {
+            if node.id.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "virtual node id must not be empty".to_owned(),
+                ));
+            }
+            if !seen_ids.insert(node.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate virtual node id {:?}",
+                    node.id
+                )));
+            }
+            if node.channels == 0 || node.channels > 2 {
+                return Err(ConfigError::Validation(format!(
+                    "virtual node {:?} has unsupported channel count {}",
+                    node.id, node.channels
+                )));
+            }
+            if !node.gain_db.is_finite() {
+                return Err(ConfigError::Validation(format!(
+                    "virtual node {:?} gain_db must be finite",
+                    node.id
+                )));
+            }
+            if !node.pan.is_finite() || !(-1.0..=1.0).contains(&node.pan) {
+                return Err(ConfigError::Validation(format!(
+                    "virtual node {:?} pan must be in [-1.0, 1.0]",
+                    node.id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reusable per-effect preset persisted at `$XDG_CONFIG_HOME/klang/presets/<effect>/<name>.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectPresetConfig {
+    /// Effect type ID (e.g. `"parametric_eq"`, `"compressor"`).
+    pub effect: String,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Effect-specific TOML parameter table.
+    #[serde(default)]
+    pub params: toml::Table,
+}
+
+fn default_profile_name() -> String {
+    "default".to_owned()
+}
+
+const fn default_max_gain_db() -> f32 {
+    12.0
+}
+
+const fn default_undo_limit() -> usize {
+    100
+}
+
+const fn default_telemetry_fps() -> u8 {
+    60
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_stereo() -> u16 {
+    2
+}
