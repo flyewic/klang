@@ -424,6 +424,7 @@ name = "klangd"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "clap",
  "klang-client",
  "klang-config",
  "klang-engine",
