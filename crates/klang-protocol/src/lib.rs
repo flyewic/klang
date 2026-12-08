@@ -29,7 +29,7 @@ pub use methods::{
     SetSendParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
     UnlinkParams, UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
 };
-pub use schema::{MethodSchema, ProtocolSchema, protocol_schema};
+pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{
     FLAG_HAS_FFT, MAX_FFT_BINS, MAX_TELEMETRY_NODES, METER_RECORD_BYTES, MeterRecord,
     TELEMETRY_HEADER_BYTES, TELEMETRY_MAGIC, TELEMETRY_SUBSCRIBE_BYTES, TELEMETRY_VERSION,

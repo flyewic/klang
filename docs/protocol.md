@@ -49,6 +49,8 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 
 ## Core Method Namespaces
 
+> For exact parameter schemas, shared types, and return payloads generated directly from `klang-protocol`, see [docs/api/reference.md](api/reference.md) and the machine-readable OpenRPC 1.3 spec at [docs/api/openrpc.json](api/openrpc.json) (regenerated via `cargo xtask schema`).
+
 ### 1. `system.*` — Daemon Info & Introspection
 
 | Method | Description |

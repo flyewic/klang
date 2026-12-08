@@ -1,0 +1,2822 @@
+{
+  "components": {
+    "errors": {
+      "INTERNAL_ERROR": {
+        "code": -32603,
+        "message": "Internal daemon error."
+      },
+      "INVALID_PARAMS": {
+        "code": -32602,
+        "message": "Invalid method parameter(s)."
+      },
+      "INVALID_REQUEST": {
+        "code": -32600,
+        "message": "The JSON sent is not a valid JSON-RPC 2.0 request object."
+      },
+      "METHOD_NOT_FOUND": {
+        "code": -32601,
+        "message": "The requested method does not exist or is not available."
+      },
+      "NOTHING_TO_UNDO": {
+        "code": -32005,
+        "message": "Undo or redo stack is empty."
+      },
+      "NOT_FOUND": {
+        "code": -32001,
+        "message": "Unknown node, port, link, effect slot, rule, or profile."
+      },
+      "PARSE_ERROR": {
+        "code": -32700,
+        "message": "Invalid JSON was received by the server."
+      },
+      "PIPEWIRE_UNAVAILABLE": {
+        "code": -32004,
+        "message": "Live PipeWire daemon disconnected or rejected the operation."
+      },
+      "REVISION_CONFLICT": {
+        "code": -32002,
+        "message": "expected_revision did not match the current daemon revision."
+      },
+      "SAFETY_LIMIT": {
+        "code": -32003,
+        "message": "Parameter exceeded daemon safety guardrails (e.g. gain ceiling)."
+      }
+    },
+    "schemas": {
+      "AppStreamInfo": {
+        "description": "Active application audio stream discovered in PipeWire.",
+        "properties": {
+          "app_name": {
+            "description": "Application display name (`application.name`).",
+            "type": "string"
+          },
+          "binary": {
+            "description": "Executable binary name (`application.process.binary`), if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_role": {
+            "description": "PipeWire `media.role`, if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "Live PipeWire stream node ID."
+          },
+          "target_node_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current target sink/source node ID, if linked."
+          },
+          "target_virtual_id": {
+            "description": "Current target Klang virtual node logical ID, if routed to one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "node_id",
+          "app_name"
+        ],
+        "type": "object"
+      },
+      "AudioStatus": {
+        "description": "Live audio engine health returned by `system.status`.",
+        "properties": {
+          "active_profile": {
+            "description": "Currently active profile name, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dsp_cpu_percent": {
+            "description": "Estimated DSP CPU utilization (`0.0..=100.0`).",
+            "format": "float",
+            "type": "number"
+          },
+          "latency_ms": {
+            "description": "Estimated end-to-end audio latency in milliseconds (`quantum / sample_rate * 1000`).",
+            "format": "float",
+            "type": "number"
+          },
+          "pipewire_connected": {
+            "description": "Whether `klangd` is connected to a live PipeWire server (vs. mock/offline).",
+            "type": "boolean"
+          },
+          "quantum": {
+            "description": "Active PipeWire quantum in frames (e.g. `256`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Current authoritative state revision."
+          },
+          "sample_rate": {
+            "description": "Active sample rate in Hz (e.g. `48000`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "xruns": {
+            "description": "Cumulative xrun count since daemon start.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pipewire_connected",
+          "sample_rate",
+          "quantum",
+          "latency_ms",
+          "xruns",
+          "dsp_cpu_percent",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "BatchOperation": {
+        "description": "One operation inside a `history.batch` atomic transaction.",
+        "properties": {
+          "method": {
+            "description": "RPC method name (e.g. `\"mixer.set_gain\"`, `\"dsp.add_effect\"`).",
+            "type": "string"
+          },
+          "params": {
+            "default": null,
+            "description": "Method parameters object."
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "ClientSource": {
+        "description": "Client attribution tag recorded in `klangd` undo history and push events.",
+        "oneOf": [
+          {
+            "const": "cli",
+            "description": "`klang` CLI invocation.",
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "description": "AI coding agent (e.g. via `klang --skill`).",
+            "type": "string"
+          },
+          {
+            "const": "gui",
+            "description": "`klang-gui` desktop frontend.",
+            "type": "string"
+          },
+          {
+            "const": "control",
+            "description": "External hardware/network control surface (`klang-control`).",
+            "type": "string"
+          },
+          {
+            "const": "script",
+            "description": "Third-party script or integration.",
+            "type": "string"
+          },
+          {
+            "const": "internal",
+            "description": "Internal daemon reconciliation or auto-routing.",
+            "type": "string"
+          }
+        ]
+      },
+      "DaemonSnapshot": {
+        "description": "Full point-in-time daemon state returned by `system.snapshot`.",
+        "properties": {
+          "apps": {
+            "description": "Active application audio streams and their current routing target.",
+            "items": {
+              "$ref": "#/components/schemas/AppStreamInfo"
+            },
+            "type": "array"
+          },
+          "links": {
+            "description": "Active PipeWire links.",
+            "items": {
+              "$ref": "#/components/schemas/LinkInfo"
+            },
+            "type": "array"
+          },
+          "nodes": {
+            "description": "All known PipeWire nodes (hardware, streams, and Klang virtual nodes).",
+            "items": {
+              "$ref": "#/components/schemas/NodeInfo"
+            },
+            "type": "array"
+          },
+          "profiles": {
+            "description": "Saved profile summaries.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileSummary"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Authoritative revision at which this snapshot was taken."
+          },
+          "rules": {
+            "description": "Persistent auto-routing rules.",
+            "items": {
+              "$ref": "#/components/schemas/RoutingRule"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AudioStatus",
+            "description": "Live engine health and PipeWire parameters."
+          },
+          "virtual_nodes": {
+            "description": "Klang-managed virtual sinks and sources.",
+            "items": {
+              "$ref": "#/components/schemas/VirtualNodeInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "status",
+          "nodes",
+          "links",
+          "virtual_nodes",
+          "apps",
+          "rules",
+          "profiles"
+        ],
+        "type": "object"
+      },
+      "Decibels": {
+        "description": "Audio gain or level measured in decibels (`dB`), guaranteed finite.",
+        "format": "float",
+        "type": "number"
+      },
+      "DspEffectParams": {
+        "description": "Built-in inline DSP effect configuration.",
+        "oneOf": [
+          {
+            "description": "AutoEQ-compatible N-band Parametric EQ.",
+            "properties": {
+              "bands": {
+                "description": "Ordered filter bands.",
+                "items": {
+                  "$ref": "#/components/schemas/EqBand"
+                },
+                "type": "array"
+              },
+              "preamp_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Global preamp trim in dB."
+              },
+              "type": {
+                "const": "parametric_eq",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "preamp_db",
+              "bands"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Speech noise suppression (RNNoise).",
+            "properties": {
+              "mix": {
+                "description": "Wet/dry mix (`0.0..=1.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "type": {
+                "const": "noise_suppression",
+                "type": "string"
+              },
+              "vad_threshold": {
+                "description": "Voice activity threshold (`0.0..=1.0`).",
+                "format": "float",
+                "type": "number"
+              }
+            },
+            "required": [
+              "type",
+              "vad_threshold",
+              "mix"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Noise gate / downward expander.",
+            "properties": {
+              "attack_ms": {
+                "description": "Attack time in ms.",
+                "format": "float",
+                "type": "number"
+              },
+              "hold_ms": {
+                "description": "Hold time in ms.",
+                "format": "float",
+                "type": "number"
+              },
+              "ratio": {
+                "description": "Expansion ratio (`1.0..=20.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "release_ms": {
+                "description": "Release time in ms.",
+                "format": "float",
+                "type": "number"
+              },
+              "threshold_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Gate threshold in dB."
+              },
+              "type": {
+                "const": "noise_gate",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "threshold_db",
+              "ratio",
+              "attack_ms",
+              "hold_ms",
+              "release_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Dynamic range compressor.",
+            "properties": {
+              "attack_ms": {
+                "description": "Attack time in ms.",
+                "format": "float",
+                "type": "number"
+              },
+              "knee_db": {
+                "description": "Soft knee width in dB.",
+                "format": "float",
+                "type": "number"
+              },
+              "makeup_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Makeup gain in dB."
+              },
+              "ratio": {
+                "description": "Compression ratio (`1.0..=20.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "release_ms": {
+                "description": "Release time in ms.",
+                "format": "float",
+                "type": "number"
+              },
+              "threshold_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Compression threshold in dB."
+              },
+              "type": {
+                "const": "compressor",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "threshold_db",
+              "ratio",
+              "knee_db",
+              "attack_ms",
+              "release_ms",
+              "makeup_db"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Brickwall output limiter.",
+            "properties": {
+              "ceiling_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Output ceiling in dBFS."
+              },
+              "release_ms": {
+                "description": "Release time in ms.",
+                "format": "float",
+                "type": "number"
+              },
+              "type": {
+                "const": "limiter",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "ceiling_db",
+              "release_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Split-band vocal de-esser.",
+            "properties": {
+              "freq_hz": {
+                "description": "Sibilance detector center frequency in Hz.",
+                "format": "float",
+                "type": "number"
+              },
+              "max_reduction_db": {
+                "description": "Maximum attenuation depth in dB.",
+                "format": "float",
+                "type": "number"
+              },
+              "ratio": {
+                "description": "Attenuation ratio (`1.0..=12.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "threshold_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Detection threshold in dBFS."
+              },
+              "type": {
+                "const": "de_esser",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "freq_hz",
+              "threshold_db",
+              "ratio",
+              "max_reduction_db"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "DspSlot": {
+        "description": "One effect slot in a node's ordered inline DSP chain.",
+        "properties": {
+          "bypassed": {
+            "description": "Whether this effect is bypassed.",
+            "type": "boolean"
+          },
+          "effect": {
+            "$ref": "#/components/schemas/DspEffectParams",
+            "description": "Effect parameters."
+          },
+          "slot_id": {
+            "description": "Stable slot identifier within the node's chain.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot_id",
+          "bypassed",
+          "effect"
+        ],
+        "type": "object"
+      },
+      "EqBand": {
+        "description": "Single band in a Parametric EQ chain.",
+        "properties": {
+          "enabled": {
+            "description": "Whether this band is active.",
+            "type": "boolean"
+          },
+          "freq_hz": {
+            "description": "Center or corner frequency in Hz.",
+            "format": "float",
+            "type": "number"
+          },
+          "gain_db": {
+            "$ref": "#/components/schemas/Decibels",
+            "description": "Band gain in dB (unused for HP/LP/BP/Notch)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/EqFilterKind",
+            "description": "Biquad filter shape."
+          },
+          "q": {
+            "description": "Quality factor (`Q`).",
+            "format": "float",
+            "type": "number"
+          }
+        },
+        "required": [
+          "enabled",
+          "kind",
+          "freq_hz",
+          "gain_db",
+          "q"
+        ],
+        "type": "object"
+      },
+      "EqFilterKind": {
+        "description": "Biquad filter shape for Parametric EQ bands.",
+        "oneOf": [
+          {
+            "const": "peaking",
+            "description": "Peaking EQ (`PK`).",
+            "type": "string"
+          },
+          {
+            "const": "low-shelf",
+            "description": "Low-shelf (`LSC`).",
+            "type": "string"
+          },
+          {
+            "const": "high-shelf",
+            "description": "High-shelf (`HSC`).",
+            "type": "string"
+          },
+          {
+            "const": "low-pass",
+            "description": "Low-pass (`LP`).",
+            "type": "string"
+          },
+          {
+            "const": "high-pass",
+            "description": "High-pass (`HP`).",
+            "type": "string"
+          },
+          {
+            "const": "band-pass",
+            "description": "Band-pass (`BP`).",
+            "type": "string"
+          },
+          {
+            "const": "notch",
+            "description": "Notch (`NO`).",
+            "type": "string"
+          }
+        ]
+      },
+      "EventTopic": {
+        "description": "Subscription topics for `events.subscribe` / `events.unsubscribe`.",
+        "oneOf": [
+          {
+            "const": "graph",
+            "description": "PipeWire graph nodes, ports, and links changed.",
+            "type": "string"
+          },
+          {
+            "const": "virtual",
+            "description": "Klang virtual sinks/sources changed.",
+            "type": "string"
+          },
+          {
+            "const": "route",
+            "description": "Application routing or rules changed.",
+            "type": "string"
+          },
+          {
+            "const": "mixer",
+            "description": "Mixer gain/pan/mute/solo/sends changed.",
+            "type": "string"
+          },
+          {
+            "const": "dsp",
+            "description": "Inline DSP chains or presets changed.",
+            "type": "string"
+          },
+          {
+            "const": "profile",
+            "description": "Active profile or profile list changed.",
+            "type": "string"
+          },
+          {
+            "const": "history",
+            "description": "Undo/redo history changed.",
+            "type": "string"
+          },
+          {
+            "const": "status",
+            "description": "Audio engine status (rate, quantum, xruns) changed.",
+            "type": "string"
+          }
+        ]
+      },
+      "HelloResult": {
+        "description": "Result returned by `system.hello`.",
+        "properties": {
+          "capabilities": {
+            "description": "Advertised daemon capability flags (e.g. `\"pipewire.live\"`, `\"dsp.inline\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "daemon_version": {
+            "description": "Running `klangd` crate version.",
+            "type": "string"
+          },
+          "protocol": {
+            "description": "Negotiated protocol version.",
+            "type": "string"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Current authoritative state revision."
+          }
+        },
+        "required": [
+          "protocol",
+          "daemon_version",
+          "revision",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "HistoryEntry": {
+        "description": "Metadata for a single transaction in `klangd`'s undo/redo timeline.",
+        "properties": {
+          "label": {
+            "description": "Human-readable transaction label.",
+            "type": "string"
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Revision",
+            "description": "Authoritative revision produced by this transaction."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ClientSource",
+            "description": "Client that initiated this transaction."
+          },
+          "timestamp_ms": {
+            "description": "Unix timestamp in milliseconds when committed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "source",
+          "label",
+          "timestamp_ms"
+        ],
+        "type": "object"
+      },
+      "LinkId": {
+        "description": "PipeWire link identifier.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "LinkInfo": {
+        "description": "Summary of an active PipeWire link.",
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/LinkId",
+            "description": "Live PipeWire link ID."
+          },
+          "input_node": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "Destination (input) node ID."
+          },
+          "input_port": {
+            "$ref": "#/components/schemas/PortId",
+            "description": "Destination (input) port ID."
+          },
+          "output_node": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "Source (output) node ID."
+          },
+          "output_port": {
+            "$ref": "#/components/schemas/PortId",
+            "description": "Source (output) port ID."
+          }
+        },
+        "required": [
+          "id",
+          "output_node",
+          "output_port",
+          "input_node",
+          "input_port"
+        ],
+        "type": "object"
+      },
+      "MethodSchema": {
+        "description": "Schema entry describing one JSON-RPC method exposed by `klangd`.",
+        "properties": {
+          "method": {
+            "description": "Canonical dot-namespaced RPC method name (e.g. `\"mixer.set_gain\"`).",
+            "type": "string"
+          },
+          "params": {
+            "description": "JSON Schema for the method's `params` object (`None` if no params)."
+          },
+          "result": {
+            "description": "JSON Schema for the method's `result` payload (`None` if `null`/void)."
+          },
+          "summary": {
+            "description": "Short one-line description of what the method does.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method"
+        ],
+        "type": "object"
+      },
+      "NodeId": {
+        "description": "PipeWire node identifier.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "NodeInfo": {
+        "description": "Summary of a PipeWire node.",
+        "properties": {
+          "channels": {
+            "description": "Number of audio channels (e.g. `1` mono, `2` stereo).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "gain_db": {
+            "$ref": "#/components/schemas/Decibels",
+            "description": "Current volume/gain in dB."
+          },
+          "id": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "Live PipeWire node ID."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NodeKind",
+            "description": "High-level node kind."
+          },
+          "klang_managed": {
+            "description": "Whether this node is created and managed by `klangd`.",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "Human-readable label (`node.description` or `node.nick`).",
+            "type": "string"
+          },
+          "muted": {
+            "description": "Current mute state.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Stable PipeWire `node.name`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "label",
+          "kind",
+          "klang_managed",
+          "gain_db",
+          "muted",
+          "channels"
+        ],
+        "type": "object"
+      },
+      "NodeKind": {
+        "description": "High-level classification of a PipeWire node.",
+        "oneOf": [
+          {
+            "const": "sink",
+            "description": "Hardware playback sink (e.g. headphones, speakers).",
+            "type": "string"
+          },
+          {
+            "const": "source",
+            "description": "Hardware capture source (e.g. microphone, line-in).",
+            "type": "string"
+          },
+          {
+            "const": "stream_out",
+            "description": "Application playback stream (`Stream/Output/Audio`).",
+            "type": "string"
+          },
+          {
+            "const": "stream_in",
+            "description": "Application capture stream (`Stream/Input/Audio`).",
+            "type": "string"
+          },
+          {
+            "const": "virtual_sink",
+            "description": "Klang-managed virtual sink.",
+            "type": "string"
+          },
+          {
+            "const": "virtual_source",
+            "description": "Klang-managed virtual source.",
+            "type": "string"
+          }
+        ]
+      },
+      "Pan": {
+        "description": "Stereo balance pan in the closed range [-1.0, 1.0].",
+        "maximum": 1.0,
+        "minimum": -1.0,
+        "type": "number"
+      },
+      "PortDirection": {
+        "description": "Port signal direction in the PipeWire graph.",
+        "oneOf": [
+          {
+            "const": "input",
+            "description": "Audio input port.",
+            "type": "string"
+          },
+          {
+            "const": "output",
+            "description": "Audio output port.",
+            "type": "string"
+          }
+        ]
+      },
+      "PortId": {
+        "description": "PipeWire port identifier.",
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "PortInfo": {
+        "description": "Summary of a PipeWire port.",
+        "properties": {
+          "channel": {
+            "description": "Optional audio channel position (e.g. `\"FL\"`, `\"FR\"`, `\"MONO\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "$ref": "#/components/schemas/PortDirection",
+            "description": "Signal direction."
+          },
+          "id": {
+            "$ref": "#/components/schemas/PortId",
+            "description": "Live PipeWire port ID."
+          },
+          "name": {
+            "description": "Port name (e.g. `\"playback_FL\"`).",
+            "type": "string"
+          },
+          "node_id": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "Owning node ID."
+          }
+        },
+        "required": [
+          "id",
+          "node_id",
+          "name",
+          "direction"
+        ],
+        "type": "object"
+      },
+      "PortPair": {
+        "description": "Explicit port-to-port pair for `graph.link`.",
+        "properties": {
+          "input_port": {
+            "$ref": "#/components/schemas/PortId",
+            "description": "Input port ID."
+          },
+          "output_port": {
+            "$ref": "#/components/schemas/PortId",
+            "description": "Output port ID."
+          }
+        },
+        "required": [
+          "output_port",
+          "input_port"
+        ],
+        "type": "object"
+      },
+      "ProfileSummary": {
+        "description": "Summary of a saved topology profile.",
+        "properties": {
+          "active": {
+            "description": "Whether this profile is currently active.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "Profile name (stem of `<name>.toml`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "active"
+        ],
+        "type": "object"
+      },
+      "ProtocolSchema": {
+        "description": "Top-level payload returned by `system.schema`.",
+        "properties": {
+          "methods": {
+            "description": "Complete catalog of RPC methods and their JSON Schemas.",
+            "items": {
+              "$ref": "#/components/schemas/MethodSchema"
+            },
+            "type": "array"
+          },
+          "protocol": {
+            "description": "Wire protocol version string (e.g. `\"1.0\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol",
+          "methods"
+        ],
+        "type": "object"
+      },
+      "Revision": {
+        "description": "Monotonically increasing authoritative state revision owned by `klangd`.",
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "RoutingRule": {
+        "description": "Persistent app auto-routing rule.",
+        "properties": {
+          "id": {
+            "description": "Unique rule identifier.",
+            "type": "string"
+          },
+          "match_field": {
+            "$ref": "#/components/schemas/RuleMatchField",
+            "description": "Stream metadata field to match against."
+          },
+          "pattern": {
+            "description": "Case-insensitive glob or exact pattern.",
+            "type": "string"
+          },
+          "target": {
+            "description": "Target virtual or hardware node identifier.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "match_field",
+          "pattern",
+          "target"
+        ],
+        "type": "object"
+      },
+      "RuleMatchField": {
+        "description": "Stream property matched by persistent auto-routing rules.",
+        "oneOf": [
+          {
+            "const": "binary",
+            "description": "Matches `application.process.binary`.",
+            "type": "string"
+          },
+          {
+            "const": "app_name",
+            "description": "Matches `application.name`.",
+            "type": "string"
+          },
+          {
+            "const": "media_role",
+            "description": "Matches `media.role`.",
+            "type": "string"
+          }
+        ]
+      },
+      "ToggleAction": {
+        "description": "Explicit state action for mute/solo/mono/bypass controls (avoids bare `bool` params).",
+        "oneOf": [
+          {
+            "const": "enable",
+            "description": "Enable the state.",
+            "type": "string"
+          },
+          {
+            "const": "disable",
+            "description": "Disable the state.",
+            "type": "string"
+          },
+          {
+            "const": "toggle",
+            "description": "Flip the current state.",
+            "type": "string"
+          }
+        ]
+      },
+      "VirtualNodeInfo": {
+        "description": "Metadata and live state of a Klang-managed virtual sink or source.",
+        "properties": {
+          "channels": {
+            "description": "Audio channel count (default `2`).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "color": {
+            "description": "Optional accent color token/hex for UI clients.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dsp_chain": {
+            "default": [],
+            "description": "Ordered inline DSP chain attached to this virtual node.",
+            "items": {
+              "$ref": "#/components/schemas/DspSlot"
+            },
+            "type": "array"
+          },
+          "gain_db": {
+            "$ref": "#/components/schemas/Decibels",
+            "description": "Mixer gain in dB."
+          },
+          "id": {
+            "description": "Stable logical Klang identifier (e.g. `\"comms\"`, `\"stream-mic\"`).",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/VirtualNodeKind",
+            "description": "Virtual sink or virtual source."
+          },
+          "label": {
+            "description": "Human-readable display label.",
+            "type": "string"
+          },
+          "mono": {
+            "description": "Mono sum flag.",
+            "type": "boolean"
+          },
+          "muted": {
+            "description": "Mute flag.",
+            "type": "boolean"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Live PipeWire node ID when active."
+          },
+          "pan": {
+            "$ref": "#/components/schemas/Pan",
+            "description": "Stereo balance pan."
+          },
+          "sends": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Decibels"
+            },
+            "default": {},
+            "description": "Per-destination send gains (`target_id -> gain_db`).",
+            "type": "object"
+          },
+          "solo": {
+            "description": "Solo flag.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "channels",
+          "gain_db",
+          "pan",
+          "muted",
+          "solo",
+          "mono"
+        ],
+        "type": "object"
+      },
+      "VirtualNodeKind": {
+        "description": "Kind of Klang-managed virtual device to create.",
+        "oneOf": [
+          {
+            "const": "sink",
+            "description": "Virtual sink accepting application playback streams.",
+            "type": "string"
+          },
+          {
+            "const": "source",
+            "description": "Virtual source feeding processed audio to capture apps (e.g. Discord, OBS).",
+            "type": "string"
+          }
+        ]
+      }
+    }
+  },
+  "info": {
+    "description": "NDJSON JSON-RPC 2.0 Unix-domain socket API served by klangd at $XDG_RUNTIME_DIR/klang/control.sock.",
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0"
+    },
+    "title": "klangd Control API",
+    "version": "1.0"
+  },
+  "methods": [
+    {
+      "name": "system.hello",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Human-readable client name (e.g. `\"klang-cli\"`, `\"klang-gui\"`).",
+          "name": "client",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Requested protocol version (e.g. `\"1.0\"`).",
+          "name": "protocol",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Client attribution tag recorded in undo history and events.",
+          "name": "source",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ClientSource"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HelloResult"
+        }
+      },
+      "summary": "Negotiate protocol version, register client metadata, and return capabilities and current revision.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.status",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AudioStatus"
+        }
+      },
+      "summary": "Return live audio engine health, sample rate, quantum, latency, xruns, and active profile.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.schema",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProtocolSchema"
+        }
+      },
+      "summary": "Return machine-readable JSON Schema for all RPC methods, params, and results.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.snapshot",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DaemonSnapshot"
+        }
+      },
+      "summary": "Return a full authoritative state snapshot at the current revision.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "graph.list_nodes",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional filter by node kind.",
+          "name": "kind",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Optional filter restricting to Klang-managed nodes only.",
+          "name": "klang_managed_only",
+          "required": false,
+          "schema": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/NodeInfo"
+          },
+          "title": "Array_of_NodeInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List PipeWire nodes, optionally filtered by kind or Klang ownership.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "graph.list_ports",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional filter to list ports belonging to a single node.",
+          "name": "node_id",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/PortInfo"
+          },
+          "title": "Array_of_PortInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List ports for a single node or the entire PipeWire graph.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "graph.list_links",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/LinkInfo"
+          },
+          "title": "Array_of_LinkInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List active PipeWire links.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "graph.link",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Destination (input) node ID.",
+          "name": "input_node",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
+          }
+        },
+        {
+          "description": "Source (output) node ID.",
+          "name": "output_node",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
+          }
+        },
+        {
+          "description": "Optional explicit port pairs; when empty, channel-matched ports are linked automatically.",
+          "name": "port_pairs",
+          "required": false,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/PortPair"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/LinkInfo"
+          },
+          "title": "Array_of_LinkInfo",
+          "type": "array"
+        }
+      },
+      "summary": "Create a channel-matched link between two nodes or explicit port pairs.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "graph.unlink",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Parameters for `graph.unlink`.",
+          "name": "params",
+          "required": true,
+          "schema": {
+            "anyOf": [
+              {
+                "description": "Destroy a single link by its [`LinkId`].",
+                "properties": {
+                  "link_id": {
+                    "$ref": "#/components/schemas/LinkId",
+                    "description": "Link ID to destroy."
+                  }
+                },
+                "required": [
+                  "link_id"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Remove all links between `output_node` and `input_node`.",
+                "properties": {
+                  "input_node": {
+                    "$ref": "#/components/schemas/NodeId",
+                    "description": "Input node ID."
+                  },
+                  "output_node": {
+                    "$ref": "#/components/schemas/NodeId",
+                    "description": "Output node ID."
+                  }
+                },
+                "required": [
+                  "output_node",
+                  "input_node"
+                ],
+                "type": "object"
+              }
+            ],
+            "title": "UnlinkParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Remove a link by ID or all links between two nodes.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "graph.set_default",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Whether to set the default sink or default source.",
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/VirtualNodeKind"
+          }
+        },
+        {
+          "description": "Target node ID.",
+          "name": "node_id",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set the system default sink or source via PipeWire default metadata.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "graph.set_node_volume",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional new gain in dB.",
+          "name": "gain_db",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decibels"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Optional mute action.",
+          "name": "mute",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToggleAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Target PipeWire node ID.",
+          "name": "node_id",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set volume (dB) or mute state on any PipeWire node.",
+      "tags": [
+        {
+          "name": "graph"
+        }
+      ]
+    },
+    {
+      "name": "virtual.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Channel count (defaults to `2` when omitted).",
+          "name": "channels",
+          "required": false,
+          "schema": {
+            "default": 2,
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Optional accent color.",
+          "name": "color",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional initial inline DSP chain attached to the new virtual node.",
+          "name": "dsp",
+          "required": false,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/DspEffectParams"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Stable logical ID (lowercase slug, e.g. `\"comms\"`).",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Virtual sink or virtual source.",
+          "name": "kind",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/VirtualNodeKind"
+          }
+        },
+        {
+          "description": "Human-readable display label.",
+          "name": "label",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/VirtualNodeInfo"
+        }
+      },
+      "summary": "Create a Klang-managed virtual sink or virtual source.",
+      "tags": [
+        {
+          "name": "virtual"
+        }
+      ]
+    },
+    {
+      "name": "virtual.update",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional new accent color.",
+          "name": "color",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Logical ID of the virtual node to update.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional new label.",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional new display order index.",
+          "name": "position",
+          "required": false,
+          "schema": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/VirtualNodeInfo"
+        }
+      },
+      "summary": "Rename or update display properties of a Klang-managed virtual node.",
+      "tags": [
+        {
+          "name": "virtual"
+        }
+      ]
+    },
+    {
+      "name": "virtual.delete",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Logical ID of the virtual node to destroy.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Destroy a Klang-managed virtual sink or source and clean up its links.",
+      "tags": [
+        {
+          "name": "virtual"
+        }
+      ]
+    },
+    {
+      "name": "virtual.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/VirtualNodeInfo"
+          },
+          "title": "Array_of_VirtualNodeInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List all Klang-managed virtual nodes and their live PipeWire IDs.",
+      "tags": [
+        {
+          "name": "virtual"
+        }
+      ]
+    },
+    {
+      "name": "route.list_apps",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AppStreamInfo"
+          },
+          "title": "Array_of_AppStreamInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List active application audio streams and their current routing target.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.assign_app",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Application stream node ID.",
+          "name": "app_node_id",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
+          }
+        },
+        {
+          "description": "When `true`, also save a persistent auto-routing rule for this app.",
+          "name": "remember",
+          "required": false,
+          "schema": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Target sink/source node ID or Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Route an active app stream to a target sink or source, optionally persisting a rule.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.rules.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/RoutingRule"
+          },
+          "title": "Array_of_RoutingRule",
+          "type": "array"
+        }
+      },
+      "summary": "List persistent application auto-routing rules.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.rules.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Stream metadata field to match against.",
+          "name": "match_field",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/RuleMatchField"
+          }
+        },
+        {
+          "description": "Case-insensitive glob or exact pattern.",
+          "name": "pattern",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Target virtual or hardware node identifier.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RoutingRule"
+        }
+      },
+      "summary": "Add a persistent application auto-routing rule.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.rules.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Rule identifier to remove.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Remove a persistent auto-routing rule by ID.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "mixer.set_gain",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Desired gain in dB (subject to safety ceiling).",
+          "name": "gain_db",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Decibels"
+          }
+        },
+        {
+          "description": "Target virtual node logical ID or PipeWire node ID string.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set node gain in dB (clamped to the daemon safety ceiling).",
+      "tags": [
+        {
+          "name": "mixer"
+        }
+      ]
+    },
+    {
+      "name": "mixer.set_pan",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Stereo balance pan in `[-1.0, 1.0]`.",
+          "name": "pan",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/Pan"
+          }
+        },
+        {
+          "description": "Target virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set stereo balance pan in [-1.0, 1.0].",
+      "tags": [
+        {
+          "name": "mixer"
+        }
+      ]
+    },
+    {
+      "name": "mixer.set_mute",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Enable, disable, or toggle state.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ToggleAction"
+          }
+        },
+        {
+          "description": "Target virtual node logical ID or PipeWire node ID string.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set or toggle mute state on a node.",
+      "tags": [
+        {
+          "name": "mixer"
+        }
+      ]
+    },
+    {
+      "name": "mixer.set_solo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Enable, disable, or toggle state.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ToggleAction"
+          }
+        },
+        {
+          "description": "Target virtual node logical ID or PipeWire node ID string.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set or toggle solo state on a node.",
+      "tags": [
+        {
+          "name": "mixer"
+        }
+      ]
+    },
+    {
+      "name": "mixer.set_mono",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Enable, disable, or toggle state.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ToggleAction"
+          }
+        },
+        {
+          "description": "Target virtual node logical ID or PipeWire node ID string.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Set or toggle mono sum on a node.",
+      "tags": [
+        {
+          "name": "mixer"
+        }
+      ]
+    },
+    {
+      "name": "mixer.set_send",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Enable, disable, or toggle the send.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ToggleAction"
+          }
+        },
+        {
+          "description": "Destination output/bus identifier.",
+          "name": "destination",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional send gain in dB (defaults to unity `0.0 dB` when enabling).",
+          "name": "gain_db",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decibels"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Source virtual node logical ID.",
+          "name": "source",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Enable, disable, or set per-send gain from a strip to an output bus.",
+      "tags": [
+        {
+          "name": "mixer"
+        }
+      ]
+    },
+    {
+      "name": "dsp.get_chain",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/DspSlot"
+          },
+          "title": "Array_of_DspSlot",
+          "type": "array"
+        }
+      },
+      "summary": "Inspect the ordered inline DSP chain on a Klang-managed node.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.add_effect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Effect parameters to append or insert.",
+          "name": "effect",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DspEffectParams"
+          }
+        },
+        {
+          "description": "Optional zero-based insertion index (appends to end when `None`).",
+          "name": "index",
+          "required": false,
+          "schema": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DspSlot"
+        }
+      },
+      "summary": "Append or insert a DSP effect into a node's chain.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.update_effect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Replacement effect parameters.",
+          "name": "effect",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DspEffectParams"
+          }
+        },
+        {
+          "description": "Effect slot ID to update.",
+          "name": "slot_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DspSlot"
+        }
+      },
+      "summary": "Update parameters of an existing DSP effect slot.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.set_bypass",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Enable, disable, or toggle bypass.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ToggleAction"
+          }
+        },
+        {
+          "description": "Optional slot ID; when `None`, toggles bypass for the entire node chain.",
+          "name": "slot_id",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Bypass or enable a single effect slot or the entire node DSP chain.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.reorder",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Desired ordered list of existing `slot_id`s.",
+          "name": "slot_ids",
+          "required": true,
+          "schema": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Reorder effect slots in a node's DSP chain.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.remove_effect",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Effect slot ID to remove.",
+          "name": "slot_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Remove an effect slot from a node's DSP chain.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.import_autoeq",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Raw EqualizerAPO / AutoEQ `.txt` file contents.",
+          "name": "contents",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DspSlot"
+        }
+      },
+      "summary": "Parse and apply an AutoEQ / EqualizerAPO .txt profile to a node's Parametric EQ.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.export_autoeq",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "title": "string",
+          "type": "string"
+        }
+      },
+      "summary": "Export a node's Parametric EQ to AutoEQ .txt format.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.presets.list",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional effect type filter (e.g. `\"parametric_eq\"`, `\"compressor\"`).",
+          "name": "effect",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Array_of_string",
+          "type": "array"
+        }
+      },
+      "summary": "List saved per-effect DSP presets.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.presets.load",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Effect type identifier (e.g. `\"parametric_eq\"`, `\"compressor\"`).",
+          "name": "effect",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Preset name (stem of `<name>.toml`).",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Target Klang virtual node logical ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Load a saved preset into a DSP effect slot.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.presets.save",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Effect type identifier (e.g. `\"parametric_eq\"`).",
+          "name": "effect",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Preset name to save.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Effect parameters to persist.",
+          "name": "params",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DspEffectParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Save a DSP effect slot's current parameters as a named preset.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "profile.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ProfileSummary"
+          },
+          "title": "Array_of_ProfileSummary",
+          "type": "array"
+        }
+      },
+      "summary": "List saved topology profiles.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.load",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Profile name.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Switch active profile and reconcile PipeWire nodes, links, and DSP chains.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.save",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Profile name.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Save the current live topology to a named profile.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.delete",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Profile name.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Delete a saved topology profile.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "history.batch",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional optimistic concurrency guard; fails with `REVISION_CONFLICT` if mismatched.",
+          "name": "expected_revision",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Revision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Human-readable transaction label stored in undo history.",
+          "name": "label",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Ordered list of mutating operations executed atomically.",
+          "name": "operations",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/BatchOperation"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HistoryEntry"
+        }
+      },
+      "summary": "Execute multiple mutations as a single atomic, undoable transaction.",
+      "tags": [
+        {
+          "name": "history"
+        }
+      ]
+    },
+    {
+      "name": "history.undo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Number of transactions to undo or redo (defaults to `1`).",
+          "name": "count",
+          "required": false,
+          "schema": {
+            "default": 1,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/HistoryEntry"
+          },
+          "title": "Array_of_HistoryEntry",
+          "type": "array"
+        }
+      },
+      "summary": "Revert the most recent transaction(s) on the unified undo stack.",
+      "tags": [
+        {
+          "name": "history"
+        }
+      ]
+    },
+    {
+      "name": "history.redo",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Number of transactions to undo or redo (defaults to `1`).",
+          "name": "count",
+          "required": false,
+          "schema": {
+            "default": 1,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/HistoryEntry"
+          },
+          "title": "Array_of_HistoryEntry",
+          "type": "array"
+        }
+      },
+      "summary": "Re-apply the most recently undone transaction(s).",
+      "tags": [
+        {
+          "name": "history"
+        }
+      ]
+    },
+    {
+      "name": "history.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/HistoryEntry"
+          },
+          "title": "Array_of_HistoryEntry",
+          "type": "array"
+        }
+      },
+      "summary": "List recent undo/redo history entries.",
+      "tags": [
+        {
+          "name": "history"
+        }
+      ]
+    },
+    {
+      "name": "events.subscribe",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Topics to subscribe to or unsubscribe from.",
+          "name": "topics",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/EventTopic"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Subscribe to live push notifications for one or more topics.",
+      "tags": [
+        {
+          "name": "events"
+        }
+      ]
+    },
+    {
+      "name": "events.unsubscribe",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Topics to subscribe to or unsubscribe from.",
+          "name": "topics",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/EventTopic"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Unsubscribe from one or more live event topics.",
+      "tags": [
+        {
+          "name": "events"
+        }
+      ]
+    }
+  ],
+  "openrpc": "1.3.2"
+}

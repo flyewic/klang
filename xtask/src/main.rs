@@ -4,6 +4,7 @@
 mod check;
 mod commit_msg;
 mod deps;
+mod schema;
 
 use std::path::Path;
 
@@ -13,9 +14,10 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
-  check [OPTIONS]   run fmt, crate layering, clippy (-D warnings), nextest, and cargo-shear
+  check [OPTIONS]   run fmt, crate layering, schema check, clippy (-D warnings), nextest, and cargo-shear
                     -j, --jobs N   cap parallelism across cargo and nextest
   deps              enforce crate layering rules (docs/architecture.md)
+  schema [--check]  generate (or verify) docs/api/openrpc.json and docs/api/reference.md
   commit-msg FILE   validate a commit message (git commit-msg hook)";
 
 fn main() -> Result<()> {
@@ -30,6 +32,7 @@ fn main() -> Result<()> {
     match args.as_slice() {
         ["check", rest @ ..] => check::run(rest),
         ["deps"] => deps::run(),
+        ["schema", rest @ ..] => schema::run(rest),
         ["commit-msg", file] => commit_msg::run(&invoked_from.join(file)),
         _ => bail!("{USAGE}"),
     }

@@ -1182,6 +1182,8 @@ version = "0.1.0-dev"
 dependencies = [
  "anyhow",
  "cargo_metadata",
+ "klang-protocol",
+ "serde_json",
 ]
 
 [[package]]
