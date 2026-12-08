@@ -113,6 +113,7 @@ jobs:
       - name: Publish or upload GitHub Release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1; then
