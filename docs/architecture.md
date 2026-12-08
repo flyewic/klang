@@ -123,7 +123,7 @@ Because multiple clients (`klang-gui`, `klang` CLI, scripts/agents, `klang-contr
 
 ## External Control Surfaces (`klang-control`)
 
-Hardware and network control surfaces—MIDI controllers (`alsa::seq` + `midly`), OSC listeners, Stream Deck bridges, and global hotkey listeners—live **outside `klangd`** as an optional client service (`klang-control`) talking over `control.sock`.
+Hardware and network control surfaces (ALSA MIDI controllers via `alsa::seq`, OSC 1.0 UDP listeners, and one-shot `--trigger <combo>` hotkey commands for Wayland/WM keybinds) live **outside `klangd`** as an optional client service (`klang-control`) talking over `control.sock`.
 
 - **Isolation:** MIDI/OSC driver quirks or crashes cannot take down audio processing.
 - **Lean daemon:** `klangd` has zero ALSA sequencer or OSC dependencies.
