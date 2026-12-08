@@ -38,10 +38,11 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 
 ```json
 -> {"jsonrpc":"2.0","id":1,"method":"system.hello","params":{"protocol":"1.0","client":"klang-cli","source":"cli"}}
-<- {"jsonrpc":"2.0","id":1,"result":{"protocol":"1.0","daemon_version":"0.1.0","revision":42,"capabilities":["pipewire.live","dsp.inline","history.undo","telemetry.v1"]}}
+<- {"jsonrpc":"2.0","id":1,"result":{"protocol":"1.0","daemon_version":"0.1.0","revision":42,"capabilities":["pipewire.live","history.undo"]}}
 ```
 
 - **Semantic protocol versioning:** `major.minor`. Breaking changes increment `major`; additive methods/fields increment `minor`.
+- **Capability flags:** Daemons advertise only the capabilities they support (`0.1.0` advertises `pipewire.live` and `history.undo`; `0.2.0` adds `dsp.inline` and `telemetry.v1`).
 - **`source` attribution:** Clients declare their `source` (`cli`, `mcp`, `gui`, `control`, `script`) so undo history and audit logs record who made each change.
 
 ---
