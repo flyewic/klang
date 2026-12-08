@@ -32,7 +32,7 @@ Negotiate protocol version, register client metadata, and return capabilities an
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `client` | `string` | yes | Human-readable client name (e.g. `"klang-cli"`, `"klang-mcp"`). |
+| `client` | `string` | yes | Human-readable client name (e.g. `"klang-cli"`, `"klang-gui"`). |
 | `protocol` | `string` | yes | Requested protocol version (e.g. `"1.0"`). |
 | `source` | [`ClientSource`](#type-clientsource) | yes | Client attribution tag recorded in undo history and events. |
 
@@ -117,11 +117,20 @@ Create a channel-matched link between two nodes or explicit port pairs.
 
 Remove a link by ID or all links between two nodes.
 
-**Parameters:**
+**Parameters:** One of the following shapes:
 
-| Name | Type | Required | Description |
+**Variant 1:** Destroy a single link by its [`LinkId`].
+
+| Field | Type | Required | Description |
 |---|---|---|---|
-| `params` | `object` \| `object` | yes | Parameters for `graph.unlink`. |
+| `link_id` | [`LinkId`](#type-linkid) | yes | Link ID to destroy. |
+
+**Variant 2:** Remove all links between `output_node` and `input_node`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `input_node` | [`NodeId`](#type-nodeid) | yes | Input node ID. |
+| `output_node` | [`NodeId`](#type-nodeid) | yes | Output node ID. |
 
 **Result:** `null`
 
@@ -635,7 +644,6 @@ Unsubscribe from one or more live event topics.
 
 Active application audio stream discovered in PipeWire.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `app_name` | `string` | yes | Application display name (`application.name`). |
@@ -648,7 +656,6 @@ Active application audio stream discovered in PipeWire.
 ### `AudioStatus` <a id="type-audiostatus"></a>
 
 Live audio engine health returned by `system.status`.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -665,7 +672,6 @@ Live audio engine health returned by `system.status`.
 
 One operation inside a `history.batch` atomic transaction.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `method` | `string` | yes | RPC method name (e.g. `"mixer.set_gain"`, `"dsp.add_effect"`). |
@@ -678,7 +684,7 @@ Client attribution tag recorded in `klangd` undo history and push events.
 **Variants:**
 
 - `"cli"`: `klang` CLI invocation.
-- `"mcp"`: `klang mcp` AI assistant server.
+- `"agent"`: AI coding agent (e.g. via `klang --skill`).
 - `"gui"`: `klang-gui` desktop frontend.
 - `"control"`: External hardware/network control surface (`klang-control`).
 - `"script"`: Third-party script or integration.
@@ -687,7 +693,6 @@ Client attribution tag recorded in `klangd` undo history and push events.
 ### `DaemonSnapshot` <a id="type-daemonsnapshot"></a>
 
 Full point-in-time daemon state returned by `system.snapshot`.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -716,7 +721,6 @@ Built-in inline DSP effect configuration.
 
 AutoEQ-compatible N-band Parametric EQ.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `bands` | array&lt;[`EqBand`](#type-eqband)&gt; | yes | Ordered filter bands. |
@@ -727,7 +731,6 @@ AutoEQ-compatible N-band Parametric EQ.
 
 Speech noise suppression (RNNoise).
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `mix` | `float` | yes | Wet/dry mix (`0.0..=1.0`). |
@@ -737,7 +740,6 @@ Speech noise suppression (RNNoise).
 #### Variant `noise_gate`
 
 Noise gate / downward expander.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -751,7 +753,6 @@ Noise gate / downward expander.
 #### Variant `compressor`
 
 Dynamic range compressor.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -767,7 +768,6 @@ Dynamic range compressor.
 
 Brickwall output limiter.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `ceiling_db` | [`Decibels`](#type-decibels) | yes | Output ceiling in dBFS. |
@@ -778,7 +778,6 @@ Brickwall output limiter.
 
 Split-band vocal de-esser.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `freq_hz` | `float` | yes | Sibilance detector center frequency in Hz. |
@@ -787,11 +786,9 @@ Split-band vocal de-esser.
 | `threshold_db` | [`Decibels`](#type-decibels) | yes | Detection threshold in dBFS. |
 | `type` | `"de_esser"` | yes |  |
 
-
 ### `DspSlot` <a id="type-dspslot"></a>
 
 One effect slot in a node's ordered inline DSP chain.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -802,7 +799,6 @@ One effect slot in a node's ordered inline DSP chain.
 ### `EqBand` <a id="type-eqband"></a>
 
 Single band in a Parametric EQ chain.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -845,7 +841,6 @@ Subscription topics for `events.subscribe` / `events.unsubscribe`.
 
 Result returned by `system.hello`.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `capabilities` | array&lt;`string`&gt; | yes | Advertised daemon capability flags (e.g. `"pipewire.live"`, `"dsp.inline"`). |
@@ -856,7 +851,6 @@ Result returned by `system.hello`.
 ### `HistoryEntry` <a id="type-historyentry"></a>
 
 Metadata for a single transaction in `klangd`'s undo/redo timeline.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -875,7 +869,6 @@ PipeWire link identifier.
 
 Summary of an active PipeWire link.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `id` | [`LinkId`](#type-linkid) | yes | Live PipeWire link ID. |
@@ -887,7 +880,6 @@ Summary of an active PipeWire link.
 ### `MethodSchema` <a id="type-methodschema"></a>
 
 Schema entry describing one JSON-RPC method exposed by `klangd`.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -905,7 +897,6 @@ PipeWire node identifier.
 ### `NodeInfo` <a id="type-nodeinfo"></a>
 
 Summary of a PipeWire node.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -956,7 +947,6 @@ PipeWire port identifier.
 
 Summary of a PipeWire port.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `channel` | `string` \| `null` | no | Optional audio channel position (e.g. `"FL"`, `"FR"`, `"MONO"`). |
@@ -969,7 +959,6 @@ Summary of a PipeWire port.
 
 Explicit port-to-port pair for `graph.link`.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `input_port` | [`PortId`](#type-portid) | yes | Input port ID. |
@@ -979,7 +968,6 @@ Explicit port-to-port pair for `graph.link`.
 
 Summary of a saved topology profile.
 
-
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `active` | `boolean` | yes | Whether this profile is currently active. |
@@ -988,7 +976,6 @@ Summary of a saved topology profile.
 ### `ProtocolSchema` <a id="type-protocolschema"></a>
 
 Top-level payload returned by `system.schema`.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -1004,7 +991,6 @@ Monotonically increasing authoritative state revision owned by `klangd`.
 ### `RoutingRule` <a id="type-routingrule"></a>
 
 Persistent app auto-routing rule.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -1036,7 +1022,6 @@ Explicit state action for mute/solo/mono/bypass controls (avoids bare `bool` par
 ### `VirtualNodeInfo` <a id="type-virtualnodeinfo"></a>
 
 Metadata and live state of a Klang-managed virtual sink or source.
-
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -1070,13 +1055,13 @@ Kind of Klang-managed virtual device to create.
 | Name | Code | Description |
 |---|---|---|
 | `PARSE_ERROR` | `-32700` | Invalid JSON was received by the server. |
-| `INTERNAL_ERROR` | `-32603` | Internal daemon error. |
-| `INVALID_PARAMS` | `-32602` | Invalid method parameter(s). |
-| `METHOD_NOT_FOUND` | `-32601` | The requested method does not exist or is not available. |
 | `INVALID_REQUEST` | `-32600` | The JSON sent is not a valid JSON-RPC 2.0 request object. |
-| `NOTHING_TO_UNDO` | `-32005` | Undo or redo stack is empty. |
-| `PIPEWIRE_UNAVAILABLE` | `-32004` | Live PipeWire daemon disconnected or rejected the operation. |
-| `SAFETY_LIMIT` | `-32003` | Parameter exceeded daemon safety guardrails (e.g. gain ceiling). |
-| `REVISION_CONFLICT` | `-32002` | expected_revision did not match the current daemon revision. |
+| `METHOD_NOT_FOUND` | `-32601` | The requested method does not exist or is not available. |
+| `INVALID_PARAMS` | `-32602` | Invalid method parameter(s). |
+| `INTERNAL_ERROR` | `-32603` | Internal daemon error. |
 | `NOT_FOUND` | `-32001` | Unknown node, port, link, effect slot, rule, or profile. |
+| `REVISION_CONFLICT` | `-32002` | expected_revision did not match the current daemon revision. |
+| `SAFETY_LIMIT` | `-32003` | Parameter exceeded daemon safety guardrails (e.g. gain ceiling). |
+| `PIPEWIRE_UNAVAILABLE` | `-32004` | Live PipeWire daemon disconnected or rejected the operation. |
+| `NOTHING_TO_UNDO` | `-32005` | Undo or redo stack is empty. |
 

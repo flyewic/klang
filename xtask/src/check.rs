@@ -1,4 +1,4 @@
-//! Workspace verification gate: fmt, layering, clippy, nextest, and cargo-shear.
+//! Workspace verification gate: fmt, layering, schema check, clippy, nextest, and cargo-shear.
 
 use std::process::Command;
 

@@ -144,7 +144,16 @@ fn render_reference_markdown(doc: &Value) -> std::result::Result<String, fmt::Er
                 (name.as_str(), code, msg)
             })
             .collect();
-        items.sort_by_key(|(_, code, _)| *code);
+        items.sort_by_key(|(_, code, _)| {
+            let group = if *code <= -32_700 {
+                0
+            } else if *code <= -32_600 {
+                1
+            } else {
+                2
+            };
+            (group, -code)
+        });
         for (name, code, msg) in items {
             writeln!(out, "| `{name}` | `{code}` | {} |", escape_cell(msg))?;
         }
@@ -167,32 +176,39 @@ fn render_method(out: &mut String, method: &Value) -> fmt::Result {
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
 
+    let union_variants = if params.len() == 1 {
+        params.first().and_then(|p| {
+            if p.get("name").and_then(Value::as_str) != Some("params") {
+                return None;
+            }
+            let variants = p
+                .pointer("/schema/oneOf")
+                .or_else(|| p.pointer("/schema/anyOf"))
+                .and_then(Value::as_array)?;
+            variants
+                .iter()
+                .all(|v| v.get("properties").is_some())
+                .then_some(variants)
+        })
+    } else {
+        None
+    };
+
     if params.is_empty() {
         writeln!(out, "**Parameters:** None\n")?;
-    } else if params.len() == 1
-        && params
-            .first()
-            .and_then(|p| p.pointer("/schema/oneOf"))
-            .and_then(Value::as_array)
-            .is_some()
-    {
+    } else if let Some(variants) = union_variants {
         writeln!(out, "**Parameters:** One of the following shapes:\n")?;
-        if let Some(variants) = params
-            .first()
-            .and_then(|p| p.pointer("/schema/oneOf"))
-            .and_then(Value::as_array)
-        {
-            for (idx, variant) in variants.iter().enumerate() {
-                let desc = variant
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                writeln!(out, "Variant {}:", idx + 1)?;
-                if !desc.is_empty() {
-                    writeln!(out, "{desc}")?;
-                }
-                render_object_properties_table(out, variant)?;
+        for (idx, variant) in variants.iter().enumerate() {
+            let desc = variant
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if desc.is_empty() {
+                writeln!(out, "**Variant {}:**\n", idx + 1)?;
+            } else {
+                writeln!(out, "**Variant {}:** {desc}\n", idx + 1)?;
             }
+            render_object_properties_table(out, variant)?;
         }
     } else {
         writeln!(out, "**Parameters:**\n")?;
@@ -241,8 +257,13 @@ fn render_component_schema(out: &mut String, name: &str, schema: &Value) -> fmt:
         return writeln!(out, "**Values:** {}\n", joined.join(", "));
     }
 
-    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+    if let Some(variants) = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)
+    {
         writeln!(out, "**Variants:**\n")?;
+        let mut ended_with_table = false;
         for variant in variants {
             let vdesc = variant
                 .get("description")
@@ -250,6 +271,7 @@ fn render_component_schema(out: &mut String, name: &str, schema: &Value) -> fmt:
                 .unwrap_or("");
             if let Some(const_val) = variant.get("const").and_then(Value::as_str) {
                 writeln!(out, "- `\"{const_val}\"`: {vdesc}")?;
+                ended_with_table = false;
             } else if variant.get("properties").is_some() {
                 let tag = variant
                     .pointer("/properties/type/const")
@@ -261,11 +283,15 @@ fn render_component_schema(out: &mut String, name: &str, schema: &Value) -> fmt:
                     writeln!(out, "{vdesc}\n")?;
                 }
                 render_object_properties_table(out, variant)?;
+                ended_with_table = true;
             } else {
                 writeln!(out, "- {}: {vdesc}", format_type(variant))?;
+                ended_with_table = false;
             }
         }
-        out.push('\n');
+        if !ended_with_table {
+            out.push('\n');
+        }
         return Ok(());
     }
 
@@ -286,7 +312,7 @@ fn render_object_properties_table(out: &mut String, schema: &Value) -> fmt::Resu
         .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
 
     let sorted: BTreeMap<&str, &Value> = props.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    writeln!(out, "\n| Field | Type | Required | Description |")?;
+    writeln!(out, "| Field | Type | Required | Description |")?;
     writeln!(out, "|---|---|---|---|")?;
     for (fname, fschema) in sorted {
         let req = if required.contains(&fname) {
@@ -401,5 +427,32 @@ mod tests {
         assert!(md.contains("## Shared Types"));
         assert!(md.contains("## Standard Error Codes"));
         assert!(md.contains("`SAFETY_LIMIT`"));
+
+        // Single optional parameter (anyOf [NodeId, null]) must render as a normal table,
+        // not as an expanded union of object shapes.
+        let list_ports = md
+            .split("### `graph.list_ports`")
+            .nth(1)
+            .and_then(|s| s.split("### `graph.list_links`").next())
+            .unwrap();
+        assert!(
+            list_ports.contains("| `node_id` |"),
+            "graph.list_ports should render its node_id parameter table:\n{list_ports}"
+        );
+        assert!(
+            !list_ports.contains("**Variant 1:**"),
+            "graph.list_ports must not be treated as a union param:\n{list_ports}"
+        );
+
+        // True union-shaped params (graph.unlink) must expand each variant's fields.
+        let unlink = md
+            .split("### `graph.unlink`")
+            .nth(1)
+            .and_then(|s| s.split("### `graph.set_default`").next())
+            .unwrap();
+        assert!(unlink.contains("**Variant 1:**"));
+        assert!(unlink.contains("| `link_id` |"));
+        assert!(unlink.contains("**Variant 2:**"));
+        assert!(unlink.contains("| `output_node` |"));
     }
 }

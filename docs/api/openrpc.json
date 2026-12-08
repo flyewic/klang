@@ -149,7 +149,6 @@
           "dsp_cpu_percent",
           "revision"
         ],
-        "title": "AudioStatus",
         "type": "object"
       },
       "BatchOperation": {
@@ -178,8 +177,8 @@
             "type": "string"
           },
           {
-            "const": "mcp",
-            "description": "`klang mcp` AI assistant server.",
+            "const": "agent",
+            "description": "AI coding agent (e.g. via `klang --skill`).",
             "type": "string"
           },
           {
@@ -268,7 +267,6 @@
           "rules",
           "profiles"
         ],
-        "title": "DaemonSnapshot",
         "type": "object"
       },
       "Decibels": {
@@ -653,7 +651,6 @@
           "revision",
           "capabilities"
         ],
-        "title": "HelloResult",
         "type": "object"
       },
       "HistoryEntry": {
@@ -684,7 +681,6 @@
           "label",
           "timestamp_ms"
         ],
-        "title": "HistoryEntry",
         "type": "object"
       },
       "LinkId": {
@@ -958,7 +954,6 @@
           "protocol",
           "methods"
         ],
-        "title": "ProtocolSchema",
         "type": "object"
       },
       "Revision": {
@@ -1157,7 +1152,7 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Human-readable client name (e.g. `\"klang-cli\"`, `\"klang-mcp\"`).",
+          "description": "Human-readable client name (e.g. `\"klang-cli\"`, `\"klang-gui\"`).",
           "name": "client",
           "required": true,
           "schema": {

@@ -516,16 +516,16 @@ fn strip_meta_fields(value: &mut Value) {
     }
 }
 
-fn maybe_hoist_named_object(raw: Value, components: &mut BTreeMap<String, Value>) -> Value {
-    let Some(obj) = raw.as_object() else {
+fn maybe_hoist_named_object(mut raw: Value, components: &mut BTreeMap<String, Value>) -> Value {
+    let Some(obj) = raw.as_object_mut() else {
         return raw;
     };
     if obj.get("type").and_then(Value::as_str) == Some("object")
-        && let Some(title) = obj.get("title").and_then(Value::as_str)
+        && let Some(title) = obj.get("title").and_then(Value::as_str).map(str::to_owned)
     {
-        let name = title.to_owned();
-        components.entry(name.clone()).or_insert(raw);
-        return json!({ "$ref": format!("#/components/schemas/{name}") });
+        obj.remove("title");
+        components.entry(title.clone()).or_insert(raw);
+        return json!({ "$ref": format!("#/components/schemas/{title}") });
     }
     raw
 }
@@ -543,10 +543,10 @@ fn extract_openrpc_params(raw: Value) -> Vec<Value> {
         .collect();
 
     if let Some(Value::Object(properties)) = obj.remove("properties") {
-        let mut sorted: BTreeMap<String, Value> = properties.into_iter().collect();
         // Keep deterministic alphabetical order for generated OpenRPC params.
+        let sorted: BTreeMap<String, Value> = properties.into_iter().collect();
         let mut descriptors = Vec::with_capacity(sorted.len());
-        for (name, mut prop_schema) in std::mem::take(&mut sorted) {
+        for (name, mut prop_schema) in sorted {
             let description = prop_schema
                 .as_object_mut()
                 .and_then(|m| m.remove("description"))
@@ -632,5 +632,46 @@ mod tests {
             !serialized.contains("#/$defs/"),
             "all $defs refs should be rewritten to #/components/schemas/"
         );
+        assert!(
+            !serialized.contains("\"$defs\""),
+            "all $defs blocks should be hoisted into components.schemas"
+        );
+        assert!(
+            !serialized.contains("\"$schema\""),
+            "meta $schema fields should be stripped from OpenRPC output"
+        );
+
+        let schemas = doc["components"]["schemas"].as_object().unwrap();
+        let mut refs = Vec::new();
+        collect_refs(&doc, &mut refs);
+        assert!(refs.len() >= 10);
+        for r in refs {
+            let target = r
+                .strip_prefix("#/components/schemas/")
+                .expect("all $ref entries must target #/components/schemas/");
+            assert!(
+                schemas.contains_key(target),
+                "dangling $ref in OpenRPC document: {r}"
+            );
+        }
+    }
+
+    fn collect_refs<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(r) = map.get("$ref").and_then(Value::as_str) {
+                    out.push(r);
+                }
+                for v in map.values() {
+                    collect_refs(v, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, out);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
     }
 }
