@@ -1,6 +1,6 @@
 //! Machine-readable JSON Schema export for `system.schema`.
 //!
-//! Used by `klang` CLI completions, `klang mcp` tool validation, and third-party SDKs.
+//! Used by `klang` CLI completions, API doc generation, and third-party SDKs.
 
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};

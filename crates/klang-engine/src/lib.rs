@@ -85,7 +85,7 @@ mod tests {
         // Safety ceiling rejects +15 dB (> default +12 dB).
         let unsafe_gain = call(
             &mut engine,
-            ClientSource::Mcp,
+            ClientSource::Agent,
             method::MIXER_SET_GAIN,
             serde_json::to_value(SetGainParams {
                 target: "comms".to_owned(),
@@ -98,10 +98,10 @@ mod tests {
             RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
         ));
 
-        // Valid mute via MCP, then undo via GUI.
+        // Valid mute via agent, then undo via GUI.
         let muted = call(
             &mut engine,
-            ClientSource::Mcp,
+            ClientSource::Agent,
             method::MIXER_SET_MUTE,
             serde_json::to_value(ToggleTargetParams {
                 target: "comms".to_owned(),
@@ -136,7 +136,7 @@ mod tests {
         // Wrong expected_revision fails with REVISION_CONFLICT.
         let conflict = call(
             &mut engine,
-            ClientSource::Mcp,
+            ClientSource::Agent,
             method::HISTORY_BATCH,
             serde_json::to_value(BatchParams {
                 label: "bad rev".to_owned(),
@@ -154,7 +154,7 @@ mod tests {
         let current_rev = engine.revision();
         let failed = call(
             &mut engine,
-            ClientSource::Mcp,
+            ClientSource::Agent,
             method::HISTORY_BATCH,
             serde_json::to_value(BatchParams {
                 label: "atomic rollback".to_owned(),
@@ -364,7 +364,7 @@ mod tests {
         // Failed atomic batch that routes Discord then fails must restore Discord's route.
         let failed = call(
             &mut engine,
-            ClientSource::Mcp,
+            ClientSource::Agent,
             method::HISTORY_BATCH,
             serde_json::to_value(BatchParams {
                 label: "route then fail".to_owned(),
@@ -869,7 +869,7 @@ mod tests {
         let (_dir, mut engine) = test_engine();
         let batch_out = call(
             &mut engine,
-            ClientSource::Mcp,
+            ClientSource::Agent,
             method::HISTORY_BATCH,
             serde_json::to_value(BatchParams {
                 label: "setup comms".to_owned(),

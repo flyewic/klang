@@ -27,7 +27,6 @@ const SCOPES: &[&str] = &[
     "engine",
     "daemon",
     "cli",
-    "mcp",
     "gui",
     "control",
 ];
@@ -131,6 +130,6 @@ mod tests {
     fn rejects_invalid_scope_or_header() {
         assert_eq!(check("feat: missing scope").len(), 1);
         assert!(check("feat(nope): bad scope")[0].contains("unknown scope"));
-        assert!(check("feat(mcp): Uppercase")[0].contains("lowercase"));
+        assert!(check("feat(cli): Uppercase")[0].contains("lowercase"));
     }
 }

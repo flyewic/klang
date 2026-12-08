@@ -15,7 +15,7 @@ Validated by `.githooks/commit-msg` (`cargo xtask commit-msg`):
 ```
 
 - **Types:** `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`, `revert`
-- **Scopes:** `repo`, `workspace`, `tooling`, `deps`, `docs`, `nix`, `xtask`, `protocol`, `client`, `config`, `dsp`, `pw`, `engine`, `daemon`, `cli`, `mcp`, `gui`, `control`
+- **Scopes:** `repo`, `workspace`, `tooling`, `deps`, `docs`, `nix`, `xtask`, `protocol`, `client`, `config`, `dsp`, `effects`, `pw`, `engine`, `daemon`, `cli`, `gui`, `control`
 
 ## Versioning & Releases
 

@@ -1,6 +1,6 @@
 //! Static metadata descriptors for audio effects and their parameters.
 //!
-//! Every [`crate::AudioEffect`] exposes an [`EffectDescriptor`] so CLI, MCP, GUI,
+//! Every [`crate::AudioEffect`] exposes an [`EffectDescriptor`] so CLI, GUI,
 //! and schema introspection can discover and validate parameters uniformly.
 
 /// Functional grouping of an audio effect.

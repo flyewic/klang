@@ -20,7 +20,7 @@ use crate::types::{
 pub struct HelloParams {
     /// Requested protocol version (e.g. `"1.0"`).
     pub protocol: String,
-    /// Human-readable client name (e.g. `"klang-cli"`, `"klang-mcp"`).
+    /// Human-readable client name (e.g. `"klang-cli"`, `"klang-gui"`).
     pub client: String,
     /// Client attribution tag recorded in undo history and events.
     pub source: ClientSource,
@@ -883,7 +883,7 @@ mod tests {
         assert_eq!(decoded, eq);
 
         let batch = BatchParams {
-            label: "MCP: Boost presence on Mic".to_owned(),
+            label: "Agent: Boost presence on Mic".to_owned(),
             expected_revision: Some(Revision(7)),
             operations: vec![BatchOperation {
                 method: method::DSP_ADD_EFFECT.to_owned(),

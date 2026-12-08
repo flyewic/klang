@@ -74,8 +74,7 @@ Because `klangd` is the single source of truth, new capabilities follow a predic
 1. **Protocol (`crates/klang-protocol`):** Define request/response structs, error variants, and update the schema/docs in [docs/protocol.md](docs/protocol.md).
 2. **Engine (`crates/klang-engine`):** Implement the command handler, state transition, event notification, and **undo/redo inverse patch** (for any mutating command). Add headless tests using `MockPipeWire`.
 3. **Client SDK (`crates/klang-client`):** Expose the typed method on `KlangClient`.
-4. **CLI (`apps/klang`):** Add the CLI subcommand (supporting both human-readable and `--json` output).
-5. **MCP (`apps/klang`):** Expose the tool in `klang mcp` with appropriate safety rails (see [docs/mcp.md](docs/mcp.md)) if relevant to AI workflows.
+4. **CLI (`apps/klang`):** Add the CLI subcommand (supporting both human-readable and `--json` output) and update `klang --skill` if relevant.
 
 ---
 
@@ -104,4 +103,4 @@ This runs:
   - `docs(protocol): document history.batch transaction semantics`
 - **Keep PRs focused:** One logical feature or bug fix per PR.
 - **Test headless:** Every engine, protocol, DSP, and routing change should include unit/integration tests that pass without live audio hardware.
-- **Update docs:** If you change the socket protocol, CLI flags, or MCP tools, update the corresponding doc in `docs/`.
+- **Update docs:** If you change the socket protocol or CLI flags, update the corresponding doc in `docs/`.

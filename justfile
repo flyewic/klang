@@ -23,10 +23,6 @@ daemon *args:
 cli *args:
     cargo run -p klang --bin klang -- {{args}}
 
-# Run the klang MCP server over stdio
-mcp *args:
-    cargo run -p klang --bin klang -- mcp {{args}}
-
 # Full workspace gate: fmt, crate layering, clippy (-D warnings), nextest, cargo-shear
 check *args:
     cargo xtask check --jobs {{jobs}} {{args}}

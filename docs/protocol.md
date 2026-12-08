@@ -1,6 +1,6 @@
 # Klang Socket Protocol Specification
 
-`klangd` exposes a versioned, language-agnostic Unix-domain socket API designed so **CLI**, **MCP**, **GUI**, **shell scripts**, and **third-party tools** can all interact with the daemon cleanly.
+`klangd` exposes a versioned, language-agnostic Unix-domain socket API designed so **CLI**, **GUI**, **shell scripts**, **AI coding agents**, and **third-party tools** can all interact with the daemon cleanly.
 
 ---
 
@@ -15,7 +15,7 @@ All sockets live in `$XDG_RUNTIME_DIR/klang/` (with `0700` directory permissions
 
 ### Why Split Control (NDJSON) and Telemetry (Binary)?
 
-- **Universal accessibility on `control.sock`:** Any tool in any language—including `socat`, `jq`, Python, TypeScript, Go, Waybar scripts, and MCP servers—can talk to `klangd` with zero binary framing code.
+- **Universal accessibility on `control.sock`:** Any tool in any language (including `socat`, `jq`, Python, TypeScript, Go, and Waybar scripts) can talk to `klangd` with zero binary framing code.
 - **Zero-overhead high-frequency metering on `telemetry.sock`:** Only real-time visualizers (like `klang-gui`) connect to `telemetry.sock`. When zero telemetry clients are connected, `klangd` performs **zero** meter serialization and **zero** FFT computation.
 
 ---
@@ -43,7 +43,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 
 - **Semantic protocol versioning:** `major.minor`. Breaking changes increment `major`; additive methods/fields increment `minor`.
 - **Capability flags:** Daemons advertise only the capabilities they support (`0.1.0` advertises `pipewire.live` and `history.undo`; `0.2.0` adds `dsp.inline` and `telemetry.v1`).
-- **`source` attribution:** Clients declare their `source` (`cli`, `mcp`, `gui`, `control`, `script`) so undo history and audit logs record who made each change.
+- **`source` attribution:** Clients declare their `source` (`cli`, `agent`, `gui`, `control`, `script`) so undo history and audit logs record who made each change.
 
 ---
 
@@ -55,7 +55,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 |---|---|
 | `system.hello` | Negotiate protocol version, register client metadata, return capabilities and current `revision`. |
 | `system.status` | Audio engine health: PipeWire connection state, sample rate, quantum, latency, xruns, DSP CPU %, active profile. |
-| `system.schema` | Returns machine-readable JSON Schema for all RPC methods, params, and return types (used by CLI completions, MCP tool generation, and third-party SDKs). |
+| `system.schema` | Returns machine-readable JSON Schema for all RPC methods, params, and return types (used by CLI completions, API doc generation, and third-party SDKs). |
 | `system.snapshot` | Full authoritative state snapshot at the current `revision` (PipeWire graph, virtual nodes, routes, mixer strips/buses, DSP chains, profiles). |
 
 ### 2. `graph.*` — PipeWire-Native Graph Inspection & Control

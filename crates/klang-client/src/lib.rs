@@ -1,6 +1,6 @@
 //! Typed async Unix-domain socket client SDK for `klangd`.
 //!
-//! Shared by `klang` (CLI + MCP), `klang-gui`, `klang-control`, and third-party Rust tools.
+//! Shared by `klang` CLI, `klang-gui`, `klang-control`, and third-party Rust tools.
 
 mod control;
 mod error;
