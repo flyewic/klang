@@ -36,6 +36,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.50", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+toml = "0.8"
 
 # Suppress with `#[expect(lint, reason = "...")]` on the smallest item;
 # warnings fail `cargo xtask check` (clippy runs with -D warnings).
