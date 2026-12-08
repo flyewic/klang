@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 klang-config.workspace = true
 klang-dsp.workspace = true
+klang-effects.workspace = true
 klang-protocol.workspace = true
 klang-pw.workspace = true
 

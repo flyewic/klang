@@ -15,6 +15,7 @@ use cargo_metadata::MetadataCommand;
 enum Layer {
     Core,
     Client,
+    Effects,
     Engine,
     Ui,
     App,
@@ -29,6 +30,7 @@ fn classify(relative: &Path) -> Option<Layer> {
             "klang-protocol" | "klang-dsp" | "klang-pw" | "klang-config",
         ] => Some(Layer::Core),
         ["crates", "klang-client"] => Some(Layer::Client),
+        ["crates", "klang-effects"] => Some(Layer::Effects),
         ["crates", "klang-engine"] => Some(Layer::Engine),
         ["crates", "klang-ui"] => Some(Layer::Ui),
         ["apps", "klangd" | "klang" | "klang-gui" | "klang-control"] => Some(Layer::App),
@@ -38,11 +40,12 @@ fn classify(relative: &Path) -> Option<Layer> {
 }
 
 fn allowed(from: Layer, to: Layer) -> bool {
-    use Layer::{App, Client, Core, Engine, Tool, Ui};
+    use Layer::{App, Client, Core, Effects, Engine, Tool, Ui};
     match from {
         Core => false,
-        Client | Engine | Ui => to == Core,
-        App => matches!(to, Core | Client | Engine | Ui),
+        Client | Effects | Ui => to == Core,
+        Engine => matches!(to, Core | Effects),
+        App => matches!(to, Core | Client | Effects | Engine | Ui),
         Tool => true,
     }
 }
@@ -94,6 +97,15 @@ pub(crate) fn run() -> Result<()> {
             {
                 problems.push(format!(
                     "{} (Client) may only depend on klang-protocol, not {}",
+                    package.name, dep.name
+                ));
+            }
+            if from == Layer::Effects
+                && dep.name != "klang-dsp"
+                && layers.contains_key(dep.name.as_str())
+            {
+                problems.push(format!(
+                    "{} (Effects) may only depend on klang-dsp, not {}",
                     package.name, dep.name
                 ));
             }
