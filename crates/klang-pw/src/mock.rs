@@ -163,6 +163,24 @@ impl MockPipeWire {
         id
     }
 
+    fn channel_labels(channels: u16) -> Vec<String> {
+        const MONO: &[&str] = &["MONO"];
+        const STEREO: &[&str] = &["FL", "FR"];
+        const QUAD: &[&str] = &["FL", "FR", "RL", "RR"];
+        const SURROUND_5_1: &[&str] = &["FL", "FR", "FC", "LFE", "RL", "RR"];
+        const SURROUND_7_1: &[&str] = &["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"];
+
+        match channels {
+            0 => Vec::new(),
+            1 => MONO.iter().map(|&s| s.to_owned()).collect(),
+            2 => STEREO.iter().map(|&s| s.to_owned()).collect(),
+            4 => QUAD.iter().map(|&s| s.to_owned()).collect(),
+            6 => SURROUND_5_1.iter().map(|&s| s.to_owned()).collect(),
+            8 => SURROUND_7_1.iter().map(|&s| s.to_owned()).collect(),
+            n => (0..n).map(|i| format!("AUX{i}")).collect(),
+        }
+    }
+
     fn add_ports(
         &mut self,
         node_id: NodeId,
@@ -170,18 +188,14 @@ impl MockPipeWire {
         prefix: &str,
         channels: u16,
     ) {
-        let labels: &[&str] = match channels {
-            1 => &["MONO"],
-            _ => &["FL", "FR"],
-        };
-        for &ch in labels {
+        for ch in Self::channel_labels(channels) {
             let id = self.alloc_port_id();
             self.graph.ports.push(PwPort {
                 id,
                 node_id,
                 name: format!("{prefix}_{ch}"),
                 direction,
-                channel: Some(ch.to_owned()),
+                channel: Some(ch),
             });
         }
     }
@@ -369,24 +383,74 @@ impl PipeWireBackend for MockPipeWire {
         stream_node: NodeId,
         target_object: Option<&str>,
     ) -> Result<()> {
-        let Some(node) = self.graph.nodes.iter_mut().find(|n| n.id == stream_node) else {
-            return Err(PwError::UnknownNode(stream_node));
+        let media_class = {
+            let Some(node) = self.graph.nodes.iter_mut().find(|n| n.id == stream_node) else {
+                return Err(PwError::UnknownNode(stream_node));
+            };
+            node.target_object = target_object.map(ToOwned::to_owned);
+            node.media_class
         };
-        node.target_object = target_object.map(ToOwned::to_owned);
 
         // Mirror WirePlumber's metadata-driven relinking in the mock graph.
-        if let Some(target_name) = target_object
-            && let Some(target_id) = self.graph.node_by_name(target_name).map(|n| n.id)
-        {
-            self.graph.links.retain(|l| l.output_node != stream_node);
-            drop(self.link_nodes(stream_node, target_id));
+        match target_object {
+            Some(target_name) => {
+                if let Some(target_id) = self.graph.node_by_name(target_name).map(|n| n.id) {
+                    if media_class == MediaClass::StreamInputAudio {
+                        self.graph.links.retain(|l| l.input_node != stream_node);
+                        drop(self.link_nodes(target_id, stream_node));
+                    } else {
+                        self.graph.links.retain(|l| l.output_node != stream_node);
+                        drop(self.link_nodes(stream_node, target_id));
+                    }
+                }
+            }
+            None => match media_class {
+                MediaClass::StreamOutputAudio => {
+                    self.graph.links.retain(|l| l.output_node != stream_node);
+                    if let Some(default_sink) = self.graph.default_sink {
+                        drop(self.link_nodes(stream_node, default_sink));
+                    }
+                }
+                MediaClass::StreamInputAudio => {
+                    self.graph.links.retain(|l| l.input_node != stream_node);
+                    if let Some(default_source) = self.graph.default_source {
+                        drop(self.link_nodes(default_source, stream_node));
+                    }
+                }
+                MediaClass::AudioSink
+                | MediaClass::AudioSource
+                | MediaClass::VirtualSink
+                | MediaClass::VirtualSource => {
+                    self.graph.links.retain(|l| l.output_node != stream_node);
+                }
+            },
         }
         Ok(())
     }
 
     fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()> {
-        if self.graph.node(node_id).is_none() {
+        let Some(node) = self.graph.node(node_id) else {
             return Err(PwError::UnknownNode(node_id));
+        };
+        let valid = match kind {
+            VirtualNodeKind::Sink => {
+                matches!(
+                    node.media_class,
+                    MediaClass::AudioSink | MediaClass::VirtualSink
+                )
+            }
+            VirtualNodeKind::Source => {
+                matches!(
+                    node.media_class,
+                    MediaClass::AudioSource | MediaClass::VirtualSource
+                )
+            }
+        };
+        if !valid {
+            return Err(PwError::InvalidSpec(format!(
+                "node {node_id} with media class {:?} cannot be set as default {kind:?}",
+                node.media_class
+            )));
         }
         match kind {
             VirtualNodeKind::Sink => self.graph.default_sink = Some(node_id),
@@ -414,5 +478,200 @@ impl PipeWireBackend for MockPipeWire {
             node.muted = m;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_default_node_rejects_mismatched_media_class() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        let snap = pw.snapshot().unwrap();
+        let headphones = snap.default_sink.unwrap();
+        let mic = snap.default_source.unwrap();
+        let discord = snap
+            .nodes
+            .iter()
+            .find(|n| n.binary.as_deref() == Some("Discord"))
+            .unwrap()
+            .id;
+
+        assert!(matches!(
+            pw.set_default_node(VirtualNodeKind::Sink, mic),
+            Err(PwError::InvalidSpec(_))
+        ));
+        assert!(matches!(
+            pw.set_default_node(VirtualNodeKind::Sink, discord),
+            Err(PwError::InvalidSpec(_))
+        ));
+        assert!(matches!(
+            pw.set_default_node(VirtualNodeKind::Source, headphones),
+            Err(PwError::InvalidSpec(_))
+        ));
+        assert!(matches!(
+            pw.set_default_node(VirtualNodeKind::Source, discord),
+            Err(PwError::InvalidSpec(_))
+        ));
+
+        // Valid sink and virtual sink assignments succeed.
+        let speakers = snap.node_by_name("alsa_output.pci-speakers").unwrap().id;
+        pw.set_default_node(VirtualNodeKind::Sink, speakers)
+            .unwrap();
+        assert_eq!(pw.snapshot().unwrap().default_sink, Some(speakers));
+
+        let vsource = pw
+            .create_virtual_node(&VirtualNodeSpec {
+                node_name: "klang.source.mic".to_owned(),
+                description: "Virtual Mic".to_owned(),
+                kind: VirtualNodeKind::Source,
+                channels: 2,
+            })
+            .unwrap();
+        pw.set_default_node(VirtualNodeKind::Source, vsource)
+            .unwrap();
+        assert_eq!(pw.snapshot().unwrap().default_source, Some(vsource));
+    }
+
+    #[test]
+    fn hardware_and_stream_nodes_generate_requested_channel_ports() {
+        let mut pw = MockPipeWire::new();
+        let surround_sink = pw.add_hardware_node(
+            "alsa_output.surround-51",
+            "5.1 Receiver",
+            MediaClass::AudioSink,
+            6,
+        );
+        let surround_stream = pw.add_app_stream("mpv", "mpv", Some("Video"), 6);
+        let aux_source = pw.add_hardware_node(
+            "alsa_input.interface-3ch",
+            "3ch Interface",
+            MediaClass::AudioSource,
+            3,
+        );
+        let zero_node = pw.add_hardware_node("empty", "Empty", MediaClass::AudioSource, 0);
+
+        let snap = pw.snapshot().unwrap();
+        let sink_inputs: Vec<&str> = snap
+            .ports
+            .iter()
+            .filter(|p| p.node_id == surround_sink && p.direction == PortDirection::Input)
+            .filter_map(|p| p.channel.as_deref())
+            .collect();
+        assert_eq!(sink_inputs, vec!["FL", "FR", "FC", "LFE", "RL", "RR"]);
+
+        let aux_outputs: Vec<&str> = snap
+            .ports
+            .iter()
+            .filter(|p| p.node_id == aux_source && p.direction == PortDirection::Output)
+            .filter_map(|p| p.channel.as_deref())
+            .collect();
+        assert_eq!(aux_outputs, vec!["AUX0", "AUX1", "AUX2"]);
+
+        assert!(snap.ports.iter().all(|p| p.node_id != zero_node));
+
+        let links = pw.link_nodes(surround_stream, surround_sink).unwrap();
+        assert_eq!(links.len(), 6);
+    }
+
+    #[test]
+    fn clearing_target_object_reconciles_stream_to_default_route() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        let comms = pw
+            .create_virtual_node(&VirtualNodeSpec {
+                node_name: "klang.sink.comms".to_owned(),
+                description: "Klang Comms".to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+            })
+            .unwrap();
+        let snap = pw.snapshot().unwrap();
+        let headphones = snap.default_sink.unwrap();
+        let discord = snap
+            .nodes
+            .iter()
+            .find(|n| n.binary.as_deref() == Some("Discord"))
+            .unwrap()
+            .id;
+
+        pw.set_stream_target_object(discord, Some("klang.sink.comms"))
+            .unwrap();
+        let routed = pw.snapshot().unwrap();
+        assert!(
+            routed
+                .links
+                .iter()
+                .any(|l| l.output_node == discord && l.input_node == comms)
+        );
+        assert!(
+            !routed
+                .links
+                .iter()
+                .any(|l| l.output_node == discord && l.input_node == headphones)
+        );
+
+        // Clearing target.object must unlink comms and restore the default sink route.
+        pw.set_stream_target_object(discord, None).unwrap();
+        let cleared = pw.snapshot().unwrap();
+        assert_eq!(cleared.node(discord).unwrap().target_object, None);
+        assert!(
+            !cleared
+                .links
+                .iter()
+                .any(|l| l.output_node == discord && l.input_node == comms)
+        );
+        assert!(
+            cleared
+                .links
+                .iter()
+                .any(|l| l.output_node == discord && l.input_node == headphones)
+        );
+    }
+
+    #[test]
+    fn clearing_target_object_reconciles_capture_stream_to_default_source() {
+        let mut pw = MockPipeWire::seeded_desktop();
+        let default_mic = pw.snapshot().unwrap().default_source.unwrap();
+        let vsource = pw
+            .create_virtual_node(&VirtualNodeSpec {
+                node_name: "klang.source.clean-mic".to_owned(),
+                description: "Clean Mic".to_owned(),
+                kind: VirtualNodeKind::Source,
+                channels: 1,
+            })
+            .unwrap();
+        let capture = pw.add_hardware_node(
+            "obs-capture",
+            "OBS Capture",
+            MediaClass::StreamInputAudio,
+            1,
+        );
+
+        pw.set_stream_target_object(capture, Some("klang.source.clean-mic"))
+            .unwrap();
+        let routed = pw.snapshot().unwrap();
+        assert!(
+            routed
+                .links
+                .iter()
+                .any(|l| l.output_node == vsource && l.input_node == capture)
+        );
+
+        pw.set_stream_target_object(capture, None).unwrap();
+        let cleared = pw.snapshot().unwrap();
+        assert_eq!(cleared.node(capture).unwrap().target_object, None);
+        assert!(
+            !cleared
+                .links
+                .iter()
+                .any(|l| l.output_node == vsource && l.input_node == capture)
+        );
+        assert!(
+            cleared
+                .links
+                .iter()
+                .any(|l| l.output_node == default_mic && l.input_node == capture)
+        );
     }
 }

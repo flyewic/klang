@@ -43,29 +43,37 @@ pub fn match_stream_to_target<'a>(stream: &PwNode, rules: &'a [MatchRule]) -> Op
 
 /// Case-insensitive ASCII/Unicode wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
 pub fn glob_matches_ignore_case(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.to_lowercase().chars().collect();
-    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    let pat: Vec<char> = pattern.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
 
     let (mut p_idx, mut t_idx) = (0_usize, 0_usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0_usize;
 
-    while t_idx < chars.len() {
-        if let Some(&pc) = pat.get(p_idx)
-            && (pc == '?' || chars.get(t_idx).copied() == Some(pc))
-        {
-            p_idx += 1;
-            t_idx += 1;
-        } else if pat.get(p_idx).copied() == Some('*') {
-            star_idx = Some(p_idx);
-            match_idx = t_idx;
-            p_idx += 1;
-        } else if let Some(star) = star_idx {
-            p_idx = star + 1;
-            match_idx += 1;
-            t_idx = match_idx;
-        } else {
-            return false;
+    while let Some(&tc) = chars.get(t_idx) {
+        match pat.get(p_idx).copied() {
+            Some('*') => {
+                star_idx = Some(p_idx);
+                match_idx = t_idx;
+                p_idx += 1;
+            }
+            Some('?') => {
+                p_idx += 1;
+                t_idx += 1;
+            }
+            Some(pc) if pc.to_lowercase().eq(tc.to_lowercase()) => {
+                p_idx += 1;
+                t_idx += 1;
+            }
+            _ => {
+                if let Some(star) = star_idx {
+                    p_idx = star + 1;
+                    match_idx += 1;
+                    t_idx = match_idx;
+                } else {
+                    return false;
+                }
+            }
         }
     }
 
@@ -105,6 +113,22 @@ mod tests {
         assert!(glob_matches_ignore_case("obs-?", "obs-1"));
         assert!(!glob_matches_ignore_case("obs-?", "obs-12"));
         assert!(!glob_matches_ignore_case("spotify", "firefox"));
+    }
+
+    #[test]
+    fn glob_preserves_unicode_char_boundaries_for_single_char_wildcard() {
+        // U+0130 ('İ') expands to two chars when lowercased ('i' + U+0307).
+        assert!(glob_matches_ignore_case("?", "İ"));
+        assert!(glob_matches_ignore_case("a?b", "aİb"));
+        assert!(glob_matches_ignore_case("İ", "İ"));
+    }
+
+    #[test]
+    fn glob_star_always_acts_as_wildcard_even_on_literal_star_text() {
+        assert!(glob_matches_ignore_case("*a", "*ba"));
+        assert!(glob_matches_ignore_case("*a", "***ba"));
+        assert!(glob_matches_ignore_case("*", "*"));
+        assert!(!glob_matches_ignore_case("*a", "*b"));
     }
 
     #[test]

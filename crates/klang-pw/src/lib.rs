@@ -76,7 +76,8 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
     /// Sets the system default sink or source via PipeWire metadata.
     ///
     /// # Errors
-    /// Returns [`PwError::UnknownNode`] if `node_id` does not exist.
+    /// Returns [`PwError::UnknownNode`] if `node_id` does not exist, or [`PwError::InvalidSpec`]
+    /// if the node's media class does not match `kind`.
     fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()>;
 
     /// Updates gain (dB) and/or mute state on any PipeWire node.
