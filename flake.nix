@@ -37,6 +37,7 @@
         );
 
       toolchainChannel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+      workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       # Minimal toolchain (rustc + cargo + rust-std only) for package builds.
       mkBuildRustToolchain = pkgs: pkgs.rust-bin.stable.${toolchainChannel}.minimal;
@@ -90,7 +91,7 @@
 
           commonArgs = {
             inherit src;
-            version = "0.1.0-dev";
+            version = workspaceVersion;
             strictDeps = true;
             # Workspace tests run in CI via `cargo xtask check` (nextest).
             doCheck = false;
@@ -173,7 +174,7 @@
           };
 
           default = pkgs.symlinkJoin {
-            name = "klang-0.1.0-dev";
+            name = "klang-${workspaceVersion}";
             paths = [
               klangd
               klang
