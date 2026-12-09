@@ -127,7 +127,7 @@ The real-time callback is `klang-pw`'s only `unsafe` code (`live/filter.rs`; `pi
 
 3. **Engine / Control Thread(s) (Tokio / evented I/O):**
    - Serves `$XDG_RUNTIME_DIR/klang/control.sock` and `$XDG_RUNTIME_DIR/klang/telemetry.sock`.
-   - Owns authoritative state, revisioned transactions, undo/redo history, auto-routing rule evaluation, TOML persistence, and off-RT FFT calculation.
+   - Owns authoritative state, revisioned transactions, undo/redo history, auto-routing rule evaluation, TOML persistence, the `services.*` RPC proxy broker, and off-RT FFT calculation.
 
 ---
 
@@ -150,9 +150,10 @@ Because multiple clients (`klang-gui`, `klang` CLI, scripts/agents, `klang-contr
 
 ## MIDI & External Control Surfaces
 
-`klangd` includes a built-in ALSA MIDI sequencer host (`midi.*` RPCs, persisted in `$XDG_CONFIG_HOME/klang/midi.toml`) with port hotplug discovery, selective port enrollment, ADC jitter deadband filtering, soft-takeover pickup, interactive MIDI Learn, and hardware surface presets. ALSA MIDI runs on its own off-RT thread so hardware quirks never affect PipeWire audio callbacks.
+All hardware and network control surfaces live outside `klangd` in the optional **`klang-control`** daemon (`apps/klang-control`), so `klangd` never links ALSA MIDI or control-surface I/O libraries:
 
-Additional external control surfaces (OSC 1.0 UDP listeners and one-shot `--trigger <combo>` hotkey commands for Wayland/WM keybinds) live outside `klangd` as an optional client service (`klang-control`) talking over `control.sock`.
+- **ALSA MIDI service (`midi.*` via `services.register`):** `klang-control` connects to `control.sock`, claims the `"midi"` RPC namespace with capability `"midi.v1"` and topic `EventTopic::Midi` (backed by a renewable TTL lease), and serves all `midi.*` RPCs proxied through `klangd`. It owns the ALSA MIDI sequencer thread, `$XDG_CONFIG_HOME/klang/midi.toml` persistence, port hotplug discovery, selective port enrollment, ADC jitter deadband filtering, soft-takeover pickup, interactive MIDI Learn, and built-in hardware surface presets.
+- **OSC & hotkeys:** `klang-control` also runs an optional OSC 1.0 UDP listener and supports one-shot `--trigger <combo>` hotkey commands for Wayland/WM keybinds, configured via `$XDG_CONFIG_HOME/klang/control.toml`.
 
 ---
 

@@ -68,10 +68,10 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 
 ### M5: External Control Surfaces (`klang-control`)
 - Separate optional client daemon (`klang-control`) talking to `klangd` over `control.sock`.
-- ALSA MIDI controller bindings with soft-takeover pickup and MIDI Learn, OSC 1.0 UDP listener, and hotkey bindings (`klang-control --trigger <combo>`).
+- Registers the `midi.*` RPC namespace and `midi.v1` capability over `klangd`'s `services.*` broker, owning ALSA MIDI sequencer input, `midi.toml`, soft-takeover pickup, and interactive MIDI Learn, alongside OSC 1.0 UDP and hotkey bindings (`klang-control --trigger <combo>`).
 
 ### M6: Plugin Ecosystem & Extensibility
 - See [Plugin Architecture](plugins.md) for the full design.
-- **Out-of-process integration plugins:** `plugin.toml` manifest, `klangd` process supervisor with backoff/logs, `plugins.*` RPC namespace, `klang plugin` CLI commands, and thin client SDKs over `control.sock`.
+- **Out-of-process integration plugins:** `plugin.toml` manifest, `klangd` process supervisor with backoff/logs, `plugins.*` and `services.*` RPC namespaces, `klang plugin` / `klang services` CLI commands, and thin client SDKs over `control.sock`.
 - **In-daemon automation scripts:** Embedded Luau (`mlua`) on the off-RT control thread with event hooks, execution budgets, hot-reload, and generated `klang.d.luau` type definitions.
-- **Native real-time DSP plugins:** Pure-Rust CLAP & LV2 discovery, `DspEffectParams::External` preset/profile state serialization, and RT-safe `ExternalPluginBridge` behind `klang_dsp::AudioEffect` (currently backed by `PassthroughExternalProcessor` until native `clack-host` FFI / out-of-process hosting is attached).
+- **Native real-time DSP plugins:** Native CLAP (`clack-host`) and LV2 (`livi`) discovery, parameter inspection, and real-time hosting in `klang-plugin-host`, `DspEffectParams::External` preset/profile state serialization, and RT-safe `ExternalPluginBridge` behind `klang_dsp::AudioEffect`.

@@ -7,8 +7,8 @@ Concise, project-specific conventions for Rust 2024 in this workspace. Everythin
 ## 1. `unsafe` Policy
 
 - Workspace default is `unsafe_code = "forbid"`.
-- **Single narrow exception:** `crates/klang-pw` may use `#![deny(unsafe_code)]` with item-level `#[expect(unsafe_code, reason = "...")]` **only** if `pipewire-rs` FFI strictly requires it for raw audio buffers or `spa` pods.
-  - Used today only by `crates/klang-pw/src/live/filter.rs` (`pw_filter` DSP inserts). Because Cargo cannot override one inherited lint, `crates/klang-pw/Cargo.toml` carries a copy of the workspace lint tables with `unsafe_code = "deny"`; `cargo xtask lint` fails if that copy drifts.
+- **Narrow FFI exceptions:** `crates/klang-pw` (`src/live/filter.rs` for `pw_filter` DSP inserts) and `crates/klang-plugin-host` (native CLAP/LV2 FFI hosting) may use `unsafe_code = "deny"` with item-level `#[expect(unsafe_code, reason = "...")]` only where C FFI strictly requires it.
+  - Because Cargo cannot override one inherited lint, those two crate manifests carry a copy of the workspace lint tables with `unsafe_code = "deny"`; `cargo xtask lint` fails if either copy drifts.
 - Every `unsafe` block must have a `// SAFETY:` comment stating the exact invariant and why it holds. Zero `unsafe` anywhere else.
 
 ## 2. Async vs Sync Boundary
@@ -21,7 +21,7 @@ Concise, project-specific conventions for Rust 2024 in this workspace. Everythin
 
 ## 3. Error Handling
 
-- **Library crates (`crates/*`):** Typed error enums using `thiserror` (`Error` + `pub type Result<T> = std::result::Result<T, Error>`). Keep variants structured so `klangd` can map them cleanly to JSON-RPC error codes (`-32001`..`-32005`).
+- **Library crates (`crates/*`):** Typed error enums using `thiserror` (`Error` + `pub type Result<T> = std::result::Result<T, Error>`). Keep variants structured so `klangd` can map them cleanly to JSON-RPC error codes (`-32001`..`-32008`).
 - **Binaries (`apps/*`) & `xtask`:** Use `anyhow::Result` with `.context(...)` at boundaries.
 - **No panics in production code:** `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro` are denied by Clippy (allowed in `#[cfg(test)]` via `clippy.toml`).
 

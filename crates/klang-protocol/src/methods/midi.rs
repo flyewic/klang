@@ -203,7 +203,7 @@ pub struct MidiPortInfo {
     pub id: String,
     /// Human-readable port display name (e.g. `"SZ-MINICONTROL MIDI 1"`).
     pub name: String,
-    /// Whether `klangd` is currently listening to this port.
+    /// Whether the MIDI service (`klang-control`) is currently listening to this port.
     pub enabled: bool,
 }
 
@@ -250,7 +250,7 @@ pub struct MidiPresetInfo {
 /// Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MidiState {
-    /// Whether the ALSA MIDI sequencer is available in this `klangd` instance.
+    /// Whether the ALSA MIDI sequencer is available in the MIDI service (`klang-control`).
     pub available: bool,
     /// Idle ADC jitter deadband in 7-bit MIDI ticks (`0..=16`).
     pub idle_deadband: u8,

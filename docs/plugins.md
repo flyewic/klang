@@ -81,7 +81,7 @@ Klang embeds **Luau** via `mlua` (`luau` + `sandbox(true)`), running strictly on
 ### Script Lifecycle & Safety Rails
 
 - Scripts live in `$XDG_CONFIG_HOME/klang/scripts/*.luau` (`.d.luau` type files are ignored) and reload via `klang script reload` (or `scripts.reload`).
-- **Never on the RT audio thread:** Scripts run off-RT on blocking worker threads in response to control-plane `EventNotification`s (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `status`). Events emitted by `ClientSource::Script`, `history` events, and undo/redo replays are skipped to prevent feedback loops.
+- **Never on the RT audio thread:** Scripts run off-RT on blocking worker threads in response to control-plane `EventNotification`s (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `status`, `midi`, `services`). Events emitted by `ClientSource::Script`, `history` events, and undo/redo replays are skipped to prevent feedback loops.
 - **Bounded execution & sandbox:** `StdLib::PACKAGE` and `require` are removed before `lua.sandbox(true)`. Every load and callback runs with a 50 ms / 100k-interrupt budget (100 ms total per event) and an 8 MiB VM memory cap.
 - **Transactional mutations:** `klang.set_gain`, `klang.set_mute`, `klang.set_solo`, `klang.set_mono`, and `klang.load_profile` execute normal `klang-engine` transactions (`source = "script"`), respecting safety ceilings and unified undo history.
 
@@ -126,13 +126,14 @@ External DSP plugins integrate behind `klang_dsp::AudioEffect`:
 ## CLI Surface
 
 ```sh
-# Tier 1: Out-of-process integration plugins
+# Tier 1: Out-of-process integration plugins & dynamic services
 klang plugin list
 klang plugin status <id>
 klang plugin enable <id>
 klang plugin disable <id>
 klang plugin reload <id>
 klang plugin logs <id> [--lines <N>]
+klang services
 
 # Tier 2: In-daemon automation scripts
 klang script list
@@ -142,4 +143,5 @@ klang script types [--out <path>]
 
 # Tier 3: Native DSP plugins
 klang dsp plugins
+klang dsp plugin-params --format clap|lv2 --plugin <id>
 ```
