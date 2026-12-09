@@ -12,6 +12,7 @@ use crate::fs::{
     ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
     write_toml_atomic,
 };
+use crate::midi::MidiConfig;
 use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
 use crate::{CONFIG_DIR_NAME, SYSTEM_CONFIG_DIR};
 
@@ -99,6 +100,28 @@ impl ConfigStore {
     pub fn save_global(&self, config: &GlobalConfig) -> Result<()> {
         config.validate()?;
         write_toml_atomic(&self.root.join("config.toml"), config)
+    }
+
+    /// Loads `midi.toml`, checking the primary root first and then the fallback root.
+    /// Returns [`MidiConfig::default`] when the file does not exist in either location.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if reading, parsing, or validating fails.
+    pub fn load_midi(&self) -> Result<MidiConfig> {
+        let Some(cfg) = self.read_with_fallback::<MidiConfig>(Path::new("midi.toml"))? else {
+            return Ok(MidiConfig::default());
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Atomically writes `midi.toml` after validating it.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if validation, serialization, or atomic write fails.
+    pub fn save_midi(&self, config: &MidiConfig) -> Result<()> {
+        config.validate()?;
+        write_toml_atomic(&self.root.join("midi.toml"), config)
     }
 
     /// Lists saved profile names across primary and fallback directories in sorted order.

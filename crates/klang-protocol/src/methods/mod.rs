@@ -2,6 +2,7 @@
 
 mod dsp;
 mod graph;
+mod midi;
 mod mixer;
 mod plugins;
 mod profile_history;
@@ -18,6 +19,12 @@ pub use dsp::{
 pub use graph::{
     LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo, PortPair,
     SetDefaultParams, SetNodeVolumeParams, UnlinkParams,
+};
+pub use midi::{
+    AddMidiBindingParams, LoadMidiPresetParams, MidiAction, MidiBinding, MidiBindingIdParams,
+    MidiButtonMode, MidiInputSummary, MidiLearnState, MidiMatcher, MidiPortInfo, MidiPresetInfo,
+    MidiState, MidiTakeover, MidiTaper, SetMidiConfigParams, SetMidiPortParams,
+    StartMidiLearnParams,
 };
 pub use mixer::{SetGainParams, SetPanParams, SetSendParams, ToggleTargetParams};
 pub use plugins::{
@@ -165,6 +172,25 @@ pub mod method {
     pub const SCRIPTS_CHECK: &str = "scripts.check";
     /// `scripts.types`
     pub const SCRIPTS_TYPES: &str = "scripts.types";
+
+    /// `midi.state`
+    pub const MIDI_STATE: &str = "midi.state";
+    /// `midi.set_port_enabled`
+    pub const MIDI_SET_PORT_ENABLED: &str = "midi.set_port_enabled";
+    /// `midi.add_binding`
+    pub const MIDI_ADD_BINDING: &str = "midi.add_binding";
+    /// `midi.update_binding`
+    pub const MIDI_UPDATE_BINDING: &str = "midi.update_binding";
+    /// `midi.remove_binding`
+    pub const MIDI_REMOVE_BINDING: &str = "midi.remove_binding";
+    /// `midi.learn_start`
+    pub const MIDI_LEARN_START: &str = "midi.learn_start";
+    /// `midi.learn_cancel`
+    pub const MIDI_LEARN_CANCEL: &str = "midi.learn_cancel";
+    /// `midi.set_config`
+    pub const MIDI_SET_CONFIG: &str = "midi.set_config";
+    /// `midi.load_preset`
+    pub const MIDI_LOAD_PRESET: &str = "midi.load_preset";
 }
 
 #[cfg(test)]

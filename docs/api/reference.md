@@ -19,6 +19,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`events.*`](#events) (2 methods)
 - [`plugins.*`](#plugins) (6 methods)
 - [`scripts.*`](#scripts) (4 methods)
+- [`midi.*`](#midi) (9 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -762,6 +763,121 @@ Return the canonical klang.d.luau type definition file for --!strict checking an
 
 ---
 
+## `midi.*` <a id="midi"></a>
+
+### `midi.state`
+
+Return live MIDI availability, discovered input ports, bindings, learn state, last input, and presets.
+
+**Parameters:** None
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.set_port_enabled`
+
+Enable or disable listening on a MIDI input port and persist the preference.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | yes | Whether to listen to this MIDI port and remember it across restarts. |
+| `port_id` | `string` | yes | Port ID (e.g. `"20:0"`) or port display name. |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.add_binding`
+
+Add a new MIDI control binding and persist midi.toml.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`MidiAction`](#type-midiaction) | yes | Target action. |
+| `device` | `string` \| `null` | no | Optional MIDI port display name filter (`None` matches any enabled device). |
+| `enabled` | `boolean` | no | Whether this binding starts enabled (default `true`). |
+| `label` | `string` \| `null` | no | Optional human-readable label. |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector. |
+
+**Result:** [`MidiBinding`](#type-midibinding)
+
+### `midi.update_binding`
+
+Update an existing MIDI control binding by ID and persist midi.toml.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`MidiAction`](#type-midiaction) | yes | Action executed when triggered. |
+| `device` | `string` \| `null` | no | Optional MIDI port display name filter (`None` matches any enabled device). |
+| `enabled` | `boolean` | no | Whether this binding is active. |
+| `id` | `string` | yes | Stable unique binding identifier (e.g. `"midi-1"`). |
+| `label` | `string` \| `null` | no | Optional human-readable description shown in the mappings table. |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector that triggers this binding. |
+
+**Result:** [`MidiBinding`](#type-midibinding)
+
+### `midi.remove_binding`
+
+Remove a MIDI control binding by ID and persist midi.toml.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Binding ID. |
+
+**Result:** `null`
+
+### `midi.learn_start`
+
+Start an interactive MIDI Learn session to bind an existing row or create a new binding.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`MidiAction`](#type-midiaction) \| `null` | no | Learn a brand-new binding for this action (used when `binding_id` is `None`). |
+| `binding_id` | `string` \| `null` | no | Re-learn the MIDI matcher of an existing binding ID. |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.learn_cancel`
+
+Cancel any active MIDI Learn session.
+
+**Parameters:** None
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.set_config`
+
+Update global MIDI settings such as ADC idle deadband.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `idle_deadband` | `uint8` (`0..=255`) \| `null` | no | Optional idle ADC jitter deadband in 7-bit ticks (`0..=16`). |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.load_preset`
+
+Load a built-in hardware controller preset mapped onto current virtual channels.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `preset` | `string` | yes | Built-in preset ID (e.g. `"sz-minicontrol"`). |
+
+**Result:** [`MidiState`](#type-midistate)
+
+---
+
 ## Shared Types
 
 ### `AppStreamInfo` <a id="type-appstreaminfo"></a>
@@ -994,6 +1110,7 @@ Subscription topics for `events.subscribe` / `events.unsubscribe`.
 - `"profile"`: Active profile or profile list changed.
 - `"history"`: Undo/redo history changed.
 - `"status"`: Audio engine status (rate, quantum, xruns) changed.
+- `"midi"`: MIDI devices, bindings, learn state, or live input changed.
 
 ### `HelloResult` <a id="type-helloresult"></a>
 
@@ -1045,6 +1162,242 @@ Schema entry describing one JSON-RPC method exposed by `klangd`.
 | `params` | `any` | no | JSON Schema for the method's `params` object (`None` if no params). |
 | `result` | `any` | no | JSON Schema for the method's `result` payload (`None` if `null`/void). |
 | `summary` | `string` | no | Short one-line description of what the method does. |
+
+### `MidiAction` <a id="type-midiaction"></a>
+
+Target action executed by `klangd` when a MIDI binding fires.
+
+**Variants:**
+
+#### Variant `gain`
+
+Continuous fader gain on a virtual strip ID or hardware node ID/name.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `max_db` | `float` | no | Maximum gain in dB (default `6.0`). |
+| `min_db` | `float` | no | Minimum gain in dB (default `-60.0`). |
+| `takeover` | [`MidiTakeover`](#type-miditakeover) | no | Soft-takeover mode for non-motorized faders. |
+| `taper` | [`MidiTaper`](#type-miditaper) | no | Gain taper curve. |
+| `target` | `string` | yes | Target virtual ID, PipeWire node name, or numeric node ID. |
+| `type` | `"gain"` | yes |  |
+
+#### Variant `pan`
+
+Continuous stereo balance pan (`-1.0..=1.0`) on a virtual strip.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `takeover` | [`MidiTakeover`](#type-miditakeover) | no | Soft-takeover mode. |
+| `target` | `string` | yes | Target virtual strip ID. |
+| `type` | `"pan"` | yes |  |
+
+#### Variant `mute`
+
+Mute control on a virtual strip or hardware node.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | [`MidiButtonMode`](#type-midibuttonmode) | no | Button behavior (`toggle` or `momentary`). |
+| `target` | `string` | yes | Target virtual ID, PipeWire node name, or numeric node ID. |
+| `type` | `"mute"` | yes |  |
+
+#### Variant `solo`
+
+Solo control on a virtual strip.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | [`MidiButtonMode`](#type-midibuttonmode) | no | Button behavior (`toggle` or `momentary`). |
+| `target` | `string` | yes | Target virtual strip ID. |
+| `type` | `"solo"` | yes |  |
+
+#### Variant `mono`
+
+Mono sum control on a virtual strip.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | [`MidiButtonMode`](#type-midibuttonmode) | no | Button behavior (`toggle` or `momentary`). |
+| `target` | `string` | yes | Target virtual strip ID. |
+| `type` | `"mono"` | yes |  |
+
+#### Variant `dsp_bypass`
+
+Bypass control for a node's DSP chain or a specific effect slot.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | [`MidiButtonMode`](#type-midibuttonmode) | no | Button behavior (`toggle` or `momentary`). |
+| `slot_id` | `string` \| `null` | no | Optional slot ID (`None` toggles the entire chain). |
+| `target` | `string` | yes | Target virtual ID or hardware device `node.name`. |
+| `type` | `"dsp_bypass"` | yes |  |
+
+#### Variant `load_profile`
+
+Load a named Klang topology profile.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | Profile name. |
+| `type` | `"load_profile"` | yes |  |
+
+#### Variant `undo`
+
+Undo the most recent transaction.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `type` | `"undo"` | yes |  |
+
+#### Variant `redo`
+
+Redo the most recently undone transaction.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `type` | `"redo"` | yes |  |
+
+### `MidiBinding` <a id="type-midibinding"></a>
+
+One persistent MIDI binding stored in `midi.toml`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`MidiAction`](#type-midiaction) | yes | Action executed when triggered. |
+| `device` | `string` \| `null` | no | Optional MIDI port display name filter (`None` matches any enabled device). |
+| `enabled` | `boolean` | no | Whether this binding is active. |
+| `id` | `string` | yes | Stable unique binding identifier (e.g. `"midi-1"`). |
+| `label` | `string` \| `null` | no | Optional human-readable description shown in the mappings table. |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector that triggers this binding. |
+
+### `MidiButtonMode` <a id="type-midibuttonmode"></a>
+
+Behavior for a discrete MIDI button binding.
+
+**Variants:**
+
+- `"toggle"`: Toggles on rising edge (`CC >= 64` or `NoteOn`).
+- `"momentary"`: Active while pressed, inactive on release (e.g. push-to-talk or momentary mute).
+- `"trigger"`: Fires a one-shot action on rising edge.
+
+### `MidiInputSummary` <a id="type-midiinputsummary"></a>
+
+Most recent MIDI input event received on an enabled port.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `matched_binding_id` | `string` \| `null` | no | Binding ID triggered by this input, if any. |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | Decoded control matcher. |
+| `port_id` | `string` | yes | Source port ID (e.g. `"20:0"`). |
+| `port_name` | `string` | yes | Source port display name. |
+| `summary` | `string` | yes | Human-readable activity string (e.g. `"CC 7 · ch 1 = 96"`). |
+| `value` | `int16` (`-32768..=32767`) | yes | Raw control value (`0..=127` for CC/Note/Program, `-8192..=8191` for PitchBend). |
+
+### `MidiLearnState` <a id="type-midilearnstate"></a>
+
+Active interactive MIDI Learn session state.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`MidiAction`](#type-midiaction) \| `null` | no | Action for a newly created binding when `binding_id` is `None`. |
+| `binding_id` | `string` \| `null` | no | Existing binding ID being re-learned, if any. |
+
+### `MidiMatcher` <a id="type-midimatcher"></a>
+
+Identifies a specific MIDI control input independently of its current value.
+
+**Variants:**
+
+#### Variant `cc`
+
+Control Change on a specific channel (`0..=15`) and controller (`0..=127`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `channel` | `uint8` (`0..=255`) | yes | Zero-indexed MIDI channel (`0..=15`). |
+| `controller` | `uint8` (`0..=255`) | yes | CC controller number (`0..=127`). |
+| `type` | `"cc"` | yes |  |
+
+#### Variant `note`
+
+Note On / Note Off on a specific channel (`0..=15`) and note (`0..=127`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `channel` | `uint8` (`0..=255`) | yes | Zero-indexed MIDI channel (`0..=15`). |
+| `note` | `uint8` (`0..=255`) | yes | MIDI note number (`0..=127`). |
+| `type` | `"note"` | yes |  |
+
+#### Variant `program_change`
+
+Program Change on a specific channel (`0..=15`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `channel` | `uint8` (`0..=255`) | yes | Zero-indexed MIDI channel (`0..=15`). |
+| `type` | `"program_change"` | yes |  |
+
+#### Variant `pitch_bend`
+
+14-bit Pitch Bend on a specific channel (`0..=15`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `channel` | `uint8` (`0..=255`) | yes | Zero-indexed MIDI channel (`0..=15`). |
+| `type` | `"pitch_bend"` | yes |  |
+
+### `MidiPortInfo` <a id="type-midiportinfo"></a>
+
+Discovered ALSA MIDI input port.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `enabled` | `boolean` | yes | Whether `klangd` is currently listening to this port. |
+| `id` | `string` | yes | Port address identifier (e.g. `"20:0"`). |
+| `name` | `string` | yes | Human-readable port display name (e.g. `"SZ-MINICONTROL MIDI 1"`). |
+
+### `MidiPresetInfo` <a id="type-midipresetinfo"></a>
+
+Metadata for a built-in hardware controller preset.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `description` | `string` | yes | Short description of the preset layout. |
+| `id` | `string` | yes | Preset slug identifier (e.g. `"sz-minicontrol"`). |
+| `name` | `string` | yes | Human-readable controller name (e.g. `"SubZero MiniControl"`). |
+
+### `MidiState` <a id="type-midistate"></a>
+
+Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `available` | `boolean` | yes | Whether the ALSA MIDI sequencer is available in this `klangd` instance. |
+| `bindings` | array&lt;[`MidiBinding`](#type-midibinding)&gt; | no | Configured MIDI bindings. |
+| `idle_deadband` | `uint8` (`0..=255`) | yes | Idle ADC jitter deadband in 7-bit MIDI ticks (`0..=16`). |
+| `last_input` | [`MidiInputSummary`](#type-midiinputsummary) \| `null` | no | Most recent incoming MIDI message observed on an enabled port. |
+| `learning` | [`MidiLearnState`](#type-midilearnstate) \| `null` | no | Active MIDI Learn session, if any. |
+| `ports` | array&lt;[`MidiPortInfo`](#type-midiportinfo)&gt; | no | Discovered MIDI input ports and their connection state. |
+| `presets` | array&lt;[`MidiPresetInfo`](#type-midipresetinfo)&gt; | no | Built-in controller presets available via `midi.load_preset`. |
+
+### `MidiTakeover` <a id="type-miditakeover"></a>
+
+Strategy for reconciling non-motorized physical fader positions with software state.
+
+**Variants:**
+
+- `"pickup"`: Ignore incoming fader events until the physical fader crosses the current software value.
+- `"immediate"`: Jump immediately to the physical fader position on every movement.
+
+### `MidiTaper` <a id="type-miditaper"></a>
+
+Mapping curve from normalized `0.0..=1.0` MIDI values to gain in decibels.
+
+**Variants:**
+
+- `"audio_db"`: Smooth perceptual audio fader taper with fine resolution near 0 dB.
+- `"linear"`: Linear interpolation between `min_db` and `max_db`.
 
 ### `NodeId` <a id="type-nodeid"></a>
 

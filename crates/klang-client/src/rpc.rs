@@ -1,16 +1,18 @@
 //! Typed RPC convenience wrappers on [`KlangClient`] for all protocol namespaces.
 
 use klang_protocol::{
-    AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
-    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspPluginInfo, DspSlot, EventTopic,
-    HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
-    ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
-    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, ProtocolSchema,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
+    AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
+    DspPluginInfo, DspSlot, EventTopic, HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams,
+    ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams, LoadPresetParams,
+    MidiBinding, MidiBindingIdParams, MidiState, NodeInfo, PluginIdParams, PluginInfo,
+    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
+    ProtocolSchema, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule,
+    SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult,
+    SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
+    SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams,
+    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -103,6 +105,10 @@ impl KlangClient {
         pub async fn script_types(&self) -> Result<ScriptTypesResult> => method::SCRIPTS_TYPES;
         /// Queries `dsp.plugins.list`.
         pub async fn list_dsp_plugins(&self) -> Result<Vec<DspPluginInfo>> => method::DSP_PLUGINS_LIST;
+        /// Queries `midi.state`.
+        pub async fn midi_state(&self) -> Result<MidiState> => method::MIDI_STATE;
+        /// Invokes `midi.learn_cancel`.
+        pub async fn cancel_midi_learn(&self) -> Result<MidiState> => method::MIDI_LEARN_CANCEL;
     }
 
     rpc_param_methods! {
@@ -148,6 +154,18 @@ impl KlangClient {
         pub async fn undo(&self, params: &UndoRedoParams) -> Result<Vec<HistoryEntry>> => method::HISTORY_UNDO;
         /// Invokes `history.redo`.
         pub async fn redo(&self, params: &UndoRedoParams) -> Result<Vec<HistoryEntry>> => method::HISTORY_REDO;
+        /// Invokes `midi.set_port_enabled`.
+        pub async fn set_midi_port_enabled(&self, params: &SetMidiPortParams) -> Result<MidiState> => method::MIDI_SET_PORT_ENABLED;
+        /// Invokes `midi.add_binding`.
+        pub async fn add_midi_binding(&self, params: &AddMidiBindingParams) -> Result<MidiBinding> => method::MIDI_ADD_BINDING;
+        /// Invokes `midi.update_binding`.
+        pub async fn update_midi_binding(&self, params: &MidiBinding) -> Result<MidiBinding> => method::MIDI_UPDATE_BINDING;
+        /// Invokes `midi.learn_start`.
+        pub async fn start_midi_learn(&self, params: &StartMidiLearnParams) -> Result<MidiState> => method::MIDI_LEARN_START;
+        /// Invokes `midi.set_config`.
+        pub async fn set_midi_config(&self, params: &SetMidiConfigParams) -> Result<MidiState> => method::MIDI_SET_CONFIG;
+        /// Invokes `midi.load_preset`.
+        pub async fn load_midi_preset(&self, params: &LoadMidiPresetParams) -> Result<MidiState> => method::MIDI_LOAD_PRESET;
     }
 
     rpc_void_methods! {
@@ -191,6 +209,8 @@ impl KlangClient {
         pub async fn save_profile(&self, params: &ProfileNameParams) -> Result<()> => method::PROFILE_SAVE;
         /// Invokes `profile.delete`.
         pub async fn delete_profile(&self, params: &ProfileNameParams) -> Result<()> => method::PROFILE_DELETE;
+        /// Invokes `midi.remove_binding`.
+        pub async fn remove_midi_binding(&self, params: &MidiBindingIdParams) -> Result<()> => method::MIDI_REMOVE_BINDING;
     }
 
     /// Subscribes to `events.notify` push deltas for `topics`.

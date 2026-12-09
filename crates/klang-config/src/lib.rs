@@ -5,6 +5,7 @@
 
 mod error;
 mod fs;
+mod midi;
 mod model;
 mod plugin;
 mod store;
@@ -17,6 +18,10 @@ pub const SYSTEM_CONFIG_DIR: &str = "/etc/klang";
 
 pub use error::{ConfigError, Result};
 pub use fs::validate_slug;
+pub use midi::{
+    DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MidiActionConfig, MidiBindingConfig,
+    MidiButtonModeConfig, MidiConfig, MidiMatcherConfig, MidiTakeoverConfig, MidiTaperConfig,
+};
 pub use model::{
     DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig,
     RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,

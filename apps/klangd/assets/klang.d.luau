@@ -13,6 +13,7 @@ export type EventTopic =
 	| "dsp"
 	| "profile"
 	| "status"
+	| "midi"
 
 export type EventName = EventTopic
 

@@ -234,6 +234,7 @@ fn validate_luau_types(d_luau: &str, violations: &mut Vec<String>) {
         EventTopic::Dsp,
         EventTopic::Profile,
         EventTopic::Status,
+        EventTopic::Midi,
     ];
     for topic in hookable_topics {
         if let Ok(encoded) = serde_json::to_string(&topic)

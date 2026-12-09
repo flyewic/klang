@@ -149,7 +149,7 @@ Built cleanly on top of virtual/hardware nodes:
 
 | Method | Description |
 |---|---|
-| `events.subscribe` | Subscribe to push notifications by topic (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `history`, `status`). |
+| `events.subscribe` | Subscribe to push notifications by topic (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `history`, `status`, `midi`). |
 | `events.unsubscribe` | Unsubscribe from one or more topics. |
 
 Each `events.notify` payload includes `revision`, `topic`, `source`, and a compact delta so clients stay in sync without polling.
@@ -173,6 +173,20 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 | `scripts.reload` | Re-scan `<config_root>/scripts/` and reload all scripts inside fresh sandboxes (`ScriptInfo[]`). |
 | `scripts.check` | Static `--!strict` lint and sandboxed dry-run load (`{ path?, source? }` -> `ScriptCheckResult`). |
 | `scripts.types` | Return canonical `klang.d.luau` type definitions (`{ filename, content }`). |
+
+### 12. `midi.*`: MIDI Devices, Bindings & Interactive MIDI Learn
+
+| Method | Description |
+|---|---|
+| `midi.state` | Return live MIDI availability, discovered ALSA input ports, bindings, active learn session, last input activity, and presets (`MidiState`). |
+| `midi.set_port_enabled` | Enable or disable listening on a MIDI input port by ID or display name and persist the choice in `midi.toml` (`{ port_id, enabled }` -> `MidiState`). |
+| `midi.add_binding` | Add a MIDI binding (`matcher`, `action`, optional `label` / `device` filter) and persist `midi.toml` (`AddMidiBindingParams` -> `MidiBinding`). |
+| `midi.update_binding` | Replace an existing MIDI binding by `id` and persist `midi.toml` (`MidiBinding` -> `MidiBinding`). |
+| `midi.remove_binding` | Remove a MIDI binding by `id` and persist `midi.toml` (`{ id }` -> `null`). |
+| `midi.learn_start` | Start an interactive MIDI Learn session to re-bind an existing `binding_id` or create a new binding for `action` (`StartMidiLearnParams` -> `MidiState`). |
+| `midi.learn_cancel` | Cancel any active MIDI Learn session (`MidiState`). |
+| `midi.set_config` | Update global MIDI settings such as `idle_deadband` (`0..=16` 7-bit ticks) and persist `midi.toml` (`SetMidiConfigParams` -> `MidiState`). |
+| `midi.load_preset` | Load a built-in controller preset (e.g. `sz-minicontrol`) mapped onto current virtual channels (`{ preset }` -> `MidiState`). |
 
 ---
 

@@ -97,8 +97,18 @@ klang --json batch --label "Headphone limiter" \
   '[{"method":"dsp.add_effect","params":{"target":"alsa_output.usb-headphones","effect":{"type":"limiter","ceiling_db":-1.0,"release_ms":50.0}}}]'
 ```
 
+### MIDI Controllers & Bindings
+```sh
+klang --json midi status             # MIDI availability, ports, bindings, presets, last input
+klang --json midi enable <port>      # Enable and remember a MIDI port by ID or display name
+klang --json midi disable <port>     # Disable a MIDI port
+klang --json midi deadband <ticks>   # Set ADC jitter idle deadband (0..=16)
+klang --json midi preset <name>      # Load a built-in controller preset (e.g. sz-minicontrol)
+klang --json midi remove <id>        # Remove a MIDI binding by ID
+```
+
 ### Live Events
 ```sh
-klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status ...]
+klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status|midi ...]
 ```
 "##;
