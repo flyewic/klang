@@ -1,0 +1,408 @@
+//! Hardware device bindings (`devices.*` RPCs), alias + fallback resolution, and send linking.
+
+use std::collections::{BTreeMap, HashSet};
+
+use klang_config::{DeviceBindingConfig, VirtualNodeKindConfig, validate_slug};
+use klang_protocol::{
+    ClientSource, DeviceBindingInfo, DspSlot, EventNotification, EventTopic, NodeId,
+    RemoveDeviceBindingParams, RpcError, RpcErrorCode, SetDeviceBindingParams, VirtualNodeKind,
+    methods::method,
+};
+use klang_pw::{GraphSnapshot, MediaClass, NodeId as PwNodeId, PwNode, glob_matches_ignore_case};
+use serde_json::Value;
+use tracing::warn;
+
+use super::KlangEngine;
+use super::convert::{
+    dsp_slot_from_config, dsp_slot_to_config, make_event, map_cfg_err, map_pw_err, parse_params,
+    to_ok, validate_dsp_effect,
+};
+
+type RpcResult = Result<(Value, Vec<EventNotification>), RpcError>;
+
+/// Resolved live PipeWire hardware node for a logical device alias.
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedDevice {
+    pub(super) node_id: NodeId,
+    pub(super) node_name: String,
+    pub(super) media_class: MediaClass,
+    pub(super) using_fallback: bool,
+}
+
+impl KlangEngine {
+    pub(super) fn dispatch_devices(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
+        match method_name {
+            method::DEVICES_LIST => self.handle_devices_list(),
+            method::DEVICES_SET => {
+                let p: SetDeviceBindingParams = parse_params(params)?;
+                self.handle_devices_set(source, p)
+            }
+            method::DEVICES_REMOVE => {
+                let p: RemoveDeviceBindingParams = parse_params(params)?;
+                self.handle_devices_remove(source, &p)
+            }
+            _ => Err(RpcError::new(
+                RpcErrorCode::METHOD_NOT_FOUND,
+                format!("unknown method {method_name:?}"),
+            )),
+        }
+    }
+
+    fn handle_devices_list(&self) -> RpcResult {
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let list: Vec<DeviceBindingInfo> = self
+            .devices
+            .devices
+            .iter()
+            .map(|(alias, binding)| self.build_device_binding_info(alias, binding, &snap))
+            .collect();
+        to_ok(&list, Vec::new())
+    }
+
+    fn handle_devices_set(&mut self, source: ClientSource, p: SetDeviceBindingParams) -> RpcResult {
+        validate_slug("device", &p.alias).map_err(map_cfg_err)?;
+        let cfg_slots = match p.dsp_chain {
+            Some(slots) => {
+                let mut converted = Vec::with_capacity(slots.len());
+                for slot in &slots {
+                    validate_dsp_effect(&slot.effect)?;
+                    if let klang_protocol::DspEffectParams::ParametricEq { preamp_db, .. } =
+                        &slot.effect
+                    {
+                        self.check_gain_ceiling(*preamp_db)?;
+                    }
+                    converted.push(dsp_slot_to_config(slot)?);
+                }
+                converted
+            }
+            None => self
+                .devices
+                .devices
+                .get(&p.alias)
+                .map_or_default(|existing| existing.dsp_chain.clone()),
+        };
+
+        let binding = DeviceBindingConfig {
+            kind: p.kind.map(device_kind_to_config),
+            node_name: p.node_name,
+            device_serial: p.device_serial,
+            bluetooth_address: p.bluetooth_address,
+            description: p.description,
+            fallback: p.fallback,
+            dsp_chain: cfg_slots,
+        };
+        binding.validate(&p.alias).map_err(map_cfg_err)?;
+
+        let mut next = self.devices.clone();
+        next.devices.insert(p.alias.clone(), binding);
+        self.store.save_devices(&next).map_err(map_cfg_err)?;
+        self.devices = next;
+        drop(self.apply_routing_rules());
+
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let info = self.devices.devices.get(&p.alias).map_or_else(
+            || DeviceBindingInfo {
+                alias: p.alias.clone(),
+                kind: None,
+                node_name: None,
+                device_serial: None,
+                bluetooth_address: None,
+                description: None,
+                fallback: Vec::new(),
+                dsp_chain: Vec::new(),
+                matched_node_id: None,
+                matched_node_name: None,
+                resolved_node_id: None,
+                resolved_node_name: None,
+                using_fallback: false,
+            },
+            |b| self.build_device_binding_info(&p.alias, b, &snap),
+        );
+        let rev = self.bump_revision();
+        let evt = make_event(
+            rev,
+            EventTopic::Graph,
+            source,
+            serde_json::json!({ "device_binding_set": p.alias }),
+        );
+        to_ok(&info, vec![evt])
+    }
+
+    fn handle_devices_remove(
+        &mut self,
+        source: ClientSource,
+        p: &RemoveDeviceBindingParams,
+    ) -> RpcResult {
+        validate_slug("device", &p.alias).map_err(map_cfg_err)?;
+        if !self.devices.devices.contains_key(&p.alias) {
+            return Err(RpcError::new(
+                RpcErrorCode::NOT_FOUND,
+                format!("device binding {:?} not found", p.alias),
+            ));
+        }
+        let mut next = self.devices.clone();
+        next.devices.remove(&p.alias);
+        self.store.save_devices(&next).map_err(map_cfg_err)?;
+        self.devices = next;
+        drop(self.apply_routing_rules());
+
+        let rev = self.bump_revision();
+        let evt = make_event(
+            rev,
+            EventTopic::Graph,
+            source,
+            serde_json::json!({ "device_binding_removed": p.alias }),
+        );
+        Ok((Value::Null, vec![evt]))
+    }
+
+    fn build_device_binding_info(
+        &self,
+        alias: &str,
+        binding: &DeviceBindingConfig,
+        snap: &GraphSnapshot,
+    ) -> DeviceBindingInfo {
+        let direct = match_device_binding(binding, snap);
+        let resolved = self.resolve_device_alias(alias, snap);
+        let dsp_chain: Vec<DspSlot> = binding
+            .dsp_chain
+            .iter()
+            .filter_map(|slot| dsp_slot_from_config(slot).ok())
+            .collect();
+        DeviceBindingInfo {
+            alias: alias.to_owned(),
+            kind: binding.kind.map(device_kind_from_config),
+            node_name: binding.node_name.clone(),
+            device_serial: binding.device_serial.clone(),
+            bluetooth_address: binding.bluetooth_address.clone(),
+            description: binding.description.clone(),
+            fallback: binding.fallback.clone(),
+            dsp_chain,
+            matched_node_id: direct.map(|n| NodeId(n.id.0)),
+            matched_node_name: direct.map(|n| n.name.clone()),
+            resolved_node_id: resolved.as_ref().map(|r| r.node_id),
+            resolved_node_name: resolved.as_ref().map(|r| r.node_name.clone()),
+            using_fallback: resolved.as_ref().is_some_and(|r| r.using_fallback),
+        }
+    }
+
+    /// Resolves a logical device alias (`[devices.<alias>]`) against `snap`, walking ordered
+    /// `fallback` entries (cycle-safe) when the primary device is disconnected.
+    pub(super) fn resolve_device_alias(
+        &self,
+        alias: &str,
+        snap: &GraphSnapshot,
+    ) -> Option<ResolvedDevice> {
+        let mut visited = HashSet::new();
+        self.resolve_device_alias_inner(alias, snap, &mut visited, false)
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "internal recursion flag tracking whether we traversed a fallback edge"
+    )]
+    fn resolve_device_alias_inner<'a>(
+        &'a self,
+        alias: &'a str,
+        snap: &GraphSnapshot,
+        visited: &mut HashSet<&'a str>,
+        using_fallback: bool,
+    ) -> Option<ResolvedDevice> {
+        if !visited.insert(alias) {
+            return None;
+        }
+        let binding = self.devices.devices.get(alias)?;
+        if let Some(node) = match_device_binding(binding, snap) {
+            return Some(ResolvedDevice {
+                node_id: NodeId(node.id.0),
+                node_name: node.name.clone(),
+                media_class: node.media_class,
+                using_fallback,
+            });
+        }
+        for fb in &binding.fallback {
+            if let Some(resolved) = self.resolve_device_alias_inner(fb, snap, visited, true) {
+                return Some(resolved);
+            }
+            if let Some(node) = snap.node_by_name(fb)
+                && is_hardware_device(node.media_class)
+            {
+                return Some(ResolvedDevice {
+                    node_id: NodeId(node.id.0),
+                    node_name: node.name.clone(),
+                    media_class: node.media_class,
+                    using_fallback: true,
+                });
+            }
+        }
+        None
+    }
+
+    /// Computes effective per-device DSP chains by merging profile-level `[[device_fx]]` (higher
+    /// precedence) with `[devices.<alias>]` chains matched against currently connected hardware.
+    pub(super) fn effective_device_chains(
+        &self,
+        snap: &GraphSnapshot,
+    ) -> BTreeMap<String, Vec<DspSlot>> {
+        let mut effective = self.state.device_chains.clone();
+        for binding in self.devices.devices.values() {
+            if binding.dsp_chain.is_empty() {
+                continue;
+            }
+            let Some(node) = match_device_binding(binding, snap) else {
+                continue;
+            };
+            if effective.contains_key(&node.name) {
+                continue;
+            }
+            let slots: Vec<DspSlot> = binding
+                .dsp_chain
+                .iter()
+                .filter_map(|slot| dsp_slot_from_config(slot).ok())
+                .collect();
+            if !slots.is_empty() {
+                effective.insert(node.name.clone(), slots);
+            }
+        }
+        effective
+    }
+
+    /// Reconciles PipeWire links for all virtual-node `sends` (resolving logical device aliases,
+    /// fallbacks, virtual nodes, and hardware `node.name`s).
+    pub(super) fn sync_virtual_sends(&mut self) {
+        let Ok(snap) = self.backend.snapshot() else {
+            return;
+        };
+
+        let mut desired: BTreeMap<(String, String), (PwNodeId, PwNodeId)> = BTreeMap::new();
+        for v in &self.state.virtual_nodes {
+            let Some(src_id) = v.node_id else {
+                continue;
+            };
+            let src_pw_id = PwNodeId(src_id.0);
+            for dest in v.sends.keys() {
+                if let Some((pw_name, _)) = self.resolve_target_pw_info_opt(dest, &snap)
+                    && let Some(dest_node) = snap.node_by_name(&pw_name)
+                    && dest_node.id != src_pw_id
+                {
+                    desired.insert((v.id.clone(), dest.clone()), (src_pw_id, dest_node.id));
+                }
+            }
+        }
+
+        // Unlink sends that were removed or whose resolved destination changed (e.g. fallback).
+        let stale: Vec<((String, String), PwNodeId, PwNodeId)> = self
+            .managed_send_links
+            .iter()
+            .filter_map(|(key, &(old_src, old_dest))| {
+                let keep = desired
+                    .get(key)
+                    .is_some_and(|&(new_src, new_dest)| new_src == old_src && new_dest == old_dest);
+                (!keep).then(|| (key.clone(), old_src, old_dest))
+            })
+            .collect();
+        for (key, old_src, old_dest) in stale {
+            self.managed_send_links.remove(&key);
+            let still_wanted = desired.values().any(|&pair| pair == (old_src, old_dest));
+            if !still_wanted && snap.node(old_src).is_some() && snap.node(old_dest).is_some() {
+                drop(self.backend.unlink_nodes(old_src, old_dest));
+            }
+        }
+
+        // Ensure every desired send has an active PipeWire link.
+        for (key, (src_id, dest_id)) in desired {
+            let already_linked = snap
+                .links
+                .iter()
+                .any(|l| l.output_node == src_id && l.input_node == dest_id);
+            if already_linked {
+                self.managed_send_links.insert(key, (src_id, dest_id));
+                continue;
+            }
+            match self.backend.link_nodes(src_id, dest_id) {
+                Ok(_) => {
+                    self.managed_send_links.insert(key, (src_id, dest_id));
+                }
+                Err(err) => {
+                    warn!(
+                        src = src_id.0,
+                        dest = dest_id.0,
+                        error = %err,
+                        "failed to link virtual send"
+                    );
+                }
+            }
+        }
+    }
+}
+
+const fn device_kind_to_config(kind: VirtualNodeKind) -> VirtualNodeKindConfig {
+    match kind {
+        VirtualNodeKind::Sink => VirtualNodeKindConfig::Sink,
+        VirtualNodeKind::Source => VirtualNodeKindConfig::Source,
+    }
+}
+
+const fn device_kind_from_config(kind: VirtualNodeKindConfig) -> VirtualNodeKind {
+    match kind {
+        VirtualNodeKindConfig::Sink => VirtualNodeKind::Sink,
+        VirtualNodeKindConfig::Source => VirtualNodeKind::Source,
+    }
+}
+
+const fn is_hardware_device(class: MediaClass) -> bool {
+    matches!(class, MediaClass::AudioSink | MediaClass::AudioSource)
+}
+
+/// Returns the first connected hardware node in `snap` satisfying all matchers in `binding`.
+pub(super) fn match_device_binding<'a>(
+    binding: &DeviceBindingConfig,
+    snap: &'a GraphSnapshot,
+) -> Option<&'a PwNode> {
+    snap.nodes.iter().find(|node| {
+        if !is_hardware_device(node.media_class) || node.klang_managed {
+            return false;
+        }
+        if let Some(kind) = binding.kind {
+            let expected = match kind {
+                VirtualNodeKindConfig::Sink => MediaClass::AudioSink,
+                VirtualNodeKindConfig::Source => MediaClass::AudioSource,
+            };
+            if node.media_class != expected {
+                return false;
+            }
+        }
+        if let Some(pat) = &binding.node_name
+            && !glob_matches_ignore_case(pat, &node.name)
+        {
+            return false;
+        }
+        if let Some(pat) = &binding.device_serial
+            && !node
+                .device_serial
+                .as_deref()
+                .is_some_and(|v| glob_matches_ignore_case(pat, v))
+        {
+            return false;
+        }
+        if let Some(pat) = &binding.bluetooth_address
+            && !node
+                .bluetooth_address
+                .as_deref()
+                .is_some_and(|v| glob_matches_ignore_case(pat, v))
+        {
+            return false;
+        }
+        if let Some(pat) = &binding.description
+            && !glob_matches_ignore_case(pat, &node.description)
+        {
+            return false;
+        }
+        true
+    })
+}

@@ -142,9 +142,34 @@ pub(super) fn bind_audio_node(
     let Ok(node) = registry.bind::<Node, _>(global) else {
         return;
     };
+    let graph_info = Arc::clone(graph);
     let graph_param = Arc::clone(graph);
     let listener = node
         .add_listener_local()
+        .info(move |info| {
+            let Some(props) = info.props() else {
+                return;
+            };
+            let device_serial = props
+                .get("device.serial")
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+            let bluetooth_address = props
+                .get("api.bluez5.address")
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned);
+            if (device_serial.is_some() || bluetooth_address.is_some())
+                && let Ok(mut guard) = graph_info.write()
+                && let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id)
+            {
+                if device_serial.is_some() {
+                    n.device_serial = device_serial;
+                }
+                if bluetooth_address.is_some() {
+                    n.bluetooth_address = bluetooth_address;
+                }
+            }
+        })
         .param(move |_seq, param_type, _index, _next, param| {
             if param_type != ParamType::Props {
                 return;

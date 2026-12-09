@@ -111,6 +111,8 @@ impl MockPipeWire {
             binary: None,
             media_role: None,
             target_object: None,
+            device_serial: None,
+            bluetooth_address: None,
             gain_db: 0.0,
             muted: false,
         });
@@ -130,6 +132,22 @@ impl MockPipeWire {
             }
         }
         id
+    }
+
+    /// Removes any node (including simulated hardware devices) and its ports/links to simulate hotplug unplug.
+    pub fn remove_node(&mut self, id: NodeId) {
+        self.graph.nodes.retain(|n| n.id != id);
+        self.graph.ports.retain(|p| p.node_id != id);
+        self.graph
+            .links
+            .retain(|l| l.output_node != id && l.input_node != id);
+        self.processors.remove(&id);
+        if self.graph.default_sink == Some(id) {
+            self.graph.default_sink = None;
+        }
+        if self.graph.default_source == Some(id) {
+            self.graph.default_source = None;
+        }
     }
 
     /// Inserts a simulated application playback stream into the mock graph.
@@ -152,6 +170,8 @@ impl MockPipeWire {
             binary: Some(binary.to_owned()),
             media_role: media_role.map(ToOwned::to_owned),
             target_object: None,
+            device_serial: None,
+            bluetooth_address: None,
             gain_db: 0.0,
             muted: false,
         });
@@ -256,6 +276,8 @@ impl PipeWireBackend for MockPipeWire {
             binary: None,
             media_role: None,
             target_object: None,
+            device_serial: None,
+            bluetooth_address: None,
             gain_db: 0.0,
             muted: false,
         });

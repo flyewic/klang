@@ -121,6 +121,13 @@ klang --json batch --label "Headphone limiter" \
 klang --json services                # List live external services registered via services.register
 ```
 
+### Hardware Device Bindings (`devices.toml`)
+```sh
+klang --json devices list
+klang --source agent --json devices set headset --node-name "bluez_output.*" --fallback speakers
+klang --source agent --json devices remove headset
+```
+
 ### MIDI Controllers & Bindings (via `klang-control`)
 ```sh
 klang --json midi status             # MIDI availability, ports, bindings, presets, last input

@@ -44,6 +44,7 @@ impl KlangEngine {
                 "profile" => return self.dispatch_profile(source, method_name, params),
                 "history" => return self.dispatch_history(source, method_name, params),
                 "config" => return self.dispatch_config(source, method_name, params),
+                "devices" => return self.dispatch_devices(source, method_name, params),
                 _ => {}
             }
         }
@@ -86,10 +87,11 @@ impl KlangEngine {
                 let filter: ListNodesParams = parse_optional_params(params)?;
                 let snap = self.backend.snapshot().map_err(map_pw_err)?;
                 let port_counts = build_port_counts(&snap.ports);
+                let effective_chains = self.effective_device_chains(&snap);
                 let mut nodes: Vec<NodeInfo> = snap
                     .nodes
                     .iter()
-                    .map(|n| self.node_info(n, &port_counts))
+                    .map(|n| Self::node_info(n, &port_counts, &effective_chains))
                     .collect();
                 if let Some(kind) = filter.kind {
                     nodes.retain(|n| n.kind == kind);
@@ -527,20 +529,16 @@ impl KlangEngine {
             }
             method::DSP_EXPORT_AUTOEQ => {
                 let p: TargetNodeParams = parse_params(params)?;
-                let eq = self
-                    .dsp_chain(&p.target)?
-                    .iter()
-                    .find_map(|slot| match &slot.effect {
-                        DspEffectParams::ParametricEq { preamp_db, bands } => {
-                            Some((*preamp_db, bands))
-                        }
-                        DspEffectParams::NoiseSuppression { .. }
-                        | DspEffectParams::NoiseGate { .. }
-                        | DspEffectParams::Compressor { .. }
-                        | DspEffectParams::Limiter { .. }
-                        | DspEffectParams::DeEsser { .. }
-                        | DspEffectParams::External { .. } => None,
-                    });
+                let chain = self.dsp_chain(&p.target)?;
+                let eq = chain.iter().find_map(|slot| match &slot.effect {
+                    DspEffectParams::ParametricEq { preamp_db, bands } => Some((*preamp_db, bands)),
+                    DspEffectParams::NoiseSuppression { .. }
+                    | DspEffectParams::NoiseGate { .. }
+                    | DspEffectParams::Compressor { .. }
+                    | DspEffectParams::Limiter { .. }
+                    | DspEffectParams::DeEsser { .. }
+                    | DspEffectParams::External { .. } => None,
+                });
                 let Some((preamp_db, bands)) = eq else {
                     return Err(RpcError::new(
                         RpcErrorCode::NOT_FOUND,

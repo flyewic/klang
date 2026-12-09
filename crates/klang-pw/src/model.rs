@@ -133,6 +133,10 @@ pub struct PwNode {
     pub media_role: Option<String>,
     /// WirePlumber-compatible `target.object` metadata assigned to this stream, if any.
     pub target_object: Option<String>,
+    /// Stable hardware serial (`device.serial`) when reported by PipeWire.
+    pub device_serial: Option<String>,
+    /// Bluetooth MAC address (`api.bluez5.address`) when reported by PipeWire.
+    pub bluetooth_address: Option<String>,
     /// Current node gain in dB.
     pub gain_db: f32,
     /// Current mute flag.

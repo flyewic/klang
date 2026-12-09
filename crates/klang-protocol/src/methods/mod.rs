@@ -1,6 +1,7 @@
 //! Typed RPC request parameters, response payloads, and snapshot models for all protocol namespaces.
 
 mod config;
+mod devices;
 mod dsp;
 mod graph;
 mod midi;
@@ -22,6 +23,7 @@ pub use config::{
     UpdateGlobalSettingsParams,
 };
 
+pub use devices::{DeviceBindingInfo, RemoveDeviceBindingParams, SetDeviceBindingParams};
 pub use dsp::{
     AddEffectParams, DspEffectParams, DspPluginFormat, DspPluginInfo, DspPluginParamInfo,
     DspPluginParamsRequest, DspSlot, EqBand, EqFilterKind, ImportAutoEqParams, ListPresetsParams,
@@ -243,6 +245,13 @@ pub mod method {
     pub const CONFIG_EASYEFFECTS_IMPORT_PRESET: &str = "config.easyeffects.import_preset";
     /// `config.easyeffects.migrate`
     pub const CONFIG_EASYEFFECTS_MIGRATE: &str = "config.easyeffects.migrate";
+
+    /// `devices.list`
+    pub const DEVICES_LIST: &str = "devices.list";
+    /// `devices.set`
+    pub const DEVICES_SET: &str = "devices.set";
+    /// `devices.remove`
+    pub const DEVICES_REMOVE: &str = "devices.remove";
 }
 
 #[cfg(test)]

@@ -11,18 +11,20 @@ use klang_protocol::{
     EventNotification, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
     LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MidiBindingIdParams,
     MigrateEasyEffectsParams, NodeId, PluginIdParams, PluginInfo, PluginLogsParams,
-    ProfileNameParams, RemoveRuleParams, Revision, SavePresetParams, ScriptCheckParams, ScriptInfo,
-    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SettingsImportParams,
-    TargetNodeParams, ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeKind,
+    ProfileNameParams, RemoveDeviceBindingParams, RemoveRuleParams, Revision, SavePresetParams,
+    ScriptCheckParams, ScriptInfo, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SettingsImportParams, TargetNodeParams, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateGlobalSettingsParams,
+    UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
 use crate::cli::{
-    Command, ConfigCommand, DspCommand, EasyEffectsMigrateCommand, MidiCommand, MigrateCommand,
-    PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand, VirtualCommand,
+    Command, ConfigCommand, DevicesCommand, DspCommand, EasyEffectsMigrateCommand, MidiCommand,
+    MigrateCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand,
+    VirtualCommand,
 };
 use crate::output;
 
@@ -114,6 +116,7 @@ pub(crate) async fn dispatch(
         Command::Profile { action } => handle_profile(client, action, mode).await?,
         Command::Config { action } => handle_config(client, action, mode).await?,
         Command::Migrate { action } => handle_migrate(client, action, mode).await?,
+        Command::Devices { action } => handle_devices(client, action, mode).await?,
         Command::Undo { count } => {
             let entries = client.undo(&UndoRedoParams { count }).await?;
             mode.emit(&entries, |e| output::print_history(e))?;
@@ -784,6 +787,78 @@ fn print_easyeffects_diagnostics(
     for w in warnings {
         println!("  warning: {}", output::sanitize_terminal(w));
     }
+}
+
+async fn handle_devices(
+    client: &KlangClient,
+    action: DevicesCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        DevicesCommand::List => {
+            let devices = client.list_devices().await?;
+            mode.emit(&devices, |list| {
+                if list.is_empty() {
+                    println!("no hardware device bindings configured");
+                    return;
+                }
+                for d in list {
+                    let target = d.resolved_node_name.as_deref().unwrap_or("(disconnected)");
+                    let fb = if d.using_fallback { " [fallback]" } else { "" };
+                    println!(
+                        "{:<16} -> {}{fb}  fx={}",
+                        output::sanitize_terminal(&d.alias),
+                        output::sanitize_terminal(target),
+                        d.dsp_chain.len(),
+                    );
+                }
+            })?;
+        }
+        DevicesCommand::Set {
+            alias,
+            kind,
+            node_name,
+            serial,
+            bluetooth,
+            description,
+            fallback,
+        } => {
+            let info = client
+                .set_device_binding(&SetDeviceBindingParams {
+                    alias,
+                    kind: kind.map(Into::into),
+                    node_name,
+                    device_serial: serial,
+                    bluetooth_address: bluetooth,
+                    description,
+                    fallback,
+                    dsp_chain: None,
+                })
+                .await?;
+            mode.emit(&info, |d| {
+                let target = d.resolved_node_name.as_deref().unwrap_or("(disconnected)");
+                println!(
+                    "saved device binding {:?} -> {}",
+                    output::sanitize_terminal(&d.alias),
+                    output::sanitize_terminal(target),
+                );
+            })?;
+        }
+        DevicesCommand::Remove { alias } => {
+            client
+                .remove_device_binding(&RemoveDeviceBindingParams {
+                    alias: alias.clone(),
+                })
+                .await?;
+            mode.emit(&serde_json::json!({ "removed": alias }), |_| {
+                println!(
+                    "removed device binding {:?}",
+                    output::sanitize_terminal(&alias)
+                );
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn write_or_print_text<T: Serialize>(

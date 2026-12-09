@@ -896,6 +896,7 @@ mod tests {
         state.apply_transfer(TransferResult::SettingsImported(SettingsImportResult {
             global_updated: true,
             midi_updated: false,
+            devices_updated: false,
             profiles_imported: vec!["studio".to_owned(), "gaming".to_owned()],
             presets_imported: vec!["parametric_eq/hd650".to_owned()],
             warnings: vec!["unknown key `foo`".to_owned()],

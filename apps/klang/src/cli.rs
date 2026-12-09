@@ -167,6 +167,13 @@ pub(crate) enum Command {
         action: MigrateCommand,
     },
 
+    /// Manage persistent hardware device bindings (`devices.toml`), aliases, and fallbacks.
+    Devices {
+        /// Device binding action.
+        #[command(subcommand)]
+        action: DevicesCommand,
+    },
+
     /// Undo the last transaction(s) on `klangd`.
     Undo {
         /// Number of transactions to undo.
@@ -470,6 +477,40 @@ pub(crate) enum EasyEffectsMigrateCommand {
         /// Immediately load and activate the migrated profile.
         #[arg(long)]
         load: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DevicesCommand {
+    /// List configured hardware device bindings and their live PipeWire matches/fallbacks.
+    List,
+    /// Create or update a hardware device binding (`[devices.<alias>]`).
+    Set {
+        /// Logical alias slug (e.g. `headset`, `speakers`).
+        alias: String,
+        /// Optional direction filter (`sink` or `source`) for dual-direction hardware.
+        #[arg(long)]
+        kind: Option<VirtualKindArg>,
+        /// Case-insensitive glob matching PipeWire `node.name`.
+        #[arg(long)]
+        node_name: Option<String>,
+        /// Case-insensitive glob matching PipeWire `device.serial`.
+        #[arg(long)]
+        serial: Option<String>,
+        /// Case-insensitive glob matching PipeWire `api.bluez5.address`.
+        #[arg(long)]
+        bluetooth: Option<String>,
+        /// Case-insensitive glob matching PipeWire `node.description`.
+        #[arg(long)]
+        description: Option<String>,
+        /// Ordered fallback aliases or PipeWire `node.name`s when disconnected (repeatable).
+        #[arg(long)]
+        fallback: Vec<String>,
+    },
+    /// Remove a configured hardware device binding by alias.
+    Remove {
+        /// Logical alias slug to remove.
+        alias: String,
     },
 }
 

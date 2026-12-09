@@ -137,6 +137,10 @@ impl KlangEngine {
         if report.global_updated {
             self.global = self.store.load_global().map_err(map_cfg_err)?;
         }
+        if report.devices_updated {
+            self.devices = self.store.load_devices().map_err(map_cfg_err)?;
+            drop(self.apply_routing_rules());
+        }
 
         if p.mode == SettingsImportMode::Replace
             && let Some(active) = &self.state.active_profile
@@ -182,6 +186,7 @@ impl KlangEngine {
         let result = SettingsImportResult {
             global_updated: report.global_updated,
             midi_updated: report.midi_updated,
+            devices_updated: report.devices_updated,
             profiles_imported: report.profiles_imported,
             presets_imported: report.presets_imported,
             warnings: report.warnings,

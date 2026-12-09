@@ -51,6 +51,13 @@ impl KlangEngine {
             let mut links = Vec::new();
             let mut seen = HashSet::new();
             for link in &graph.links {
+                if self
+                    .managed_send_links
+                    .values()
+                    .any(|&(src, dst)| src == link.output_node && dst == link.input_node)
+                {
+                    continue;
+                }
                 if let (Some(out_node), Some(in_node)) =
                     (graph.node(link.output_node), graph.node(link.input_node))
                     && (out_node.klang_managed || in_node.klang_managed)
@@ -77,6 +84,9 @@ impl KlangEngine {
                 VirtualNodeKind::Source => MediaClass::VirtualSource,
             };
             return Some((virtual_pw_name(v.kind, &v.id), class));
+        }
+        if let Some(resolved) = self.resolve_device_alias(target, snap) {
+            return Some((resolved.node_name, resolved.media_class));
         }
         if let Ok(raw_id) = target.parse::<u32>() {
             return snap
@@ -107,6 +117,9 @@ impl KlangEngine {
             return Ok(MixerTarget::Virtual(pos));
         }
         let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        if let Some(resolved) = self.resolve_device_alias(target, &snap) {
+            return Ok(MixerTarget::Hardware(resolved.node_id));
+        }
         if let Ok(raw_id) = target.parse::<u32>() {
             let nid = NodeId(raw_id);
             if let Some(pos) = self

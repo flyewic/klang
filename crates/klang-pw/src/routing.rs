@@ -144,6 +144,8 @@ mod tests {
             binary: Some(bin.to_owned()),
             media_role: role.map(ToOwned::to_owned),
             target_object: None,
+            device_serial: None,
+            bluetooth_address: None,
             gain_db: 0.0,
             muted: false,
         }
