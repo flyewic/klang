@@ -29,6 +29,7 @@ pub(crate) struct GainCache {
 }
 
 impl GainCache {
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> (u64, HashMap<String, f32>) {
         self.inner.lock().map_or_else(
             |_| (0, HashMap::new()),

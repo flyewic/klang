@@ -229,6 +229,7 @@ async fn run_bridge(
                 EventTopic::History,
                 EventTopic::Status,
                 EventTopic::Midi,
+                EventTopic::Services,
             ])
             .await
         {
@@ -277,14 +278,17 @@ async fn handle_event(
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> bool {
     let result = match ev {
-        Ok(first) if first.topic == EventTopic::Midi => {
+        Ok(first) if first.topic == EventTopic::Midi || first.topic == EventTopic::Services => {
             // MIDI activity is frequent (one event per fader tick): let a burst settle so the
             // refresh rate stays near the display rate, then refresh only MIDI state unless the
             // burst also touched the graph.
-            tokio::time::sleep(MIDI_REFRESH_INTERVAL).await;
+            if first.topic == EventTopic::Midi {
+                tokio::time::sleep(MIDI_REFRESH_INTERVAL).await;
+            }
             let mut graph_changed = false;
             while let Ok(next) = events.try_recv() {
-                graph_changed |= next.topic != EventTopic::Midi;
+                graph_changed |=
+                    next.topic != EventTopic::Midi && next.topic != EventTopic::Services;
             }
             if graph_changed {
                 fetch_and_push_snapshot(client, daemon_version, mailbox).await
@@ -455,13 +459,29 @@ async fn fetch_and_push_snapshot(
     Ok(())
 }
 
-/// Applies a `midi` event by fetching the current `midi.state`.
+/// Applies a `midi` or `services` event by fetching the current `midi.state`.
+///
+/// When no MIDI service is registered on `klangd` (`METHOD_NOT_FOUND` or `SERVICE_UNAVAILABLE`),
+/// resets the UI to `MidiState::default()` (`available = false`) without dropping the connection.
 async fn refresh_midi(
     client: &KlangClient,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> Result<(), ClientError> {
-    push_midi(mailbox, client.midi_state().await?);
-    Ok(())
+    match client.midi_state().await {
+        Ok(midi) => {
+            push_midi(mailbox, midi);
+            Ok(())
+        }
+        Err(ClientError::Rpc(err))
+            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND
+                || err.code == klang_protocol::RpcErrorCode::SERVICE_UNAVAILABLE
+                || err.code == klang_protocol::RpcErrorCode::SERVICE_TIMEOUT =>
+        {
+            push_midi(mailbox, MidiState::default());
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn push_midi(mailbox: &Arc<Mutex<BridgeMailbox>>, midi: MidiState) {

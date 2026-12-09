@@ -142,6 +142,7 @@ pub(crate) async fn dispatch(
         Command::Script { action } => handle_script(client, action, mode).await?,
         Command::Dsp { action } => handle_dsp(client, action, mode).await?,
         Command::Midi { action } => handle_midi(client, action, mode).await?,
+        Command::Services => handle_services(client, mode).await?,
         Command::Watch { topics } => handle_watch(client, topics, mode).await?,
         Command::Schema => {
             let schema = client.schema().await?;
@@ -235,6 +236,43 @@ async fn handle_batch(
             e.revision.0,
             output::sanitize_terminal(&e.label)
         );
+    })
+}
+
+async fn handle_services(client: &KlangClient, mode: OutputMode) -> Result<()> {
+    let services = client.list_services().await?;
+    mode.emit(&services, |list| {
+        if list.is_empty() {
+            println!("(no external services registered)");
+            return;
+        }
+        for svc in list {
+            let caps = if svc.capabilities.is_empty() {
+                "-".to_owned()
+            } else {
+                svc.capabilities
+                    .iter()
+                    .map(|c| output::sanitize_terminal(c))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let methods = if svc.methods.is_empty() {
+                "-".to_owned()
+            } else {
+                svc.methods
+                    .iter()
+                    .map(|m| output::sanitize_terminal(m))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            println!(
+                "{:<16} id={:<18} caps=[{}] methods=[{}]",
+                output::sanitize_terminal(&svc.namespace),
+                output::sanitize_terminal(&svc.id),
+                caps,
+                methods,
+            );
+        }
     })
 }
 

@@ -98,7 +98,12 @@ klang --json batch --label "Headphone limiter" \
   '[{"method":"dsp.add_effect","params":{"target":"alsa_output.usb-headphones","effect":{"type":"limiter","ceiling_db":-1.0,"release_ms":50.0}}}]'
 ```
 
-### MIDI Controllers & Bindings
+### External Services
+```sh
+klang --json services                # List live external services registered via services.register
+```
+
+### MIDI Controllers & Bindings (via `klang-control`)
 ```sh
 klang --json midi status             # MIDI availability, ports, bindings, presets, last input
 klang --json midi enable <port>      # Enable and remember a MIDI port by ID or display name
@@ -110,6 +115,6 @@ klang --json midi remove <id>        # Remove a MIDI binding by ID
 
 ### Live Events
 ```sh
-klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status|midi ...]
+klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status|midi|services ...]
 ```
 "##;

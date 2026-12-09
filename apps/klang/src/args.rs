@@ -139,6 +139,7 @@ pub(crate) enum TopicArg {
     History,
     Status,
     Midi,
+    Services,
 }
 
 impl From<TopicArg> for EventTopic {
@@ -153,6 +154,7 @@ impl From<TopicArg> for EventTopic {
             TopicArg::History => Self::History,
             TopicArg::Status => Self::Status,
             TopicArg::Midi => Self::Midi,
+            TopicArg::Services => Self::Services,
         }
     }
 }
@@ -169,5 +171,6 @@ pub(crate) fn all_topics() -> Vec<EventTopic> {
         EventTopic::History,
         EventTopic::Status,
         EventTopic::Midi,
+        EventTopic::Services,
     ]
 }
