@@ -24,20 +24,6 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.select_virtual("desktop");
     }),
-    ("mixer-dsp", |s| {
-        *s = UiState::demo_console();
-        s.select_virtual_for_dsp("mic");
-        s.selected_dsp_slot = 2;
-        s.selected_eq_band = 2;
-    }),
-    ("mixer-comp", |s| {
-        *s = UiState::demo_console();
-        s.select_virtual_for_dsp("comms");
-    }),
-    ("mixer-device-fx", |s| {
-        *s = UiState::demo_console();
-        s.open_device_fx("alsa_output.usb-sennheiser");
-    }),
     ("mixer-rename", |s| {
         *s = UiState::demo_console();
         s.begin_rename("comms");
@@ -60,6 +46,24 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("patchbay", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Patchbay;
+    }),
+    ("patchbay-fx", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.open_fx("mic", 2);
+        s.patchbay.reveal = Some("mic".to_owned());
+        s.selected_eq_band = 2;
+    }),
+    ("patchbay-fx-comp", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.open_fx("comms", 0);
+    }),
+    ("patchbay-device-fx", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.open_fx("alsa_output.usb-sennheiser", 0);
+        s.patchbay.reveal = Some("alsa_output.usb-sennheiser".to_owned());
     }),
     ("patchbay-bundled", |s| {
         *s = UiState::demo_console();

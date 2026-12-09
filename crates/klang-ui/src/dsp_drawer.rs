@@ -282,6 +282,7 @@ fn render_add_effect(target: &str, actions: &mut Vec<MixerAction>, ui: &mut Ui<'
                 actions.push(MixerAction::Command(UiCommand::AddEffect {
                     target: target.to_owned(),
                     effect,
+                    index: None,
                 }));
             }
         }

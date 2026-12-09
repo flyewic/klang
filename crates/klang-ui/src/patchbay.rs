@@ -1,10 +1,19 @@
-//! Patchbay view: a free-form PipeWire node graph in the style of Helvum and qpwgraph.
+//! Patchbay view: a free-form PipeWire node graph in the style of Helvum and qpwgraph, where
+//! effect chains are edited as nodes.
 //!
 //! Every node is a card with its input ports down the left edge and output ports down the right
 //! edge (one per channel, or one per direction when ports are bundled). Wires are bezier curves
 //! from output to input port, coloured by the source node.
 //!
-//! - Drag a node's header to move it (positions are remembered; "Arrange" resets them).
+//! Each effect on a channel or device is its own small node, wired in series on the side where
+//! `klangd`'s insert processes the audio: after a virtual sink or input device, before a virtual
+//! source or output device. The graph is a view of the daemon's ordered `dsp.*` chain, so the
+//! chain stays serial and effect nodes are never linked anywhere else.
+//!
+//! - Drag a node's header to move it (positions are remembered; "Arrange" resets them). Click a
+//!   channel or device to open its effects panel under the graph.
+//! - Click an effect node to edit it, drag it along its chain to reorder, click its dot to
+//!   bypass it. With a chain open, `+` chips between its nodes insert an effect at that point.
 //! - Drag from a port onto a port or body of a node of the opposite direction to link the two
 //!   nodes, channels matched automatically (klangd does not link individual port pairs yet).
 //! - Click a wire to select it, then press Delete (or its Unlink button) to disconnect.
@@ -12,14 +21,25 @@
 use std::collections::{HashMap, HashSet};
 
 use cpui::accesskit::Role;
-use cpui::{Color, Font, FontWeight, Key, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui};
-use klang_protocol::{LinkId, NodeId, NodeKind, PortDirection, PortId, VirtualNodeKind};
+use cpui::{
+    Color, Font, FontWeight, IconName, Key, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui,
+};
+use klang_protocol::{
+    DspEffectParams, DspSlot, LinkId, NodeId, NodeKind, PortDirection, PortId, VirtualNodeKind,
+};
 
+use crate::dsp_drawer::{effect_presets, effect_title, render_dsp_drawer};
+use crate::mixer::{MixerAction, apply_actions};
 use crate::state::{PortGrouping, UiCommand, UiState};
 use crate::theme::strip_accent;
 use crate::widgets::{PillTone, fit_text, hline, idx_f32, pill};
 
 const NODE_W: f32 = 196.0;
+/// Width of an effect node.
+const FX_W: f32 = 104.0;
+/// Gap between an owner and its first effect node, and between chained effect nodes.
+const FX_GAP: f32 = 28.0;
+const FX_STEP: f32 = FX_W + FX_GAP;
 const HEADER_H: f32 = 30.0;
 const ROW_H: f32 = 20.0;
 const BODY_PAD: f32 = 6.0;
@@ -28,8 +48,12 @@ const OVERHANG: f32 = 6.0;
 const PORT_R: f32 = 4.5;
 const PORT_HIT: f32 = 9.0;
 const COL_GAP: f32 = 150.0;
+/// Clear space kept for wires in a column gap that also holds effect chains.
+const CHAIN_WIRE_ROOM: f32 = 90.0;
 const ROW_GAP: f32 = 18.0;
 const PAD: f32 = 36.0;
+/// Pointer travel that turns a press into a drag.
+const DRAG_SLOP: f32 = 4.0;
 
 /// Column a node is auto-placed in, following signal flow left to right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,20 +63,76 @@ enum Column {
     Sinks,
 }
 
+const fn col_index(column: Column) -> usize {
+    match column {
+        Column::Sources => 0,
+        Column::Klang => 1,
+        Column::Sinks => 2,
+    }
+}
+
+/// Side of its owner an effect chain is drawn on, following the audio through the insert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainSide {
+    Before,
+    After,
+}
+
+const fn chain_side(kind: NodeKind) -> Option<ChainSide> {
+    match kind {
+        NodeKind::VirtualSink | NodeKind::Source => Some(ChainSide::After),
+        NodeKind::VirtualSource | NodeKind::Sink => Some(ChainSide::Before),
+        NodeKind::StreamOut | NodeKind::StreamIn => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GraphPort {
     /// PipeWire ports behind this dot (several when bundled; empty when synthesized).
     ids: Vec<PortId>,
     label: String,
+    /// An internal hop of an effect chain, never linkable.
+    chain: bool,
+}
+
+impl GraphPort {
+    fn hop() -> Vec<Self> {
+        vec![Self {
+            ids: Vec::new(),
+            label: String::new(),
+            chain: true,
+        }]
+    }
+}
+
+/// A channel or device whose effect chain can be edited.
+#[derive(Debug, Clone)]
+struct ChainOwner {
+    /// `dsp.*` target: virtual node ID or device `node.name`.
+    target: String,
+    side: ChainSide,
+    len: usize,
+}
+
+/// One effect slot, drawn as its own node.
+#[derive(Debug, Clone)]
+struct FxNode {
+    target: String,
+    /// Index in the daemon's chain.
+    slot: usize,
+    /// Position along the drawn chain (differs from `slot` while a drag previews a reorder).
+    pos: usize,
+    slot_id: String,
+    detail: String,
+    bypassed: bool,
 }
 
 #[derive(Debug, Clone)]
 struct GraphNode {
+    /// PipeWire node; an effect node carries its owner's ID.
     id: NodeId,
     title: String,
     kind_label: &'static str,
-    /// Number of effects on the node's chain (channel or device FX).
-    fx: usize,
     color: Color,
     column: Column,
     order: u8,
@@ -60,6 +140,9 @@ struct GraphNode {
     outs: Vec<GraphPort>,
     x: f32,
     y: f32,
+    w: f32,
+    chain: Option<ChainOwner>,
+    fx: Option<FxNode>,
 }
 
 impl GraphNode {
@@ -75,7 +158,7 @@ impl GraphNode {
         let y = self.y + HEADER_H + BODY_PAD + (idx_f32(idx) + 0.5) * ROW_H;
         match dir {
             PortDirection::Input => (self.x, y),
-            PortDirection::Output => (self.x + NODE_W, y),
+            PortDirection::Output => (self.x + self.w, y),
         }
     }
 
@@ -86,12 +169,21 @@ impl GraphNode {
         }
     }
 
+    fn has_real_ports(&self, dir: PortDirection) -> bool {
+        self.ports(dir).iter().any(|p| !p.chain)
+    }
+
     fn contains(&self, (x, y): (f32, f32)) -> bool {
-        x >= self.x && x <= self.x + NODE_W && y >= self.y && y <= self.y + self.height()
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.height()
     }
 
     fn in_header(&self, (x, y): (f32, f32)) -> bool {
-        x >= self.x && x <= self.x + NODE_W && y >= self.y && y <= self.y + HEADER_H
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + HEADER_H
+    }
+
+    /// Hit area of an effect node's bypass dot.
+    fn in_bypass_dot(&self, (x, y): (f32, f32)) -> bool {
+        x >= self.x && x <= self.x + 24.0 && y >= self.y && y <= self.y + HEADER_H
     }
 }
 
@@ -109,6 +201,8 @@ struct Wire {
     to: PortRef,
     links: Vec<LinkId>,
     color: Color,
+    /// A hop inside an effect chain (not a PipeWire link).
+    chain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +211,8 @@ struct Graph {
     wires: Vec<Wire>,
     width: f32,
     height: f32,
+    /// Auto-layout left edge of each column.
+    col_x: [f32; 3],
 }
 
 fn kind_color(kind: NodeKind) -> Color {
@@ -146,6 +242,29 @@ fn channel_label(channel: Option<&str>, name: &str) -> String {
     )
 }
 
+/// Short summary shown in an effect node's body.
+fn effect_detail(effect: &DspEffectParams) -> String {
+    match effect {
+        DspEffectParams::ParametricEq { bands, .. } => format!("{} bands", bands.len()),
+        DspEffectParams::NoiseSuppression { mix, .. } => format!("{:.0}% mix", mix * 100.0),
+        DspEffectParams::NoiseGate { threshold_db, .. } => {
+            format!("{:.0} dB", threshold_db.get())
+        }
+        DspEffectParams::Compressor {
+            threshold_db,
+            ratio,
+            ..
+        } => format!("{:.0} dB · {ratio:.1}:1", threshold_db.get()),
+        DspEffectParams::Limiter { ceiling_db, .. } => format!("{:+.1} dB", ceiling_db.get()),
+        DspEffectParams::DeEsser { freq_hz, .. } => format!("{:.1} kHz", freq_hz / 1_000.0),
+        DspEffectParams::External { plugin_id, .. } => plugin_id
+            .rsplit(['/', '.', ':'])
+            .next()
+            .unwrap_or(plugin_id)
+            .to_owned(),
+    }
+}
+
 /// Synthesized channel names when `klangd` reported no ports for a node.
 fn synth_ports(channels: u16) -> Vec<GraphPort> {
     let names: &[&str] = match channels {
@@ -160,6 +279,7 @@ fn synth_ports(channels: u16) -> Vec<GraphPort> {
         .map(|n| GraphPort {
             ids: Vec::new(),
             label: (*n).to_owned(),
+            chain: false,
         })
         .collect()
 }
@@ -176,67 +296,51 @@ fn bundle(ports: Vec<GraphPort>, label: &str) -> Vec<GraphPort> {
         } else {
             format!("{label} · {n} ch")
         },
+        chain: false,
     }]
 }
 
+/// Left edge of the effect node at `pos` in a chain of `len` beside an owner at `ox`, `ow` wide.
+fn chain_x(ox: f32, ow: f32, side: ChainSide, len: usize, pos: usize) -> f32 {
+    match side {
+        ChainSide::After => ox + ow + FX_GAP + idx_f32(pos) * FX_STEP,
+        ChainSide::Before => ox - idx_f32(len.saturating_sub(pos)) * FX_STEP,
+    }
+}
+
 impl Graph {
-    fn build(state: &UiState) -> Self {
+    fn build(state: &UiState, drag: Option<&FxDrag>) -> Self {
         let grouping = state.patchbay.grouping;
         let mut nodes: Vec<GraphNode> = Vec::new();
 
         // Klang virtual nodes carry the strip colour and label even when also in `nodes`.
-        let virtual_by_node: HashMap<NodeId, &klang_protocol::VirtualNodeInfo> = state
+        let virtual_ids: HashSet<NodeId> = state
             .virtual_nodes
             .iter()
-            .filter_map(|v| v.node_id.map(|id| (id, v)))
+            .filter_map(|v| v.node_id)
             .collect();
         let mut seen: HashSet<NodeId> = HashSet::new();
-        let mut push = |id: NodeId, title: &str, kind: NodeKind, color: Color, channels: u16| {
+        let mut push = |id: NodeId,
+                        title: &str,
+                        kind: NodeKind,
+                        color: Color,
+                        channels: u16,
+                        chain: (&str, usize)| {
             if !seen.insert(id) {
                 return;
             }
             let (kind_label, column, order) = kind_meta(kind);
-            let mut ins = Vec::new();
-            let mut outs = Vec::new();
-            for p in state.ports.iter().filter(|p| p.node_id == id) {
-                let gp = GraphPort {
-                    ids: vec![p.id],
-                    label: channel_label(p.channel.as_deref(), &p.name),
-                };
-                match p.direction {
-                    PortDirection::Input => ins.push(gp),
-                    PortDirection::Output => outs.push(gp),
-                }
-            }
-            if ins.is_empty() && outs.is_empty() {
-                let has_in = !matches!(kind, NodeKind::Source | NodeKind::StreamOut);
-                let has_out = !matches!(kind, NodeKind::Sink | NodeKind::StreamIn);
-                if has_in {
-                    ins = synth_ports(channels);
-                }
-                if has_out {
-                    outs = synth_ports(channels);
-                }
-            }
-            if grouping == PortGrouping::Bundled {
-                ins = bundle(ins, "in");
-                outs = bundle(outs, "out");
-            }
-            let fx = virtual_by_node.get(&id).map_or_else(
-                || {
-                    state
-                        .nodes
-                        .iter()
-                        .find(|n| n.id == id)
-                        .map_or(0, |n| n.dsp_chain.len())
-                },
-                |v| v.dsp_chain.len(),
-            );
+            let (ins, outs) = node_ports(state, id, kind, channels, grouping);
+            let (target, len) = chain;
+            let owner = chain_side(kind).map(|side| ChainOwner {
+                target: target.to_owned(),
+                side,
+                len,
+            });
             nodes.push(GraphNode {
                 id,
                 title: title.to_owned(),
                 kind_label,
-                fx,
                 color,
                 column,
                 order,
@@ -244,6 +348,9 @@ impl Graph {
                 outs,
                 x: 0.0,
                 y: 0.0,
+                w: NODE_W,
+                chain: owner,
+                fx: None,
             });
         };
 
@@ -253,36 +360,60 @@ impl Graph {
                     VirtualNodeKind::Sink => NodeKind::VirtualSink,
                     VirtualNodeKind::Source => NodeKind::VirtualSource,
                 };
+                let color = strip_accent(v.color.as_deref());
                 push(
                     id,
                     &v.label,
                     kind,
-                    strip_accent(v.color.as_deref()),
+                    color,
                     v.channels,
+                    (&v.id, v.dsp_chain.len()),
                 );
             }
         }
         for n in &state.nodes {
-            if virtual_by_node.contains_key(&n.id) {
+            if virtual_ids.contains(&n.id) {
                 continue;
             }
-            push(n.id, &n.label, n.kind, kind_color(n.kind), n.channels);
+            let chain = (n.name.as_str(), n.dsp_chain.len());
+            push(
+                n.id,
+                &n.label,
+                n.kind,
+                kind_color(n.kind),
+                n.channels,
+                chain,
+            );
         }
 
-        let (width, height) = layout(&mut nodes, state);
-        let wires = build_wires(state, &nodes);
+        for oi in 0..nodes.len() {
+            let target = nodes
+                .get(oi)
+                .and_then(|n| n.chain.as_ref())
+                .map(|c| c.target.as_str());
+            if let Some(slots) = target.and_then(|t| chain_slots(state, t)) {
+                add_chain(&mut nodes, oi, slots, drag);
+            }
+        }
+        let (width, height, col_x) = layout(&mut nodes, state, drag);
+        let mut wires = build_wires(state, &nodes);
+        wires.extend(chain_wires(&nodes));
         Self {
             nodes,
             wires,
             width,
             height,
+            col_x,
         }
     }
 
     fn port_at(&self, p: (f32, f32)) -> Option<PortRef> {
         for (ni, node) in self.nodes.iter().enumerate().rev() {
             for dir in [PortDirection::Input, PortDirection::Output] {
-                for pi in 0..node.ports(dir).len() {
+                for (pi, port) in node.ports(dir).iter().enumerate() {
+                    if port.chain {
+                        continue;
+                    }
                     let (px, py) = node.port_pos(dir, pi);
                     if (p.0 - px).abs() <= PORT_HIT && (p.1 - py).abs() <= PORT_HIT * 0.9 {
                         return Some(PortRef {
@@ -310,10 +441,12 @@ impl Graph {
         Some(bezier(a, b))
     }
 
+    /// The selectable (PipeWire link) wire nearest `p`; chain hops are not selectable.
     fn wire_at(&self, p: (f32, f32)) -> Option<usize> {
         self.wires
             .iter()
             .enumerate()
+            .filter(|(_, w)| !w.chain)
             .filter_map(|(i, w)| {
                 let d = bezier_distance(self.wire_points(w)?, p);
                 (d < 6.0).then_some((i, d))
@@ -336,8 +469,12 @@ impl Graph {
         // rejected by klangd), so a port-to-port drag connects the two nodes.
         let out_node = self.nodes.get(out.node)?;
         let in_node = self.nodes.get(inp.node)?;
-        out_node.outs.get(out.port)?;
-        in_node.ins.get(inp.port)?;
+        let out_port = out_node.outs.get(out.port)?;
+        let in_port = in_node.ins.get(inp.port)?;
+        // Effect nodes stand for their owner: never link a chain to itself or to a hop.
+        if out_port.chain || in_port.chain || out_node.id == in_node.id {
+            return None;
+        }
         Some(UiCommand::LinkNodes {
             output_node: out_node.id,
             input_node: in_node.id,
@@ -348,36 +485,250 @@ impl Graph {
     fn connect_node(&self, a: PortRef, node: usize) -> Option<UiCommand> {
         let src = self.nodes.get(a.node)?;
         let dst = self.nodes.get(node)?;
-        if a.node == node {
+        if a.node == node || src.id == dst.id || src.ports(a.dir).get(a.port)?.chain {
             return None;
         }
         match a.dir {
-            PortDirection::Output if !dst.ins.is_empty() => Some(UiCommand::LinkNodes {
-                output_node: src.id,
-                input_node: dst.id,
-            }),
-            PortDirection::Input if !dst.outs.is_empty() => Some(UiCommand::LinkNodes {
-                output_node: dst.id,
-                input_node: src.id,
-            }),
+            PortDirection::Output if dst.has_real_ports(PortDirection::Input) => {
+                Some(UiCommand::LinkNodes {
+                    output_node: src.id,
+                    input_node: dst.id,
+                })
+            }
+            PortDirection::Input if dst.has_real_ports(PortDirection::Output) => {
+                Some(UiCommand::LinkNodes {
+                    output_node: dst.id,
+                    input_node: src.id,
+                })
+            }
             PortDirection::Output | PortDirection::Input => None,
         }
     }
+
+    /// The chain owner node whose chain is `target`.
+    fn owner_of(&self, target: &str) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|n| n.chain.as_ref().is_some_and(|c| c.target == target))
+    }
+
+    /// Slot IDs of `owner`'s chain in daemon order.
+    fn chain_slot_ids(&self, owner: NodeId) -> Vec<String> {
+        let mut slots: Vec<(usize, &str)> = self
+            .nodes
+            .iter()
+            .filter(|n| n.id == owner)
+            .filter_map(|n| n.fx.as_ref().map(|f| (f.slot, f.slot_id.as_str())))
+            .collect();
+        slots.sort_unstable();
+        slots.into_iter().map(|(_, id)| id.to_owned()).collect()
+    }
+
+    /// Chain position whose resting place is nearest a dragged effect node's left edge `x`.
+    fn nearest_chain_pos(&self, owner: NodeId, x: f32) -> usize {
+        let Some((n, c)) = self
+            .nodes
+            .iter()
+            .find_map(|n| n.chain.as_ref().filter(|_| n.id == owner).map(|c| (n, c)))
+        else {
+            return 0;
+        };
+        (0..c.len)
+            .min_by(|&a, &b| {
+                let da = (chain_x(n.x, n.w, c.side, c.len, a) - x).abs();
+                let db = (chain_x(n.x, n.w, c.side, c.len, b) - x).abs();
+                da.total_cmp(&db)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Node to scroll to when opening `target`'s chain: its rightmost node, so the chain and
+    /// owner end up in view when scrolling right from the default (left) position.
+    fn reveal_node(&self, target: &str) -> Option<usize> {
+        let oi = self.owner_of(target)?;
+        let owner = self.nodes.get(oi)?;
+        let chain = owner.chain.as_ref()?;
+        if chain.side == ChainSide::Before || chain.len == 0 {
+            return Some(oi);
+        }
+        let last = chain.len.saturating_sub(1);
+        self.nodes
+            .iter()
+            .position(|n| n.id == owner.id && n.fx.as_ref().is_some_and(|f| f.pos == last))
+    }
+
+    /// Insertion index and centre of each `+` chip along the chain of node `oi`.
+    fn insert_points(&self, oi: usize) -> Vec<(usize, (f32, f32))> {
+        let Some(owner) = self.nodes.get(oi) else {
+            return Vec::new();
+        };
+        let Some(c) = &owner.chain else {
+            return Vec::new();
+        };
+        let y = owner.y + HEADER_H / 2.0;
+        (0..=c.len)
+            .map(|j| {
+                let x = chain_x(owner.x, owner.w, c.side, c.len, j) - FX_GAP / 2.0;
+                (j, (x, y))
+            })
+            .collect()
+    }
 }
 
-/// Assigns positions: remembered ones first, auto-layout columns for the rest.
-fn layout(nodes: &mut [GraphNode], state: &UiState) -> (f32, f32) {
-    let mut order: Vec<usize> = (0..nodes.len()).collect();
+/// A node's port dots: PipeWire ports by direction, synthesized when none are known yet.
+fn node_ports(
+    state: &UiState,
+    id: NodeId,
+    kind: NodeKind,
+    channels: u16,
+    grouping: PortGrouping,
+) -> (Vec<GraphPort>, Vec<GraphPort>) {
+    let mut ins = Vec::new();
+    let mut outs = Vec::new();
+    for p in state.ports.iter().filter(|p| p.node_id == id) {
+        let gp = GraphPort {
+            ids: vec![p.id],
+            label: channel_label(p.channel.as_deref(), &p.name),
+            chain: false,
+        };
+        match p.direction {
+            PortDirection::Input => ins.push(gp),
+            PortDirection::Output => outs.push(gp),
+        }
+    }
+    if ins.is_empty() && outs.is_empty() {
+        let has_in = !matches!(kind, NodeKind::Source | NodeKind::StreamOut);
+        let has_out = !matches!(kind, NodeKind::Sink | NodeKind::StreamIn);
+        if has_in {
+            ins = synth_ports(channels);
+        }
+        if has_out {
+            outs = synth_ports(channels);
+        }
+    }
+    if grouping == PortGrouping::Bundled {
+        ins = bundle(ins, "in");
+        outs = bundle(outs, "out");
+    }
+    (ins, outs)
+}
+
+/// The effect chain behind a `dsp.*` target: virtual node ID or device `node.name`.
+fn chain_slots<'s>(state: &'s UiState, target: &str) -> Option<&'s [DspSlot]> {
+    if let Some(v) = state.virtual_nodes.iter().find(|v| v.id == target) {
+        return Some(&v.dsp_chain);
+    }
+    state
+        .nodes
+        .iter()
+        .find(|n| n.name == target)
+        .map(|n| n.dsp_chain.as_slice())
+}
+
+/// Appends one effect node per slot of `nodes[oi]`'s chain, and moves the owner's ports on the
+/// chain side to the chain's outer end so links to the owner are drawn from the last effect.
+fn add_chain(nodes: &mut Vec<GraphNode>, oi: usize, slots: &[DspSlot], drag: Option<&FxDrag>) {
+    let len = slots.len();
+    let Some(owner) = nodes.get_mut(oi) else {
+        return;
+    };
+    let Some(chain) = owner.chain.clone() else {
+        return;
+    };
+    if len == 0 {
+        return;
+    }
+    let mut outer = Some(match chain.side {
+        ChainSide::After => std::mem::replace(&mut owner.outs, GraphPort::hop()),
+        ChainSide::Before => std::mem::replace(&mut owner.ins, GraphPort::hop()),
+    });
+    let (id, color, column, order) = (owner.id, owner.color, owner.column, owner.order);
+    let mut drawn: Vec<usize> = (0..len).collect();
+    if let Some(d) = drag.filter(|d| d.owner == id && d.from < len) {
+        let moved = drawn.remove(d.from);
+        drawn.insert(d.to.min(drawn.len()), moved);
+    }
+    for (pos, slot_idx) in drawn.into_iter().enumerate() {
+        let Some(slot) = slots.get(slot_idx) else {
+            continue;
+        };
+        let is_outer = match chain.side {
+            ChainSide::After => pos.saturating_add(1) == len,
+            ChainSide::Before => pos == 0,
+        };
+        let real = if is_outer { outer.take() } else { None };
+        let (ins, outs) = match chain.side {
+            ChainSide::After => (GraphPort::hop(), real.unwrap_or_else(GraphPort::hop)),
+            ChainSide::Before => (real.unwrap_or_else(GraphPort::hop), GraphPort::hop()),
+        };
+        nodes.push(GraphNode {
+            id,
+            title: effect_title(&slot.effect).to_owned(),
+            kind_label: "",
+            color,
+            column,
+            order,
+            ins,
+            outs,
+            x: 0.0,
+            y: 0.0,
+            w: FX_W,
+            chain: None,
+            fx: Some(FxNode {
+                target: chain.target.clone(),
+                slot: slot_idx,
+                pos,
+                slot_id: slot.slot_id.clone(),
+                detail: effect_detail(&slot.effect),
+                bypassed: slot.bypassed,
+            }),
+        });
+    }
+}
+
+/// Auto-layout left edge of each column, widening gaps that hold effect chains.
+fn column_x(nodes: &[GraphNode]) -> [f32; 3] {
+    let mut after = [0_usize; 3];
+    let mut before = [0_usize; 3];
+    for n in nodes {
+        let Some(c) = &n.chain else { continue };
+        let side = match c.side {
+            ChainSide::After => &mut after,
+            ChainSide::Before => &mut before,
+        };
+        if let Some(m) = side.get_mut(col_index(n.column)) {
+            *m = (*m).max(c.len);
+        }
+    }
+    let gap = |left: usize, right: usize| {
+        let chained = left.saturating_add(right);
+        if chained == 0 {
+            COL_GAP
+        } else {
+            (idx_f32(chained) * FX_STEP + CHAIN_WIRE_ROOM).max(COL_GAP)
+        }
+    };
+    let [a0, a1, _] = after;
+    let [b0, b1, b2] = before;
+    let x0 = PAD + idx_f32(b0) * FX_STEP;
+    let x1 = x0 + NODE_W + gap(a0, b1);
+    let x2 = x1 + NODE_W + gap(a1, b2);
+    [x0, x1, x2]
+}
+
+/// Assigns positions: remembered ones first, auto-layout columns for the rest, effect nodes
+/// beside their owners.
+fn layout(nodes: &mut [GraphNode], state: &UiState, drag: Option<&FxDrag>) -> (f32, f32, [f32; 3]) {
+    let col_x = column_x(nodes);
+    let mut order: Vec<usize> = (0..nodes.len())
+        .filter(|&i| nodes.get(i).is_some_and(|n| n.fx.is_none()))
+        .collect();
     order.sort_by_key(|&i| nodes.get(i).map(|n| (n.column, n.order)));
     let mut col_y = [PAD + 8.0; 3];
     for i in order {
         let Some(n) = nodes.get_mut(i) else { continue };
-        let col = match n.column {
-            Column::Sources => 0,
-            Column::Klang => 1,
-            Column::Sinks => 2,
-        };
-        let auto_x = PAD + idx_f32(col) * (NODE_W + COL_GAP);
+        let col = col_index(n.column);
+        let auto_x = col_x.get(col).copied().unwrap_or(PAD);
         let slot = col_y.get_mut(col);
         let auto_y = slot.as_deref().copied().unwrap_or(PAD);
         if let Some(y) = slot {
@@ -392,21 +743,48 @@ fn layout(nodes: &mut [GraphNode], state: &UiState) -> (f32, f32) {
         n.x = x;
         n.y = y;
     }
+    place_effects(nodes, drag);
     let width = nodes
         .iter()
-        .map(|n| n.x + NODE_W + OVERHANG)
+        .map(|n| n.x + n.w + OVERHANG)
         .fold(0.0, f32::max)
         + PAD;
     let height = nodes.iter().map(|n| n.y + n.height()).fold(0.0, f32::max) + PAD;
-    (width, height)
+    (width, height, col_x)
+}
+
+/// Lines effect nodes up beside their owner in drawn order; a dragged one follows the pointer.
+fn place_effects(nodes: &mut [GraphNode], drag: Option<&FxDrag>) {
+    let owners: HashMap<NodeId, (f32, f32, f32, ChainSide, usize)> = nodes
+        .iter()
+        .filter_map(|n| {
+            let c = n.chain.as_ref()?;
+            Some((n.id, (n.x, n.y, n.w, c.side, c.len)))
+        })
+        .collect();
+    for n in &mut *nodes {
+        let Some(fx) = &n.fx else { continue };
+        let Some(&(ox, oy, ow, side, len)) = owners.get(&n.id) else {
+            continue;
+        };
+        n.x = chain_x(ox, ow, side, len, fx.pos);
+        n.y = oy;
+        if let Some(d) = drag.filter(|d| d.moved && d.owner == n.id && d.from == fx.slot) {
+            n.x = d.x;
+        }
+    }
 }
 
 fn build_wires(state: &UiState, nodes: &[GraphNode]) -> Vec<Wire> {
-    let node_idx: HashMap<NodeId, usize> =
-        nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    // Node that draws a PipeWire node's real ports per direction (the owner, or the outer
+    // effect node of its chain).
+    let mut holder: HashMap<(NodeId, PortDirection), usize> = HashMap::new();
     let mut port_idx: HashMap<PortId, (usize, PortDirection, usize)> = HashMap::new();
     for (ni, n) in nodes.iter().enumerate() {
         for dir in [PortDirection::Input, PortDirection::Output] {
+            if n.has_real_ports(dir) {
+                holder.entry((n.id, dir)).or_insert(ni);
+            }
             for (pi, p) in n.ports(dir).iter().enumerate() {
                 for id in &p.ids {
                     port_idx.insert(*id, (ni, dir, pi));
@@ -424,8 +802,8 @@ fn build_wires(state: &UiState, nodes: &[GraphNode]) -> Vec<Wire> {
                 port: pi,
             });
         }
-        let ni = *node_idx.get(&node)?;
-        (!nodes.get(ni)?.ports(dir).is_empty()).then_some(PortRef {
+        let ni = *holder.get(&(node, dir))?;
+        Some(PortRef {
             node: ni,
             dir,
             port: 0,
@@ -452,7 +830,50 @@ fn build_wires(state: &UiState, nodes: &[GraphNode]) -> Vec<Wire> {
             to,
             links: vec![link.id],
             color,
+            chain: false,
         });
+    }
+    wires
+}
+
+/// The serial hops of every effect chain, owner included.
+fn chain_wires(nodes: &[GraphNode]) -> Vec<Wire> {
+    let mut wires = Vec::new();
+    for (oi, owner) in nodes.iter().enumerate() {
+        let Some(chain) = &owner.chain else { continue };
+        let mut fx: Vec<(usize, usize)> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.id == owner.id)
+            .filter_map(|(i, n)| n.fx.as_ref().map(|f| (f.pos, i)))
+            .collect();
+        if fx.is_empty() {
+            continue;
+        }
+        fx.sort_unstable();
+        let mut seq: Vec<usize> = fx.into_iter().map(|(_, i)| i).collect();
+        match chain.side {
+            ChainSide::After => seq.insert(0, oi),
+            ChainSide::Before => seq.push(oi),
+        }
+        for pair in seq.windows(2) {
+            let &[a, b] = pair else { continue };
+            wires.push(Wire {
+                from: PortRef {
+                    node: a,
+                    dir: PortDirection::Output,
+                    port: 0,
+                },
+                to: PortRef {
+                    node: b,
+                    dir: PortDirection::Input,
+                    port: 0,
+                },
+                links: Vec::new(),
+                color: owner.color,
+                chain: true,
+            });
+        }
     }
     wires
 }
@@ -488,6 +909,25 @@ fn wire_path(p: [(f32, f32); 4]) -> Path {
     path
 }
 
+/// An effect node held by the pointer: a click opens it, a drag along the chain reorders.
+#[derive(Debug, Clone)]
+struct FxDrag {
+    /// PipeWire node owning the chain.
+    owner: NodeId,
+    target: String,
+    /// Daemon chain index of the held effect.
+    from: usize,
+    /// Chain position it would drop at.
+    to: usize,
+    grab_dx: f32,
+    start_x: f32,
+    /// Current left edge of the held node.
+    x: f32,
+    moved: bool,
+    /// Chain slot IDs in daemon order when the press started.
+    slot_ids: Vec<String>,
+}
+
 /// Per-view pointer interaction kept across frames.
 #[derive(Debug, Clone, Default)]
 struct Interaction {
@@ -495,17 +935,31 @@ struct Interaction {
     armed: Option<PortRef>,
     /// Node being moved and the grab offset inside it.
     moving: Option<(NodeId, f32, f32)>,
+    /// Node header pressed and where, until the pointer travels far enough to move it.
+    press: Option<(usize, (f32, f32))>,
+    /// Effect node held by the pointer.
+    fx_drag: Option<FxDrag>,
     /// Links behind the selected wire.
     selected: Vec<LinkId>,
     /// Window-space origin of the canvas from the previous frame.
     origin: (f32, f32),
+    /// Node to scroll into view this frame.
+    reveal: Option<usize>,
 }
 
-/// Renders the Patchbay node graph.
+/// Mouse button state for one frame.
+#[derive(Debug, Clone, Copy)]
+struct Buttons {
+    pressed: bool,
+    released: bool,
+    down: bool,
+}
+
+/// Renders the Patchbay node graph with the effects panel docked under it.
 pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
     let mut it = ui.local_mut("patchbay", Interaction::default, |i| i.clone());
-    let before = Graph::build(state);
+    let before = Graph::build(state, it.fx_drag.as_ref());
     if it.armed.is_some_and(|a| a.node >= before.nodes.len()) {
         it.armed = None;
     }
@@ -513,49 +967,81 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
         .input()
         .pointer
         .map(|(x, y)| (x - it.origin.0, y - it.origin.1));
-    let mut commands = Vec::new();
+    let mut actions = Vec::new();
 
-    handle_pointer(state, &before, pointer, &mut it, &mut commands, ui);
+    handle_pointer(state, &before, pointer, &mut it, &mut actions, ui);
     // Rebuild so a node moved this frame is drawn at its new position.
-    let graph = Graph::build(state);
-    let hovered_wire = pointer.and_then(|p| graph.wire_at(p));
+    let graph = Graph::build(state, it.fx_drag.as_ref());
+    it.reveal = state
+        .patchbay
+        .reveal
+        .take()
+        .and_then(|target| graph.reveal_node(&target));
 
     ui.column().fill().bg(theme.background).children(|ui| {
-        render_toolbar(state, &graph, &theme, &it, &mut commands, ui);
+        render_toolbar(state, &graph, &theme, &it, &mut actions, ui);
         hline(&theme, ui);
-        ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
-            let ((), resp) = ui
-                .stack()
-                .w(graph.width.max(400.0))
-                .h(graph.height.max(300.0))
-                .children_with_response(|ui| {
-                    render_wires(&graph, &theme, pointer, hovered_wire, &it, ui);
-                    render_column_labels(&graph, &theme, ui);
-                    for idx in 0..graph.nodes.len() {
-                        ui.key(("pb-node", idx), |ui| {
-                            render_node(state, &graph, idx, &theme, pointer, &it, ui);
-                        });
-                    }
-                    if render_unlink_button(&graph, &it, ui) {
-                        commands.extend(it.selected.drain(..).map(UiCommand::UnlinkLink));
-                    }
-                });
-            let rect = resp.rect();
-            it.origin = (rect.x, rect.y);
-        });
+        render_canvas(state, &graph, &theme, pointer, &mut it, &mut actions, ui);
+        if state.dsp_drawer_open
+            && let Some(target) = state.fx_target()
+        {
+            hline(&theme, ui);
+            render_dsp_drawer(state, &target, &theme, &mut actions, ui);
+        }
     });
 
     if (ui.key_pressed(Key::Delete) || ui.key_pressed(Key::Backspace)) && !it.selected.is_empty() {
-        commands.extend(it.selected.drain(..).map(UiCommand::UnlinkLink));
+        let unlinks = it.selected.drain(..).map(UiCommand::UnlinkLink);
+        actions.extend(unlinks.map(MixerAction::Command));
     }
     if ui.key_pressed(Key::Escape) {
-        it.armed = None;
-        it.selected.clear();
+        if it.armed.is_some() || !it.selected.is_empty() {
+            it.armed = None;
+            it.selected.clear();
+        } else if state.dsp_drawer_open {
+            actions.push(MixerAction::CloseEffects);
+        }
     }
     ui.local_mut("patchbay", Interaction::default, |i| *i = it);
-    for cmd in commands {
-        state.push_command(cmd);
-    }
+    apply_actions(state, actions);
+}
+
+fn render_canvas(
+    state: &UiState,
+    graph: &Graph,
+    theme: &Theme,
+    pointer: Option<(f32, f32)>,
+    it: &mut Interaction,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let hovered_wire = pointer.and_then(|p| graph.wire_at(p));
+    ui.scroll().both_axes().w_fill().h_fill().children(|ui| {
+        let ((), resp) = ui
+            .stack()
+            .w(graph.width.max(400.0))
+            .h(graph.height.max(300.0))
+            .children_with_response(|ui| {
+                render_wires(graph, theme, pointer, hovered_wire, it, ui);
+                render_column_labels(graph, theme, ui);
+                for idx in 0..graph.nodes.len() {
+                    ui.key(("pb-node", idx), |ui| {
+                        if graph.nodes.get(idx).is_some_and(|n| n.fx.is_some()) {
+                            render_fx_node(state, graph, idx, theme, pointer, it, ui);
+                        } else {
+                            render_node(state, graph, idx, theme, pointer, it, ui);
+                        }
+                    });
+                }
+                render_insert_chips(state, graph, it, actions, ui);
+                if render_unlink_button(graph, it, ui) {
+                    let unlinks = it.selected.drain(..).map(UiCommand::UnlinkLink);
+                    actions.extend(unlinks.map(MixerAction::Command));
+                }
+            });
+        let rect = resp.rect();
+        it.origin = (rect.x, rect.y);
+    });
 }
 
 fn handle_pointer(
@@ -563,64 +1049,162 @@ fn handle_pointer(
     graph: &Graph,
     pointer: Option<(f32, f32)>,
     it: &mut Interaction,
-    commands: &mut Vec<UiCommand>,
+    actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
     let input = ui.input();
-    let (pressed, released, down) = (input.pressed, input.released, input.down);
+    let buttons = Buttons {
+        pressed: input.pressed,
+        released: input.released,
+        down: input.down,
+    };
     let Some(p) = pointer else {
-        if released {
+        if buttons.released {
             it.armed = None;
             it.moving = None;
+            it.press = None;
+            it.fx_drag = None;
         }
         return;
     };
     // Ignore presses outside the canvas area (toolbar sits above it).
     let in_canvas = p.0 >= 0.0 && p.1 >= 0.0;
-
-    if pressed && in_canvas {
-        if let Some(port) = graph.port_at(p) {
-            it.armed = Some(port);
-        } else if let Some(ni) = graph.node_at(p) {
-            if let Some(n) = graph.nodes.get(ni)
-                && n.in_header(p)
-            {
-                it.moving = Some((n.id, p.0 - n.x, p.1 - n.y));
-            }
-        } else if let Some(wi) = graph.wire_at(p) {
-            it.selected = graph
-                .wires
-                .get(wi)
-                .map_or_else(Vec::new, |w| w.links.clone());
-        } else {
-            it.selected.clear();
-        }
+    if buttons.pressed && in_canvas {
+        on_press(graph, p, it, actions);
     }
-
-    if let Some((id, gx, gy)) = it.moving {
-        if down {
-            state
-                .patchbay
-                .positions
-                .insert(id, ((p.0 - gx).max(0.0), (p.1 - gy).max(0.0)));
-            ui.set_cursor(cpui::CursorIcon::Grabbing);
-        }
-        if released || !down {
-            it.moving = None;
-        }
-    }
+    drag_node(state, graph, p, it, buttons, ui);
+    drag_effect(state, graph, p, it, buttons, actions, ui);
 
     if let Some(from) = it.armed {
         ui.set_cursor(cpui::CursorIcon::Crosshair);
-        if released {
+        if buttons.released {
             let cmd = graph
                 .port_at(p)
                 .and_then(|to| graph.connect(from, to))
                 .or_else(|| graph.node_at(p).and_then(|n| graph.connect_node(from, n)));
-            commands.extend(cmd);
+            actions.extend(cmd.map(MixerAction::Command));
             it.armed = None;
         }
         ui.request_repaint();
+    }
+}
+
+fn on_press(graph: &Graph, p: (f32, f32), it: &mut Interaction, actions: &mut Vec<MixerAction>) {
+    if let Some(port) = graph.port_at(p) {
+        it.armed = Some(port);
+        return;
+    }
+    if let Some(ni) = graph.node_at(p) {
+        let Some(n) = graph.nodes.get(ni) else {
+            return;
+        };
+        if let Some(fx) = &n.fx {
+            if n.in_bypass_dot(p) {
+                actions.push(MixerAction::Command(UiCommand::ToggleEffectBypass {
+                    target: fx.target.clone(),
+                    slot_id: fx.slot_id.clone(),
+                }));
+            } else {
+                it.fx_drag = Some(FxDrag {
+                    owner: n.id,
+                    target: fx.target.clone(),
+                    from: fx.slot,
+                    to: fx.pos,
+                    grab_dx: p.0 - n.x,
+                    start_x: p.0,
+                    x: n.x,
+                    moved: false,
+                    slot_ids: graph.chain_slot_ids(n.id),
+                });
+            }
+        } else if n.in_header(p) {
+            it.moving = Some((n.id, p.0 - n.x, p.1 - n.y));
+            it.press = Some((ni, p));
+        }
+        return;
+    }
+    if let Some(wi) = graph.wire_at(p) {
+        it.selected = graph
+            .wires
+            .get(wi)
+            .map_or_else(Vec::new, |w| w.links.clone());
+    } else {
+        it.selected.clear();
+    }
+}
+
+/// Moves a node by its header once the pointer travels; a click opens its effects instead.
+fn drag_node(
+    state: &mut UiState,
+    graph: &Graph,
+    p: (f32, f32),
+    it: &mut Interaction,
+    buttons: Buttons,
+    ui: &mut Ui<'_>,
+) {
+    let Some((id, gx, gy)) = it.moving else {
+        return;
+    };
+    let travelled = it
+        .press
+        .is_none_or(|(_, at)| (p.0 - at.0).hypot(p.1 - at.1) > DRAG_SLOP);
+    if buttons.down && travelled {
+        it.press = None;
+        state
+            .patchbay
+            .positions
+            .insert(id, ((p.0 - gx).max(0.0), (p.1 - gy).max(0.0)));
+        ui.set_cursor(cpui::CursorIcon::Grabbing);
+    }
+    if buttons.released || !buttons.down {
+        if let Some((ni, _)) = it.press.take()
+            && let Some(chain) = graph.nodes.get(ni).and_then(|n| n.chain.as_ref())
+        {
+            state.open_chain(&chain.target);
+        }
+        it.moving = None;
+    }
+}
+
+/// Reorders a held effect node along its chain, or opens it on a click.
+fn drag_effect(
+    state: &mut UiState,
+    graph: &Graph,
+    p: (f32, f32),
+    it: &mut Interaction,
+    buttons: Buttons,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let Some(mut d) = it.fx_drag.take() else {
+        return;
+    };
+    if buttons.down {
+        if !d.moved && (p.0 - d.start_x).abs() > DRAG_SLOP {
+            d.moved = true;
+        }
+        if d.moved {
+            d.x = p.0 - d.grab_dx;
+            d.to = graph.nearest_chain_pos(d.owner, d.x);
+            ui.set_cursor(cpui::CursorIcon::Grabbing);
+            ui.request_repaint();
+        }
+    }
+    if buttons.down && !buttons.released {
+        it.fx_drag = Some(d);
+        return;
+    }
+    if d.moved && d.to != d.from && d.from < d.slot_ids.len() {
+        let mut slot_ids = d.slot_ids;
+        let held = slot_ids.remove(d.from);
+        slot_ids.insert(d.to.min(slot_ids.len()), held);
+        actions.push(MixerAction::Command(UiCommand::ReorderEffects {
+            target: d.target.clone(),
+            slot_ids,
+        }));
+        state.open_fx(&d.target, d.to);
+    } else {
+        state.open_fx(&d.target, d.from);
     }
 }
 
@@ -629,7 +1213,7 @@ fn render_toolbar(
     graph: &Graph,
     theme: &Theme,
     it: &Interaction,
-    commands: &mut Vec<UiCommand>,
+    actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
     ui.row()
@@ -642,7 +1226,9 @@ fn render_toolbar(
         .children(|ui| {
             ui.text("Patchbay").font_semibold();
             let links: usize = graph.wires.iter().map(|w| w.links.len()).sum();
-            ui.text(format!("{} nodes · {links} links", graph.nodes.len()))
+            let nodes = graph.nodes.iter().filter(|n| n.fx.is_none()).count();
+            let effects = graph.nodes.len().saturating_sub(nodes);
+            ui.text(format!("{nodes} nodes · {effects} effects · {links} links"))
                 .text_size(11)
                 .text_color(theme.muted_foreground);
             ui.row().w(8).children(|_| {});
@@ -660,7 +1246,7 @@ fn render_toolbar(
             }
             if ui
                 .button("Arrange")
-                .icon(cpui::IconName::Layers)
+                .icon(IconName::Layers)
                 .ghost()
                 .small()
                 .tooltip("Reset node positions to the automatic layout")
@@ -670,36 +1256,45 @@ fn render_toolbar(
             }
             if ui
                 .button("Refresh")
-                .icon(cpui::IconName::Refresh)
+                .icon(IconName::Refresh)
                 .ghost()
                 .small()
                 .icon_only()
                 .tooltip("Refresh graph from klangd")
                 .clicked()
             {
-                commands.push(UiCommand::Refresh);
+                actions.push(MixerAction::Command(UiCommand::Refresh));
             }
             ui.spacer();
-            let (hint, color) = if let Some(a) = it.armed {
-                let name = graph.nodes.get(a.node).map_or("", |n| n.title.as_str());
-                (
-                    format!("Linking from {name}: release on a port or node · Esc cancels"),
-                    theme.accent,
-                )
-            } else if !it.selected.is_empty() {
-                (
-                    "Press Delete or click Unlink to disconnect · Esc deselects".to_owned(),
-                    theme.accent,
-                )
-            } else {
-                (
-                    "Drag headers to move · drag port to port to link · click a wire to select"
-                        .to_owned(),
-                    theme.muted_foreground,
-                )
-            };
+            let (hint, color) = toolbar_hint(graph, it, theme);
             ui.text(hint).text_size(11).text_color(color);
         });
+}
+
+fn toolbar_hint(graph: &Graph, it: &Interaction, theme: &Theme) -> (String, Color) {
+    if let Some(a) = it.armed {
+        let name = graph.nodes.get(a.node).map_or("", |n| n.title.as_str());
+        (
+            format!("Linking from {name}: release on a port or node · Esc cancels"),
+            theme.accent,
+        )
+    } else if it.fx_drag.as_ref().is_some_and(|d| d.moved) {
+        (
+            "Release to reorder the effect chain".to_owned(),
+            theme.accent,
+        )
+    } else if !it.selected.is_empty() {
+        (
+            "Press Delete or click Unlink to disconnect · Esc deselects".to_owned(),
+            theme.accent,
+        )
+    } else {
+        (
+            "Click a channel or device for effects · drag effects to reorder · drag port to port to link"
+                .to_owned(),
+            theme.muted_foreground,
+        )
+    }
 }
 
 /// A small "Unlink" pill at the midpoint of the selected wire; returns `true` when clicked.
@@ -729,6 +1324,50 @@ fn render_unlink_button(graph: &Graph, it: &Interaction, ui: &mut Ui<'_>) -> boo
     clicked
 }
 
+/// `+` chips along the open chain, each inserting an effect at its position.
+fn render_insert_chips(
+    state: &UiState,
+    graph: &Graph,
+    it: &Interaction,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    if it.fx_drag.as_ref().is_some_and(|d| d.moved) || it.moving.is_some() {
+        return;
+    }
+    let Some(target) = state.fx_target().filter(|_| state.dsp_drawer_open) else {
+        return;
+    };
+    let Some(oi) = graph.owner_of(target.id) else {
+        return;
+    };
+    for (index, (cx, cy)) in graph.insert_points(oi) {
+        ui.key(("fx-insert", index), |ui| {
+            ui.row().offset(cx - 12.0, cy - 12.0).children(|ui| {
+                let trigger = ui
+                    .button("Insert effect")
+                    .icon(IconName::Plus)
+                    .small()
+                    .icon_only()
+                    .tooltip("Insert an effect here")
+                    .response();
+                ui.dropdown_menu(&trigger).children(|ui| {
+                    for (label, effect) in effect_presets() {
+                        if ui.menu_item(label).clicked() {
+                            actions.push(MixerAction::Command(UiCommand::AddEffect {
+                                target: target.id.to_owned(),
+                                effect,
+                                index: Some(index),
+                            }));
+                            actions.push(MixerAction::SelectSlot(index));
+                        }
+                    }
+                });
+            });
+        });
+    }
+}
+
 fn render_column_labels(graph: &Graph, theme: &Theme, ui: &mut Ui<'_>) {
     for (col, label) in [
         (Column::Sources, "SOURCES"),
@@ -736,13 +1375,12 @@ fn render_column_labels(graph: &Graph, theme: &Theme, ui: &mut Ui<'_>) {
         (Column::Sinks, "DESTINATIONS"),
     ] {
         // Label each column at the left edge of its auto-layout slot.
-        let x = PAD
-            + match col {
-                Column::Sources => 0.0,
-                Column::Klang => NODE_W + COL_GAP,
-                Column::Sinks => 2.0 * (NODE_W + COL_GAP),
-            };
-        if graph.nodes.iter().any(|n| n.column == col) {
+        let x = graph.col_x.get(col_index(col)).copied().unwrap_or(PAD);
+        if graph
+            .nodes
+            .iter()
+            .any(|n| n.column == col && n.fx.is_none())
+        {
             ui.row().offset(x, 14.0).children(|ui| {
                 ui.text(label)
                     .text_size(10)
@@ -792,8 +1430,10 @@ fn render_wires(
                 let Some(pts) = graph.wire_points(wire) else {
                     continue;
                 };
-                let selected = !it.selected.is_empty() && it.selected == wire.links;
-                let (width, color) = if selected {
+                let selected = !wire.chain && !it.selected.is_empty() && it.selected == wire.links;
+                let (width, color) = if wire.chain {
+                    (3.0, wire.color)
+                } else if selected {
                     (3.0, theme.foreground)
                 } else if hovered == Some(i) {
                     (3.0, wire.color.mix(theme.foreground, 0.3))
@@ -808,19 +1448,75 @@ fn render_wires(
         });
 }
 
-/// Paints the `FX n` badge (effects run on this node; edited in the mixer's effects drawer)
-/// ending at `right`, returning the width it takes including its gap (0 without effects).
-fn paint_fx_badge(p: &mut Painter<'_>, fx: usize, right: f32, accent: Color) -> f32 {
-    if fx == 0 {
-        return 0.0;
+/// What port dots need besides the node itself.
+struct PortPaint {
+    connected: HashSet<(PortDirection, usize)>,
+    hovered: Option<PortRef>,
+    hole: Color,
+    label: Color,
+}
+
+impl PortPaint {
+    fn new(graph: &Graph, idx: usize, pointer: Option<(f32, f32)>, theme: &Theme) -> Self {
+        let connected = graph
+            .wires
+            .iter()
+            .flat_map(|w| {
+                [
+                    (w.from.node, w.from.dir, w.from.port),
+                    (w.to.node, w.to.dir, w.to.port),
+                ]
+            })
+            .filter(|(n, _, _)| *n == idx)
+            .map(|(_, d, p)| (d, p))
+            .collect();
+        Self {
+            connected,
+            hovered: pointer
+                .and_then(|p| graph.port_at(p))
+                .filter(|p| p.node == idx),
+            hole: theme.surface,
+            label: theme.muted_foreground,
+        }
     }
-    let font = Font::ui(9.5).weight(FontWeight::SEMIBOLD);
-    let label = format!("FX {fx}");
-    let w = p.measure(font, &label) + 10.0;
-    let x = right - w;
-    p.rounded(Rect::new(x, 6.0, w, 15.0), 4.0, accent.alpha(0.18));
-    p.text(font, (x + 5.0, 7.5), &label, accent);
-    w + 6.0
+
+    /// Paints `node`'s port dots and labels, with the card's left edge at `x0`.
+    fn paint(&self, p: &mut Painter<'_>, node: &GraphNode, x0: f32) {
+        let font = Font::mono(10.0);
+        for dir in [PortDirection::Input, PortDirection::Output] {
+            for (pi, port) in node.ports(dir).iter().enumerate() {
+                let cy = HEADER_H + BODY_PAD + (idx_f32(pi) + 0.5) * ROW_H;
+                let cx = match dir {
+                    PortDirection::Input => x0,
+                    PortDirection::Output => x0 + node.w,
+                };
+                if port.chain {
+                    // Chain hops are always connected and never linkable.
+                    p.rounded(Rect::new(cx - 3.0, cy - 3.0, 6.0, 6.0), 3.0, node.color);
+                    continue;
+                }
+                let tx = match dir {
+                    PortDirection::Input => x0 + 10.0,
+                    PortDirection::Output => x0 + node.w - 10.0 - p.measure(font, &port.label),
+                };
+                p.text(font, (tx, cy - 7.0), &port.label, self.label);
+                let hot = self
+                    .hovered
+                    .is_some_and(|hp| hp.dir == dir && hp.port == pi);
+                let linked = self.connected.contains(&(dir, pi));
+                let r = if hot { PORT_R + 1.5 } else { PORT_R };
+                p.rounded(Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r), r, node.color);
+                if !linked && !hot {
+                    let ir = r - 1.75;
+                    p.rounded(
+                        Rect::new(cx - ir, cy - ir, 2.0 * ir, 2.0 * ir),
+                        ir,
+                        self.hole,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn render_node(
@@ -835,28 +1531,17 @@ fn render_node(
     let Some(node) = graph.nodes.get(idx) else {
         return;
     };
-    let connected: HashSet<(usize, PortDirection, usize)> = graph
-        .wires
-        .iter()
-        .flat_map(|w| {
-            [
-                (w.from.node, w.from.dir, w.from.port),
-                (w.to.node, w.to.dir, w.to.port),
-            ]
-        })
-        .filter(|(n, _, _)| *n == idx)
-        .collect();
-    let hovered_port = pointer
-        .and_then(|p| graph.port_at(p))
-        .filter(|p| p.node == idx);
+    let ports = PortPaint::new(graph, idx, pointer, theme);
     let drop_target = it.armed.is_some_and(|a| {
         a.node != idx
-            && pointer.is_some_and(|p| node.contains(p) || hovered_port.is_some())
+            && pointer.is_some_and(|p| node.contains(p) || ports.hovered.is_some())
             && graph.connect_node(a, idx).is_some()
     });
-    // Highlight the channel, or the device with FX open, that the effects drawer edits.
-    let selected = state.fx_target().and_then(|t| t.node_id) == Some(node.id);
-    let moving = it.moving.is_some_and(|(id, _, _)| id == node.id);
+    // Highlight the channel or device whose effects are open.
+    let selected = state.dsp_drawer_open
+        && node.chain.is_some()
+        && state.fx_target().and_then(|t| t.node_id) == Some(node.id);
+    let moving = it.moving.is_some_and(|(id, _, _)| id == node.id) && it.press.is_none();
     let h = node.height();
     let card = theme.surface;
     let border = if drop_target || moving {
@@ -866,15 +1551,11 @@ fn render_node(
     } else {
         theme.border_strong
     };
-    let armed_dir = it.armed.map(|a| a.dir);
-    let hole = theme.surface;
-    let fg = theme.foreground;
-    let muted = theme.muted_foreground;
-    let sep = theme.border;
-    let accent = theme.accent;
+    let (fg, muted, sep) = (theme.foreground, theme.muted_foreground, theme.border);
 
     ui.row().offset(node.x - OVERHANG, node.y).children(|ui| {
-        ui.canvas(NODE_W + 2.0 * OVERHANG, h)
+        let resp = ui
+            .canvas(node.w + 2.0 * OVERHANG, h)
             .aria_role(Role::Group)
             .aria_label(&node.title)
             .aria_value(format!(
@@ -885,8 +1566,9 @@ fn render_node(
             ))
             .paint(|p| {
                 let x0 = OVERHANG;
-                p.rounded(Rect::new(x0, 0.0, NODE_W, h), 7.0, border);
-                p.rounded(Rect::new(x0 + 1.0, 1.0, NODE_W - 2.0, h - 2.0), 6.0, card);
+                let w = node.w;
+                p.rounded(Rect::new(x0, 0.0, w, h), 7.0, border);
+                p.rounded(Rect::new(x0 + 1.0, 1.0, w - 2.0, h - 2.0), 6.0, card);
                 // Header: colour stripe, title, kind.
                 p.rounded(
                     Rect::new(x0 + 1.0, 1.0, 3.0, HEADER_H - 2.0),
@@ -896,43 +1578,105 @@ fn render_node(
                 let title_font = Font::ui(12.0).weight(FontWeight::SEMIBOLD);
                 let kind_font = Font::ui(10.0);
                 let kind_w = p.measure(kind_font, node.kind_label);
-                let badge_w = paint_fx_badge(p, node.fx, x0 + NODE_W - kind_w - 16.0, accent);
-                let title_room = NODE_W - kind_w - 30.0 - badge_w;
-                let title = fit_text(&node.title, title_room, |t| p.measure(title_font, t));
+                let title = fit_text(&node.title, w - kind_w - 30.0, |t| p.measure(title_font, t));
                 p.text(title_font, (x0 + 12.0, 7.0), title, fg);
                 p.text(
                     kind_font,
-                    (x0 + NODE_W - kind_w - 10.0, 9.0),
+                    (x0 + w - kind_w - 10.0, 9.0),
                     node.kind_label,
                     muted.alpha(0.8),
                 );
-                p.rect(Rect::new(x0 + 1.0, HEADER_H, NODE_W - 2.0, 1.0), sep);
-
-                let port_font = Font::mono(10.0);
-                for dir in [PortDirection::Input, PortDirection::Output] {
-                    for (pi, port) in node.ports(dir).iter().enumerate() {
-                        let cy = HEADER_H + BODY_PAD + (idx_f32(pi) + 0.5) * ROW_H;
-                        let (cx, tx) = match dir {
-                            PortDirection::Input => (x0, x0 + 10.0),
-                            PortDirection::Output => {
-                                let tw = p.measure(port_font, &port.label);
-                                (x0 + NODE_W, x0 + NODE_W - 10.0 - tw)
-                            }
-                        };
-                        p.text(port_font, (tx, cy - 7.0), &port.label, muted);
-                        let hot = hovered_port.is_some_and(|hp| hp.dir == dir && hp.port == pi)
-                            || (armed_dir.is_some_and(|d| d != dir)
-                                && hovered_port.is_some_and(|hp| hp.port == pi && hp.dir == dir));
-                        let linked = connected.contains(&(idx, dir, pi));
-                        let r = if hot { PORT_R + 1.5 } else { PORT_R };
-                        p.rounded(Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r), r, node.color);
-                        if !linked && !hot {
-                            let ir = r - 1.75;
-                            p.rounded(Rect::new(cx - ir, cy - ir, 2.0 * ir, 2.0 * ir), ir, hole);
-                        }
-                    }
-                }
+                p.rect(Rect::new(x0 + 1.0, HEADER_H, w - 2.0, 1.0), sep);
+                ports.paint(p, node, x0);
             });
+        if it.reveal == Some(idx) {
+            ui.scroll_into_view(&resp);
+        }
+    });
+}
+
+fn render_fx_node(
+    state: &UiState,
+    graph: &Graph,
+    idx: usize,
+    theme: &Theme,
+    pointer: Option<(f32, f32)>,
+    it: &Interaction,
+    ui: &mut Ui<'_>,
+) {
+    let Some(node) = graph.nodes.get(idx) else {
+        return;
+    };
+    let Some(fx) = &node.fx else {
+        return;
+    };
+    let ports = PortPaint::new(graph, idx, pointer, theme);
+    let open = state.dsp_drawer_open
+        && state.selected_dsp_slot == fx.slot
+        && state.fx_target().is_some_and(|t| t.id == fx.target);
+    let held = it
+        .fx_drag
+        .as_ref()
+        .is_some_and(|d| d.moved && d.owner == node.id && d.from == fx.slot);
+    let hovered = pointer.is_some_and(|p| node.contains(p));
+    let h = node.height();
+    let border = if held || open {
+        theme.accent
+    } else if hovered {
+        theme.border_strong.mix(theme.foreground, 0.25)
+    } else {
+        theme.border_strong
+    };
+    let card = theme.surface.mix(node.color, 0.1);
+    let dot = if fx.bypassed {
+        theme.border_strong
+    } else {
+        theme.success
+    };
+    let title_color = if fx.bypassed {
+        theme.muted_foreground
+    } else {
+        theme.foreground
+    };
+    let (muted, sep) = (theme.muted_foreground, theme.border);
+
+    ui.row().offset(node.x - OVERHANG, node.y).children(|ui| {
+        let resp = ui
+            .canvas(node.w + 2.0 * OVERHANG, h)
+            .aria_role(Role::Button)
+            .aria_label(format!("{} effect", node.title))
+            .aria_value(if fx.bypassed { "bypassed" } else { "active" })
+            .paint(|p| {
+                let x0 = OVERHANG;
+                let w = node.w;
+                p.rounded(Rect::new(x0, 0.0, w, h), 7.0, border);
+                p.rounded(Rect::new(x0 + 1.0, 1.0, w - 2.0, h - 2.0), 6.0, card);
+                p.rounded(
+                    Rect::new(x0 + 10.0, HEADER_H / 2.0 - 3.5, 7.0, 7.0),
+                    3.5,
+                    dot,
+                );
+                let title_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
+                let title = fit_text(&node.title, w - 34.0, |t| p.measure(title_font, t));
+                p.text(title_font, (x0 + 24.0, 8.0), title, title_color);
+                p.rect(Rect::new(x0 + 1.0, HEADER_H, w - 2.0, 1.0), sep);
+                let detail_font = Font::ui(10.0);
+                let room = if node.has_real_ports(PortDirection::Input)
+                    || node.has_real_ports(PortDirection::Output)
+                {
+                    w - 64.0
+                } else {
+                    w - 20.0
+                };
+                let detail = fit_text(&fx.detail, room, |t| p.measure(detail_font, t));
+                let dw = p.measure(detail_font, &detail);
+                let dy = HEADER_H + BODY_PAD + ROW_H / 2.0 - 7.0;
+                p.text(detail_font, (x0 + (w - dw) / 2.0, dy), &detail, muted);
+                ports.paint(p, node, x0);
+            });
+        if it.reveal == Some(idx) {
+            ui.scroll_into_view(&resp);
+        }
     });
 }
 
@@ -940,24 +1684,38 @@ fn render_node(
 mod tests {
     use super::*;
 
+    fn idx(graph: &Graph, id: u32) -> usize {
+        graph
+            .nodes
+            .iter()
+            .position(|n| n.id == NodeId(id) && n.fx.is_none())
+            .unwrap()
+    }
+
     #[test]
     fn graph_has_port_level_wires_for_every_demo_link() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state);
+        let graph = Graph::build(&state, None);
         let wired: usize = graph.wires.iter().map(|w| w.links.len()).sum();
         assert_eq!(wired, state.links.len());
         // Per-channel mode: each stereo link pair is two separate wires.
-        assert!(graph.wires.iter().all(|w| w.links.len() == 1));
+        assert!(
+            graph
+                .wires
+                .iter()
+                .filter(|w| !w.chain)
+                .all(|w| w.links.len() == 1)
+        );
     }
 
     #[test]
     fn bundled_mode_collapses_parallel_channel_links() {
         let mut state = UiState::demo_console();
         state.patchbay.grouping = PortGrouping::Bundled;
-        let graph = Graph::build(&state);
+        let graph = Graph::build(&state, None);
         let wired: usize = graph.wires.iter().map(|w| w.links.len()).sum();
         assert_eq!(wired, state.links.len());
-        assert!(graph.wires.len() < state.links.len());
+        assert!(graph.wires.iter().filter(|w| !w.chain).count() < state.links.len());
         assert!(
             graph
                 .nodes
@@ -969,27 +1727,26 @@ mod tests {
     #[test]
     fn auto_layout_follows_signal_flow_and_respects_moved_nodes() {
         let mut state = UiState::demo_console();
-        let graph = Graph::build(&state);
-        let x_of = |g: &Graph, id: u32| g.nodes.iter().find(|n| n.id == NodeId(id)).unwrap().x;
+        let graph = Graph::build(&state, None);
+        let x_of = |g: &Graph, id: u32| g.nodes[idx(g, id)].x;
         assert!(x_of(&graph, 10) < x_of(&graph, 101));
         assert!(x_of(&graph, 101) < x_of(&graph, 1));
         state.patchbay.positions.insert(NodeId(1), (5.0, 7.0));
-        let moved = Graph::build(&state);
+        let moved = Graph::build(&state, None);
         assert!((x_of(&moved, 1) - 5.0).abs() < 1e-6);
     }
 
     #[test]
     fn connect_requires_opposite_directions_on_different_nodes() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state);
-        let idx = |id: u32| graph.nodes.iter().position(|n| n.id == NodeId(id)).unwrap();
+        let graph = Graph::build(&state, None);
         let chromium_out = PortRef {
-            node: idx(16),
+            node: idx(&graph, 16),
             dir: PortDirection::Output,
             port: 0,
         };
         let music_in = PortRef {
-            node: idx(103),
+            node: idx(&graph, 103),
             dir: PortDirection::Input,
             port: 0,
         };
@@ -1003,7 +1760,7 @@ mod tests {
         ));
         assert!(graph.connect(chromium_out, chromium_out).is_none());
         assert!(matches!(
-            graph.connect_node(chromium_out, idx(103)),
+            graph.connect_node(chromium_out, idx(&graph, 103)),
             Some(UiCommand::LinkNodes { .. })
         ));
     }
@@ -1011,10 +1768,99 @@ mod tests {
     #[test]
     fn wire_hit_testing_finds_wires_near_the_curve() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state);
+        let graph = Graph::build(&state, None);
         let wire = &graph.wires[0];
         let mid = bezier_at(graph.wire_points(wire).unwrap(), 0.5);
         assert!(graph.wire_at((mid.0, mid.1 + 2.0)).is_some());
         assert_eq!(graph.wire_at((-500.0, -500.0)), None);
+    }
+
+    #[test]
+    fn effects_are_serial_nodes_on_the_insert_side_of_their_owner() {
+        let state = UiState::demo_console();
+        let graph = Graph::build(&state, None);
+        let fx_of = |id: u32| -> Vec<&GraphNode> {
+            let mut fx: Vec<&GraphNode> = graph
+                .nodes
+                .iter()
+                .filter(|n| n.id == NodeId(id) && n.fx.is_some())
+                .collect();
+            fx.sort_by_key(|n| n.fx.as_ref().unwrap().pos);
+            fx
+        };
+        let total: usize = state
+            .virtual_nodes
+            .iter()
+            .map(|v| v.dsp_chain.len())
+            .sum::<usize>()
+            + state.nodes.iter().map(|n| n.dsp_chain.len()).sum::<usize>();
+        assert_eq!(graph.nodes.iter().filter(|n| n.fx.is_some()).count(), total);
+        assert_eq!(graph.wires.iter().filter(|w| w.chain).count(), total);
+
+        // Virtual sink: effects after it, and its outgoing links leave from the last effect.
+        let desktop = &graph.nodes[idx(&graph, 101)];
+        let desktop_fx = fx_of(101);
+        assert!(desktop_fx.iter().all(|n| n.x > desktop.x + desktop.w));
+        assert!(desktop.outs.iter().all(|p| p.chain));
+        let last = desktop_fx.last().unwrap();
+        assert!(last.has_real_ports(PortDirection::Output));
+
+        // Virtual source (Mic) and output device (Headphones): effects before them.
+        let mic = &graph.nodes[idx(&graph, 104)];
+        assert!(fx_of(104).iter().all(|n| n.x + n.w < mic.x));
+        assert_eq!(fx_of(104).len(), 4);
+        let headphones = &graph.nodes[idx(&graph, 1)];
+        assert!(fx_of(1).iter().all(|n| n.x + n.w < headphones.x));
+
+        // A chain hop can't be linked, nor can an effect be linked to its own owner.
+        let hop = PortRef {
+            node: idx(&graph, 101),
+            dir: PortDirection::Output,
+            port: 0,
+        };
+        let music_in = PortRef {
+            node: idx(&graph, 103),
+            dir: PortDirection::Input,
+            port: 0,
+        };
+        assert!(graph.connect(hop, music_in).is_none());
+        assert!(
+            graph
+                .port_at(desktop.port_pos(PortDirection::Output, 0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dragging_an_effect_previews_the_new_order_and_insert_chips_span_the_chain() {
+        let state = UiState::demo_console();
+        let rest = Graph::build(&state, None);
+        let mic = idx(&rest, 104);
+        let drag = FxDrag {
+            owner: NodeId(104),
+            target: "mic".to_owned(),
+            from: 0,
+            to: 2,
+            grab_dx: 0.0,
+            start_x: 0.0,
+            x: 0.0,
+            moved: false,
+            slot_ids: rest.chain_slot_ids(NodeId(104)),
+        };
+        assert_eq!(drag.slot_ids.len(), 4);
+        let preview = Graph::build(&state, Some(&drag));
+        let first = preview
+            .nodes
+            .iter()
+            .find_map(|n| n.fx.as_ref().filter(|f| n.id == NodeId(104) && f.slot == 0))
+            .unwrap();
+        assert_eq!(first.pos, 2);
+
+        let chips = rest.insert_points(mic);
+        assert_eq!(chips.len(), 5);
+        assert!(chips.windows(2).all(|w| w[0].1.0 < w[1].1.0));
+        assert_eq!(rest.owner_of("mic"), Some(mic));
+        let third = chain_x(rest.nodes[mic].x, NODE_W, ChainSide::Before, 4, 2);
+        assert_eq!(rest.nearest_chain_pos(NodeId(104), third + 10.0), 2);
     }
 }

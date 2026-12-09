@@ -153,10 +153,10 @@ mod tests {
     }
 
     #[test]
-    fn dsp_drawer_scene_shows_eq_canvas_and_effect_controls() {
+    fn patchbay_effects_show_effect_nodes_eq_canvas_and_controls() {
         let mut state = UiState::demo_console();
         state.select_virtual_for_dsp("desktop");
-        state.view = ActiveView::Mixer;
+        state.view = ActiveView::Patchbay;
         let mut app = KlangApp::new(state);
         let mut target = Offscreen::new(1280.0, 820.0, 1.0).unwrap();
         let mut ctx = Context::new(dark_theme());
@@ -171,6 +171,11 @@ mod tests {
         assert!(
             tree.iter()
                 .any(|n| n.label.as_deref() == Some("Close effects"))
+        );
+        // The chain is drawn as effect nodes in the graph.
+        assert!(
+            tree.iter()
+                .any(|n| n.label.as_deref() == Some("Param EQ effect"))
         );
     }
 }
