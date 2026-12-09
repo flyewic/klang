@@ -35,10 +35,14 @@ pub use graph::{
     SetDefaultParams, SetNodeVolumeParams, UnlinkParams,
 };
 pub use midi::{
-    AddMidiBindingParams, LoadMidiPresetParams, MidiAction, MidiBinding, MidiBindingIdParams,
-    MidiButtonMode, MidiInputSummary, MidiLearnState, MidiMatcher, MidiPortInfo, MidiPresetInfo,
-    MidiState, MidiTakeover, MidiTaper, SetMidiConfigParams, SetMidiPortParams,
-    StartMidiLearnParams,
+    AddMidiBindingParams, AssignMidiControlsParams, LoadMidiPresetParams, MAX_MIDI_LAYER,
+    MidiAction, MidiBinding, MidiBindingIdParams, MidiButtonMode, MidiCaptureEvent,
+    MidiCaptureState, MidiControl, MidiControlAssignment, MidiControlKind, MidiControlRef,
+    MidiDetectedControl, MidiFeedback, MidiInputMode, MidiInputSummary, MidiLearnState,
+    MidiMatcher, MidiPortInfo, MidiPresetInfo, MidiRelativeEncoding, MidiState, MidiSurface,
+    MidiSurfaceFile, MidiSurfaceIdParams, MidiSurfaceTemplate, MidiTakeover, MidiTaper,
+    SetMidiConfigParams, SetMidiPortParams, StartMidiCaptureParams, StartMidiLearnParams,
+    port_glob_matches,
 };
 pub use mixer::{SetGainParams, SetPanParams, SetSendParams, ToggleTargetParams};
 pub use plugins::{
@@ -215,6 +219,20 @@ pub mod method {
     pub const MIDI_SET_CONFIG: &str = "midi.set_config";
     /// `midi.load_preset`
     pub const MIDI_LOAD_PRESET: &str = "midi.load_preset";
+    /// `midi.save_surface`
+    pub const MIDI_SAVE_SURFACE: &str = "midi.save_surface";
+    /// `midi.remove_surface`
+    pub const MIDI_REMOVE_SURFACE: &str = "midi.remove_surface";
+    /// `midi.capture_start`
+    pub const MIDI_CAPTURE_START: &str = "midi.capture_start";
+    /// `midi.capture_cancel`
+    pub const MIDI_CAPTURE_CANCEL: &str = "midi.capture_cancel";
+    /// `midi.assign_controls`
+    pub const MIDI_ASSIGN_CONTROLS: &str = "midi.assign_controls";
+    /// `midi.export_surface`
+    pub const MIDI_EXPORT_SURFACE: &str = "midi.export_surface";
+    /// `midi.import_surface`
+    pub const MIDI_IMPORT_SURFACE: &str = "midi.import_surface";
 
     /// `services.register`
     pub const SERVICES_REGISTER: &str = "services.register";

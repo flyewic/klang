@@ -182,7 +182,7 @@ The `midi.*` namespace is served by `klang-control` via `services.register` (nam
 
 | Method | Description |
 |---|---|
-| `midi.state` | Return live MIDI availability, discovered ALSA input ports, bindings, active learn session, last input activity, and presets (`MidiState`). |
+| `midi.state` | Return live MIDI availability, discovered ALSA input ports, bindings, active learn session, last input activity, presets, surfaces and surface templates, active capture, last captured control, and the current shift layer (`MidiState`). |
 | `midi.set_port_enabled` | Enable or disable listening on a MIDI input port by ID or display name and persist the choice in `midi.toml` (`{ port_id, enabled }` -> `MidiState`). |
 | `midi.add_binding` | Add a MIDI binding (`matcher`, `action`, optional `label` / `device` filter) and persist `midi.toml` (`AddMidiBindingParams` -> `MidiBinding`). |
 | `midi.update_binding` | Replace an existing MIDI binding by `id` and persist `midi.toml` (`MidiBinding` -> `MidiBinding`). |
@@ -191,6 +191,13 @@ The `midi.*` namespace is served by `klang-control` via `services.register` (nam
 | `midi.learn_cancel` | Cancel any active MIDI Learn session (`MidiState`). |
 | `midi.set_config` | Update global MIDI settings such as `idle_deadband` (`0..=16` 7-bit ticks) and persist `midi.toml` (`SetMidiConfigParams` -> `MidiState`). |
 | `midi.load_preset` | Load a built-in controller preset (e.g. `sz-minicontrol`) mapped onto current virtual channels (`{ preset }` -> `MidiState`). |
+| `midi.save_surface` | Create or replace a controller surface (`MidiSurface`: named controls with kind, grid position, learned matcher, input mode, LED feedback, optional shift control). Bindings attached to its controls are re-synced; bindings whose control disappeared are detached (`MidiSurface` -> `MidiState`). |
+| `midi.remove_surface` | Delete a surface; its bindings stay and are detached (`{ id }` -> `MidiState`). |
+| `midi.capture_start` | Start a capture: with `control_id`, the next moved control is learned into it (kind and relative/latching input detected); without, discover mode appends and auto-lays-out every new control. Publishes a `captured` event per control (`StartMidiCaptureParams` -> `MidiState`). |
+| `midi.capture_cancel` | Stop any capture (`MidiState`). |
+| `midi.assign_controls` | Set (or clear with `action: null`) what surface controls do on a shift layer (`0` base, `1` shift); bindings inherit the control's matcher, device, and input mode (`AssignMidiControlsParams` -> `MidiState`). |
+| `midi.export_surface` | Serialize a surface as a shareable TOML file, without the local device name (`{ id }` -> `MidiSurfaceFile`). |
+| `midi.import_surface` | Import a surface TOML file; a clashing id gets a `-N` suffix (`MidiSurfaceFile` -> `MidiState`). |
 
 ### 13. `services.*`: Dynamic Service Broker & RPC Proxying
 
