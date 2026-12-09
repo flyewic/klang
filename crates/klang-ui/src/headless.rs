@@ -123,6 +123,14 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;
     }),
+    ("settings-new-profile", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Settings;
+        s.transfer.create_draft = Some(crate::transfer::ProfileCreateDraft {
+            name: "Late Night".to_owned(),
+            ..crate::transfer::ProfileCreateDraft::default()
+        });
+    }),
     ("settings-migrate", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;

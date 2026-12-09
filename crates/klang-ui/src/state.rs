@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use klang_protocol::{
     AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams,
     DspPluginFormat, DspPluginInfo, DspPluginParamInfo, DspSlot, EqBand, EqFilterKind,
-    HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding, MidiLearnState,
-    MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo, ProfileSummary,
-    Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
+    GlobalSettings, HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding,
+    MidiLearnState, MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo,
+    ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
 use crate::theme::ThemeMode;
@@ -217,6 +217,8 @@ pub enum UiCommand {
         /// Profile name.
         name: String,
     },
+    /// Turn `klangd`'s auto-save on or off (`config.update`).
+    SetAutoSave(bool),
     /// Undo the most recent transaction.
     Undo,
     /// Redo the most recently undone transaction.
@@ -460,6 +462,9 @@ pub struct UiState {
     pub active_profile: Option<String>,
     /// Available profiles on disk.
     pub profiles: Vec<ProfileSummary>,
+    /// Global `klangd` settings (`config.get`); `None` until fetched, or when the daemon does not
+    /// answer.
+    pub settings: Option<GlobalSettings>,
     /// Klang-managed virtual sinks and sources.
     pub virtual_nodes: Vec<VirtualNodeInfo>,
     /// All known PipeWire graph nodes.
@@ -537,6 +542,7 @@ impl Default for UiState {
             revision: Revision::default(),
             active_profile: None,
             profiles: Vec::new(),
+            settings: None,
             virtual_nodes: Vec::new(),
             nodes: Vec::new(),
             ports: Vec::new(),
@@ -690,6 +696,11 @@ impl UiState {
             | UiCommand::Redo
             | UiCommand::InspectFft(_)
             | UiCommand::Refresh => {}
+            UiCommand::SetAutoSave(on) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.auto_save = *on;
+                }
+            }
             UiCommand::Transfer(t) => {
                 self.transfer.pending = Some(t.op());
                 if matches!(t, TransferCommand::DiscoverEasyEffects { .. }) {
@@ -1006,6 +1017,7 @@ impl UiState {
             || self.plugins.search_focused
             || self.transfer.name_focused
             || self.transfer.profile_draft.is_some()
+            || self.transfer.create_draft.is_some()
     }
 
     /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
@@ -1170,6 +1182,14 @@ impl UiState {
                     active: name == "streaming",
                 })
                 .collect(),
+            settings: Some(GlobalSettings {
+                default_profile: "streaming".to_owned(),
+                max_gain_db: 12.0,
+                undo_limit: 100,
+                telemetry_fps: 60,
+                remember_app_routes: true,
+                auto_save: true,
+            }),
             ..Self::default()
         };
         state.virtual_nodes = demo::virtual_nodes();
@@ -1893,6 +1913,23 @@ mod demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_save_toggle_is_optimistic_and_queued() {
+        let mut state = UiState::demo_console();
+        state.push_command(UiCommand::SetAutoSave(false));
+        assert_eq!(state.settings.as_ref().map(|s| s.auto_save), Some(false));
+        assert!(matches!(
+            state.drain_commands().as_slice(),
+            [UiCommand::SetAutoSave(false)]
+        ));
+
+        // Without settings from `klangd` there is nothing to flip, but the request still goes.
+        state.settings = None;
+        state.push_command(UiCommand::SetAutoSave(true));
+        assert!(state.settings.is_none());
+        assert_eq!(state.drain_commands().len(), 1);
+    }
 
     #[test]
     fn rename_commits_trimmed_changes_and_skips_empty_or_unchanged_names() {

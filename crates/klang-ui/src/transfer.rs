@@ -1,4 +1,5 @@
-//! File-based import/export state: settings bundles, profiles, AutoEQ, and EasyEffects migration.
+//! File-based import/export state: settings bundles, profiles, AutoEQ, and EasyEffects migration,
+//! plus profile creation, which may reload the live setup just like a profile import.
 //!
 //! The UI only picks paths and options; `klang-gui` reads and writes the files, calls `klangd`,
 //! and hands the answer back as a [`TransferResult`] that becomes a toast or a report dialog.
@@ -6,9 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use klang_protocol::{
-    DspEffectParams, DspSlot, EasyEffectsDirection, EasyEffectsDiscoveryResult,
-    ImportEasyEffectsPresetResult, MigrateEasyEffectsParams, MigrateEasyEffectsResult,
-    ProfileSummary, SettingsImportMode, SettingsImportResult, SkippedEasyEffectsPluginInfo,
+    CreateProfileParams, DspEffectParams, DspSlot, EasyEffectsDirection,
+    EasyEffectsDiscoveryResult, ImportEasyEffectsPresetResult, MigrateEasyEffectsParams,
+    MigrateEasyEffectsResult, ProfileSummary, SettingsImportMode, SettingsImportResult,
+    SkippedEasyEffectsPluginInfo,
 };
 
 use crate::state::{Fetch, UiState};
@@ -63,6 +65,8 @@ pub enum TransferCommand {
         /// Activate it right away.
         load: bool,
     },
+    /// `profile.create`: a new profile from the current setup or an empty one.
+    CreateProfile(CreateProfileParams),
     /// `dsp.import_autoeq` of the EqualizerAPO / AutoEQ file at `path`.
     ImportAutoEq {
         /// `dsp.*` target.
@@ -103,6 +107,7 @@ impl TransferCommand {
             Self::ImportSettings { .. } => TransferOp::ImportSettings,
             Self::ExportProfile { .. } => TransferOp::ExportProfile,
             Self::ImportProfile { .. } => TransferOp::ImportProfile,
+            Self::CreateProfile(_) => TransferOp::CreateProfile,
             Self::ImportAutoEq { .. } => TransferOp::ImportAutoEq,
             Self::ExportAutoEq { .. } => TransferOp::ExportAutoEq,
             Self::ImportEasyEffectsPreset { .. } => TransferOp::ImportEasyEffectsPreset,
@@ -123,6 +128,8 @@ pub enum TransferOp {
     ExportProfile,
     /// Single profile import.
     ImportProfile,
+    /// New profile.
+    CreateProfile,
     /// AutoEQ import.
     ImportAutoEq,
     /// AutoEQ export.
@@ -143,6 +150,7 @@ impl TransferOp {
             Self::ImportSettings => "Importing settings…",
             Self::ExportProfile => "Exporting profile…",
             Self::ImportProfile => "Importing profile…",
+            Self::CreateProfile => "Creating profile…",
             Self::ImportAutoEq => "Importing AutoEQ…",
             Self::ExportAutoEq => "Exporting AutoEQ…",
             Self::ImportEasyEffectsPreset => "Importing EasyEffects preset…",
@@ -158,6 +166,7 @@ impl TransferOp {
             Self::ImportSettings => "Could not import settings",
             Self::ExportProfile => "Could not export profile",
             Self::ImportProfile => "Could not import profile",
+            Self::CreateProfile => "Could not create profile",
             Self::ImportAutoEq => "Could not import AutoEQ",
             Self::ExportAutoEq => "Could not export AutoEQ",
             Self::ImportEasyEffectsPreset => "Could not import EasyEffects preset",
@@ -187,6 +196,13 @@ pub enum TransferResult {
     /// Profile imported.
     ProfileImported {
         /// The saved profile.
+        profile: ProfileSummary,
+        /// Whether it was activated.
+        loaded: bool,
+    },
+    /// Profile created.
+    ProfileCreated {
+        /// The new profile.
         profile: ProfileSummary,
         /// Whether it was activated.
         loaded: bool,
@@ -275,6 +291,53 @@ pub struct ProfileImportDraft {
     pub load: bool,
 }
 
+/// A profile being named in the new-profile dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileCreateDraft {
+    /// Name as typed; saved as its [`slug`].
+    pub name: String,
+    /// Copy the current setup into the new profile; `false` starts empty.
+    pub copy_current: bool,
+    /// Activate after creating.
+    pub load: bool,
+    /// Whether the dialog has been opened for this draft.
+    pub opened: bool,
+}
+
+impl Default for ProfileCreateDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            copy_current: true,
+            load: true,
+            opened: false,
+        }
+    }
+}
+
+/// What the new-profile dialog would save a typed name as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NewProfileName {
+    /// Nothing usable typed yet.
+    Empty,
+    /// A saved profile already has this slug; `profile.create` would refuse it.
+    Taken(String),
+    /// A free slug.
+    Free(String),
+}
+
+/// Checks a typed profile name against the saved profiles.
+pub(crate) fn new_profile_name(text: &str, profiles: &[ProfileSummary]) -> NewProfileName {
+    let name = slug(text);
+    if name.is_empty() {
+        NewProfileName::Empty
+    } else if profiles.iter().any(|p| p.name == name) {
+        NewProfileName::Taken(name)
+    } else {
+        NewProfileName::Free(name)
+    }
+}
+
 /// Options chosen for an EasyEffects migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrateOptions {
@@ -305,6 +368,8 @@ pub struct TransferState {
     pub replace_pending: Option<PathBuf>,
     /// Profile file picked for import, waiting for a name.
     pub profile_draft: Option<ProfileImportDraft>,
+    /// New profile being named, while its dialog is open.
+    pub create_draft: Option<ProfileCreateDraft>,
     /// Operation in flight, if any.
     pub pending: Option<TransferOp>,
     /// Last EasyEffects discovery.
@@ -327,6 +392,7 @@ impl Default for TransferState {
             import_mode: SettingsImportMode::Merge,
             replace_pending: None,
             profile_draft: None,
+            create_draft: None,
             pending: None,
             easyeffects: Fetch::Idle,
             easyeffects_path: None,
@@ -381,6 +447,13 @@ impl UiState {
                     format!("Imported and activated profile “{}”", profile.name)
                 } else {
                     format!("Imported profile “{}”", profile.name)
+                });
+            }
+            TransferResult::ProfileCreated { profile, loaded } => {
+                self.toast = Some(if loaded {
+                    format!("Created and activated profile “{}”", profile.name)
+                } else {
+                    format!("Created profile “{}”", profile.name)
                 });
             }
             TransferResult::AutoEqImported { target, slot } => {
@@ -749,6 +822,67 @@ mod tests {
             "headphones-a1-autoeq.txt"
         );
         assert_eq!(autoeq_file_name("···"), "autoeq.txt");
+    }
+
+    #[test]
+    fn new_profile_names_are_slugged_and_checked_for_duplicates() {
+        let profiles = UiState::demo_console().profiles;
+        assert_eq!(new_profile_name("  ", &profiles), NewProfileName::Empty);
+        assert_eq!(new_profile_name("···", &profiles), NewProfileName::Empty);
+        assert_eq!(
+            new_profile_name("Late Night", &profiles),
+            NewProfileName::Free("late-night".to_owned())
+        );
+        assert_eq!(
+            new_profile_name("Gaming!", &profiles),
+            NewProfileName::Taken("gaming".to_owned())
+        );
+    }
+
+    #[test]
+    fn profile_create_tracks_progress_and_toasts() {
+        let mut state = UiState::demo_console();
+        let params = CreateProfileParams {
+            name: "late-night".to_owned(),
+            copy_current: false,
+            load: true,
+        };
+        state.start_transfer(TransferCommand::CreateProfile(params.clone()));
+        assert!(state.transfer.is_pending(TransferOp::CreateProfile));
+        assert_eq!(
+            state.pending_commands.last(),
+            Some(&crate::state::UiCommand::Transfer(
+                TransferCommand::CreateProfile(params)
+            ))
+        );
+        state.apply_transfer(TransferResult::ProfileCreated {
+            profile: ProfileSummary {
+                name: "late-night".to_owned(),
+                active: true,
+            },
+            loaded: true,
+        });
+        assert!(!state.transfer.busy());
+        assert_eq!(
+            state.toast.as_deref(),
+            Some("Created and activated profile “late-night”")
+        );
+
+        state.apply_transfer(TransferResult::Failed {
+            op: TransferOp::CreateProfile,
+            error: "profile \"late-night\" already exists".to_owned(),
+        });
+        let report = state.transfer.report.as_ref().unwrap();
+        assert_eq!(report.title, "Could not create profile");
+        assert_eq!(report.tone, ReportTone::Danger);
+    }
+
+    #[test]
+    fn create_dialog_owns_the_keyboard() {
+        let mut state = UiState::demo_console();
+        assert!(!state.editing_text());
+        state.transfer.create_draft = Some(ProfileCreateDraft::default());
+        assert!(state.editing_text());
     }
 
     #[test]
