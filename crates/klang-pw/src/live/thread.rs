@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use super::PwCommand;
 use super::bindings::{bind_audio_node, bind_default_metadata, bind_settings_metadata};
-use super::commands::handle_pw_command;
+use super::commands::{ensure_insert_links, handle_pw_command};
 use super::parse::{parse_link, parse_node, parse_nonzero_u32, parse_port};
 use super::state::{LiveProxies, PendingLinkBatch};
 use crate::error::{PwError, Result};
@@ -182,6 +182,7 @@ fn handle_global(
                     guard.ports.retain(|p| p.id != port.id);
                     guard.ports.push(port);
                 }
+                ensure_insert_links(core, proxies, graph);
                 try_complete_awaiting_nodes(proxies, graph, None);
             }
         }
@@ -216,8 +217,19 @@ fn handle_global_remove(
     proxies: &Rc<RefCell<LiveProxies>>,
     graph: &Arc<RwLock<GraphSnapshot>>,
 ) {
+    // Dropped once the borrow ends, so destroying the filter never runs under it.
+    let removed_filter;
+    let removed_pending;
     {
         let mut state = proxies.borrow_mut();
+        removed_filter = state.filters.remove(&NodeId(id));
+        removed_pending = state.pending_filters.remove(&NodeId(id));
+        state.insert_wiring.remove(&NodeId(id));
+        for wiring in state.insert_wiring.values_mut() {
+            wiring
+                .links
+                .retain(|&(out, input), _| out.0 != id && input.0 != id);
+        }
         state.managed_nodes.remove(&NodeId(id));
         state.bound_nodes.remove(&NodeId(id));
         state.links.remove(&LinkId(id));
@@ -231,6 +243,8 @@ fn handle_global_remove(
             .retain(|l| l.id.0 != id && l.output_node.0 != id && l.input_node.0 != id);
         proxies.borrow().metadata_state.resolve_defaults(&mut guard);
     }
+    drop(removed_filter);
+    drop(removed_pending);
 }
 
 fn handle_core_done(
@@ -330,7 +344,7 @@ pub(super) fn try_complete_awaiting_nodes(
         let mut idx = 0;
         while idx < state.awaiting_nodes.len() {
             let outcome = state.awaiting_nodes.get(idx).and_then(|awaiting| {
-                if guard.node(awaiting.global_id).is_none() {
+                if !awaiting.hidden && guard.node(awaiting.global_id).is_none() {
                     return awaiting.synced.then(|| {
                         Err(PwError::Backend(format!(
                             "virtual node {} did not appear in PipeWire registry before sync",

@@ -21,11 +21,18 @@ use super::KlangEngine;
 /// coupling `klang-pw` to `klang-dsp`.
 struct PwDspAdapter {
     inner: DspNodeProcessor,
+    /// Block size the node's first chain was prepared for. Chains are never prepared for
+    /// fewer frames later (`dsp_block_frames` only grows), so chunks of this size always fit.
+    max_block_frames: usize,
 }
 
 impl AudioProcessor for PwDspAdapter {
     fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.inner.process_planar(left, right);
+    }
+
+    fn max_block_frames(&self) -> usize {
+        self.max_block_frames
     }
 }
 
@@ -156,15 +163,9 @@ fn instantiate_effect(params: &DspEffectParams) -> Box<dyn AudioEffect> {
 }
 
 impl KlangEngine {
-    /// Reconciles attached inline DSP processors and [`crate::TelemetryHub`] entries with
-    /// `self.state.virtual_nodes`.
-    ///
-    /// - Newly created virtual nodes receive a fresh `(DspNodeProcessor, DspNodeController)`
-    ///   attached to PipeWire and registered in `self.telemetry`.
-    /// - Removed virtual nodes are unregistered from `self.telemetry` and dropped.
-    /// - Modified DSP chains, bypasses, gains, or mutes are pushed lock-free via `rtrb`.
-    pub(super) fn sync_all_virtual_dsp(&mut self) {
-        let (sample_rate_hz, max_block_size) = self.backend.snapshot().map_or(
+    /// Current sample rate and the block size to prepare DSP chains for (never shrinks).
+    fn dsp_frame_config(&mut self) -> (f32, usize) {
+        let (sample_rate_hz, quantum_frames) = self.backend.snapshot().map_or(
             (
                 #[expect(
                     clippy::as_conversions,
@@ -189,6 +190,19 @@ impl KlangEngine {
                 (sr, block)
             },
         );
+        self.dsp_block_frames = self.dsp_block_frames.max(quantum_frames);
+        (sample_rate_hz, self.dsp_block_frames)
+    }
+
+    /// Reconciles attached inline DSP processors and [`crate::TelemetryHub`] entries with
+    /// `self.state.virtual_nodes`.
+    ///
+    /// - Newly created virtual nodes receive a fresh `(DspNodeProcessor, DspNodeController)`
+    ///   attached to PipeWire and registered in `self.telemetry`.
+    /// - Removed virtual nodes are unregistered from `self.telemetry` and dropped.
+    /// - Modified DSP chains, bypasses, gains, or mutes are pushed lock-free via `rtrb`.
+    pub(super) fn sync_all_virtual_dsp(&mut self) {
+        let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
 
         let active_ids: HashSet<NodeId> = self
             .state
@@ -252,7 +266,10 @@ impl KlangEngine {
                 let meter = ctrl.meter_snapshot();
                 if let Err(err) = self.backend.attach_audio_processor(
                     PwNodeId(node_id.0),
-                    Some(Box::new(PwDspAdapter { inner: proc })),
+                    Some(Box::new(PwDspAdapter {
+                        inner: proc,
+                        max_block_frames: max_block_size,
+                    })),
                 ) {
                     warn!(node = node_id.0, error = %err, "failed to attach inline DSP processor");
                     continue;

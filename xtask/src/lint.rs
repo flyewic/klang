@@ -9,6 +9,7 @@
 //! 4. `apps/klangd/assets/klang.d.luau` stays in sync with `ClientSource` and hookable `EventTopic`s.
 //! 5. Untrusted fields printed in `apps/klang/src/commands.rs` pass through `sanitize_terminal`.
 //! 6. Key docs do not reintroduce stale or contradicted status/design claims.
+//! 7. `klang-pw`'s copied lint tables match the workspace's, except `unsafe_code = "deny"`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ pub(crate) fn run() -> Result<()> {
     check_luau_types_parity(&mut violations)?;
     check_cli_output_sanitization(&mut violations)?;
     check_docs_no_stale_terms(&mut violations)?;
+    check_pw_lints_mirror_workspace(&mut violations)?;
 
     if !violations.is_empty() {
         bail!(
@@ -83,6 +85,45 @@ fn find_em_dashes(label: &str, content: &str, violations: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// `klang-pw` cannot inherit the workspace lints (`unsafe_code = "forbid"` blocks its FFI
+/// exception), so it carries a copy; this keeps the copy identical apart from that one lint.
+fn check_pw_lints_mirror_workspace(violations: &mut Vec<String>) -> Result<()> {
+    const PW_MANIFEST: &str = "crates/klang-pw/Cargo.toml";
+    let root = fs::read_to_string("Cargo.toml").context("reading Cargo.toml")?;
+    let pw = fs::read_to_string(PW_MANIFEST).with_context(|| format!("reading {PW_MANIFEST}"))?;
+    let expected: Vec<String> = lint_table_lines(&root, "[workspace.lints.")
+        .into_iter()
+        .map(|line| {
+            line.replace("[workspace.lints.", "[lints.")
+                .replace(r#"unsafe_code = "forbid""#, r#"unsafe_code = "deny""#)
+        })
+        .collect();
+    let actual = lint_table_lines(&pw, "[lints.");
+    if expected.is_empty() || expected != actual {
+        violations.push(format!(
+            "{PW_MANIFEST} lint tables must match the root Cargo.toml's \
+             [workspace.lints.*] tables, with only unsafe_code lowered to \"deny\""
+        ));
+    }
+    Ok(())
+}
+
+/// Non-comment, non-blank lines of every TOML table whose header starts with `prefix`.
+fn lint_table_lines(manifest: &str, prefix: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            inside = line.starts_with(prefix);
+        }
+        if inside && !line.is_empty() && !line.starts_with('#') {
+            lines.push(line.to_owned());
+        }
+    }
+    lines
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

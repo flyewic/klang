@@ -43,6 +43,12 @@ pub fn connect_or_mock() -> Box<dyn PipeWireBackend> {
 pub trait AudioProcessor: Send {
     /// Processes planar stereo audio in-place (`left.len() == right.len()`).
     fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]);
+
+    /// Largest block [`process_stereo`](Self::process_stereo) accepts in one call; longer
+    /// PipeWire cycles are split into chunks of at most this many frames.
+    fn max_block_frames(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// Abstraction over a live PipeWire daemon or an in-memory mock ([`MockPipeWire`]).
@@ -117,6 +123,10 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
     ) -> Result<()>;
 
     /// Attaches or replaces an inline real-time [`AudioProcessor`] on a Klang-managed virtual node.
+    ///
+    /// On live PipeWire each Klang virtual node carries a hidden `pw_filter` insert whose
+    /// real-time `process` callback runs the attached processor in place (pass-through when
+    /// `None`).
     ///
     /// # Errors
     /// Returns [`PwError::UnknownNode`] or [`PwError::NotKlangManaged`] if `node_id` is invalid.

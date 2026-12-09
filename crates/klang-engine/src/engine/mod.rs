@@ -92,6 +92,9 @@ pub struct KlangEngine {
     pub(super) history: HistoryStack,
     pub(super) tx_log: TxTouchLog,
     dsp_nodes: HashMap<NodeId, ManagedNodeDsp>,
+    /// Largest block size any DSP chain has been prepared for. It never shrinks, so a
+    /// processor's first-reported block size fits every chain it later receives.
+    dsp_block_frames: usize,
     telemetry: Arc<TelemetryHub>,
     next_rule_seq: u64,
     next_slot_seq: u64,
@@ -150,6 +153,7 @@ impl KlangEngine {
             history,
             tx_log: TxTouchLog::default(),
             dsp_nodes: HashMap::new(),
+            dsp_block_frames: 0,
             telemetry: Arc::new(TelemetryHub::new()),
             next_rule_seq: 1,
             next_slot_seq: 1,
