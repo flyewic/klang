@@ -1441,6 +1441,17 @@
             "$ref": "#/components/schemas/MidiAction",
             "description": "Action executed when triggered."
           },
+          "control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiControlRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Surface control this binding is attached to, if any."
+          },
           "device": {
             "description": "Optional MIDI port display name filter (`None` matches any enabled device).",
             "type": [
@@ -1457,6 +1468,10 @@
             "description": "Stable unique binding identifier (e.g. `\"midi-1\"`).",
             "type": "string"
           },
+          "input": {
+            "$ref": "#/components/schemas/MidiInputMode",
+            "description": "How the triggering control reports its value (mirrors the surface control)."
+          },
           "label": {
             "description": "Optional human-readable description shown in the mappings table.",
             "type": [
@@ -1464,9 +1479,16 @@
               "null"
             ]
           },
+          "layer": {
+            "description": "Shift layer this binding is active on (`0` = base layer, `1` = while shift is held).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
           "matcher": {
             "$ref": "#/components/schemas/MidiMatcher",
-            "description": "MIDI message selector that triggers this binding."
+            "description": "MIDI message selector that triggers this binding.\n\nFor a binding attached to a surface control (`control`), this mirrors the control's\nlearned matcher and is rewritten whenever the control is re-learned."
           }
         },
         "required": [
@@ -1493,6 +1515,332 @@
             "const": "trigger",
             "description": "Fires a one-shot action on rising edge.",
             "type": "string"
+          }
+        ]
+      },
+      "MidiCaptureEvent": {
+        "description": "The most recent control captured by a capture session.",
+        "properties": {
+          "control_id": {
+            "description": "Control that received the capture.",
+            "type": "string"
+          },
+          "detected": {
+            "$ref": "#/components/schemas/MidiDetectedControl",
+            "description": "What was detected."
+          },
+          "seq": {
+            "description": "Monotonic sequence number (increments on every capture).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surface_id": {
+            "description": "Surface ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "surface_id",
+          "control_id",
+          "detected"
+        ],
+        "type": "object"
+      },
+      "MidiCaptureState": {
+        "description": "What an active capture session is filling in.",
+        "properties": {
+          "control_id": {
+            "description": "Control waiting to be moved; `None` in discover mode, where every newly moved control\nis added to the surface and laid out automatically.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surface_id": {
+            "description": "Surface being learned.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id"
+        ],
+        "type": "object"
+      },
+      "MidiControl": {
+        "description": "One physical control on a [`MidiSurface`].",
+        "properties": {
+          "col": {
+            "description": "Grid column on the drawing (channel strip index for strip controls).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "col_span": {
+            "description": "Number of horizontal grid columns this control spans (default `1`; e.g. `3` for a\nhorizontal A/B crossfader on a SubZero MiniControl).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "confirmed": {
+            "default": false,
+            "description": "Whether `matcher` was confirmed by moving the control (template guesses start `false`).",
+            "type": "boolean"
+          },
+          "feedback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiFeedback"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional LED/ring/motor feedback output."
+          },
+          "id": {
+            "description": "Control ID, unique within its surface (e.g. `\"fader-3\"`).",
+            "type": "string"
+          },
+          "input": {
+            "$ref": "#/components/schemas/MidiInputMode",
+            "description": "How the control reports its value."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MidiControlKind",
+            "description": "Physical shape."
+          },
+          "label": {
+            "description": "Optional label printed on the drawing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matcher": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiMatcher"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Learned (or template-guessed) MIDI message, `None` until learned."
+          },
+          "row": {
+            "description": "Grid row on the drawing.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "row_span": {
+            "description": "Number of vertical grid rows this control spans (default `1`; e.g. `3` for a fader\nsitting alongside stacked S/M/R buttons on a Korg nanoKONTROL2).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "col",
+          "row"
+        ],
+        "type": "object"
+      },
+      "MidiControlAssignment": {
+        "description": "One control assignment in `midi.assign_controls`.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiAction"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Action to assign; `None` clears the control on this layer."
+          },
+          "control_id": {
+            "description": "Control ID.",
+            "type": "string"
+          },
+          "layer": {
+            "default": 0,
+            "description": "Shift layer (`0` = base).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surface_id": {
+            "description": "Surface ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id",
+          "control_id"
+        ],
+        "type": "object"
+      },
+      "MidiControlKind": {
+        "description": "Physical shape of a control on a surface drawing.",
+        "oneOf": [
+          {
+            "const": "fader",
+            "description": "Linear fader.",
+            "type": "string"
+          },
+          {
+            "const": "knob",
+            "description": "Rotary potentiometer with end stops.",
+            "type": "string"
+          },
+          {
+            "const": "encoder",
+            "description": "Endless rotary encoder.",
+            "type": "string"
+          },
+          {
+            "const": "button",
+            "description": "Push button.",
+            "type": "string"
+          },
+          {
+            "const": "pad",
+            "description": "Velocity pad.",
+            "type": "string"
+          }
+        ]
+      },
+      "MidiControlRef": {
+        "description": "Reference to one control on one surface.",
+        "properties": {
+          "control": {
+            "description": "Control ID within the surface.",
+            "type": "string"
+          },
+          "surface": {
+            "description": "Surface ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface",
+          "control"
+        ],
+        "type": "object"
+      },
+      "MidiDetectedControl": {
+        "description": "A control detected by moving it during a capture session.",
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/MidiInputMode",
+            "description": "Detected input mode."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MidiControlKind",
+            "description": "Detected physical kind."
+          },
+          "matcher": {
+            "$ref": "#/components/schemas/MidiMatcher",
+            "description": "Learned MIDI message."
+          }
+        },
+        "required": [
+          "matcher",
+          "kind",
+          "input"
+        ],
+        "type": "object"
+      },
+      "MidiFeedback": {
+        "description": "MIDI output sent back to a control so its LED, ring, or motor follows Klang's state.",
+        "properties": {
+          "matcher": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiMatcher"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Message to send (`None` echoes the control's own input matcher)."
+          },
+          "off_value": {
+            "default": 0,
+            "description": "Value sent for \"off\" (default `0`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "on_value": {
+            "default": 127,
+            "description": "Value sent for \"on\" (default `127`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "MidiInputMode": {
+        "description": "How a physical control reports its position or state.",
+        "oneOf": [
+          {
+            "description": "Absolute position (faders, pots) or press/release (momentary buttons).",
+            "properties": {
+              "mode": {
+                "const": "absolute",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A button that latches in hardware: one press sends \"on\", the next sends \"off\". Every\nmessage counts as a press.",
+            "properties": {
+              "mode": {
+                "const": "latching",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An endless encoder sending increments.",
+            "properties": {
+              "encoding": {
+                "$ref": "#/components/schemas/MidiRelativeEncoding",
+                "description": "Increment encoding."
+              },
+              "mode": {
+                "const": "relative",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "encoding"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1714,6 +2062,26 @@
         ],
         "type": "object"
       },
+      "MidiRelativeEncoding": {
+        "description": "Encoding of a relative (endless) encoder's increment messages.",
+        "oneOf": [
+          {
+            "const": "twos_complement",
+            "description": "`1..=63` step up, `127..=65` step down (two's complement, the most common).",
+            "type": "string"
+          },
+          {
+            "const": "binary_offset",
+            "description": "`65..=127` step up, `63..=0` step down (centered on 64).",
+            "type": "string"
+          },
+          {
+            "const": "signed_bit",
+            "description": "`1..=63` step up, `65..=127` step down by `value - 64` (bit 6 is the sign).",
+            "type": "string"
+          }
+        ]
+      },
       "MidiState": {
         "description": "Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs.",
         "properties": {
@@ -1729,12 +2097,34 @@
             },
             "type": "array"
           },
+          "capture": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiCaptureState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active surface capture session (walk-the-board or discover), if any."
+          },
           "idle_deadband": {
             "description": "Idle ADC jitter deadband in 7-bit MIDI ticks (`0..=16`).",
             "format": "uint8",
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "last_capture": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiCaptureEvent"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most recent capture result, for clients that auto-advance through a surface."
           },
           "last_input": {
             "anyOf": [
@@ -1746,6 +2136,14 @@
               }
             ],
             "description": "Most recent incoming MIDI message observed on an enabled port."
+          },
+          "layer": {
+            "default": 0,
+            "description": "Currently active shift layer (`0` = base).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
           },
           "learning": {
             "anyOf": [
@@ -1773,11 +2171,115 @@
               "$ref": "#/components/schemas/MidiPresetInfo"
             },
             "type": "array"
+          },
+          "surface_templates": {
+            "default": [],
+            "description": "Built-in surface layouts for setting up a new controller.",
+            "items": {
+              "$ref": "#/components/schemas/MidiSurfaceTemplate"
+            },
+            "type": "array"
+          },
+          "surfaces": {
+            "default": [],
+            "description": "Configured controller surfaces.",
+            "items": {
+              "$ref": "#/components/schemas/MidiSurface"
+            },
+            "type": "array"
           }
         },
         "required": [
           "available",
           "idle_deadband"
+        ],
+        "type": "object"
+      },
+      "MidiSurface": {
+        "description": "A hardware controller described as a drawing of named controls.\n\nSurfaces separate what the hardware *is* (learned once) from what it *does* (bindings that\nreference its controls through [`MidiControlRef`]).",
+        "properties": {
+          "controls": {
+            "default": [],
+            "description": "Physical controls.",
+            "items": {
+              "$ref": "#/components/schemas/MidiControl"
+            },
+            "type": "array"
+          },
+          "device": {
+            "description": "Concrete MIDI port name this surface listens to (`None` = any enabled port).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Stable surface ID (lowercase slug).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Display name (e.g. `\"Korg nanoKONTROL2\"`).",
+            "type": "string"
+          },
+          "port_match": {
+            "description": "Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this\ncontroller on hotplug.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shift": {
+            "description": "Control ID of the button that switches to layer 1 while held.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "MidiSurfaceFile": {
+        "description": "Portable surface file contents (`midi.export_surface` result, `midi.import_surface` input).",
+        "properties": {
+          "toml": {
+            "description": "TOML text of a standalone surface file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "toml"
+        ],
+        "type": "object"
+      },
+      "MidiSurfaceTemplate": {
+        "description": "A built-in surface layout offered when setting up a controller.",
+        "properties": {
+          "description": {
+            "description": "Short description of the layout.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Template slug.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Controller name.",
+            "type": "string"
+          },
+          "surface": {
+            "$ref": "#/components/schemas/MidiSurface",
+            "description": "The layout, with guessed (unconfirmed) matchers."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "surface"
         ],
         "type": "object"
       },
@@ -4886,6 +5388,21 @@
           }
         },
         {
+          "description": "Surface control this binding is attached to, if any.",
+          "name": "control",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiControlRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
           "description": "Optional MIDI port display name filter (`None` matches any enabled device).",
           "name": "device",
           "required": false,
@@ -4914,6 +5431,14 @@
           }
         },
         {
+          "description": "How the triggering control reports its value (mirrors the surface control).",
+          "name": "input",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/MidiInputMode"
+          }
+        },
+        {
           "description": "Optional human-readable description shown in the mappings table.",
           "name": "label",
           "required": false,
@@ -4925,7 +5450,18 @@
           }
         },
         {
-          "description": "MIDI message selector that triggers this binding.",
+          "description": "Shift layer this binding is active on (`0` = base layer, `1` = while shift is held).",
+          "name": "layer",
+          "required": false,
+          "schema": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "MIDI message selector that triggers this binding.\n\nFor a binding attached to a surface control (`control`), this mirrors the control's\nlearned matcher and is rewritten whenever the control is re-learned.",
           "name": "matcher",
           "required": true,
           "schema": {
@@ -5085,6 +5621,246 @@
         }
       },
       "summary": "Load a built-in hardware controller preset mapped onto current virtual channels.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.save_surface",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Physical controls.",
+          "name": "controls",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/MidiControl"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Concrete MIDI port name this surface listens to (`None` = any enabled port).",
+          "name": "device",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Stable surface ID (lowercase slug).",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Display name (e.g. `\"Korg nanoKONTROL2\"`).",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this\ncontroller on hotplug.",
+          "name": "port_match",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Control ID of the button that switches to layer 1 while held.",
+          "name": "shift",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Create or replace a controller surface (layout of named controls) and re-sync bindings attached to its controls.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.remove_surface",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Surface ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Remove a controller surface; bindings attached to it keep their matchers but are detached.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.capture_start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Control to learn; `None` starts discover mode (move everything, Klang lays it out).",
+          "name": "control_id",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Surface to learn into.",
+          "name": "surface_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Start capturing a surface control by moving it (walk-the-board), or discover mode when control_id is omitted.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.capture_cancel",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "End any active surface capture session.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.assign_controls",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Assignments applied in order; each replaces the control's bindings on its layer.",
+          "name": "assignments",
+          "required": true,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/MidiControlAssignment"
+            },
+            "type": "array"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Assign actions to surface controls per shift layer, replacing each control's bindings on that layer.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.export_surface",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Surface ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiSurfaceFile"
+        }
+      },
+      "summary": "Export a controller surface as a standalone, shareable TOML file.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.import_surface",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "TOML text of a standalone surface file.",
+          "name": "toml",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Import a controller surface from a standalone TOML file.",
       "tags": [
         {
           "name": "midi"

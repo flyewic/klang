@@ -6,8 +6,9 @@ use klang_protocol::{
     AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams,
     DspPluginFormat, DspPluginInfo, DspPluginParamInfo, DspSlot, EqBand, EqFilterKind,
     GlobalSettings, HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding,
-    MidiLearnState, MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo,
-    ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
+    MidiCaptureState, MidiControl, MidiControlAssignment, MidiLearnState, MidiState, MidiSurface,
+    NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo, ProfileSummary, Revision,
+    RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
 use crate::theme::ThemeMode;
@@ -254,6 +255,36 @@ pub enum UiCommand {
     LoadMidiPreset {
         /// Preset ID (e.g. `"sz-minicontrol"`).
         preset: String,
+    },
+    /// Create or replace a controller surface.
+    SaveMidiSurface(MidiSurface),
+    /// Delete a controller surface (its bindings are kept, detached).
+    RemoveMidiSurface {
+        /// Surface ID.
+        id: String,
+    },
+    /// Capture one control by moving it, or discover every control when `control_id` is `None`.
+    StartMidiCapture {
+        /// Surface to learn into.
+        surface_id: String,
+        /// Control to learn (`None` = discover mode).
+        control_id: Option<String>,
+    },
+    /// End the active surface capture session.
+    CancelMidiCapture,
+    /// Assign (or clear) actions on surface controls.
+    AssignMidiControls(Vec<MidiControlAssignment>),
+    /// Write a surface as a shareable TOML file.
+    ExportMidiSurface {
+        /// Surface ID.
+        id: String,
+        /// Destination file.
+        path: std::path::PathBuf,
+    },
+    /// Import a surface from a TOML file.
+    ImportMidiSurface {
+        /// Source file.
+        path: std::path::PathBuf,
     },
     /// Rescan the CLAP and LV2 search paths (`dsp.plugins.list`).
     ScanPlugins,
@@ -506,6 +537,8 @@ pub struct UiState {
     pub patchbay: PatchbayState,
     /// Optional status/error toast banner.
     pub toast: Option<String>,
+    /// Fixed animation clock for deterministic recordings; `None` uses the frame clock.
+    pub anim_time: Option<std::time::Duration>,
     /// Queued outbound commands awaiting dispatch to `klangd`.
     pub pending_commands: Vec<UiCommand>,
     /// Channel whose name is being edited inline, if any.
@@ -518,7 +551,89 @@ pub struct UiState {
     pub midi_renaming: Option<RenameDraft>,
     /// Settings, profile, AutoEQ, and EasyEffects import/export state.
     pub transfer: TransferState,
+    /// MIDI view browsing state: tab, selected surface and control, walk-the-board.
+    pub midi_ui: MidiUi,
     next_virtual_seq: u32,
+}
+
+/// Controls of `surface` in walk order: strip by strip, top to bottom.
+pub(crate) fn walk_order(surface: &MidiSurface) -> Vec<&MidiControl> {
+    let mut controls: Vec<&MidiControl> = surface.controls.iter().collect();
+    controls.sort_by_key(|c| (c.col, c.row));
+    controls
+}
+
+/// The next unconfirmed control after `after` in walk order (wrapping around), if any.
+pub(crate) fn next_unconfirmed(surface: &MidiSurface, after: &str) -> Option<String> {
+    let order = walk_order(surface);
+    let start = order
+        .iter()
+        .position(|c| c.id == after)
+        .map_or(0, |i| i + 1);
+    order
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(order.len())
+        .find(|c| !c.confirmed && c.id != after)
+        .map(|c| c.id.clone())
+}
+
+/// Which pane the MIDI view shows on the right.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MidiTab {
+    /// The controller drawing: learn and assign by clicking controls.
+    #[default]
+    Surface,
+    /// The flat table of every binding.
+    Mappings,
+}
+
+/// Rows offered by the "build my own" surface builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceBuilder {
+    /// Channel strips (columns).
+    pub strips: u8,
+    /// A knob on top of each strip.
+    pub knobs: bool,
+    /// Buttons per strip.
+    pub buttons: u8,
+    /// A fader at the bottom of each strip.
+    pub faders: bool,
+}
+
+impl Default for SurfaceBuilder {
+    fn default() -> Self {
+        Self {
+            strips: 8,
+            knobs: true,
+            buttons: 2,
+            faders: true,
+        }
+    }
+}
+
+/// Browsing state of the MIDI view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MidiUi {
+    /// Active right-hand pane.
+    pub tab: MidiTab,
+    /// Selected surface ID.
+    pub surface: Option<String>,
+    /// Selected control ID on that surface.
+    pub control: Option<String>,
+    /// Shift layer whose assignments are shown and edited.
+    pub layer: u8,
+    /// Walk-the-board: after each capture, start capturing the next unconfirmed control.
+    pub walking: bool,
+    /// Whether the new-surface page is open (it also shows when no surface exists).
+    pub creating: bool,
+    /// "Build my own" form.
+    pub builder: SurfaceBuilder,
+    /// Last capture sequence number handled, so each capture advances the walk once.
+    pub seen_capture: u64,
+    /// Last live input handled for touch-to-find, as its display summary.
+    pub seen_input: Option<String>,
 }
 
 /// An in-progress inline rename of a virtual channel.
@@ -563,12 +678,14 @@ impl Default for UiState {
             selected_eq_band: 0,
             patchbay: PatchbayState::default(),
             toast: None,
+            anim_time: None,
             pending_commands: Vec::new(),
             renaming: None,
             midi: MidiState::default(),
             plugins: PluginLibrary::default(),
             midi_renaming: None,
             transfer: TransferState::default(),
+            midi_ui: MidiUi::default(),
             next_virtual_seq: 1,
         }
     }
@@ -665,6 +782,37 @@ impl UiState {
                 });
             }
             UiCommand::CancelMidiLearn => self.midi.learning = None,
+            UiCommand::SaveMidiSurface(surface) => {
+                match self.midi.surfaces.iter_mut().find(|s| s.id == surface.id) {
+                    Some(slot) => slot.clone_from(surface),
+                    None => self.midi.surfaces.push(surface.clone()),
+                }
+            }
+            UiCommand::RemoveMidiSurface { id } => {
+                self.midi.surfaces.retain(|s| s.id != *id);
+                if self.midi_ui.surface.as_deref() == Some(id.as_str()) {
+                    self.midi_ui.surface = None;
+                    self.midi_ui.control = None;
+                    self.midi_ui.walking = false;
+                }
+            }
+            UiCommand::StartMidiCapture {
+                surface_id,
+                control_id,
+            } => {
+                self.midi.learning = None;
+                self.midi.capture = Some(MidiCaptureState {
+                    surface_id: surface_id.clone(),
+                    control_id: control_id.clone(),
+                });
+                if control_id.is_some() {
+                    self.midi_ui.control.clone_from(control_id);
+                }
+            }
+            UiCommand::CancelMidiCapture => {
+                self.midi.capture = None;
+                self.midi_ui.walking = false;
+            }
             UiCommand::SetMidiDeadband(ticks) => self.midi.idle_deadband = (*ticks).min(16),
             UiCommand::ScanPlugins => {
                 self.plugins.scanning = true;
@@ -678,6 +826,9 @@ impl UiState {
             UiCommand::ToggleMute { .. }
             | UiCommand::AddMidiBinding(_)
             | UiCommand::LoadMidiPreset { .. }
+            | UiCommand::AssignMidiControls(_)
+            | UiCommand::ExportMidiSurface { .. }
+            | UiCommand::ImportMidiSurface { .. }
             | UiCommand::ToggleSolo { .. }
             | UiCommand::ToggleMono { .. }
             | UiCommand::CreateVirtual { .. }
@@ -974,7 +1125,95 @@ impl UiState {
         {
             self.midi_renaming = None;
         }
+        let layer_moved = midi.layer != self.midi.layer;
+        let input_changed = midi.last_input.as_ref().map(|i| &i.summary)
+            != self.midi.last_input.as_ref().map(|i| &i.summary);
         self.midi = midi;
+
+        // Keep the selection on a surface that still exists.
+        if self
+            .midi_ui
+            .surface
+            .as_ref()
+            .is_none_or(|id| !self.midi.surfaces.iter().any(|s| s.id == *id))
+        {
+            self.midi_ui.surface = self.midi.surfaces.first().map(|s| s.id.clone());
+            self.midi_ui.control = None;
+        }
+        // Holding shift on the device flips the drawing to the shift layer too.
+        if layer_moved {
+            self.midi_ui.layer = self.midi.layer;
+        }
+        self.advance_walk();
+        if input_changed {
+            self.touch_to_find();
+        }
+    }
+
+    /// Walk-the-board: once a capture lands, starts capturing the next unconfirmed control.
+    fn advance_walk(&mut self) {
+        let Some(ev) = self.midi.last_capture.clone() else {
+            return;
+        };
+        if ev.seq == self.midi_ui.seen_capture {
+            return;
+        }
+        self.midi_ui.seen_capture = ev.seq;
+        self.midi_ui.surface = Some(ev.surface_id.clone());
+        self.midi_ui.control = Some(ev.control_id.clone());
+        if !self.midi_ui.walking || self.midi.capture.is_some() {
+            return;
+        }
+        let next = self
+            .midi
+            .surfaces
+            .iter()
+            .find(|s| s.id == ev.surface_id)
+            .and_then(|s| next_unconfirmed(s, &ev.control_id));
+        if let Some(control_id) = next {
+            self.push_command(UiCommand::StartMidiCapture {
+                surface_id: ev.surface_id,
+                control_id: Some(control_id),
+            });
+        } else {
+            self.midi_ui.walking = false;
+            self.toast = Some("Every control is learned. Click one to assign it.".to_owned());
+        }
+    }
+
+    /// Touch-to-find: moving a learned control on the device selects it in the drawing.
+    fn touch_to_find(&mut self) {
+        if self.midi.capture.is_some() || self.midi.learning.is_some() {
+            return;
+        }
+        let Some(input) = self.midi.last_input.as_ref() else {
+            return;
+        };
+        if self.midi_ui.seen_input.as_ref() == Some(&input.summary) {
+            return;
+        }
+        self.midi_ui.seen_input = Some(input.summary.clone());
+        let hit = self.midi.surfaces.iter().find_map(|s| {
+            let device_ok = s
+                .device
+                .as_deref()
+                .is_none_or(|d| d.eq_ignore_ascii_case(&input.port_name));
+            let c = s
+                .controls
+                .iter()
+                .find(|c| c.confirmed && c.matcher == Some(input.matcher))?;
+            device_ok.then(|| (s.id.clone(), c.id.clone()))
+        });
+        if let Some((surface, control)) = hit {
+            self.midi_ui.surface = Some(surface);
+            self.midi_ui.control = Some(control);
+        }
+    }
+
+    /// The selected surface, if any.
+    pub fn selected_surface(&self) -> Option<&MidiSurface> {
+        let id = self.midi_ui.surface.as_deref()?;
+        self.midi.surfaces.iter().find(|s| s.id == id)
     }
 
     /// Starts editing a MIDI binding's label inline, seeded with its current label.
@@ -1212,9 +1451,11 @@ mod demo {
     use super::{
         AppStreamInfo, BTreeMap, Decibels, DspEffectParams, DspPluginFormat, DspPluginInfo,
         DspPluginParamInfo, DspSlot, EqBand, EqFilterKind, Fetch, HashMap, LinkId, LinkInfo,
-        MeterRecord, MidiState, NodeId, NodeInfo, NodeKind, Pan, PluginKey, PluginLibrary,
-        PortDirection, PortId, PortInfo, RoutingRule, UiState, VirtualNodeInfo, VirtualNodeKind,
+        MeterRecord, MidiControl, MidiState, MidiSurface, NodeId, NodeInfo, NodeKind, Pan,
+        PluginKey, PluginLibrary, PortDirection, PortId, PortInfo, RoutingRule, UiState,
+        VirtualNodeInfo, VirtualNodeKind,
     };
+    use klang_protocol::MidiInputMode;
 
     fn db(v: f32) -> Decibels {
         Decibels::new(v).unwrap_or(Decibels::ZERO)
@@ -1789,6 +2030,9 @@ mod demo {
                 device: device.map(str::to_owned),
                 matcher,
                 action,
+                control: None,
+                layer: 0,
+                input: MidiInputMode::Absolute,
             };
         let sz = Some("SZ-MINICONTROL MIDI 1");
         let mut bindings = vec![
@@ -1865,6 +2109,71 @@ mod demo {
         if let Some(b) = bindings.last_mut() {
             b.enabled = false;
         }
+        let surface = demo_surface();
+        let at = |control: &str| {
+            Some(klang_protocol::MidiControlRef {
+                surface: surface.id.clone(),
+                control: control.to_owned(),
+            })
+        };
+        // The first faders, knob, and button of the table belong to the surface.
+        for (binding_id, control) in [
+            ("midi-1", "fader-1"),
+            ("midi-2", "fader-2"),
+            ("midi-3", "knob-1"),
+            ("midi-5", "button-1"),
+        ] {
+            if let Some(b) = bindings.iter_mut().find(|b| b.id == binding_id) {
+                b.control = at(control);
+            }
+        }
+        let gain = |target: &str| MidiAction::Gain {
+            target: target.to_owned(),
+            min_db: -60.0,
+            max_db: 6.0,
+            taper: MidiTaper::AudioDb,
+            takeover: MidiTakeover::Pickup,
+        };
+        let attached = |id: &str, control: &str, layer: u8, matcher, action| MidiBinding {
+            control: at(control),
+            layer,
+            ..binding(id, None, sz, matcher, action)
+        };
+        bindings.extend([
+            attached("midi-7", "fader-3", 0, cc(5), gain("comms")),
+            attached("midi-8", "fader-4", 0, cc(6), gain("music")),
+            attached(
+                "midi-9",
+                "button-2",
+                0,
+                cc(24),
+                MidiAction::Mute {
+                    target: "mic".to_owned(),
+                    mode: MidiButtonMode::Toggle,
+                },
+            ),
+            attached(
+                "midi-10",
+                "button-3",
+                0,
+                cc(25),
+                MidiAction::Solo {
+                    target: "music".to_owned(),
+                    mode: MidiButtonMode::Toggle,
+                },
+            ),
+            attached(
+                "midi-11",
+                "knob-2",
+                0,
+                cc(15),
+                MidiAction::Pan {
+                    target: "desktop".to_owned(),
+                    takeover: MidiTakeover::Pickup,
+                },
+            ),
+            attached("midi-12", "fader-1", 1, cc(3), gain("music")),
+        ]);
         MidiState {
             available: true,
             idle_deadband: 2,
@@ -1895,6 +2204,155 @@ mod demo {
                 name: "SubZero MiniControl".to_owned(),
                 description: "9 faders, 9 knobs, and 9 buttons".to_owned(),
             }],
+            surfaces: vec![surface],
+            surface_templates: Vec::new(),
+            capture: None,
+            last_capture: None,
+            layer: 0,
+        }
+    }
+
+    /// Exact SubZero MiniControl layout (left deck with CC 67 / Knob CC 10 / CC 64, horizontal
+    /// A/B crossfader, bottom buttons 1 & 2; right 9 strips knob/fader/button; bottom transport
+    /// bar Loop..Record), mostly learned for headless scenes.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "full 39-control SubZero MiniControl fixture"
+    )]
+    pub(super) fn demo_surface() -> MidiSurface {
+        use klang_protocol::{MidiControlKind, MidiFeedback, MidiMatcher, MidiRelativeEncoding};
+        let ctl = |id: String, kind, col: u8, row: u8, controller: Option<u8>| MidiControl {
+            id,
+            label: None,
+            kind,
+            col,
+            row,
+            row_span: 1,
+            col_span: 1,
+            matcher: controller.map(|controller| MidiMatcher::Cc {
+                channel: 0,
+                controller,
+            }),
+            confirmed: true,
+            input: MidiInputMode::Absolute,
+            feedback: None,
+        };
+        let mut left_btn_1 = ctl(
+            "left-btn-1".to_owned(),
+            MidiControlKind::Button,
+            0,
+            0,
+            Some(67),
+        );
+        left_btn_1.label = Some("L1".to_owned());
+        left_btn_1.feedback = Some(MidiFeedback::default());
+        let mut master_knob = ctl(
+            "master-knob".to_owned(),
+            MidiControlKind::Knob,
+            1,
+            0,
+            Some(10),
+        );
+        master_knob.label = Some("Master".to_owned());
+        let mut left_btn_2 = ctl(
+            "left-btn-2".to_owned(),
+            MidiControlKind::Button,
+            2,
+            0,
+            Some(64),
+        );
+        left_btn_2.label = Some("L2".to_owned());
+        left_btn_2.feedback = Some(MidiFeedback::default());
+        let mut crossfader = ctl(
+            "crossfader".to_owned(),
+            MidiControlKind::Fader,
+            0,
+            1,
+            Some(12),
+        );
+        crossfader.col_span = 3;
+        crossfader.label = Some("A / B".to_owned());
+        let mut bank_btn_1 = ctl(
+            "bank-btn-1".to_owned(),
+            MidiControlKind::Button,
+            1,
+            3,
+            Some(1),
+        );
+        bank_btn_1.label = Some("1".to_owned());
+        let mut bank_btn_2 = ctl(
+            "bank-btn-2".to_owned(),
+            MidiControlKind::Button,
+            2,
+            3,
+            Some(2),
+        );
+        bank_btn_2.label = Some("2".to_owned());
+
+        let mut controls = vec![
+            left_btn_1,
+            master_knob,
+            left_btn_2,
+            crossfader,
+            bank_btn_1,
+            bank_btn_2,
+        ];
+        for i in 0..9_u8 {
+            let (n, col) = (i + 1, i + 3);
+            let mut knob = ctl(
+                format!("knob-{n}"),
+                MidiControlKind::Knob,
+                col,
+                0,
+                Some(14 + i),
+            );
+            let fader = ctl(
+                format!("fader-{n}"),
+                MidiControlKind::Fader,
+                col,
+                1,
+                (i < 8).then_some(3 + i),
+            );
+            let mut button = ctl(
+                format!("button-{n}"),
+                MidiControlKind::Button,
+                col,
+                2,
+                Some(23 + i),
+            );
+            button.feedback = Some(MidiFeedback::default());
+            if i == 2 {
+                knob.kind = MidiControlKind::Encoder;
+                knob.input = MidiInputMode::Relative {
+                    encoding: MidiRelativeEncoding::TwosComplement,
+                };
+            }
+            if i == 5 {
+                knob.confirmed = false;
+            }
+            controls.extend([knob, fader, button]);
+        }
+        let transport = [
+            ("loop", "⟳", 6, 3, 49),
+            ("rewind", "◀◀", 7, 3, 47),
+            ("forward", "▶▶", 8, 3, 48),
+            ("stop", "■", 9, 3, 46),
+            ("play", "▶", 10, 3, 45),
+            ("record", "●", 11, 3, 44),
+        ];
+        for (id, label, col, row, num) in transport {
+            let mut c = ctl(id.to_owned(), MidiControlKind::Button, col, row, Some(num));
+            c.label = Some(label.to_owned());
+            c.feedback = Some(MidiFeedback::default());
+            controls.push(c);
+        }
+        MidiSurface {
+            id: "sz-minicontrol".to_owned(),
+            name: "SubZero MiniControl".to_owned(),
+            port_match: Some("SZ-MINICONTROL*".to_owned()),
+            device: Some("SZ-MINICONTROL MIDI 1".to_owned()),
+            shift: Some("left-btn-1".to_owned()),
+            controls,
         }
     }
 

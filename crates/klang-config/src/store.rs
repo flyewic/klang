@@ -17,7 +17,7 @@ use crate::fs::{
     ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
     write_toml_atomic,
 };
-use crate::midi::MidiConfig;
+use crate::midi::{MidiConfig, MidiSurfaceConfig};
 use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
 use crate::{CONFIG_DIR_NAME, SYSTEM_CONFIG_DIR};
 
@@ -296,6 +296,48 @@ impl ConfigStore {
             effects.dedup();
         }
         Ok(effects)
+    }
+
+    /// Discovers declarative MIDI controller surface templates from
+    /// `$XDG_CONFIG_HOME/klang/midi-templates/*.toml` (and `/etc/klang/midi-templates/` fallback).
+    ///
+    /// Primary-root files override fallback files with the same file stem. Malformed or invalid
+    /// files are skipped and reported in the returned warnings list so one broken file never
+    /// blocks loading the rest.
+    pub fn discover_midi_templates(&self) -> (Vec<MidiSurfaceConfig>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let stems = match self.list_merged_stems(Path::new("midi-templates")) {
+            Ok(stems) => stems,
+            Err(err) => {
+                warnings.push(format!("could not list midi-templates: {err}"));
+                return (Vec::new(), warnings);
+            }
+        };
+        let mut loaded = Vec::with_capacity(stems.len());
+        for stem in stems {
+            if let Err(err) = validate_slug("midi-template", &stem) {
+                warnings.push(format!("skipping midi-template {stem:?}: {err}"));
+                continue;
+            }
+            let rel = PathBuf::from("midi-templates").join(format!("{stem}.toml"));
+            match self.read_with_fallback::<MidiSurfaceConfig>(&rel) {
+                Ok(Some(mut cfg)) => {
+                    if cfg.id.is_empty() {
+                        cfg.id.clone_from(&stem);
+                    }
+                    if let Err(err) = cfg.validate() {
+                        warnings.push(format!("skipping invalid midi-template {stem:?}: {err}"));
+                        continue;
+                    }
+                    loaded.push(cfg);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warnings.push(format!("skipping malformed midi-template {stem:?}: {err}"));
+                }
+            }
+        }
+        (loaded, warnings)
     }
 
     /// Exports a saved profile as pretty-printed TOML.
@@ -760,5 +802,44 @@ mod tests {
             dst.list_profiles().unwrap(),
             vec!["streaming".to_owned(), "streaming-copy".to_owned()]
         );
+    }
+
+    #[test]
+    fn discover_midi_templates_merges_primary_fallback_and_skips_bad_files() {
+        let primary = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        fs::create_dir_all(primary.path().join("midi-templates")).unwrap();
+        fs::create_dir_all(fallback.path().join("midi-templates")).unwrap();
+
+        fs::write(
+            fallback.path().join("midi-templates/board-a.toml"),
+            "id = \"board-a\"\nname = \"Fallback Board\"\n",
+        )
+        .unwrap();
+        fs::write(
+            fallback.path().join("midi-templates/board-b.toml"),
+            "id = \"board-b\"\nname = \"System Only\"\n",
+        )
+        .unwrap();
+        fs::write(
+            primary.path().join("midi-templates/board-a.toml"),
+            "id = \"board-a\"\nname = \"User Override\"\ndescription = \"Custom\"\n",
+        )
+        .unwrap();
+        fs::write(
+            primary.path().join("midi-templates/broken.toml"),
+            "not = [valid toml",
+        )
+        .unwrap();
+
+        let store = ConfigStore::with_fallback(primary.path(), fallback.path());
+        let (templates, warnings) = store.discover_midi_templates();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(templates.len(), 2);
+        assert_eq!(templates[0].id, "board-a");
+        assert_eq!(templates[0].name, "User Override");
+        assert_eq!(templates[0].description.as_deref(), Some("Custom"));
+        assert_eq!(templates[1].id, "board-b");
+        assert_eq!(templates[1].name, "System Only");
     }
 }

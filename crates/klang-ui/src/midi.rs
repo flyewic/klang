@@ -10,7 +10,8 @@ use klang_protocol::{
 };
 
 use crate::dsp_drawer::effect_title;
-use crate::state::{RenameDraft, UiCommand, UiState};
+use crate::midi_surface::{render_surface_list, render_surface_tab};
+use crate::state::{MidiTab, RenameDraft, SurfaceBuilder, UiCommand, UiState};
 use crate::widgets::{caption, fit_text, hline, label_button, vline};
 
 /// Width of the device panel.
@@ -36,17 +37,24 @@ const MAX_DEADBAND: u8 = 16;
 
 /// Deferred MIDI view intent, applied after the frame's widgets have been laid out.
 #[derive(Debug)]
-enum MidiAct {
+pub(crate) enum MidiAct {
     Command(UiCommand),
     BeginRename(String),
     UpdateRename { draft: String, focused: bool },
     CommitRename,
     CancelRename,
+    SetTab(MidiTab),
+    SelectSurface(String),
+    SelectControl(Option<String>),
+    SetLayer(u8),
+    SetWalking(bool),
+    SetCreating(bool),
+    UpdateBuilder(SurfaceBuilder),
 }
 
 /// The kind of [`MidiAction`] a mapping performs, as offered in the action column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActionKind {
+pub(crate) enum ActionKind {
     Gain,
     Pan,
     Mute,
@@ -59,7 +67,7 @@ enum ActionKind {
 }
 
 impl ActionKind {
-    const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Gain,
         Self::Pan,
         Self::Mute,
@@ -71,7 +79,7 @@ impl ActionKind {
         Self::Redo,
     ];
 
-    const fn of(action: &MidiAction) -> Self {
+    pub(crate) const fn of(action: &MidiAction) -> Self {
         match action {
             MidiAction::Gain { .. } => Self::Gain,
             MidiAction::Pan { .. } => Self::Pan,
@@ -85,7 +93,7 @@ impl ActionKind {
         }
     }
 
-    const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Gain => "Gain",
             Self::Pan => "Pan",
@@ -100,7 +108,7 @@ impl ActionKind {
     }
 
     /// Which targets this kind can address.
-    const fn targets(self) -> TargetSet {
+    pub(crate) const fn targets(self) -> TargetSet {
         match self {
             Self::Gain | Self::Mute | Self::DspBypass => TargetSet::ChannelsAndDevices,
             Self::Pan | Self::Solo | Self::Mono => TargetSet::Channels,
@@ -111,7 +119,7 @@ impl ActionKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetSet {
+pub(crate) enum TargetSet {
     Channels,
     ChannelsAndDevices,
     Profiles,
@@ -119,7 +127,7 @@ enum TargetSet {
 }
 
 /// The target (virtual ID, device `node.name`, or profile name) an action addresses, if any.
-fn action_target(action: &MidiAction) -> Option<&str> {
+pub(crate) fn action_target(action: &MidiAction) -> Option<&str> {
     match action {
         MidiAction::Gain { target, .. }
         | MidiAction::Pan { target, .. }
@@ -132,7 +140,7 @@ fn action_target(action: &MidiAction) -> Option<&str> {
     }
 }
 
-fn set_action_target(action: &mut MidiAction, value: String) {
+pub(crate) fn set_action_target(action: &mut MidiAction, value: String) {
     match action {
         MidiAction::Gain { target, .. }
         | MidiAction::Pan { target, .. }
@@ -161,7 +169,7 @@ const fn action_mode(action: &MidiAction) -> Option<MidiButtonMode> {
 }
 
 /// Selectable targets for `set` as `(id, label)` pairs.
-fn target_options(state: &UiState, set: TargetSet) -> Vec<(String, String)> {
+pub(crate) fn target_options(state: &UiState, set: TargetSet) -> Vec<(String, String)> {
     let channels = state
         .virtual_nodes
         .iter()
@@ -192,7 +200,7 @@ fn target_options(state: &UiState, set: TargetSet) -> Vec<(String, String)> {
 }
 
 /// Display name of a target ID, falling back to the raw ID when it no longer exists.
-fn target_label(state: &UiState, target: &str) -> String {
+pub(crate) fn target_label(state: &UiState, target: &str) -> String {
     if let Some(v) = state.virtual_nodes.iter().find(|v| v.id == target) {
         return v.label.clone();
     }
@@ -203,7 +211,7 @@ fn target_label(state: &UiState, target: &str) -> String {
 }
 
 /// Human description of what a mapping does (`"Mic · Gain"`), used for unnamed rows.
-fn describe_action(state: &UiState, action: &MidiAction) -> String {
+pub(crate) fn describe_action(state: &UiState, action: &MidiAction) -> String {
     let kind = ActionKind::of(action).label();
     match action {
         MidiAction::LoadProfile { name } => format!("Load “{name}”"),
@@ -222,7 +230,11 @@ fn describe_action(state: &UiState, action: &MidiAction) -> String {
 /// `action` converted to `kind`, keeping the target and button mode where they still apply.
 /// `None` when `kind` needs a target and nothing exists to point it at (no channels, or no
 /// saved profiles), since `klangd` rejects an empty target.
-fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> Option<MidiAction> {
+pub(crate) fn convert_action(
+    state: &UiState,
+    action: &MidiAction,
+    kind: ActionKind,
+) -> Option<MidiAction> {
     let options = target_options(state, kind.targets());
     let current = action_target(action).map(str::to_owned);
     let target = current
@@ -327,8 +339,13 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
     let mut acts = Vec::new();
 
-    if state.midi.learning.is_some() && !state.editing_text() && ui.key_pressed(cpui::Key::Escape) {
-        acts.push(MidiAct::Command(UiCommand::CancelMidiLearn));
+    if !state.editing_text() && ui.key_pressed(cpui::Key::Escape) {
+        if state.midi.learning.is_some() {
+            acts.push(MidiAct::Command(UiCommand::CancelMidiLearn));
+        }
+        if state.midi.capture.is_some() {
+            acts.push(MidiAct::Command(UiCommand::CancelMidiCapture));
+        }
     }
 
     ui.row().fill().bg(theme.background).children(|ui| {
@@ -338,7 +355,14 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
         }
         render_device_panel(state, &theme, &mut acts, ui);
         vline(&theme, ui);
-        render_mappings(state, &theme, &mut acts, ui);
+        ui.column().fill().min_w(0).children(|ui| {
+            render_tab_bar(state, &theme, &mut acts, ui);
+            hline(&theme, ui);
+            match state.midi_ui.tab {
+                MidiTab::Surface => render_surface_tab(state, &theme, &mut acts, ui),
+                MidiTab::Mappings => render_mappings(state, &theme, &mut acts, ui),
+            }
+        });
     });
 
     for act in acts {
@@ -353,8 +377,60 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
             }
             MidiAct::CommitRename => state.commit_midi_rename(),
             MidiAct::CancelRename => state.midi_renaming = None,
+            MidiAct::SetTab(tab) => state.midi_ui.tab = tab,
+            MidiAct::SelectSurface(id) => {
+                if state.midi_ui.surface.as_deref() != Some(id.as_str()) {
+                    state.midi_ui.control = None;
+                }
+                state.midi_ui.surface = Some(id);
+                state.midi_ui.tab = MidiTab::Surface;
+                state.midi_ui.creating = false;
+            }
+            MidiAct::SelectControl(id) => state.midi_ui.control = id,
+            MidiAct::SetLayer(layer) => state.midi_ui.layer = layer,
+            MidiAct::SetWalking(on) => state.midi_ui.walking = on,
+            MidiAct::SetCreating(on) => {
+                state.midi_ui.creating = on;
+                if on {
+                    state.midi_ui.tab = MidiTab::Surface;
+                }
+            }
+            MidiAct::UpdateBuilder(b) => state.midi_ui.builder = b,
         }
     }
+}
+
+fn render_tab_bar(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
+    ui.row()
+        .w_fill()
+        .h(44)
+        .px(16)
+        .items_center()
+        .gap(10)
+        .children(|ui| {
+            let mut tab = state.midi_ui.tab;
+            if ui
+                .segmented(&mut tab)
+                .aria_label("MIDI view")
+                .small()
+                .children(|g| {
+                    g.item(MidiTab::Surface, "Controller")
+                        .tooltip("Your controller as a drawing: learn and assign by clicking");
+                    g.item(MidiTab::Mappings, "All mappings")
+                        .tooltip("Every binding in one table");
+                })
+            {
+                acts.push(MidiAct::SetTab(tab));
+            }
+            ui.spacer();
+            if state.midi.layer > 0 {
+                ui.text("SHIFT HELD")
+                    .mono()
+                    .text_size(10)
+                    .font_semibold()
+                    .text_color(theme.warning);
+            }
+        });
 }
 
 fn render_unavailable(state: &UiState, ui: &mut Ui<'_>) {
@@ -377,7 +453,12 @@ fn render_unavailable(state: &UiState, ui: &mut Ui<'_>) {
 
 // Device panel ---------------------------------------------------------------------------------
 
-fn section_header(theme: &Theme, ui: &mut Ui<'_>, title: &str, extra: impl FnOnce(&mut Ui<'_>)) {
+pub(crate) fn section_header(
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+    title: &str,
+    extra: impl FnOnce(&mut Ui<'_>),
+) {
     ui.row()
         .w_fill()
         .h(28)
@@ -422,7 +503,7 @@ fn render_device_panel(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, 
                 ui.column().w_fill().px(14).py(10).gap(14).children(|ui| {
                     render_ports(state, theme, acts, ui);
                     render_activity(state, theme, acts, ui);
-                    render_presets(state, theme, acts, ui);
+                    render_surface_list(state, theme, acts, ui);
                     render_deadband(state, theme, acts, ui);
                 });
             });
@@ -430,7 +511,7 @@ fn render_device_panel(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, 
 }
 
 /// Subtle rounded panel used for every device-panel group.
-fn well(theme: &Theme, ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
+pub(crate) fn well(theme: &Theme, ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
     ui.column()
         .w_fill()
         .bg(theme.background.mix(theme.foreground, 0.03))
@@ -635,80 +716,6 @@ fn activity_meter(ui: &mut Ui<'_>, level: f32) {
                 );
             }
         });
-}
-
-fn render_presets(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
-    if state.midi.presets.is_empty() {
-        return;
-    }
-    ui.column().w_fill().children(|ui| {
-        section_header(theme, ui, "CONTROLLER PRESETS", |_| {});
-        well(theme, ui, |ui| {
-            for (idx, preset) in state.midi.presets.iter().enumerate() {
-                if idx > 0 {
-                    hline(theme, ui);
-                }
-                ui.key(("midi-preset", &preset.id), |ui| {
-                    ui.row()
-                        .w_fill()
-                        .px(12)
-                        .py(8)
-                        .items_center()
-                        .gap(10)
-                        .children(|ui| {
-                            ui.column().w_fill().min_w(0).gap(1).children(|ui| {
-                                ui.text(&preset.name)
-                                    .text_size(12)
-                                    .truncate()
-                                    .text_color(theme.foreground);
-                                ui.text(&preset.description)
-                                    .text_size(10)
-                                    .truncate()
-                                    .text_color(theme.muted_foreground);
-                            });
-                            let replaces = !state.midi.bindings.is_empty();
-                            let dialog = ("midi-preset-replace", &preset.id);
-                            if ui
-                                .button("Load")
-                                .small()
-                                .outline()
-                                .tooltip(if replaces {
-                                    "Replace all mappings with this controller's layout"
-                                } else {
-                                    "Map this controller's faders, knobs, and buttons"
-                                })
-                                .aria_label(format!("Load {} preset", preset.name))
-                                .clicked()
-                            {
-                                if replaces {
-                                    ui.open_dialog(dialog);
-                                } else {
-                                    acts.push(MidiAct::Command(UiCommand::LoadMidiPreset {
-                                        preset: preset.id.clone(),
-                                    }));
-                                }
-                            }
-                            // `midi.load_preset` replaces every binding and is saved at once.
-                            let count = state.midi.bindings.len();
-                            if ui
-                                .alert_dialog(dialog, format!("Replace mappings with {}?", preset.name))
-                                .description(format!(
-                                    "Your {count} current mapping{} will be removed. This cannot be undone.",
-                                    if count == 1 { "" } else { "s" }
-                                ))
-                                .confirm("Replace mappings")
-                                .danger()
-                                .confirmed()
-                            {
-                                acts.push(MidiAct::Command(UiCommand::LoadMidiPreset {
-                                    preset: preset.id.clone(),
-                                }));
-                            }
-                        });
-                });
-            }
-        });
-    });
 }
 
 fn render_deadband(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
@@ -998,7 +1005,7 @@ fn render_column_headers(theme: &Theme, ui: &mut Ui<'_>) {
 
 /// How a mapping's trigger chip is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChipTone {
+pub(crate) enum ChipTone {
     Idle,
     Disabled,
     /// The last MIDI input fired this mapping.
@@ -1007,7 +1014,7 @@ enum ChipTone {
     Listening,
 }
 
-fn trigger_chip(ui: &mut Ui<'_>, text: &str, tone: ChipTone) {
+pub(crate) fn trigger_chip(ui: &mut Ui<'_>, text: &str, tone: ChipTone) {
     let theme = ui.theme();
     let (bg, border, fg) = match tone {
         ChipTone::Idle => (theme.muted, theme.border_strong, theme.foreground),
@@ -1264,7 +1271,7 @@ fn render_binding_row(
                     });
                 });
 
-            render_params(state, theme, binding, acts, ui);
+            render_params(state, theme, binding, ParamsLayout::Table, acts, ui);
         });
 }
 
@@ -1323,15 +1330,27 @@ fn param_label(theme: &Theme, ui: &mut Ui<'_>, text: &str) {
         .text_color(theme.muted_foreground);
 }
 
+/// How [`render_params`] lays its controls out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParamsLayout {
+    /// Indented under a mappings-table row.
+    Table,
+    /// No indent and narrower inputs, for the surface inspector.
+    Compact,
+}
+
 /// Second row of a mapping: range, taper, takeover, button mode, or effect slot.
 #[expect(clippy::too_many_lines, reason = "one arm per action kind")]
-fn render_params(
+pub(crate) fn render_params(
     state: &UiState,
     theme: &Theme,
     binding: &MidiBinding,
+    layout: ParamsLayout,
     acts: &mut Vec<MidiAct>,
     ui: &mut Ui<'_>,
 ) {
+    let compact = layout == ParamsLayout::Compact;
+    let input_w = if compact { 64.0 } else { 92.0 };
     let has_params = !matches!(
         binding.action,
         MidiAction::LoadProfile { .. } | MidiAction::Undo | MidiAction::Redo
@@ -1343,9 +1362,9 @@ fn render_params(
     let mut changed = false;
     ui.flow()
         .w_fill()
-        .pl(COL_ON + COL_GAP)
+        .pl(if compact { 0.0 } else { COL_ON + COL_GAP })
         .items_center()
-        .gap(16)
+        .gap(if compact { 10.0 } else { 16.0 })
         .children(|ui| match &mut next.action {
             MidiAction::Gain {
                 min_db,
@@ -1354,34 +1373,38 @@ fn render_params(
                 takeover,
                 ..
             } => {
-                ui.row().items_center().gap(6).children(|ui| {
-                    param_label(theme, ui, "Range");
-                    let mut lo = *min_db;
-                    if ui
-                        .number_input(&mut lo, GAIN_RANGE_MIN_DB..=(*max_db - 1.0))
-                        .decimals(1)
-                        .small()
-                        .w(92)
-                        .aria_label("Minimum gain in dB")
-                        .changed()
-                    {
-                        *min_db = lo;
-                        changed = true;
-                    }
-                    param_label(theme, ui, "to");
-                    let mut hi = *max_db;
-                    if ui
-                        .number_input(&mut hi, (*min_db + 1.0)..=GAIN_RANGE_MAX_DB)
-                        .decimals(1)
-                        .small()
-                        .w(92)
-                        .aria_label("Maximum gain in dB")
-                        .changed()
-                    {
-                        *max_db = hi;
-                        changed = true;
-                    }
-                    param_label(theme, ui, "dB");
+                ui.flow().items_center().gap(6).children(|ui| {
+                    ui.row().items_center().gap(6).children(|ui| {
+                        param_label(theme, ui, "Range");
+                        let mut lo = *min_db;
+                        if ui
+                            .number_input(&mut lo, GAIN_RANGE_MIN_DB..=(*max_db - 1.0))
+                            .decimals(1)
+                            .small()
+                            .w(input_w)
+                            .aria_label("Minimum gain in dB")
+                            .changed()
+                        {
+                            *min_db = lo;
+                            changed = true;
+                        }
+                    });
+                    ui.row().items_center().gap(6).children(|ui| {
+                        param_label(theme, ui, "to");
+                        let mut hi = *max_db;
+                        if ui
+                            .number_input(&mut hi, (*min_db + 1.0)..=GAIN_RANGE_MAX_DB)
+                            .decimals(1)
+                            .small()
+                            .w(input_w)
+                            .aria_label("Maximum gain in dB")
+                            .changed()
+                        {
+                            *max_db = hi;
+                            changed = true;
+                        }
+                        param_label(theme, ui, "dB");
+                    });
                 });
                 ui.row().items_center().gap(6).children(|ui| {
                     param_label(theme, ui, "Taper");

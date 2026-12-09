@@ -19,7 +19,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`events.*`](#events) (2 methods)
 - [`plugins.*`](#plugins) (6 methods)
 - [`scripts.*`](#scripts) (4 methods)
-- [`midi.*`](#midi) (9 methods)
+- [`midi.*`](#midi) (16 methods)
 - [`services.*`](#services) (5 methods)
 - [`config.*`](#config) (9 methods)
 - [`devices.*`](#devices) (3 methods)
@@ -841,11 +841,14 @@ Update an existing MIDI control binding by ID and persist midi.toml.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `action` | [`MidiAction`](#type-midiaction) | yes | Action executed when triggered. |
+| `control` | [`MidiControlRef`](#type-midicontrolref) \| `null` | no | Surface control this binding is attached to, if any. |
 | `device` | `string` \| `null` | no | Optional MIDI port display name filter (`None` matches any enabled device). |
 | `enabled` | `boolean` | no | Whether this binding is active. |
 | `id` | `string` | yes | Stable unique binding identifier (e.g. `"midi-1"`). |
+| `input` | [`MidiInputMode`](#type-midiinputmode) | no | How the triggering control reports its value (mirrors the surface control). |
 | `label` | `string` \| `null` | no | Optional human-readable description shown in the mappings table. |
-| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector that triggers this binding. |
+| `layer` | `uint8` (`0..=255`) | no | Shift layer this binding is active on (`0` = base layer, `1` = while shift is held). |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector that triggers this binding.  For a binding attached to a surface control (`control`), this mirrors the control's learned matcher and is rewritten whenever the control is re-learned. |
 
 **Result:** [`MidiBinding`](#type-midibinding)
 
@@ -903,6 +906,92 @@ Load a built-in hardware controller preset mapped onto current virtual channels.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `preset` | `string` | yes | Built-in preset ID (e.g. `"sz-minicontrol"`). |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.save_surface`
+
+Create or replace a controller surface (layout of named controls) and re-sync bindings attached to its controls.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `controls` | array&lt;[`MidiControl`](#type-midicontrol)&gt; | no | Physical controls. |
+| `device` | `string` \| `null` | no | Concrete MIDI port name this surface listens to (`None` = any enabled port). |
+| `id` | `string` | yes | Stable surface ID (lowercase slug). |
+| `name` | `string` | yes | Display name (e.g. `"Korg nanoKONTROL2"`). |
+| `port_match` | `string` \| `null` | no | Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this controller on hotplug. |
+| `shift` | `string` \| `null` | no | Control ID of the button that switches to layer 1 while held. |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.remove_surface`
+
+Remove a controller surface; bindings attached to it keep their matchers but are detached.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Surface ID. |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.capture_start`
+
+Start capturing a surface control by moving it (walk-the-board), or discover mode when control_id is omitted.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `control_id` | `string` \| `null` | no | Control to learn; `None` starts discover mode (move everything, Klang lays it out). |
+| `surface_id` | `string` | yes | Surface to learn into. |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.capture_cancel`
+
+End any active surface capture session.
+
+**Parameters:** None
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.assign_controls`
+
+Assign actions to surface controls per shift layer, replacing each control's bindings on that layer.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `assignments` | array&lt;[`MidiControlAssignment`](#type-midicontrolassignment)&gt; | yes | Assignments applied in order; each replaces the control's bindings on its layer. |
+
+**Result:** [`MidiState`](#type-midistate)
+
+### `midi.export_surface`
+
+Export a controller surface as a standalone, shareable TOML file.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Surface ID. |
+
+**Result:** [`MidiSurfaceFile`](#type-midisurfacefile)
+
+### `midi.import_surface`
+
+Import a controller surface from a standalone TOML file.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `toml` | `string` | yes | TOML text of a standalone surface file. |
 
 **Result:** [`MidiState`](#type-midistate)
 
@@ -1630,11 +1719,14 @@ One persistent MIDI binding stored in `midi.toml`.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `action` | [`MidiAction`](#type-midiaction) | yes | Action executed when triggered. |
+| `control` | [`MidiControlRef`](#type-midicontrolref) \| `null` | no | Surface control this binding is attached to, if any. |
 | `device` | `string` \| `null` | no | Optional MIDI port display name filter (`None` matches any enabled device). |
 | `enabled` | `boolean` | no | Whether this binding is active. |
 | `id` | `string` | yes | Stable unique binding identifier (e.g. `"midi-1"`). |
+| `input` | [`MidiInputMode`](#type-midiinputmode) | no | How the triggering control reports its value (mirrors the surface control). |
 | `label` | `string` \| `null` | no | Optional human-readable description shown in the mappings table. |
-| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector that triggers this binding. |
+| `layer` | `uint8` (`0..=255`) | no | Shift layer this binding is active on (`0` = base layer, `1` = while shift is held). |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | MIDI message selector that triggers this binding.  For a binding attached to a surface control (`control`), this mirrors the control's learned matcher and is rewritten whenever the control is re-learned. |
 
 ### `MidiButtonMode` <a id="type-midibuttonmode"></a>
 
@@ -1645,6 +1737,128 @@ Behavior for a discrete MIDI button binding.
 - `"toggle"`: Toggles on rising edge (`CC >= 64` or `NoteOn`).
 - `"momentary"`: Active while pressed, inactive on release (e.g. push-to-talk or momentary mute).
 - `"trigger"`: Fires a one-shot action on rising edge.
+
+### `MidiCaptureEvent` <a id="type-midicaptureevent"></a>
+
+The most recent control captured by a capture session.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `control_id` | `string` | yes | Control that received the capture. |
+| `detected` | [`MidiDetectedControl`](#type-mididetectedcontrol) | yes | What was detected. |
+| `seq` | `uint64` (`>= 0`) | yes | Monotonic sequence number (increments on every capture). |
+| `surface_id` | `string` | yes | Surface ID. |
+
+### `MidiCaptureState` <a id="type-midicapturestate"></a>
+
+What an active capture session is filling in.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `control_id` | `string` \| `null` | no | Control waiting to be moved; `None` in discover mode, where every newly moved control is added to the surface and laid out automatically. |
+| `surface_id` | `string` | yes | Surface being learned. |
+
+### `MidiControl` <a id="type-midicontrol"></a>
+
+One physical control on a [`MidiSurface`].
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `col` | `uint8` (`0..=255`) | yes | Grid column on the drawing (channel strip index for strip controls). |
+| `col_span` | `uint8` (`0..=255`) | no | Number of horizontal grid columns this control spans (default `1`; e.g. `3` for a horizontal A/B crossfader on a SubZero MiniControl). |
+| `confirmed` | `boolean` | no | Whether `matcher` was confirmed by moving the control (template guesses start `false`). |
+| `feedback` | [`MidiFeedback`](#type-midifeedback) \| `null` | no | Optional LED/ring/motor feedback output. |
+| `id` | `string` | yes | Control ID, unique within its surface (e.g. `"fader-3"`). |
+| `input` | [`MidiInputMode`](#type-midiinputmode) | no | How the control reports its value. |
+| `kind` | [`MidiControlKind`](#type-midicontrolkind) | yes | Physical shape. |
+| `label` | `string` \| `null` | no | Optional label printed on the drawing. |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) \| `null` | no | Learned (or template-guessed) MIDI message, `None` until learned. |
+| `row` | `uint8` (`0..=255`) | yes | Grid row on the drawing. |
+| `row_span` | `uint8` (`0..=255`) | no | Number of vertical grid rows this control spans (default `1`; e.g. `3` for a fader sitting alongside stacked S/M/R buttons on a Korg nanoKONTROL2). |
+
+### `MidiControlAssignment` <a id="type-midicontrolassignment"></a>
+
+One control assignment in `midi.assign_controls`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`MidiAction`](#type-midiaction) \| `null` | no | Action to assign; `None` clears the control on this layer. |
+| `control_id` | `string` | yes | Control ID. |
+| `layer` | `uint8` (`0..=255`) | no | Shift layer (`0` = base). |
+| `surface_id` | `string` | yes | Surface ID. |
+
+### `MidiControlKind` <a id="type-midicontrolkind"></a>
+
+Physical shape of a control on a surface drawing.
+
+**Variants:**
+
+- `"fader"`: Linear fader.
+- `"knob"`: Rotary potentiometer with end stops.
+- `"encoder"`: Endless rotary encoder.
+- `"button"`: Push button.
+- `"pad"`: Velocity pad.
+
+### `MidiControlRef` <a id="type-midicontrolref"></a>
+
+Reference to one control on one surface.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `control` | `string` | yes | Control ID within the surface. |
+| `surface` | `string` | yes | Surface ID. |
+
+### `MidiDetectedControl` <a id="type-mididetectedcontrol"></a>
+
+A control detected by moving it during a capture session.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `input` | [`MidiInputMode`](#type-midiinputmode) | yes | Detected input mode. |
+| `kind` | [`MidiControlKind`](#type-midicontrolkind) | yes | Detected physical kind. |
+| `matcher` | [`MidiMatcher`](#type-midimatcher) | yes | Learned MIDI message. |
+
+### `MidiFeedback` <a id="type-midifeedback"></a>
+
+MIDI output sent back to a control so its LED, ring, or motor follows Klang's state.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `matcher` | [`MidiMatcher`](#type-midimatcher) \| `null` | no | Message to send (`None` echoes the control's own input matcher). |
+| `off_value` | `uint8` (`0..=255`) | no | Value sent for "off" (default `0`). |
+| `on_value` | `uint8` (`0..=255`) | no | Value sent for "on" (default `127`). |
+
+### `MidiInputMode` <a id="type-midiinputmode"></a>
+
+How a physical control reports its position or state.
+
+**Variants:**
+
+#### Variant `object`
+
+Absolute position (faders, pots) or press/release (momentary buttons).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | `"absolute"` | yes |  |
+
+#### Variant `object`
+
+A button that latches in hardware: one press sends "on", the next sends "off". Every
+message counts as a press.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | `"latching"` | yes |  |
+
+#### Variant `object`
+
+An endless encoder sending increments.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `encoding` | [`MidiRelativeEncoding`](#type-midirelativeencoding) | yes | Increment encoding. |
+| `mode` | `"relative"` | yes |  |
 
 ### `MidiInputSummary` <a id="type-midiinputsummary"></a>
 
@@ -1732,6 +1946,16 @@ Metadata for a built-in hardware controller preset.
 | `id` | `string` | yes | Preset slug identifier (e.g. `"sz-minicontrol"`). |
 | `name` | `string` | yes | Human-readable controller name (e.g. `"SubZero MiniControl"`). |
 
+### `MidiRelativeEncoding` <a id="type-midirelativeencoding"></a>
+
+Encoding of a relative (endless) encoder's increment messages.
+
+**Variants:**
+
+- `"twos_complement"`: `1..=63` step up, `127..=65` step down (two's complement, the most common).
+- `"binary_offset"`: `65..=127` step up, `63..=0` step down (centered on 64).
+- `"signed_bit"`: `1..=63` step up, `65..=127` step down by `value - 64` (bit 6 is the sign).
+
 ### `MidiState` <a id="type-midistate"></a>
 
 Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs.
@@ -1740,11 +1964,51 @@ Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs
 |---|---|---|---|
 | `available` | `boolean` | yes | Whether the ALSA MIDI sequencer is available in the MIDI service (`klang-control`). |
 | `bindings` | array&lt;[`MidiBinding`](#type-midibinding)&gt; | no | Configured MIDI bindings. |
+| `capture` | [`MidiCaptureState`](#type-midicapturestate) \| `null` | no | Active surface capture session (walk-the-board or discover), if any. |
 | `idle_deadband` | `uint8` (`0..=255`) | yes | Idle ADC jitter deadband in 7-bit MIDI ticks (`0..=16`). |
+| `last_capture` | [`MidiCaptureEvent`](#type-midicaptureevent) \| `null` | no | Most recent capture result, for clients that auto-advance through a surface. |
 | `last_input` | [`MidiInputSummary`](#type-midiinputsummary) \| `null` | no | Most recent incoming MIDI message observed on an enabled port. |
+| `layer` | `uint8` (`0..=255`) | no | Currently active shift layer (`0` = base). |
 | `learning` | [`MidiLearnState`](#type-midilearnstate) \| `null` | no | Active MIDI Learn session, if any. |
 | `ports` | array&lt;[`MidiPortInfo`](#type-midiportinfo)&gt; | no | Discovered MIDI input ports and their connection state. |
 | `presets` | array&lt;[`MidiPresetInfo`](#type-midipresetinfo)&gt; | no | Built-in controller presets available via `midi.load_preset`. |
+| `surface_templates` | array&lt;[`MidiSurfaceTemplate`](#type-midisurfacetemplate)&gt; | no | Built-in surface layouts for setting up a new controller. |
+| `surfaces` | array&lt;[`MidiSurface`](#type-midisurface)&gt; | no | Configured controller surfaces. |
+
+### `MidiSurface` <a id="type-midisurface"></a>
+
+A hardware controller described as a drawing of named controls.
+
+Surfaces separate what the hardware *is* (learned once) from what it *does* (bindings that
+reference its controls through [`MidiControlRef`]).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `controls` | array&lt;[`MidiControl`](#type-midicontrol)&gt; | no | Physical controls. |
+| `device` | `string` \| `null` | no | Concrete MIDI port name this surface listens to (`None` = any enabled port). |
+| `id` | `string` | yes | Stable surface ID (lowercase slug). |
+| `name` | `string` | yes | Display name (e.g. `"Korg nanoKONTROL2"`). |
+| `port_match` | `string` \| `null` | no | Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this controller on hotplug. |
+| `shift` | `string` \| `null` | no | Control ID of the button that switches to layer 1 while held. |
+
+### `MidiSurfaceFile` <a id="type-midisurfacefile"></a>
+
+Portable surface file contents (`midi.export_surface` result, `midi.import_surface` input).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `toml` | `string` | yes | TOML text of a standalone surface file. |
+
+### `MidiSurfaceTemplate` <a id="type-midisurfacetemplate"></a>
+
+A built-in surface layout offered when setting up a controller.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `description` | `string` | yes | Short description of the layout. |
+| `id` | `string` | yes | Template slug. |
+| `name` | `string` | yes | Controller name. |
+| `surface` | [`MidiSurface`](#type-midisurface) | yes | The layout, with guessed (unconfirmed) matchers. |
 
 ### `MidiTakeover` <a id="type-miditakeover"></a>
 
