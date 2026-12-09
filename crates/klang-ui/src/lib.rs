@@ -1,5 +1,6 @@
 //! CPU-rendered CPUI frontend components, themes, and headless visual test scenes for Klang.
 
+mod dsp_drawer;
 mod headless;
 mod mixer;
 mod patchbay;
@@ -14,7 +15,7 @@ use thiserror::Error;
 
 pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_scene};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
-pub use state::{ActiveView, StripDensity, UiCommand, UiState};
+pub use state::{ActiveView, PatchbayState, PortGrouping, StripDensity, UiCommand, UiState};
 pub use theme::{
     ThemeMode, dark_discord_theme, dark_theme, light_theme, slate_dark_theme, strip_accent,
     theme_by_name, theme_for_mode,
@@ -55,8 +56,8 @@ pub fn run_window(app: KlangApp) -> Result<()> {
     let app = app.with_window_chrome(chrome);
     let options = Options::new("Klang")
         .app_id("dev.klang.Klang")
-        .size(1280, 820)
-        .min_size(760, 500)
+        .size(1360, 860)
+        .min_size(820, 540)
         .themes(light_theme(), dark_theme());
     let options = match chrome {
         WindowChrome::System => options,
@@ -92,6 +93,10 @@ mod tests {
         assert!(
             tree.iter()
                 .any(|n| n.label.as_deref() == Some("Headphones gain"))
+        );
+        assert!(
+            tree.iter()
+                .any(|n| n.label.as_deref() == Some("Route Desktop to Headphones"))
         );
     }
 
@@ -149,6 +154,7 @@ mod tests {
     fn dsp_drawer_scene_shows_eq_canvas_and_effect_controls() {
         let mut state = UiState::demo_console();
         state.select_virtual_for_dsp("desktop");
+        state.view = ActiveView::Mixer;
         let mut app = KlangApp::new(state);
         let mut target = Offscreen::new(1280.0, 820.0, 1.0).unwrap();
         let mut ctx = Context::new(dark_theme());
@@ -158,11 +164,11 @@ mod tests {
         let tree = dump_tree(&ctx);
         assert!(
             tree.iter()
-                .any(|n| n.label.as_deref() == Some("EQ response and live FFT spectrum"))
+                .any(|n| n.label.as_deref() == Some("Parametric EQ response"))
         );
         assert!(
             tree.iter()
-                .any(|n| n.label.as_deref() == Some("Close DSP drawer"))
+                .any(|n| n.label.as_deref() == Some("Close effects"))
         );
     }
 }

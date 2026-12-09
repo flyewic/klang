@@ -13,8 +13,9 @@
 
 - **Framework:** Native CPU-rendered [CPUI](https://github.com/DEEIX-AI/cpui) (zero GPU requirement, fast startup, headless `cpui::Offscreen` visual testing).
 - **Themes:** Klang Dark (default), Slate Dark, Slate Light: quiet chrome, 1 px hairlines, color reserved for signal (meters, EQ curves, gain-reduction bars, strip accents).
+- **Shell:** 40 px top bar (wordmark, profile switcher, density segmented control, sample-rate status, undo/redo, client-side window controls), 48 px icon rail (Mixer `Ctrl+1`, Patchbay `Ctrl+2`, Settings `Ctrl+,`), dismissable toast bar, and a 24 px mono status bar (daemon version, rate, quantum, latency, revision).
 - **Views:**
-  - **Console / Mixer:** Virtual sinks/sources, hardware inputs/outputs, faders, meters, M/S/Mono toggles, and docked DSP drawer access.
-  - **Docked DSP Drawer:** EQ response curve over live FFT, effect chain add/bypass/remove controls.
-  - **PipeWire Patchbay:** Active links and graph nodes reflecting `klangd`'s PipeWire-native model.
-  - **Settings & History:** Theme/density controls, profile load/save, recent undo history, and daemon status.
+  - **Console / Mixer:** One strip card per Klang virtual sink/source (2 px accent bar, FX pill, dB scale, stereo meter, vertical fader, pan, M/S/Mono). Hardware is not given a strip each: routing pills on every strip (`A1`, `A2`… for outputs, `I1`… for inputs) toggle node links, and a grouped **Devices** rack on the right lists outputs and inputs with what feeds them, a meter, and a horizontal gain fader. Apps are drag-and-drop only: unrouted apps appear as chips in the channel header and can be dropped on a strip (`assign_app`) or an output device; each sink strip lists its apps, each source strip lists the streams recording from it.
+  - **Docked DSP Drawer:** Opens under the strips from the FX pill or context menu. Chain tabs with bypass dots, add/reorder/remove, a draggable-node EQ response over the live FFT with a per-band row (type, freq, gain, Q, on/off, preamp), and transfer-curve editors for gate, compressor, limiter, de-esser, and noise suppression. Continuous drags are coalesced in the bridge before `update_effect`.
+  - **PipeWire Patchbay:** Helvum/qpwgraph-style node graph: cards in Sources / Klang / Destinations columns with ports on the edges, bezier wires coloured by source, per-channel or bundled ports, draggable (remembered) node positions, drag-to-link from port to port or node body (`link`, channel-matched), click a wire then Delete or Unlink (`unlink` by id).
+  - **Settings & History:** Centred setting cards: theme and density, profile load/save, auto-routing rules (with removal), recent undo history, and daemon status.

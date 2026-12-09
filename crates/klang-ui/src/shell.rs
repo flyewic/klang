@@ -1,14 +1,14 @@
-//! Root CPUI application shell (`KlangApp`): top bar, navigation rail, active view,
-//! global shortcuts, and status/toast bar.
+//! Root CPUI application shell (`KlangApp`): client-side-decorated top bar, icon rail, active
+//! view, global shortcuts, toast bar, and status bar.
 
-use cpui::{App, Key, Shortcut, Sizing, Theme, Ui};
+use cpui::{App, IconName, Key, Shortcut, Theme, Ui};
 
 use crate::mixer::view_mixer;
 use crate::patchbay::view_patchbay;
 use crate::settings::view_settings;
-use crate::state::{ActiveView, UiCommand, UiState};
+use crate::state::{ActiveView, StripDensity, UiCommand, UiState};
 use crate::theme::{ThemeMode, theme_for_mode};
-use crate::widgets::{PillTone, pill};
+use crate::widgets::hline;
 
 /// Window decoration mode active for the current native window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -16,9 +16,10 @@ pub enum WindowChrome {
     /// System title bar and borders (default in headless scenes).
     #[default]
     System,
-    /// Integrated title bar.
+    /// macOS integrated title bar: native traffic lights over Klang's top bar.
     Integrated,
-    /// Client-side decorations with custom window controls.
+    /// Client-side decorations: draggable themed top bar, custom window controls, and a 1 px
+    /// outer border when unmaximized.
     ClientSide {
         /// Whether the desktop/compositor supports minimizing windows.
         minimize: bool,
@@ -26,7 +27,19 @@ pub enum WindowChrome {
 }
 
 const NO_MINIMIZE_DESKTOPS: &[&str] = &[
-    "hyprland", "niri", "sway", "i3", "river", "dwl", "bspwm", "xmonad", "qtile", "awesome",
+    "hyprland",
+    "niri",
+    "sway",
+    "i3",
+    "river",
+    "dwl",
+    "bspwm",
+    "xmonad",
+    "qtile",
+    "awesome",
+    "herbstluftwm",
+    "leftwm",
+    "spectrwm",
 ];
 
 const NO_MINIMIZE_ENV_VARS: &[&str] = &[
@@ -150,28 +163,26 @@ impl App for KlangApp {
 
         root.children(|body| {
             render_top_bar(&mut self.state, self.chrome, &theme, body);
-
+            hline(&theme, body);
             body.row().fill().children(|main| {
                 render_rail(&mut self.state, &theme, main);
-
+                main.column()
+                    .w(1)
+                    .h_fill()
+                    .bg(theme.border)
+                    .children(|_| {});
                 match self.state.view {
                     ActiveView::Mixer => view_mixer(&mut self.state, main),
                     ActiveView::Patchbay => view_patchbay(&mut self.state, main),
                     ActiveView::Settings => view_settings(&mut self.state, main),
                 }
             });
-
-            if let Some(toast) = self.state.toast.clone() {
-                body.row()
-                    .w_fill()
-                    .px(12)
-                    .py(6)
-                    .bg(theme.surface)
-                    .border(1, theme.border)
-                    .children(|bar| {
-                        bar.text(&toast).text_size(11).text_color(theme.warning);
-                    });
+            if self.state.toast.is_some() {
+                hline(&theme, body);
+                render_toast_bar(&mut self.state, &theme, body);
             }
+            hline(&theme, body);
+            render_status_bar(&self.state, &theme, body);
         });
 
         if let Some(hook) = &mut self.on_after_frame {
@@ -188,115 +199,366 @@ fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
     } else if ui.shortcut_pressed(Shortcut::command('z')) || ui.key_pressed(Key::Undo) {
         state.push_command(UiCommand::Undo);
     }
+    for (key, view) in [
+        ('1', ActiveView::Mixer),
+        ('2', ActiveView::Patchbay),
+        (',', ActiveView::Settings),
+    ] {
+        if ui.shortcut_pressed(Shortcut::command(key)) {
+            state.view = view;
+        }
+    }
+    if state.view == ActiveView::Mixer && state.dsp_drawer_open && ui.key_pressed(Key::Escape) {
+        state.close_dsp_drawer();
+    }
 }
 
-fn render_top_bar(state: &mut UiState, chrome: WindowChrome, theme: &Theme, ui: &mut Ui<'_>) {
+fn format_rate(hz: u32) -> String {
+    if hz.is_multiple_of(1_000) {
+        format!("{} kHz", hz / 1_000)
+    } else {
+        format!("{}.{} kHz", hz / 1_000, (hz % 1_000) / 100)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one horizontal bar of related controls"
+)]
+fn render_top_bar(state: &mut UiState, chrome: WindowChrome, theme: &Theme, root: &mut Ui<'_>) {
     let mut commands = Vec::new();
-    let maximized = ui.window_maximized();
-    let mut win_minimize = false;
-    let mut win_toggle_max = false;
-    let mut win_close = false;
-    let profile_label = state
-        .active_profile
-        .as_deref()
-        .unwrap_or("No Profile")
-        .to_owned();
-    let rate_text = if state.sample_rate_hz.is_multiple_of(1_000) {
-        format!("{} kHz", state.sample_rate_hz / 1_000)
+    let mut next_density: Option<StripDensity> = None;
+    let mut win_action: Option<WindowAction> = None;
+    let maximized = root.window_maximized();
+    let pad_l = if chrome == WindowChrome::Integrated {
+        76
     } else {
-        format!("{:.1} kHz", f64::from(state.sample_rate_hz) / 1_000.0)
-    };
-    let status_text = if state.connected {
-        format!("{rate_text} / {} · rev {}", state.quantum, state.revision.0)
-    } else {
-        "Disconnected".to_owned()
-    };
-    let status_color = if state.connected {
-        theme.success
-    } else {
-        theme.danger
+        14
     };
 
-    let bar_row = ui
+    let bar = root
         .row()
         .w_fill()
-        .h(38)
-        .px(12)
-        .gap(8)
+        .h(40)
         .bg(theme.surface)
-        .border(1, theme.border);
-    let bar_row = if matches!(chrome, WindowChrome::ClientSide { .. }) {
-        bar_row.drag_window()
+        .pl(pad_l)
+        .pr(10)
+        .items_center()
+        .gap(10);
+    let bar = if chrome == WindowChrome::System {
+        bar
     } else {
-        bar_row
+        bar.drag_window()
     };
-    bar_row.children(|bar| {
-        bar.text("KLANG").text_size(13).text_color(theme.foreground);
-        bar.text(&profile_label)
-            .text_size(11)
-            .text_color(theme.muted_foreground);
 
-        if pill(bar, "Undo", "Undo last action", PillTone::Neutral, 48) {
-            commands.push(UiCommand::Undo);
-        }
-        if pill(bar, "Redo", "Redo action", PillTone::Neutral, 48) {
-            commands.push(UiCommand::Redo);
+    bar.children(|ui| {
+        ui.text("klang")
+            .text_size(14)
+            .font_semibold()
+            .text_color(theme.foreground);
+
+        let profile = state.active_profile.as_deref().unwrap_or("No profile");
+        let trigger = ui
+            .button(profile)
+            .icon_end(IconName::ChevronDown)
+            .ghost()
+            .small()
+            .tooltip("Switch profile")
+            .response();
+        ui.dropdown_menu(&trigger).children(|ui| {
+            ui.menu_label("Profiles");
+            for p in &state.profiles {
+                let active = p.active || state.active_profile.as_deref() == Some(p.name.as_str());
+                let item = ui.menu_item(&p.name);
+                let item = if active {
+                    item.icon(IconName::Check)
+                } else {
+                    item
+                };
+                if item.clicked() && !active {
+                    commands.push(UiCommand::LoadProfile {
+                        name: p.name.clone(),
+                    });
+                }
+            }
+            if let Some(active) = state.active_profile.clone() {
+                ui.menu_separator();
+                if ui
+                    .menu_item(format!("Save “{active}”"))
+                    .icon(IconName::Save)
+                    .clicked()
+                {
+                    commands.push(UiCommand::SaveProfile { name: active });
+                }
+            }
+        });
+
+        ui.spacer();
+
+        if state.view == ActiveView::Mixer {
+            let mut density = state.density;
+            if ui
+                .segmented(&mut density)
+                .aria_label("Strip density")
+                .small()
+                .children(|g| {
+                    for d in [
+                        StripDensity::Compact,
+                        StripDensity::Standard,
+                        StripDensity::Broadcast,
+                    ] {
+                        g.item(d, d.label());
+                    }
+                })
+            {
+                next_density = Some(density);
+            }
         }
 
-        bar.spacer();
-        bar.text(&status_text)
-            .text_size(11)
-            .text_color(status_color);
+        let (status, color) = if state.connected {
+            (
+                format!("● {}", format_rate(state.sample_rate_hz)),
+                theme.success,
+            )
+        } else {
+            ("● offline".to_owned(), theme.danger)
+        };
+        ui.text(&status).mono().text_size(11).text_color(color);
+
+        for (label, icon, tip, cmd) in [
+            ("Undo", IconName::Undo, "Undo (Ctrl+Z)", UiCommand::Undo),
+            (
+                "Redo",
+                IconName::Redo,
+                "Redo (Ctrl+Shift+Z)",
+                UiCommand::Redo,
+            ),
+        ] {
+            if ui
+                .button(label)
+                .icon(icon)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip(tip)
+                .clicked()
+            {
+                commands.push(cmd);
+            }
+        }
 
         if let WindowChrome::ClientSide { minimize } = chrome {
-            if minimize && pill(bar, "–", "Minimize window", PillTone::Neutral, 26) {
-                win_minimize = true;
-            }
-            if pill(bar, "□", "Maximize window", PillTone::Neutral, 26) {
-                win_toggle_max = true;
-            }
-            if pill(bar, "×", "Close window", PillTone::Danger, 26) {
-                win_close = true;
-            }
+            win_action = render_window_controls(theme, WindowChrome::ClientSide { minimize }, ui);
         }
     });
 
-    if win_minimize {
-        ui.minimize_window();
+    if let Some(d) = next_density {
+        state.density = d;
     }
-    if win_toggle_max {
-        ui.set_window_maximized(!maximized);
-    }
-    if win_close {
-        ui.close_window();
+    match win_action {
+        Some(WindowAction::Minimize) => root.minimize_window(),
+        Some(WindowAction::ToggleMaximize) => root.set_window_maximized(!maximized),
+        Some(WindowAction::Close) => root.close_window(),
+        None => {}
     }
     for cmd in commands {
         state.push_command(cmd);
     }
 }
 
-fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+fn render_window_controls(
+    theme: &Theme,
+    chrome: WindowChrome,
+    ui: &mut Ui<'_>,
+) -> Option<WindowAction> {
+    let minimize = matches!(chrome, WindowChrome::ClientSide { minimize: true });
+    let maximized = ui.window_maximized();
+    let mut action = None;
     ui.column()
-        .w(84)
+        .w(1)
+        .h(16)
+        .bg(theme.border_strong)
+        .children(|_| {});
+    ui.row().gap(4).items_center().children(|ui| {
+        if minimize
+            && ui
+                .button("Minimize")
+                .icon(IconName::Minus)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip("Minimize")
+                .clicked()
+        {
+            action = Some(WindowAction::Minimize);
+        }
+        let (label, icon) = if maximized {
+            ("Restore", IconName::WindowRestore)
+        } else {
+            ("Maximize", IconName::WindowMaximize)
+        };
+        if ui
+            .button(label)
+            .icon(icon)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip(label)
+            .clicked()
+        {
+            action = Some(WindowAction::ToggleMaximize);
+        }
+        if ui
+            .button("Close")
+            .icon(IconName::Close)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip("Close")
+            .clicked()
+        {
+            action = Some(WindowAction::Close);
+        }
+    });
+    action
+}
+
+fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let mut next_view: Option<ActiveView> = None;
+    ui.column()
+        .w(48)
         .h_fill()
-        .p(8)
-        .gap(6)
         .bg(theme.surface)
-        .border(1, theme.border)
-        .children(|rail| {
-            for (label, view) in [
-                ("Mixer", ActiveView::Mixer),
-                ("Patchbay", ActiveView::Patchbay),
-                ("Settings", ActiveView::Settings),
+        .py(8)
+        .items_center()
+        .gap(4)
+        .children(|ui| {
+            for (view, label, icon) in [
+                (ActiveView::Mixer, "Mixer (Ctrl+1)", IconName::Volume),
+                (ActiveView::Patchbay, "Patchbay (Ctrl+2)", IconName::Diagram),
             ] {
-                let tone = if state.view == view {
-                    PillTone::Accent
-                } else {
-                    PillTone::Neutral
-                };
-                if pill(rail, label, label, tone, Sizing::FILL) {
-                    state.view = view;
+                let btn = ui.button(label).icon(icon).icon_only().tooltip(label);
+                let btn = if state.view == view { btn } else { btn.ghost() };
+                if btn.clicked() {
+                    next_view = Some(view);
                 }
             }
+            ui.spacer();
+            let label = "Settings (Ctrl+,)";
+            let btn = ui
+                .button(label)
+                .icon(IconName::Gear)
+                .icon_only()
+                .tooltip(label);
+            let btn = if state.view == ActiveView::Settings {
+                btn
+            } else {
+                btn.ghost()
+            };
+            if btn.clicked() {
+                next_view = Some(ActiveView::Settings);
+            }
         });
+    if let Some(view) = next_view {
+        state.view = view;
+    }
+}
+
+fn render_toast_bar(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let Some(msg) = state.toast.clone() else {
+        return;
+    };
+    let mut dismiss = false;
+    ui.row()
+        .w_fill()
+        .bg(theme.surface)
+        .px(14)
+        .py(6)
+        .items_center()
+        .gap(8)
+        .children(|ui| {
+            ui.icon(IconName::Warning)
+                .size(13)
+                .text_color(theme.warning);
+            ui.text(&msg).text_size(11).text_color(theme.foreground);
+            ui.spacer();
+            if ui.button("Dismiss").ghost().small().clicked() {
+                dismiss = true;
+            }
+        });
+    if dismiss {
+        state.toast = None;
+    }
+}
+
+fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let (dot, conn) = if state.connected {
+        (theme.success, format!("klangd {}", state.daemon_version))
+    } else {
+        (theme.danger, "klangd offline".to_owned())
+    };
+    let latency_tenths_ms =
+        u64::from(state.quantum) * 10_000 / u64::from(state.sample_rate_hz.max(1));
+    let left = format!(
+        "{conn} · {} · {} frames · {}.{} ms · rev {}",
+        format_rate(state.sample_rate_hz),
+        state.quantum,
+        latency_tenths_ms / 10,
+        latency_tenths_ms % 10,
+        state.revision.0,
+    );
+    let hints = match state.view {
+        ActiveView::Mixer => "Drag apps between channels · right-click a channel for more",
+        ActiveView::Patchbay => "Esc cancels · Delete unlinks the selected wire",
+        ActiveView::Settings => "Ctrl+1 mixer · Ctrl+2 patchbay",
+    };
+    ui.row()
+        .w_fill()
+        .h(24)
+        .bg(theme.surface)
+        .px(14)
+        .items_center()
+        .gap(8)
+        .children(|ui| {
+            ui.text("●").text_size(9).text_color(dot);
+            ui.text(&left)
+                .mono()
+                .text_size(11)
+                .text_color(theme.muted_foreground);
+            ui.spacer();
+            ui.text(hints)
+                .text_size(11)
+                .text_color(theme.muted_foreground.alpha(0.8));
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hides_minimize_on_tiling_compositors() {
+        assert!(!desktop_supports_minimize(|k| {
+            (k == "HYPRLAND_INSTANCE_SIGNATURE").then(|| "abc".to_owned())
+        }));
+        assert!(!desktop_supports_minimize(|k| {
+            (k == "XDG_CURRENT_DESKTOP").then(|| "niri".to_owned())
+        }));
+        assert!(desktop_supports_minimize(|k| {
+            (k == "XDG_CURRENT_DESKTOP").then(|| "KDE".to_owned())
+        }));
+    }
+
+    #[test]
+    fn formats_fractional_sample_rates() {
+        assert_eq!(format_rate(48_000), "48 kHz");
+        assert_eq!(format_rate(44_100), "44.1 kHz");
+    }
 }

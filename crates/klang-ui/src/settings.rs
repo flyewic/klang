@@ -1,250 +1,268 @@
-//! Settings view: profiles, theme & density selectors, and daemon status.
+//! Settings view: appearance, profiles, auto-routing rules, undo history, and daemon info,
+//! as a centred column of quiet setting cards.
 
-use cpui::{Theme, Ui};
-use klang_protocol::ProfileSummary;
+use cpui::{IconName, Theme, Ui};
+use klang_protocol::RuleMatchField;
 
 use crate::state::{StripDensity, UiCommand, UiState};
 use crate::theme::ThemeMode;
-use crate::widgets::{PillTone, pill};
+use crate::widgets::{caption, hline};
 
 /// Renders the Settings view.
 pub(crate) fn view_settings(state: &mut UiState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
     let mut commands = Vec::new();
-    let mut new_theme: Option<ThemeMode> = None;
-    let mut new_density: Option<StripDensity> = None;
 
-    ui.column()
-        .fill()
-        .p(16)
-        .gap(16)
-        .bg(theme.background)
-        .children(|ui| {
-            ui.text("Settings")
-                .text_size(15)
-                .text_color(theme.foreground);
-
-            ui.scroll().w_fill().h_fill().gap(14).children(|ui| {
-                render_appearance_card(
-                    state.theme_mode,
-                    state.density,
-                    &theme,
-                    &mut new_theme,
-                    &mut new_density,
-                    ui,
-                );
-                render_profiles_card(
-                    &state.profiles,
-                    state.active_profile.as_deref(),
-                    &theme,
-                    &mut commands,
-                    ui,
-                );
-                render_history_card(&state.history, &theme, &mut commands, ui);
-                render_daemon_card(state, &theme, ui);
+    ui.scroll().fill().bg(theme.background).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_center()
+            .py(24)
+            .px(24)
+            .children(|ui| {
+                ui.column().w_fill().max_w(720).gap(18).children(|ui| {
+                    ui.text("Settings")
+                        .text_size(18)
+                        .font_semibold()
+                        .text_color(theme.foreground);
+                    render_appearance(state, &theme, ui);
+                    render_profiles(state, &theme, &mut commands, ui);
+                    render_rules(state, &theme, &mut commands, ui);
+                    render_history(state, &theme, &mut commands, ui);
+                    render_about(state, &theme, ui);
+                });
             });
-        });
+    });
 
-    if let Some(mode) = new_theme {
-        state.theme_mode = mode;
-    }
-    if let Some(density) = new_density {
-        state.density = density;
-    }
     for cmd in commands {
         state.push_command(cmd);
     }
 }
 
-fn render_appearance_card(
-    current_theme: ThemeMode,
-    current_density: StripDensity,
+fn card(theme: &Theme, ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
+    ui.column().w_fill().gap(8).children(|ui| {
+        caption(theme, ui, title);
+        ui.column()
+            .w_fill()
+            .bg(theme.background.mix(theme.foreground, 0.03))
+            .rounded(8)
+            .children(body);
+    });
+}
+
+fn setting_row(
     theme: &Theme,
-    new_theme: &mut Option<ThemeMode>,
-    new_density: &mut Option<StripDensity>,
     ui: &mut Ui<'_>,
+    label: &str,
+    description: &str,
+    control: impl FnOnce(&mut Ui<'_>),
 ) {
-    ui.column()
+    ui.row()
         .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(theme.surface)
-        .rounded(6)
-        .border(1, theme.border)
+        .px(16)
+        .py(12)
+        .items_center()
+        .gap(16)
         .children(|ui| {
-            ui.text("APPEARANCE")
-                .text_size(10)
-                .text_color(theme.muted_foreground);
-
-            ui.row().gap(8).children(|ui| {
-                ui.text("Theme")
-                    .text_size(11)
-                    .text_color(theme.secondary_foreground);
-                for mode in [
-                    ThemeMode::DarkDiscord,
-                    ThemeMode::SlateDark,
-                    ThemeMode::SlateLight,
-                ] {
-                    let tone = if current_theme == mode {
-                        PillTone::Accent
-                    } else {
-                        PillTone::Neutral
-                    };
-                    if pill(ui, mode.label(), mode.label(), tone, 108) {
-                        *new_theme = Some(mode);
-                    }
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(label).text_size(12).text_color(theme.foreground);
+                if !description.is_empty() {
+                    ui.text(description)
+                        .text_size(11)
+                        .text_color(theme.muted_foreground);
                 }
             });
-
-            ui.row().gap(8).children(|ui| {
-                ui.text("Density")
-                    .text_size(11)
-                    .text_color(theme.secondary_foreground);
-                for density in [
-                    StripDensity::Compact,
-                    StripDensity::Standard,
-                    StripDensity::Broadcast,
-                ] {
-                    let tone = if current_density == density {
-                        PillTone::Accent
-                    } else {
-                        PillTone::Neutral
-                    };
-                    if pill(ui, density.label(), density.label(), tone, 96) {
-                        *new_density = Some(density);
-                    }
-                }
-            });
+            control(ui);
         });
 }
 
-fn render_profiles_card(
-    profiles: &[ProfileSummary],
-    active_profile: Option<&str>,
-    theme: &Theme,
-    commands: &mut Vec<UiCommand>,
-    ui: &mut Ui<'_>,
-) {
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(theme.surface)
-        .rounded(6)
-        .border(1, theme.border)
-        .children(|ui| {
-            ui.text("PROFILES")
-                .text_size(10)
-                .text_color(theme.muted_foreground);
-            if profiles.is_empty() {
-                ui.text("No saved profiles yet.")
-                    .text_size(11)
-                    .text_color(theme.muted_foreground);
+fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    card(theme, ui, "APPEARANCE", |ui| {
+        setting_row(
+            theme,
+            ui,
+            "Theme",
+            "Colour is reserved for signal: meters, curves, and channel accents.",
+            |ui| {
+                let mut mode = state.theme_mode;
+                if ui
+                    .segmented(&mut mode)
+                    .aria_label("Theme")
+                    .small()
+                    .children(|g| {
+                        for m in [
+                            ThemeMode::DarkDiscord,
+                            ThemeMode::SlateDark,
+                            ThemeMode::SlateLight,
+                        ] {
+                            g.item(m, m.label());
+                        }
+                    })
+                {
+                    state.theme_mode = mode;
+                }
+            },
+        );
+        hline(theme, ui);
+        setting_row(
+            theme,
+            ui,
+            "Channel density",
+            "Compact hides the dB scale, pan, and app list.",
+            |ui| {
+                let mut density = state.density;
+                if ui
+                    .segmented(&mut density)
+                    .aria_label("Channel density")
+                    .small()
+                    .children(|g| {
+                        for d in [
+                            StripDensity::Compact,
+                            StripDensity::Standard,
+                            StripDensity::Broadcast,
+                        ] {
+                            g.item(d, d.label());
+                        }
+                    })
+                {
+                    state.density = density;
+                }
+            },
+        );
+    });
+}
+
+fn render_profiles(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
+    card(theme, ui, "PROFILES", |ui| {
+        if state.profiles.is_empty() {
+            setting_row(
+                theme,
+                ui,
+                "No saved profiles",
+                "Save the current setup with `klang profile save <name>`.",
+                |_| {},
+            );
+        }
+        for (idx, profile) in state.profiles.iter().enumerate() {
+            if idx > 0 {
+                hline(theme, ui);
             }
-            for profile in profiles {
-                let name = &profile.name;
-                let is_active = profile.active || active_profile == Some(name.as_str());
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text(name).text_size(12).text_color(theme.foreground);
-                    if is_active {
-                        ui.text("· Active").text_size(11).text_color(theme.success);
-                    }
-                    ui.spacer();
-                    if !is_active
-                        && pill(
-                            ui,
-                            "Load",
-                            &format!("Load profile {name}"),
-                            PillTone::Neutral,
-                            56,
-                        )
-                    {
+            let name = profile.name.clone();
+            let active = profile.active || state.active_profile.as_deref() == Some(name.as_str());
+            let desc = if active { "Active" } else { "" };
+            ui.key(("profile", idx), |ui| {
+                setting_row(theme, ui, &name, desc, |ui| {
+                    if !active && ui.button("Load").small().outline().clicked() {
                         commands.push(UiCommand::LoadProfile { name: name.clone() });
                     }
-                    if pill(
-                        ui,
-                        "Save",
-                        &format!("Save profile {name}"),
-                        PillTone::Neutral,
-                        52,
-                    ) {
+                    if ui
+                        .button("Save")
+                        .icon(IconName::Save)
+                        .ghost()
+                        .small()
+                        .tooltip("Overwrite with the current setup")
+                        .clicked()
+                    {
                         commands.push(UiCommand::SaveProfile { name: name.clone() });
                     }
                 });
-            }
-        });
-}
-
-fn render_history_card(
-    history: &[klang_protocol::HistoryEntry],
-    theme: &Theme,
-    commands: &mut Vec<UiCommand>,
-    ui: &mut Ui<'_>,
-) {
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(6)
-        .bg(theme.surface)
-        .rounded(6)
-        .border(1, theme.border)
-        .children(|ui| {
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text("RECENT HISTORY")
-                    .text_size(10)
-                    .text_color(theme.muted_foreground);
-                ui.spacer();
-                if !history.is_empty()
-                    && pill(ui, "Undo", "Undo last transaction", PillTone::Neutral, 54)
-                {
-                    commands.push(UiCommand::Undo);
-                }
             });
-            if history.is_empty() {
-                ui.text("No recorded transactions yet.")
-                    .text_size(11)
-                    .text_color(theme.muted_foreground);
-            } else {
-                for entry in history.iter().rev().take(8) {
-                    ui.text(format!(
-                        "rev {} · {:?} · {}",
-                        entry.revision.0, entry.source, entry.label
-                    ))
-                    .text_size(11)
-                    .text_color(theme.secondary_foreground);
-                }
-            }
-        });
+        }
+    });
 }
 
-fn render_daemon_card(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
-    let rate_text = if state.sample_rate_hz.is_multiple_of(1000) {
-        format!("{} kHz", state.sample_rate_hz / 1000)
-    } else {
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_precision_loss,
-            reason = "audio sample rate (<= 384_000) is exact in f32"
-        )]
-        let khz = (state.sample_rate_hz as f32) / 1000.0;
-        format!("{khz:.1} kHz")
-    };
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(6)
-        .bg(theme.surface)
-        .rounded(6)
-        .border(1, theme.border)
-        .children(|ui| {
-            ui.text("DAEMON")
-                .text_size(10)
-                .text_color(theme.muted_foreground);
-            ui.text(format!(
-                "klangd v{} · {rate_text} / {} frames · rev {}",
-                state.daemon_version, state.quantum, state.revision.0
-            ))
-            .text_size(12)
-            .text_color(theme.secondary_foreground);
-        });
+fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
+    card(theme, ui, "AUTO-ROUTING RULES", |ui| {
+        if state.rules.is_empty() {
+            setting_row(
+                theme,
+                ui,
+                "No rules",
+                "Rules move matching apps to a channel as soon as they start playing.",
+                |_| {},
+            );
+        }
+        for (idx, rule) in state.rules.iter().enumerate() {
+            if idx > 0 {
+                hline(theme, ui);
+            }
+            let field = match rule.match_field {
+                RuleMatchField::AppName => "App name",
+                RuleMatchField::Binary => "Binary",
+                RuleMatchField::MediaRole => "Media role",
+            };
+            let target = state
+                .virtual_nodes
+                .iter()
+                .find(|v| v.id == rule.target)
+                .map_or(rule.target.as_str(), |v| v.label.as_str());
+            let title = format!("{} → {target}", rule.pattern);
+            let desc = format!("{field} matches “{}”", rule.pattern);
+            ui.key(("rule", idx), |ui| {
+                setting_row(theme, ui, &title, &desc, |ui| {
+                    if ui
+                        .button("Remove rule")
+                        .icon(IconName::Trash)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("Remove rule")
+                        .clicked()
+                    {
+                        commands.push(UiCommand::RemoveRule {
+                            id: rule.id.clone(),
+                        });
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn render_history(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
+    card(theme, ui, "RECENT HISTORY", |ui| {
+        if state.history.is_empty() {
+            setting_row(
+                theme,
+                ui,
+                "Nothing to undo yet",
+                "Edits from the GUI, CLI, scripts, and agents share one timeline.",
+                |_| {},
+            );
+            return;
+        }
+        for (idx, entry) in state.history.iter().rev().take(8).enumerate() {
+            if idx > 0 {
+                hline(theme, ui);
+            }
+            let desc = format!("rev {} · {:?}", entry.revision.0, entry.source);
+            ui.key(("hist", idx), |ui| {
+                setting_row(theme, ui, &entry.label, &desc, |ui| {
+                    if idx == 0 && ui.button("Undo").small().outline().clicked() {
+                        commands.push(UiCommand::Undo);
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn render_about(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    card(theme, ui, "DAEMON", |ui| {
+        let status = if state.connected {
+            "Connected"
+        } else {
+            "Offline, reconnecting"
+        };
+        setting_row(
+            theme,
+            ui,
+            &format!("klangd {}", state.daemon_version),
+            &format!(
+                "{status} · {} Hz · {} frames · revision {}",
+                state.sample_rate_hz, state.quantum, state.revision.0
+            ),
+            |_| {},
+        );
+    });
 }

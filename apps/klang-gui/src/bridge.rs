@@ -9,10 +9,11 @@ use std::time::Duration;
 use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
-    AddEffectParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
-    DeleteVirtualParams, EventTopic, HistoryEntry, LinkParams, NodeId, ProfileNameParams,
-    RemoveEffectParams, SetBypassParams, SetGainParams, TelemetryFrame, TelemetrySubscribe,
-    ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    AddEffectParams, AssignAppParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
+    DeleteVirtualParams, EventTopic, HistoryEntry, LinkParams, ListPortsParams, NodeId, Pan,
+    PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    SetBypassParams, SetGainParams, SetPanParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
 };
 use klang_ui::{UiCommand, UiState};
 use tokio::sync::{mpsc as async_mpsc, watch};
@@ -25,10 +26,18 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(750);
 ///
 /// Overwriting `latest_telemetry` and `latest_snapshot` guarantees bounded O(1) memory usage
 /// even when the desktop window is minimized or hidden for hours.
+/// One coherent daemon state fetch: snapshot plus the side lists the snapshot omits.
+struct SnapshotBundle {
+    version: String,
+    snapshot: Box<DaemonSnapshot>,
+    history: Vec<HistoryEntry>,
+    ports: Vec<PortInfo>,
+}
+
 #[derive(Default)]
 struct BridgeMailbox {
     waker: Option<Waker>,
-    latest_snapshot: Option<(String, Box<DaemonSnapshot>, Vec<HistoryEntry>)>,
+    latest_snapshot: Option<SnapshotBundle>,
     latest_telemetry: Option<TelemetryFrame>,
     disconnected: bool,
     last_error: Option<String>,
@@ -97,11 +106,12 @@ impl GuiBridge {
         if guard.waker.is_none() {
             guard.waker = Some(waker);
         }
-        if let Some((version, snap, history)) = guard.latest_snapshot.take() {
-            state.daemon_version = version;
+        if let Some(bundle) = guard.latest_snapshot.take() {
+            state.daemon_version = bundle.version;
             state.toast = None;
-            state.history = history;
-            state.apply_snapshot(*snap);
+            state.history = bundle.history;
+            state.apply_snapshot(*bundle.snapshot);
+            state.apply_ports(bundle.ports);
         }
         if let Some(frame) = guard.latest_telemetry.take() {
             state.apply_telemetry(frame);
@@ -243,12 +253,9 @@ async fn handle_client_command(
     fft_tx: &watch::Sender<Option<NodeId>>,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> bool {
-    if let UiCommand::SetGain { target: ref t, .. } = cmd {
-        let cur_target = t.clone();
+    if let Some(key) = coalesce_key(&cmd) {
         while let Ok(next) = cmd_rx.try_recv() {
-            if let UiCommand::SetGain { ref target, .. } = next
-                && *target == cur_target
-            {
+            if coalesce_key(&next).as_ref() == Some(&key) {
                 cmd = next;
             } else if let UiCommand::InspectFft(node_id) = next {
                 fft_tx.send_replace(node_id);
@@ -287,6 +294,30 @@ async fn handle_client_command(
         return false;
     }
     true
+}
+
+/// Continuous edits (fader, pan, and effect-parameter drags) where only the latest value per
+/// target matters; queued duplicates are collapsed before dispatch.
+#[derive(Debug, PartialEq, Eq)]
+enum CoalesceKey {
+    Gain(String),
+    Pan(String),
+    Effect(String, String),
+}
+
+fn coalesce_key(cmd: &UiCommand) -> Option<CoalesceKey> {
+    if let UiCommand::SetGain { target, .. } = cmd {
+        Some(CoalesceKey::Gain(target.clone()))
+    } else if let UiCommand::SetPan { target, .. } = cmd {
+        Some(CoalesceKey::Pan(target.clone()))
+    } else if let UiCommand::UpdateEffect {
+        target, slot_id, ..
+    } = cmd
+    {
+        Some(CoalesceKey::Effect(target.clone(), slot_id.clone()))
+    } else {
+        None
+    }
 }
 
 async fn run_telemetry_loop(
@@ -336,18 +367,25 @@ async fn fetch_and_push_snapshot(
 ) -> Result<(), ClientError> {
     let snap = client.snapshot().await?;
     let history = client.history().await.unwrap_or_default();
-    push_snapshot(mailbox, daemon_version.to_owned(), snap, history);
+    let ports = client
+        .list_ports(&ListPortsParams::default())
+        .await
+        .unwrap_or_default();
+    push_snapshot(
+        mailbox,
+        SnapshotBundle {
+            version: daemon_version.to_owned(),
+            snapshot: Box::new(snap),
+            history,
+            ports,
+        },
+    );
     Ok(())
 }
 
-fn push_snapshot(
-    mailbox: &Arc<Mutex<BridgeMailbox>>,
-    version: String,
-    snap: DaemonSnapshot,
-    history: Vec<HistoryEntry>,
-) {
+fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
-        guard.latest_snapshot = Some((version, Box::new(snap), history));
+        guard.latest_snapshot = Some(bundle);
         guard.disconnected = false;
         guard.wake();
     }
@@ -369,6 +407,7 @@ fn push_error(mailbox: &Arc<Mutex<BridgeMailbox>>, err: String) {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one flat arm per UI command")]
 async fn dispatch_command(client: &KlangClient, cmd: UiCommand) -> Result<(), ClientError> {
     match cmd {
         UiCommand::SetGain { target, gain_db } => {
@@ -380,6 +419,38 @@ async fn dispatch_command(client: &KlangClient, cmd: UiCommand) -> Result<(), Cl
                 })
                 .await
         }
+        UiCommand::SetPan { target, pan } => {
+            let pan = Pan::new(pan)?;
+            client.set_pan(&SetPanParams { target, pan }).await
+        }
+        UiCommand::UpdateEffect {
+            target,
+            slot_id,
+            effect,
+        } => client
+            .update_effect(&UpdateEffectParams {
+                target,
+                slot_id,
+                effect,
+            })
+            .await
+            .map(|_| ()),
+        UiCommand::ReorderEffects { target, slot_ids } => {
+            client
+                .reorder_effects(&ReorderEffectsParams { target, slot_ids })
+                .await
+        }
+        UiCommand::AssignApp { app_node, target } => {
+            client
+                .assign_app(&AssignAppParams {
+                    app_node_id: app_node,
+                    target,
+                    remember: false,
+                })
+                .await
+        }
+        UiCommand::UnlinkLink(link_id) => client.unlink(&UnlinkParams::ById { link_id }).await,
+        UiCommand::RemoveRule { id } => client.remove_rule(&RemoveRuleParams { id }).await,
         UiCommand::ToggleMute { target } => {
             client
                 .set_mute(&ToggleTargetParams {
