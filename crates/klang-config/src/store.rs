@@ -481,6 +481,35 @@ impl ConfigStore {
         self.import_bundle(&bundle, mode)
     }
 
+    /// Lists theme files in `themes/` under the root and, for IDs the root does not have, under
+    /// the fallback root. Invalid files are included with their error.
+    pub fn discover_themes(&self) -> Vec<crate::DiscoveredThemeFile> {
+        let system = self
+            .fallback_root
+            .as_ref()
+            .map(|f| f.join(crate::THEMES_DIR));
+        crate::discover_theme_files(&self.root.join(crate::THEMES_DIR), system.as_deref())
+    }
+
+    /// Loads `gui.toml` (local `klang-gui` state), checking the primary root first and then the
+    /// fallback root. Returns the default when the file does not exist in either location.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if reading or parsing fails.
+    pub fn load_gui_state(&self) -> Result<crate::GuiStateConfig> {
+        Ok(self
+            .read_with_fallback::<crate::GuiStateConfig>(Path::new("gui.toml"))?
+            .unwrap_or_default())
+    }
+
+    /// Atomically writes `gui.toml`. Refuses to replace a read-only (e.g. Nix-managed) file.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if serialization or the atomic write fails.
+    pub fn save_gui_state(&self, state: &crate::GuiStateConfig) -> Result<()> {
+        write_toml_atomic(&self.root.join("gui.toml"), state)
+    }
+
     fn read_with_fallback<T: DeserializeOwned>(&self, rel_path: &Path) -> Result<Option<T>> {
         if let Some(parsed) = read_toml_optional(&self.root.join(rel_path))? {
             return Ok(Some(parsed));

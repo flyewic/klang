@@ -1,6 +1,7 @@
 //! Custom-drawn console controls shared by the mixer, device rack, and effects drawer: tinted
 //! pill toggles, vertical and horizontal gain faders, zoned level meters, and the dB scale.
 
+use crate::theme::SignalPalette;
 use cpui::accesskit::Role;
 use cpui::{Color, Font, FontWeight, Key, Rect, Sizing, Theme, Ui};
 use klang_protocol::{MeterRecord, NodeId};
@@ -414,14 +415,14 @@ fn silent(node_id: NodeId) -> MeterRecord {
 /// `rect(start, len)` to place segments on the bar's axis.
 fn paint_zones(
     p: &mut cpui::Painter<'_>,
-    theme: &Theme,
+    signal: &SignalPalette,
     level: f32,
     mut rect: impl FnMut(f32, f32) -> Rect,
 ) {
     let zones = [
-        (METER_FLOOR_DB, -12.0, theme.success),
-        (-12.0, -3.0, theme.warning),
-        (-3.0, METER_CEIL_DB, theme.danger),
+        (METER_FLOOR_DB, -12.0, signal.meter_low),
+        (-12.0, -3.0, signal.meter_mid),
+        (-3.0, METER_CEIL_DB, signal.meter_high),
     ];
     for (lo, hi, color) in zones {
         let bottom = meter_pos(lo);
@@ -436,6 +437,7 @@ fn paint_zones(
 /// (with `gr`) a top-down amber gain-reduction bar.
 pub(crate) fn stereo_meter(
     ui: &mut Ui<'_>,
+    signal: &SignalPalette,
     aria: &str,
     meter: Option<MeterRecord>,
     gr: GainReduction,
@@ -455,7 +457,7 @@ pub(crate) fn stereo_meter(
                 (6.0, m.rms_r_db, m.peak_r_db),
             ] {
                 p.rounded(Rect::new(x, 0.0, 4.0, h), 2.0, theme.muted);
-                paint_zones(p, &theme, meter_pos(rms), |start, len| {
+                paint_zones(p, signal, meter_pos(rms), |start, len| {
                     Rect::new(x, (1.0 - start - len) * h, 4.0, len * h)
                 });
                 if peak > METER_FLOOR_DB + 0.5 {
@@ -468,14 +470,22 @@ pub(crate) fn stereo_meter(
                 let gr_norm = (gr_val.abs() / 24.0).clamp(0.0, 1.0);
                 p.rounded(Rect::new(13.0, 0.0, 3.0, h), 1.5, theme.muted);
                 if gr_norm > 0.0 {
-                    p.rect(Rect::new(13.0, 0.0, 3.0, gr_norm * h), theme.warning);
+                    p.rect(
+                        Rect::new(13.0, 0.0, 3.0, gr_norm * h),
+                        signal.gain_reduction,
+                    );
                 }
             }
         });
 }
 
 /// Two 3 px horizontal meter bars (device rack) with the same zones as [`stereo_meter`].
-pub(crate) fn h_meter(ui: &mut Ui<'_>, aria: &str, meter: Option<MeterRecord>) {
+pub(crate) fn h_meter(
+    ui: &mut Ui<'_>,
+    signal: &SignalPalette,
+    aria: &str,
+    meter: Option<MeterRecord>,
+) {
     let theme = ui.theme();
     let m = meter.unwrap_or_else(|| silent(NodeId(0)));
     ui.canvas(Sizing::FILL, 8)
@@ -490,7 +500,7 @@ pub(crate) fn h_meter(ui: &mut Ui<'_>, aria: &str, meter: Option<MeterRecord>) {
                 (5.0, m.rms_r_db, m.peak_r_db),
             ] {
                 p.rounded(Rect::new(FADER_PAD, y, inner, 3.0), 1.5, theme.muted);
-                paint_zones(p, &theme, meter_pos(rms), |start, len| {
+                paint_zones(p, signal, meter_pos(rms), |start, len| {
                     Rect::new(FADER_PAD + start * inner, y, len * inner, 3.0)
                 });
                 if peak > METER_FLOOR_DB + 0.5 {

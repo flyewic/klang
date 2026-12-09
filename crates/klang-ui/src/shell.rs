@@ -9,7 +9,7 @@ use crate::patchbay::view_patchbay;
 use crate::plugins::view_plugins;
 use crate::settings::view_settings;
 use crate::state::{ActiveView, StripDensity, UiCommand, UiState};
-use crate::theme::{ThemeMode, theme_for_mode};
+use crate::theme::KlangTheme;
 use crate::widgets::hline;
 
 /// Window decoration mode active for the current native window.
@@ -92,7 +92,7 @@ pub struct KlangApp {
     /// Pure protocol-backed UI state.
     pub state: UiState,
     chrome: WindowChrome,
-    applied_theme: Option<ThemeMode>,
+    applied_theme: Option<std::sync::Arc<KlangTheme>>,
     on_frame: Option<FrameHook>,
     on_after_frame: Option<FrameHook>,
 }
@@ -145,9 +145,13 @@ impl App for KlangApp {
         if let Some(hook) = &mut self.on_frame {
             hook(&mut self.state, ui);
         }
-        if self.applied_theme != Some(self.state.theme_mode) {
-            ui.set_theme(theme_for_mode(self.state.theme_mode));
-            self.applied_theme = Some(self.state.theme_mode);
+        if self
+            .applied_theme
+            .as_ref()
+            .is_none_or(|applied| !std::sync::Arc::ptr_eq(applied, &self.state.theme))
+        {
+            ui.set_theme(self.state.theme.ui);
+            self.applied_theme = Some(std::sync::Arc::clone(&self.state.theme));
         }
 
         handle_shortcuts(&mut self.state, ui);

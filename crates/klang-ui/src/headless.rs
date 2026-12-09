@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::shell::KlangApp;
 use crate::state::{ActiveView, PortGrouping, StripDensity, UiState};
-use crate::theme::{ThemeMode, theme_for_mode};
+use crate::theme::ThemeCatalog;
 use crate::{Result, UiError};
 
 const MIN_SURFACE_DIM: f32 = 64.0;
@@ -148,8 +148,10 @@ pub const SCENES: &[(&str, SceneFn)] = &[
 pub struct SnapOptions<'a> {
     /// Registered scene name in [`SCENES`].
     pub scene: &'a str,
-    /// Theme name (`"dark"`, `"slate-dark"`, or `"light"`).
+    /// Theme ID or alias (`"dark"`, `"slate-dark"`, `"light"`, or an external theme's ID).
     pub theme: &'a str,
+    /// Themes to choose from (built-ins only when `None`).
+    pub themes: Option<&'a ThemeCatalog>,
     /// Logical width in points.
     pub width: f32,
     /// Logical height in points.
@@ -203,12 +205,16 @@ pub fn render_scene(opts: &SnapOptions<'_>) -> Result<()> {
         .find(|(name, _)| *name == opts.scene)
         .ok_or_else(|| UiError::UnknownScene(opts.scene.to_owned()))?;
 
-    let theme_mode = ThemeMode::from_name(opts.theme);
     let mut state = UiState::default();
     apply(&mut state);
-    state.theme_mode = theme_mode;
+    if let Some(catalog) = opts.themes {
+        state.install_themes(catalog.clone());
+    }
+    if !state.set_theme(opts.theme) {
+        return Err(UiError::UnknownTheme(opts.theme.to_owned()));
+    }
+    let theme = state.theme.ui;
     let mut app = KlangApp::new(state);
-    let theme = theme_for_mode(theme_mode);
     render_app(
         &mut app,
         &theme,
@@ -300,4 +306,142 @@ fn write_png(target: &Offscreen, path: &Path) -> Result<()> {
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&rgba)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ThemeSource, ThemeSourceFile};
+
+    /// Renders `state` and returns the 1x ARGB pixels.
+    fn pixels(state: UiState) -> Vec<u32> {
+        let theme = state.theme.ui;
+        let mut app = KlangApp::new(state);
+        let mut target = Offscreen::new(1024.0, 680.0, 1.0).unwrap();
+        let mut ctx = Context::new(theme);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        target.snapshot().pixels.clone()
+    }
+
+    fn count(px: &[u32], rgb: u32) -> usize {
+        let want = 0xff00_0000 | rgb;
+        px.iter().filter(|&&p| p == want).count()
+    }
+
+    fn catalog_from(dir: &Path, files: &[(&str, &str)]) -> ThemeCatalog {
+        ThemeCatalog::with_files(
+            files
+                .iter()
+                .map(|(id, raw)| ThemeSourceFile {
+                    id: (*id).to_owned(),
+                    path: dir.join(format!("{id}.toml")),
+                    source: ThemeSource::User,
+                    toml: Ok((*raw).to_owned()),
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn external_theme_paints_chrome_and_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = catalog_from(
+            dir.path(),
+            &[(
+                "neon",
+                "name = \"Neon\"\ninherits = \"klang-dark\"\n\
+                 [colors]\nbackground = \"#203040\"\nsurface = \"#102030\"\n\
+                 [signal]\nmeter_low = \"#00ff7f\"\n",
+            )],
+        );
+        assert!(
+            catalog.diagnostics().is_empty(),
+            "{:?}",
+            catalog.diagnostics()
+        );
+        assert_eq!(catalog.get("neon").unwrap().source, ThemeSource::User);
+
+        let mut stock = UiState::demo_console();
+        stock.install_themes(catalog);
+        let mut neon = stock.clone();
+        assert!(neon.set_theme("neon"));
+
+        let stock_px = pixels(stock);
+        let neon_px = pixels(neon);
+        let total = neon_px.len();
+        assert!(count(&neon_px, 0x20_30_40) + count(&neon_px, 0x10_20_30) > total / 4);
+        assert!(
+            count(&neon_px, 0x00_ff_7f) > 20,
+            "mixer meters use signal.meter_low"
+        );
+        assert_eq!(count(&stock_px, 0x20_30_40), 0);
+        assert_eq!(count(&stock_px, 0x00_ff_7f), 0);
+    }
+
+    #[test]
+    fn malformed_theme_renders_with_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = catalog_from(
+            dir.path(),
+            &[(
+                "broken",
+                "inherits = \"klang-dark\"\n[colors]\nbackground = \"blue\"\n",
+            )],
+        );
+        let [diag] = catalog.diagnostics() else {
+            panic!("expected one diagnostic: {:?}", catalog.diagnostics());
+        };
+        assert_eq!(
+            diag.path.as_deref(),
+            Some(dir.path().join("broken.toml").as_path())
+        );
+        assert!(diag.message.contains("#rrggbb"), "{}", diag.message);
+
+        let mut state = UiState::demo_console();
+        state.install_themes(catalog);
+        state.apply_startup_theme(Some("broken"));
+        assert_eq!(state.theme_id(), "klang-dark");
+        assert!(state.toast.is_some());
+        let px = pixels(state);
+        assert!(count(&px, 0x1a_1a_1e) > 0, "default chrome painted");
+    }
+
+    #[test]
+    fn scenes_render_with_external_themes() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = catalog_from(
+            dir.path(),
+            &[(
+                "paper",
+                "appearance = \"light\"\n[colors]\naccent = \"#aa3300\"\n",
+            )],
+        );
+        for &(scene, _) in SCENES.iter().take(4) {
+            let png = dir.path().join(format!("{scene}.png"));
+            render_scene(&SnapOptions {
+                scene,
+                theme: "paper",
+                themes: Some(&catalog),
+                width: 800.0,
+                height: 600.0,
+                snap_path: Some(&png),
+                tree_path: None,
+            })
+            .unwrap();
+            assert!(png.metadata().unwrap().len() > 100);
+        }
+        assert!(matches!(
+            render_scene(&SnapOptions {
+                scene: "mixer",
+                theme: "nope",
+                themes: Some(&catalog),
+                width: 800.0,
+                height: 600.0,
+                snap_path: None,
+                tree_path: None,
+            }),
+            Err(UiError::UnknownTheme(_))
+        ));
+    }
 }

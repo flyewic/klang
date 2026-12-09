@@ -141,7 +141,7 @@ pub(crate) fn render_dsp_drawer(
                             } else if let DspEffectParams::External { .. } = &slot.effect {
                                 render_external_editor(state, &editing, theme, actions, ui);
                             } else {
-                                render_effect_editor(&editing, theme, actions, ui);
+                                render_effect_editor(&editing, theme, state.theme.signal.eq_curve, actions, ui);
                             }
                         }
                         None => {
@@ -670,12 +670,12 @@ fn render_eq_canvas(
     let coeffs = design(bands, sr);
     let selected = state.selected_eq_band;
     let fft = state.fft_bins.as_slice();
-    let accent = theme.accent;
+    let accent = state.theme.signal.eq_curve;
     let colors = GridColors {
         grid: theme.border,
         zero: theme.border_strong,
         label: theme.muted_foreground.alpha(0.6),
-        fft: theme.muted_foreground.alpha(0.12),
+        fft: state.theme.signal.spectrum,
     };
     let node_bg = theme.background.mix(theme.surface, 0.6);
     let node_ink = theme.foreground;
@@ -1082,6 +1082,7 @@ fn changed(a: f32, b: f32, eps: f32) -> bool {
 fn render_effect_editor(
     editing: &Editing<'_>,
     theme: &Theme,
+    curve: Color,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
@@ -1104,6 +1105,7 @@ fn render_effect_editor(
                 let t = threshold_db.get();
                 transfer_canvas(
                     theme,
+                    curve,
                     "Noise gate transfer curve",
                     t,
                     |x| gate_transfer_db(x, t, *ratio),
@@ -1186,6 +1188,7 @@ fn render_effect_editor(
                 let (t, mk0) = (threshold_db.get(), makeup_db.get());
                 transfer_canvas(
                     theme,
+                    curve,
                     "Compressor transfer curve",
                     t,
                     |x| compressor_transfer_db(x, t, *ratio, *knee_db, mk0),
@@ -1271,7 +1274,7 @@ fn render_effect_editor(
                 release_ms,
             } => {
                 let c = ceiling_db.get();
-                transfer_canvas(theme, "Limiter transfer curve", c, |x| x.min(c), ui);
+                transfer_canvas(theme, curve, "Limiter transfer curve", c, |x| x.min(c), ui);
                 let (mut ceil, mut rel) = (c, *release_ms);
                 ui.column().fill().gap(8).children(|ui| {
                     param_row(
@@ -1674,12 +1677,13 @@ fn external_param(
 
 fn transfer_canvas(
     theme: &Theme,
+    curve_color: Color,
     aria_label: &str,
     threshold_db: f32,
     transfer: impl Fn(f32) -> f32,
     ui: &mut Ui<'_>,
 ) {
-    let accent = theme.accent;
+    let accent = curve_color;
     let grid = theme.border;
     let unity = theme.border_strong;
     let bg = theme.surface;

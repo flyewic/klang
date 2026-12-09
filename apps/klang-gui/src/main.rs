@@ -1,46 +1,21 @@
 //! `klang-gui`: thin CPUI desktop client for `klangd`.
 
 mod bridge;
+mod local;
 
 use std::io::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use klang_protocol::{default_control_socket_path, default_telemetry_socket_path};
-use klang_ui::{KlangApp, SCENES, SnapOptions, ThemeMode, UiState, render_scene, run_window};
+use klang_ui::{
+    KlangApp, SCENES, SnapOptions, UiState, builtin_theme_toml, render_scene, run_window,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::bridge::GuiBridge;
-
-/// Selectable CLI theme argument.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ThemeArg {
-    /// Default Dark Discord theme.
-    Dark,
-    /// Precision Slate dark theme.
-    SlateDark,
-    /// Precision Slate light theme.
-    Light,
-}
-
-impl ThemeArg {
-    const fn to_mode(self) -> ThemeMode {
-        match self {
-            Self::Dark => ThemeMode::DarkDiscord,
-            Self::SlateDark => ThemeMode::SlateDark,
-            Self::Light => ThemeMode::SlateLight,
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::SlateDark => "slate-dark",
-            Self::Light => "light",
-        }
-    }
-}
+use crate::local::LocalStore;
 
 /// Native CPUI desktop client for the `klangd` PipeWire audio daemon.
 #[derive(Debug, Parser)]
@@ -56,9 +31,20 @@ struct Args {
     #[arg(long)]
     telemetry_socket: Option<PathBuf>,
 
-    /// Initial theme (`dark`, `slate-dark`, or `light`).
-    #[arg(long, value_enum, default_value_t = ThemeArg::Dark)]
-    theme: ThemeArg,
+    /// Theme ID: a built-in (`klang-dark`, `slate-dark`, `slate-light`, or the aliases `dark`
+    /// and `light`) or a `<id>.toml` file from the themes directory. Defaults to the theme last
+    /// picked in Settings.
+    #[arg(long)]
+    theme: Option<String>,
+
+    /// Klang config directory for themes and `gui.toml` (defaults to `$XDG_CONFIG_HOME/klang`
+    /// with `/etc/klang` as a read-only fallback; an explicit directory has no fallback).
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+
+    /// Print a built-in theme as TOML (a starting point for custom themes) and exit.
+    #[arg(long, value_name = "ID")]
+    print_theme: Option<String>,
 
     /// Launch with offline demo console data instead of connecting to `klangd`.
     #[arg(long)]
@@ -106,6 +92,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(id) = args.print_theme.as_deref() {
+        let Some(raw) = builtin_theme_toml(id) else {
+            bail!("no built-in theme {id:?} (try klang-dark, slate-dark, or slate-light)");
+        };
+        std::io::stdout().lock().write_all(raw.as_bytes())?;
+        return Ok(());
+    }
+
+    let local = LocalStore::new(args.config_dir.clone());
+    let themes = local.load_themes();
+
     if let Some(scene) = args.scene.as_deref() {
         if !args.width.is_finite()
             || !(64.0..=8192.0).contains(&args.width)
@@ -116,7 +113,8 @@ fn main() -> Result<()> {
         }
         render_scene(&SnapOptions {
             scene,
-            theme: args.theme.as_str(),
+            theme: args.theme.as_deref().unwrap_or("dark"),
+            themes: Some(&themes),
             width: args.width,
             height: args.height,
             snap_path: args.snap.as_deref(),
@@ -130,12 +128,18 @@ fn main() -> Result<()> {
     } else {
         UiState::default()
     };
-    state.theme_mode = args.theme.to_mode();
+    state.install_themes(themes);
+    let preferred = args.theme.clone().or_else(|| local.saved_theme());
+    state.apply_startup_theme(preferred.as_deref());
+    state.theme_dir = Some(local.theme_dir().display().to_string());
 
     let app = if args.demo {
         // Drain pending commands each frame in offline demo mode so they never accumulate.
-        KlangApp::new(state).with_after_frame_hook(Box::new(|ui_state, _ui| {
+        KlangApp::new(state).with_after_frame_hook(Box::new(move |ui_state, ui| {
             drop(ui_state.drain_commands());
+            if local.serve(ui_state) {
+                ui.waker().wake();
+            }
         }))
     } else {
         let control_socket = resolve_path(
@@ -154,8 +158,11 @@ fn main() -> Result<()> {
             .with_frame_hook(Box::new(move |ui_state, ui| {
                 poll_bridge.poll_updates(ui_state, ui.waker());
             }))
-            .with_after_frame_hook(Box::new(move |ui_state, _ui| {
+            .with_after_frame_hook(Box::new(move |ui_state, ui| {
                 flush_bridge.flush_commands(ui_state);
+                if local.serve(ui_state) {
+                    ui.waker().wake();
+                }
             }))
     };
 
@@ -197,12 +204,33 @@ mod tests {
             args.telemetry_socket,
             Some(PathBuf::from("/tmp/telemetry.sock"))
         );
-        assert_eq!(args.theme.to_mode(), ThemeMode::SlateDark);
+        assert_eq!(args.theme.as_deref(), Some("slate-dark"));
         assert_eq!(args.scene.as_deref(), Some("mixer"));
     }
 
     #[test]
-    fn rejects_unknown_theme_value() {
-        assert!(Args::try_parse_from(["klang-gui", "--theme", "invalid"]).is_err());
+    fn theme_and_config_dir_are_free_form() {
+        let args = Args::try_parse_from([
+            "klang-gui",
+            "--theme",
+            "ocean",
+            "--config-dir",
+            "/tmp/klang",
+        ])
+        .unwrap();
+        assert_eq!(args.theme.as_deref(), Some("ocean"));
+        assert_eq!(args.config_dir, Some(PathBuf::from("/tmp/klang")));
+    }
+
+    #[test]
+    fn printed_builtin_themes_parse_as_user_themes() {
+        for id in ["klang-dark", "slate-dark", "light"] {
+            let raw = builtin_theme_toml(id).unwrap();
+            klang_ui::ThemeFile::from_toml(raw)
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+        assert!(builtin_theme_toml("nope").is_none());
     }
 }

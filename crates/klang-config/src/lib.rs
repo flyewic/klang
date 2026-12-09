@@ -13,6 +13,7 @@ mod midi;
 mod model;
 mod plugin;
 mod store;
+mod theme;
 
 /// Default subdirectory name under `$XDG_CONFIG_HOME`.
 pub const CONFIG_DIR_NAME: &str = "klang";
@@ -48,6 +49,9 @@ pub use plugin::{
     PluginRestartConfig, PluginRuntimeConfig, default_plugin_search_dirs, discover_plugins,
 };
 pub use store::{ConfigStore, default_config_dir};
+pub use theme::{
+    DiscoveredThemeFile, GuiStateConfig, THEMES_DIR, ThemeOrigin, discover_theme_files,
+};
 
 #[cfg(test)]
 mod tests {

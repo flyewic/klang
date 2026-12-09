@@ -22,7 +22,7 @@ At the center is **`klangd`**: a single headless background daemon that owns Pip
 apps/
   klangd/            (App)    Headless systemd --user daemon (PipeWire loop, inline DSP, state, socket server)
   klang/             (App)    CLI (`--json`, `--skill` agent manual; thin client over klang-client)
-  klang-gui/         (App)    Native CPUI desktop frontend (thin client over klang-client + klang-ui)
+  klang-gui/         (App)    Native CPUI desktop frontend (thin client over klang-client + klang-ui; klang-config for local themes and `gui.toml`)
   klang-control/     (App)    Optional external control-surface daemon (MIDI/OSC/hotkeys) talking over the socket
 
 crates/
@@ -48,7 +48,7 @@ Enforced automatically by `cargo xtask deps`:
 - **Effects** (`klang-effects`, `klang-plugin-host`) depend only on `klang-dsp` (enforces a clean, portable `AudioEffect` / `ExternalPluginHost` contract).
 - **Engine** (`klang-engine`) depends only on `Core` and `Effects` crates (100% headless, testable without PipeWire via `MockPipeWire`).
 - **Ui** (`klang-ui`) depends only on `Core` crates (`klang-protocol`, `klang-dsp`) + `cpui`.
-- **App** crates wire one concrete binary together (`klangd` -> `klang-engine`; `klang` -> `klang-client`; `klang-gui` -> `klang-client` + `klang-ui`; `klang-control` -> `klang-client` + `klang-config`).
+- **App** crates wire one concrete binary together (`klangd` -> `klang-engine`; `klang` -> `klang-client`; `klang-gui` -> `klang-client` + `klang-ui` + `klang-config` (local theme files and `gui.toml` only); `klang-control` -> `klang-client` + `klang-config`).
 - **Dynamic Service Broker (`services.*`):** `klangd` does not link hardware control libraries (such as ALSA MIDI). Instead, external services like `klang-control` connect to `control.sock`, claim a namespace via `services.register` (with a TTL lease and capability flags), and serve proxied RPCs (such as `midi.*`) over that same bidirectional socket. `klang-gui` and `klang` discover live capabilities via `system.hello`, `services.list`, and `EventTopic::Services`.
 
 ---

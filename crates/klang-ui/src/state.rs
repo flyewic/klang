@@ -10,7 +10,7 @@ use klang_protocol::{
     ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
-use crate::theme::ThemeMode;
+use crate::theme::{DEFAULT_THEME_ID, KlangTheme, ThemeCatalog};
 use crate::transfer::{TransferCommand, TransferState};
 
 /// Primary navigation view in the Klang desktop window.
@@ -445,6 +445,15 @@ pub(crate) struct Device<'s> {
 const OUTPUT_LABELS: [&str; 8] = ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"];
 const INPUT_LABELS: [&str; 8] = ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"];
 
+/// Local work the UI asks `klang-gui` to do (file I/O stays out of `klang-ui`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalRequest {
+    /// Write `gui.toml` with the active theme.
+    SaveGuiState,
+    /// Reread theme files and call [`UiState::install_themes`].
+    ReloadThemes,
+}
+
 /// Complete client-side UI state rendered by [`crate::KlangApp`].
 #[derive(Debug, Clone)]
 pub struct UiState {
@@ -489,8 +498,14 @@ pub struct UiState {
     pub view: ActiveView,
     /// Mixer strip density.
     pub density: StripDensity,
-    /// Active theme mode.
-    pub theme_mode: ThemeMode,
+    /// Built-in and external themes.
+    pub themes: ThemeCatalog,
+    /// Active theme.
+    pub theme: std::sync::Arc<KlangTheme>,
+    /// Local (non-daemon) work for `klang-gui`: persisting GUI state, rereading theme files.
+    pub local_requests: Vec<LocalRequest>,
+    /// User themes directory shown in Settings (set by `klang-gui`).
+    pub theme_dir: Option<String>,
     /// Currently selected virtual node ID (strip highlight and effects drawer target).
     pub selected_virtual_id: Option<String>,
     /// Whether the docked effects drawer is open.
@@ -534,6 +549,7 @@ pub struct RenameDraft {
 
 impl Default for UiState {
     fn default() -> Self {
+        let builtin_themes = ThemeCatalog::builtin();
         Self {
             connected: false,
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -555,7 +571,10 @@ impl Default for UiState {
             history: Vec::new(),
             view: ActiveView::Mixer,
             density: StripDensity::Standard,
-            theme_mode: ThemeMode::DarkDiscord,
+            theme: builtin_themes.default_theme(),
+            themes: builtin_themes,
+            local_requests: Vec::new(),
+            theme_dir: None,
             selected_virtual_id: None,
             dsp_drawer_open: false,
             fx_device: None,
@@ -585,6 +604,67 @@ impl UiState {
     /// Drains all queued outbound [`UiCommand`]s.
     pub fn drain_commands(&mut self) -> Vec<UiCommand> {
         std::mem::take(&mut self.pending_commands)
+    }
+
+    /// Drains queued [`LocalRequest`]s.
+    pub fn drain_local_requests(&mut self) -> Vec<LocalRequest> {
+        std::mem::take(&mut self.local_requests)
+    }
+
+    /// ID of the active theme.
+    pub fn theme_id(&self) -> &str {
+        &self.theme.id
+    }
+
+    /// Activates theme `id` (aliases such as `dark` accepted). Returns `false` and keeps the
+    /// current theme if no such theme is loaded.
+    pub fn set_theme(&mut self, id: &str) -> bool {
+        match self.themes.get(id) {
+            Some(theme) => {
+                self.theme = std::sync::Arc::clone(theme);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Activates the theme the user picked and asks `klang-gui` to remember it.
+    pub fn choose_theme(&mut self, id: &str) {
+        if self.set_theme(id) {
+            self.local_requests.push(LocalRequest::SaveGuiState);
+        }
+    }
+
+    /// Replaces the loaded themes (startup or reload), keeping the active theme when it still
+    /// exists and falling back to the default built-in, with a toast, when it does not.
+    pub fn install_themes(&mut self, catalog: ThemeCatalog) {
+        let id = self.theme.id.clone();
+        self.themes = catalog;
+        if !self.set_theme(&id) {
+            self.theme = self.themes.default_theme();
+            self.toast = Some(format!(
+                "Theme {id:?} is no longer available; using {}.",
+                self.theme.name
+            ));
+        }
+    }
+
+    /// Activates `preferred` at startup, falling back to the default built-in with a toast
+    /// when it is not available.
+    pub fn apply_startup_theme(&mut self, preferred: Option<&str>) {
+        let Some(id) = preferred else {
+            self.theme = self.themes.default_theme();
+            return;
+        };
+        if !self.set_theme(id) {
+            self.theme = self.themes.default_theme();
+            if id != DEFAULT_THEME_ID {
+                self.toast = Some(format!(
+                    "Theme {id:?} could not be loaded; using {}. See Settings → Appearance.",
+                    self.theme.name
+                ));
+            }
+        }
     }
 
     #[expect(

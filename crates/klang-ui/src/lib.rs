@@ -11,6 +11,7 @@ mod settings_transfer;
 mod shell;
 mod state;
 mod theme;
+mod theme_file;
 mod transfer;
 mod widgets;
 
@@ -20,12 +21,16 @@ use thiserror::Error;
 pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_scene};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
 pub use state::{
-    ActiveView, Fetch, FormatFilter, PatchbayState, PluginKey, PluginLibrary, PluginUsage,
-    PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
+    ActiveView, Fetch, FormatFilter, LocalRequest, PatchbayState, PluginKey, PluginLibrary,
+    PluginUsage, PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
 };
 pub use theme::{
-    ThemeMode, dark_discord_theme, dark_theme, light_theme, slate_dark_theme, strip_accent,
-    theme_by_name, theme_for_mode,
+    DEFAULT_THEME_ID, KlangTheme, SignalPalette, ThemeCatalog, ThemeDiagnostic, ThemeSource,
+    ThemeSourceFile, builtin_theme_toml, dark_theme, light_theme, theme_alias, theme_by_name,
+};
+pub use theme_file::{
+    MAX_THEME_DEPTH, SignalColors, ThemeAppearance, ThemeChainError, ThemeColor, ThemeColors,
+    ThemeFile, is_theme_id, resolve_theme_chain,
 };
 pub use transfer::{
     ChainEdit, DEFAULT_EASYEFFECTS_PROFILE, MigrateOptions, ProfileCreateDraft, ProfileImportDraft,
@@ -42,6 +47,9 @@ pub enum UiError {
     /// Requested headless scene name is not registered.
     #[error("unknown headless scene {0:?}")]
     UnknownScene(String),
+    /// Requested theme is neither built in nor loaded.
+    #[error("unknown theme {0:?}")]
+    UnknownTheme(String),
     /// Surface dimensions are non-finite or outside supported bounds.
     #[error("invalid surface dimensions: {0}")]
     InvalidDimensions(String),
@@ -121,6 +129,7 @@ mod tests {
             render_scene(&SnapOptions {
                 scene,
                 theme: "dark",
+                themes: None,
                 width: 1024.0,
                 height: 680.0,
                 snap_path: Some(&png),
@@ -137,6 +146,7 @@ mod tests {
         render_scene(&SnapOptions {
             scene: "mixer",
             theme: "light",
+            themes: None,
             width: 1024.0,
             height: 680.0,
             snap_path: Some(&light_png),
@@ -146,6 +156,7 @@ mod tests {
         render_scene(&SnapOptions {
             scene: "mixer",
             theme: "slate-dark",
+            themes: None,
             width: 1024.0,
             height: 680.0,
             snap_path: Some(&slate_png),

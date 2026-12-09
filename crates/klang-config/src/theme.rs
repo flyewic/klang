@@ -1,0 +1,161 @@
+//! Discovery of `klang-gui` theme files (`themes/*.toml`) and local GUI state (`gui.toml`).
+//!
+//! Only the file side lives here: which directories are searched, read-only symlinks, and the
+//! user-over-system precedence. The theme schema itself belongs to `klang-ui`.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fs::{list_toml_stems, validate_slug};
+
+/// Subdirectory of the config root holding theme files.
+pub const THEMES_DIR: &str = "themes";
+
+/// Where a discovered theme file lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThemeOrigin {
+    /// `$XDG_CONFIG_HOME/klang/themes` (or `--config-dir`).
+    User,
+    /// `/etc/klang/themes`.
+    System,
+}
+
+/// A theme file found on disk, parsed or not.
+#[derive(Debug, Clone)]
+pub struct DiscoveredThemeFile {
+    /// Theme ID (the file name without `.toml`).
+    pub id: String,
+    /// Path the file was read from (it may be a read-only symlink).
+    pub path: PathBuf,
+    /// Directory it came from.
+    pub origin: ThemeOrigin,
+    /// The file's TOML, or why it could not be read.
+    pub source: Result<String, String>,
+}
+
+/// Lists `*.toml` themes in `user_dir`, then those in `system_dir` that the user has not
+/// replaced, and reads them. Files are read through symlinks (Nix store files are fine);
+/// unreadable files and directories are returned with their error so callers can report them.
+/// Parsing is up to the caller (`klang-ui` owns the theme schema).
+pub fn discover_theme_files(
+    user_dir: &Path,
+    system_dir: Option<&Path>,
+) -> Vec<DiscoveredThemeFile> {
+    let mut found: Vec<DiscoveredThemeFile> = Vec::new();
+    for (dir, origin) in [
+        (Some(user_dir), ThemeOrigin::User),
+        (system_dir, ThemeOrigin::System),
+    ] {
+        let Some(dir) = dir else {
+            continue;
+        };
+        let stems = match list_toml_stems(dir) {
+            Ok(stems) => stems,
+            Err(err) => {
+                found.push(DiscoveredThemeFile {
+                    id: String::new(),
+                    path: dir.to_path_buf(),
+                    origin,
+                    source: Err(err.to_string()),
+                });
+                continue;
+            }
+        };
+        for id in stems {
+            if found.iter().any(|f| f.id == id) {
+                continue;
+            }
+            let path = dir.join(format!("{id}.toml"));
+            let source = validate_slug("theme", &id)
+                .map_err(|err| err.to_string())
+                .and_then(|()| read_theme(&path));
+            found.push(DiscoveredThemeFile {
+                id,
+                path,
+                origin,
+                source,
+            });
+        }
+    }
+    found
+}
+
+fn read_theme(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            "file disappeared or is a dangling symlink".to_owned()
+        } else {
+            format!("cannot read file: {err}")
+        }
+    })
+}
+
+/// Presentation state `klang-gui` keeps between runs (`gui.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiStateConfig {
+    /// Active theme ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_prefers_user_files_and_keeps_errors() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        fs::write(
+            user.path().join("ocean.toml"),
+            "inherits = \"klang-dark\"\n",
+        )
+        .unwrap();
+        fs::write(system.path().join("ocean.toml"), "appearance = \"light\"\n").unwrap();
+        fs::write(system.path().join("paper.toml"), "appearance = \"light\"\n").unwrap();
+        fs::write(user.path().join("broken.toml"), "inherits = [\n").unwrap();
+        fs::write(user.path().join("notes.txt"), "ignored").unwrap();
+        let found = discover_theme_files(user.path(), Some(system.path()));
+        let ids: Vec<_> = found.iter().map(|f| (f.id.as_str(), f.origin)).collect();
+        assert_eq!(
+            ids,
+            [
+                ("broken", ThemeOrigin::User),
+                ("ocean", ThemeOrigin::User),
+                ("paper", ThemeOrigin::System)
+            ]
+        );
+        assert!(found[0].source.as_ref().unwrap().contains("inherits = ["));
+        assert_eq!(
+            found[1].source.as_deref(),
+            Ok("inherits = \"klang-dark\"\n")
+        );
+        assert!(discover_theme_files(&user.path().join("missing"), None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_symlinked_themes_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let store = tempfile::tempdir().unwrap();
+        let target = store.path().join("nix-theme.toml");
+        fs::write(&target, "appearance = \"dark\"\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+        let user = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&target, user.path().join("nix.toml")).unwrap();
+        std::os::unix::fs::symlink(
+            store.path().join("gone.toml"),
+            user.path().join("gone.toml"),
+        )
+        .unwrap();
+        let found = discover_theme_files(user.path(), None);
+        assert_eq!(found.len(), 2);
+        let gone = found.iter().find(|f| f.id == "gone").unwrap();
+        assert!(gone.source.as_ref().unwrap_err().contains("dangling"));
+        let nix = found.iter().find(|f| f.id == "nix").unwrap();
+        assert_eq!(nix.source.as_deref(), Ok("appearance = \"dark\"\n"));
+    }
+}

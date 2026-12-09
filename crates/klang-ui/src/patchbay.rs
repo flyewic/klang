@@ -31,7 +31,7 @@ use klang_protocol::{
 use crate::dsp_drawer::{add_effect_items, effect_title, render_dsp_drawer};
 use crate::mixer::{MixerAction, apply_actions};
 use crate::state::{PluginLibrary, PortGrouping, UiCommand, UiState, format_label};
-use crate::theme::strip_accent;
+use crate::theme::SignalPalette;
 use crate::widgets::{PillTone, fit_text, hline, idx_f32, pill};
 
 const NODE_W: f32 = 196.0;
@@ -215,12 +215,12 @@ struct Graph {
     col_x: [f32; 3],
 }
 
-fn kind_color(kind: NodeKind) -> Color {
+const fn kind_color(signal: &SignalPalette, kind: NodeKind) -> Color {
     match kind {
-        NodeKind::Sink | NodeKind::VirtualSink => Color::hex(0x5e_aa_b5),
-        NodeKind::Source | NodeKind::VirtualSource => Color::hex(0xe6_cc_77),
-        NodeKind::StreamOut => Color::hex(0x8a_8f_98),
-        NodeKind::StreamIn => Color::hex(0xb0_8e_d8),
+        NodeKind::Sink | NodeKind::VirtualSink => signal.node_sink,
+        NodeKind::Source | NodeKind::VirtualSource => signal.node_source,
+        NodeKind::StreamOut => signal.node_stream_out,
+        NodeKind::StreamIn => signal.node_stream_in,
     }
 }
 
@@ -361,7 +361,7 @@ impl Graph {
                     VirtualNodeKind::Sink => NodeKind::VirtualSink,
                     VirtualNodeKind::Source => NodeKind::VirtualSource,
                 };
-                let color = strip_accent(v.color.as_deref());
+                let color = state.theme.signal.strip_accent(v.color.as_deref());
                 push(
                     id,
                     &v.label,
@@ -381,7 +381,7 @@ impl Graph {
                 n.id,
                 &n.label,
                 n.kind,
-                kind_color(n.kind),
+                kind_color(&state.theme.signal, n.kind),
                 n.channels,
                 chain,
             );
@@ -841,7 +841,7 @@ fn build_wires(state: &UiState, nodes: &[GraphNode]) -> Vec<Wire> {
         }
         let color = nodes
             .get(from.node)
-            .map_or(Color::hex(0x8a_8f_98), |n| n.color);
+            .map_or(state.theme.signal.node_stream_out, |n| n.color);
         wires.push(Wire {
             from,
             to,
