@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use klang_protocol::{
-    AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams, DspSlot,
-    EqBand, EqFilterKind, HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding,
-    MidiLearnState, MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo,
-    ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
+    AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams,
+    DspPluginFormat, DspPluginInfo, DspPluginParamInfo, DspSlot, EqBand, EqFilterKind,
+    HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding, MidiLearnState,
+    MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo, ProfileSummary,
+    Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
 use crate::theme::ThemeMode;
@@ -21,6 +22,8 @@ pub enum ActiveView {
     Patchbay,
     /// MIDI controller devices, mappings table, and MIDI Learn.
     Midi,
+    /// Native CLAP and LV2 plugin library, parameter inspector, and chain insertion.
+    Plugins,
     /// Appearance, profiles, routing rules, history, and daemon info.
     Settings,
 }
@@ -249,10 +252,167 @@ pub enum UiCommand {
         /// Preset ID (e.g. `"sz-minicontrol"`).
         preset: String,
     },
+    /// Rescan the CLAP and LV2 search paths (`dsp.plugins.list`).
+    ScanPlugins,
+    /// Fetch a native plugin's parameter metadata (`dsp.plugins.params`).
+    FetchPluginParams(PluginKey),
     /// Request live FFT telemetry for the selected node (or `None` to stop FFT).
     InspectFft(Option<NodeId>),
     /// Force a full state refresh from `klangd`.
     Refresh,
+}
+
+/// Identifies one native plugin: its format plus its CLAP ID or LV2 URI.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginKey {
+    /// CLAP or LV2.
+    pub format: DspPluginFormat,
+    /// CLAP plugin ID or LV2 URI.
+    pub id: String,
+}
+
+impl PluginKey {
+    /// The key of a discovered plugin.
+    pub fn of(info: &DspPluginInfo) -> Self {
+        Self {
+            format: info.format,
+            id: info.id.clone(),
+        }
+    }
+}
+
+/// Progress of a request to `klangd` whose answer the UI caches.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Fetch<T> {
+    /// Not asked for yet.
+    #[default]
+    Idle,
+    /// Asked for; no answer yet.
+    Loading,
+    /// Answered.
+    Ready(T),
+    /// The daemon answered with an error.
+    Failed(String),
+}
+
+impl<T> Fetch<T> {
+    /// The answer, once there is one.
+    pub const fn ready(&self) -> Option<&T> {
+        if let Self::Ready(v) = self {
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+/// Which plugin formats the library list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FormatFilter {
+    /// CLAP and LV2.
+    #[default]
+    All,
+    /// Only CLAP plugins.
+    Clap,
+    /// Only LV2 plugins.
+    Lv2,
+}
+
+impl FormatFilter {
+    /// Whether `format` passes the filter.
+    pub const fn admits(self, format: DspPluginFormat) -> bool {
+        match self {
+            Self::All => true,
+            Self::Clap => matches!(format, DspPluginFormat::Clap),
+            Self::Lv2 => matches!(format, DspPluginFormat::Lv2),
+        }
+    }
+}
+
+/// Native CLAP/LV2 plugins `klangd` discovered, their parameter metadata, and the Plugins
+/// view's browsing state.
+#[derive(Debug, Clone, Default)]
+pub struct PluginLibrary {
+    /// Discovered plugins, sorted by name.
+    pub scan: Fetch<Vec<DspPluginInfo>>,
+    /// Whether a scan is in flight (the previous list stays visible meanwhile).
+    pub scanning: bool,
+    /// Parameter metadata per plugin, fetched on demand.
+    pub params: HashMap<PluginKey, Fetch<Vec<DspPluginParamInfo>>>,
+    /// Plugin shown in the detail pane.
+    pub selected: Option<PluginKey>,
+    /// Search text over name, vendor, and ID.
+    pub query: String,
+    /// Format filter.
+    pub filter: FormatFilter,
+    /// Chain (`dsp.*` target) that "Add to chain" inserts into.
+    pub insert_target: Option<String>,
+    /// Whether the library search input currently has keyboard focus.
+    pub search_focused: bool,
+}
+
+impl PluginLibrary {
+    /// Discovered plugins (empty until a scan has answered).
+    pub fn plugins(&self) -> &[DspPluginInfo] {
+        self.scan.ready().map_or(&[], Vec::as_slice)
+    }
+
+    /// The discovered plugin with `key`, if any.
+    pub fn find(&self, format: DspPluginFormat, id: &str) -> Option<&DspPluginInfo> {
+        self.plugins()
+            .iter()
+            .find(|p| p.format == format && p.id == id)
+    }
+
+    /// Plugins passing the format filter and the search text.
+    pub fn visible(&self) -> impl Iterator<Item = &DspPluginInfo> {
+        let needle = self.query.trim().to_lowercase();
+        self.plugins().iter().filter(move |p| {
+            self.filter.admits(p.format)
+                && (needle.is_empty()
+                    || p.name.to_lowercase().contains(&needle)
+                    || p.id.to_lowercase().contains(&needle)
+                    || p.vendor
+                        .as_deref()
+                        .is_some_and(|v| v.to_lowercase().contains(&needle)))
+        })
+    }
+
+    /// Display name of an external effect: the discovered plugin's name, else the tail of its ID.
+    pub fn display_name(&self, format: DspPluginFormat, id: &str) -> String {
+        self.find(format, id).map_or_else(
+            || {
+                id.rsplit(['/', '#', ':'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_owned()
+            },
+            |p| p.name.clone(),
+        )
+    }
+}
+
+/// One chain slot that hosts a given plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginUsage {
+    /// `dsp.*` target: a virtual node ID or a device `node.name`.
+    pub target: String,
+    /// Channel or device label.
+    pub label: String,
+    /// Slot index in the chain.
+    pub slot: usize,
+    /// Number of slots in the chain.
+    pub chain_len: usize,
+    /// Whether the slot is bypassed.
+    pub bypassed: bool,
+}
+
+/// Short display label of a plugin format.
+pub(crate) const fn format_label(format: DspPluginFormat) -> &'static str {
+    match format {
+        DspPluginFormat::Clap => "CLAP",
+        DspPluginFormat::Lv2 => "LV2",
+    }
 }
 
 /// What the effects drawer edits: a channel's chain or a hardware device's (device FX).
@@ -344,6 +504,8 @@ pub struct UiState {
     pub renaming: Option<RenameDraft>,
     /// Live MIDI subsystem state (devices, bindings, learn session, last input).
     pub midi: MidiState,
+    /// Discovered native plugins, their parameters, and the Plugins view's browsing state.
+    pub plugins: PluginLibrary,
     /// MIDI binding whose label is being edited inline (`id` is the binding ID), if any.
     pub midi_renaming: Option<RenameDraft>,
     next_virtual_seq: u32,
@@ -393,6 +555,7 @@ impl Default for UiState {
             pending_commands: Vec::new(),
             renaming: None,
             midi: MidiState::default(),
+            plugins: PluginLibrary::default(),
             midi_renaming: None,
             next_virtual_seq: 1,
         }
@@ -412,6 +575,10 @@ impl UiState {
         std::mem::take(&mut self.pending_commands)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "central optimistic UI command state updater covering all namespaces"
+    )]
     fn apply_optimistic(&mut self, cmd: &UiCommand) {
         match cmd {
             UiCommand::SetGain { target, gain_db } => {
@@ -487,6 +654,15 @@ impl UiState {
             }
             UiCommand::CancelMidiLearn => self.midi.learning = None,
             UiCommand::SetMidiDeadband(ticks) => self.midi.idle_deadband = (*ticks).min(16),
+            UiCommand::ScanPlugins => {
+                self.plugins.scanning = true;
+                if self.plugins.scan.ready().is_none() {
+                    self.plugins.scan = Fetch::Loading;
+                }
+            }
+            UiCommand::FetchPluginParams(key) => {
+                self.plugins.params.insert(key.clone(), Fetch::Loading);
+            }
             UiCommand::ToggleMute { .. }
             | UiCommand::AddMidiBinding(_)
             | UiCommand::LoadMidiPreset { .. }
@@ -631,6 +807,143 @@ impl UiState {
         self.renaming = None;
     }
 
+    /// Applies a `dsp.plugins.list` answer. A failed rescan keeps the previous list.
+    pub fn apply_plugin_scan(&mut self, result: Result<Vec<DspPluginInfo>, String>) {
+        self.plugins.scanning = false;
+        match result {
+            Ok(mut list) => {
+                list.sort_by(|a, b| {
+                    a.name
+                        .to_lowercase()
+                        .cmp(&b.name.to_lowercase())
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let lib = &mut self.plugins;
+                if lib
+                    .selected
+                    .as_ref()
+                    .is_some_and(|k| !list.iter().any(|p| p.format == k.format && p.id == k.id))
+                {
+                    lib.selected = None;
+                }
+                if lib.selected.is_none() {
+                    lib.selected = list.first().map(PluginKey::of);
+                }
+                // Parameters can change when a plugin is updated on disk.
+                lib.params.clear();
+                lib.scan = Fetch::Ready(list);
+            }
+            Err(err) => {
+                if self.plugins.scan.ready().is_some() {
+                    self.toast = Some(format!("Plugin rescan failed: {err}"));
+                } else {
+                    self.plugins.scan = Fetch::Failed(err);
+                }
+            }
+        }
+    }
+
+    /// Applies a `dsp.plugins.params` answer.
+    pub fn apply_plugin_params(
+        &mut self,
+        key: PluginKey,
+        result: Result<Vec<DspPluginParamInfo>, String>,
+    ) {
+        let fetch = match result {
+            Ok(params) => Fetch::Ready(params),
+            Err(err) => Fetch::Failed(err),
+        };
+        self.plugins.params.insert(key, fetch);
+    }
+
+    /// Asks `klangd` for a plugin's parameters unless they are cached or on their way.
+    pub fn request_plugin_params(&mut self, format: DspPluginFormat, id: &str) {
+        let key = PluginKey {
+            format,
+            id: id.to_owned(),
+        };
+        if !self.connected || self.plugins.params.contains_key(&key) {
+            return;
+        }
+        self.push_command(UiCommand::FetchPluginParams(key));
+    }
+
+    /// Asks `klangd` for the plugin list once per connection.
+    pub fn ensure_plugin_scan(&mut self) {
+        if self.connected && matches!(self.plugins.scan, Fetch::Idle) && !self.plugins.scanning {
+            self.push_command(UiCommand::ScanPlugins);
+        }
+    }
+
+    /// Loads parameter metadata for the plugin in the effects drawer's selected slot.
+    pub fn ensure_fx_plugin_params(&mut self) {
+        if !self.dsp_drawer_open {
+            return;
+        }
+        let wanted =
+            self.fx_target()
+                .and_then(|t| match &t.dsp_chain.get(self.selected_dsp_slot)?.effect {
+                    DspEffectParams::External {
+                        plugin_id, format, ..
+                    } => Some((*format, plugin_id.clone())),
+                    DspEffectParams::ParametricEq { .. }
+                    | DspEffectParams::NoiseSuppression { .. }
+                    | DspEffectParams::NoiseGate { .. }
+                    | DspEffectParams::Compressor { .. }
+                    | DspEffectParams::Limiter { .. }
+                    | DspEffectParams::DeEsser { .. } => None,
+                });
+        if let Some((format, id)) = wanted {
+            self.request_plugin_params(format, &id);
+        }
+    }
+
+    /// Opens the Plugins view with "Add to chain" aimed at `target`.
+    pub fn browse_plugins(&mut self, target: &str) {
+        self.plugins.insert_target = Some(target.to_owned());
+        self.view = ActiveView::Plugins;
+    }
+
+    /// Every chain slot, on channels and devices, that hosts the plugin `key`.
+    pub fn plugin_usages(&self, key: &PluginKey) -> Vec<PluginUsage> {
+        let channels = self
+            .virtual_nodes
+            .iter()
+            .map(|v| (v.id.as_str(), v.label.as_str(), v.dsp_chain.as_slice()));
+        let devices = self
+            .nodes
+            .iter()
+            .filter(|n| !n.dsp_chain.is_empty())
+            .map(|n| (n.name.as_str(), n.label.as_str(), n.dsp_chain.as_slice()));
+        let mut out = Vec::new();
+        for (target, label, chain) in channels.chain(devices) {
+            for (slot, s) in chain.iter().enumerate() {
+                if let DspEffectParams::External {
+                    plugin_id, format, ..
+                } = &s.effect
+                    && *format == key.format
+                    && *plugin_id == key.id
+                {
+                    out.push(PluginUsage {
+                        target: target.to_owned(),
+                        label: label.to_owned(),
+                        slot,
+                        chain_len: chain.len(),
+                        bypassed: s.bypassed,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Clears per-connection plugin caches so the next connection rescans.
+    pub fn reset_plugin_cache(&mut self) {
+        self.plugins.scan = Fetch::Idle;
+        self.plugins.scanning = false;
+        self.plugins.params.clear();
+    }
+
     /// Replaces the live MIDI state (fetched alongside snapshots and on `midi` events).
     pub fn apply_midi(&mut self, midi: MidiState) {
         if let Some(r) = &self.midi_renaming
@@ -674,9 +987,9 @@ impl UiState {
         }
     }
 
-    /// Whether a text field (channel or MIDI mapping name) currently owns the keyboard.
+    /// Whether a text field (channel, MIDI mapping name, or plugin search) currently owns the keyboard.
     pub fn editing_text(&self) -> bool {
-        self.renaming.is_some() || self.midi_renaming.is_some()
+        self.renaming.is_some() || self.midi_renaming.is_some() || self.plugins.search_focused
     }
 
     /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
@@ -853,6 +1166,7 @@ impl UiState {
         state.fft_node_id = Some(NodeId(101));
         state.fft_bins = demo::fft_bins();
         state.midi = demo::midi();
+        state.plugins = demo::plugins();
         state
     }
 }
@@ -860,9 +1174,10 @@ impl UiState {
 /// Deterministic fixture data for [`UiState::demo_console`].
 mod demo {
     use super::{
-        AppStreamInfo, BTreeMap, Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind, HashMap,
-        LinkId, LinkInfo, MeterRecord, MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection,
-        PortId, PortInfo, RoutingRule, UiState, VirtualNodeInfo, VirtualNodeKind,
+        AppStreamInfo, BTreeMap, Decibels, DspEffectParams, DspPluginFormat, DspPluginInfo,
+        DspPluginParamInfo, DspSlot, EqBand, EqFilterKind, Fetch, HashMap, LinkId, LinkInfo,
+        MeterRecord, MidiState, NodeId, NodeInfo, NodeKind, Pan, PluginKey, PluginLibrary,
+        PortDirection, PortId, PortInfo, RoutingRule, UiState, VirtualNodeInfo, VirtualNodeKind,
     };
 
     fn db(v: f32) -> Decibels {
@@ -905,6 +1220,182 @@ mod demo {
         }
     }
 
+    const DRAGONFLY_ROOM: &str = "urn:dragonfly:room";
+
+    /// A discovered plugin.
+    fn plugin(
+        format: DspPluginFormat,
+        id: &str,
+        name: &str,
+        vendor: Option<&str>,
+        version: &str,
+        bundle: &str,
+    ) -> DspPluginInfo {
+        DspPluginInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            format,
+            bundle_path: bundle.to_owned(),
+            vendor: vendor.map(str::to_owned),
+            version: Some(version.to_owned()),
+        }
+    }
+
+    /// A continuous parameter.
+    fn param(
+        id: &str,
+        name: &str,
+        range: (f32, f32),
+        default: f32,
+        unit: &str,
+    ) -> DspPluginParamInfo {
+        DspPluginParamInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            min: range.0,
+            max: range.1,
+            default,
+            current: default,
+            is_toggle: false,
+            is_stepped: false,
+            unit: (!unit.is_empty()).then(|| unit.to_owned()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "demo plugin fixture list covering CLAP and LV2 scenes"
+    )]
+    pub(super) fn plugins() -> PluginLibrary {
+        use DspPluginFormat::{Clap, Lv2};
+        let mut list = vec![
+            plugin(
+                Lv2,
+                DRAGONFLY_ROOM,
+                "Dragonfly Room Reverb",
+                Some("Michael Willis"),
+                "3.2.10",
+                "/usr/lib/lv2/DragonflyRoomReverb.lv2",
+            ),
+            plugin(
+                Lv2,
+                "urn:dragonfly:hall",
+                "Dragonfly Hall Reverb",
+                Some("Michael Willis"),
+                "3.2.10",
+                "/usr/lib/lv2/DragonflyHallReverb.lv2",
+            ),
+            plugin(
+                Clap,
+                "in.lsp-plug.compressor_stereo",
+                "Compressor Stereo",
+                Some("LSP Project"),
+                "1.2.16",
+                "/usr/lib/clap/lsp-plugins.clap",
+            ),
+            plugin(
+                Clap,
+                "in.lsp-plug.gate_stereo",
+                "Gate Stereo",
+                Some("LSP Project"),
+                "1.2.16",
+                "/usr/lib/clap/lsp-plugins.clap",
+            ),
+            plugin(
+                Clap,
+                "in.lsp-plug.para_equalizer_x16_stereo",
+                "Parametric Equalizer x16 Stereo",
+                Some("LSP Project"),
+                "1.2.16",
+                "/usr/lib/clap/lsp-plugins.clap",
+            ),
+            plugin(
+                Lv2,
+                "http://calf.sourceforge.net/plugins/Reverb",
+                "Calf Reverb",
+                Some("Calf Studio Gear"),
+                "0.90.3",
+                "/usr/lib/lv2/calf.lv2",
+            ),
+            plugin(
+                Lv2,
+                "http://calf.sourceforge.net/plugins/MultibandCompressor",
+                "Calf Multiband Compressor",
+                Some("Calf Studio Gear"),
+                "0.90.3",
+                "/usr/lib/lv2/calf.lv2",
+            ),
+            plugin(
+                Lv2,
+                "http://gareus.org/oss/lv2/dpl#stereo",
+                "x42-dpl Digital Peak Limiter",
+                Some("x42-plugins"),
+                "0.9.2",
+                "/usr/lib/lv2/dpl.lv2",
+            ),
+            plugin(
+                Lv2,
+                "urn:zamaudio:ZamComp",
+                "ZamComp",
+                Some("Damien Zammit"),
+                "4.3",
+                "/usr/lib/lv2/ZamComp.lv2",
+            ),
+            plugin(
+                Clap,
+                "org.surge-synth-team.surge-xt-fx",
+                "Surge XT Effects",
+                Some("Surge Synth Team"),
+                "1.3.4",
+                "/home/demo/.clap/Surge XT Effects.clap",
+            ),
+            plugin(
+                Clap,
+                "com.example.tape-sat",
+                "Tape Saturator",
+                None,
+                "0.1.0",
+                "/home/demo/.clap/tape-sat.clap",
+            ),
+        ];
+        list.sort_by_key(|a| a.name.to_lowercase());
+        let room = vec![
+            param("dry_level", "Dry Level", (0.0, 100.0), 80.0, "%"),
+            param("early_level", "Early Level", (0.0, 100.0), 10.0, "%"),
+            param("late_level", "Late Level", (0.0, 100.0), 20.0, "%"),
+            param("size", "Size", (8.0, 32.0), 12.0, "m"),
+            param("width", "Width", (50.0, 150.0), 100.0, "%"),
+            param("predelay", "Predelay", (0.0, 100.0), 4.0, "ms"),
+            param("decay", "Decay", (0.1, 10.0), 0.6, "s"),
+            param("diffuse", "Diffuse", (0.0, 100.0), 70.0, "%"),
+            param("low_cut", "Low Cut", (0.0, 200.0), 4.0, "Hz"),
+            param("high_cut", "High Cut", (1_000.0, 16_000.0), 7_400.0, "Hz"),
+            DspPluginParamInfo {
+                is_toggle: true,
+                ..param("freeze", "Freeze", (0.0, 1.0), 0.0, "")
+            },
+            DspPluginParamInfo {
+                is_stepped: true,
+                ..param("algorithm", "Early Algorithm", (0.0, 4.0), 1.0, "")
+            },
+        ];
+        PluginLibrary {
+            selected: Some(PluginKey {
+                format: Lv2,
+                id: DRAGONFLY_ROOM.to_owned(),
+            }),
+            params: HashMap::from([(
+                PluginKey {
+                    format: Lv2,
+                    id: DRAGONFLY_ROOM.to_owned(),
+                },
+                Fetch::Ready(room),
+            )]),
+            scan: Fetch::Ready(list),
+            ..PluginLibrary::default()
+        }
+    }
+
     fn slot(id: &str, effect: DspEffectParams) -> DspSlot {
         DspSlot {
             slot_id: id.to_owned(),
@@ -913,6 +1404,10 @@ mod demo {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "demo virtual node fixture list covering mixer and patchbay scenes"
+    )]
     pub(super) fn virtual_nodes() -> Vec<VirtualNodeInfo> {
         use VirtualNodeKind::{Sink, Source};
         let eq = DspEffectParams::ParametricEq {
@@ -1000,7 +1495,26 @@ mod demo {
                 -1.5,
                 vec![slot("comp-1", comp)],
             ),
-            strip("music", 103, "Music", Sink, "emerald", -6.0, Vec::new()),
+            strip(
+                "music",
+                103,
+                "Music",
+                Sink,
+                "emerald",
+                -6.0,
+                vec![slot(
+                    "room-1",
+                    DspEffectParams::External {
+                        plugin_id: DRAGONFLY_ROOM.to_owned(),
+                        format: DspPluginFormat::Lv2,
+                        parameters: BTreeMap::from([
+                            ("dry_level".to_owned(), 70.0),
+                            ("decay".to_owned(), 1.4),
+                        ]),
+                        state_blob_b64: None,
+                    },
+                )],
+            ),
             mic,
         ]
     }
@@ -1534,6 +2048,107 @@ mod tests {
         state.apply_snapshot(snap);
         assert_eq!(state.fx_device, None);
         assert!(!state.dsp_drawer_open);
+    }
+
+    #[test]
+    fn plugin_library_filters_by_format_and_search() {
+        let mut state = UiState::demo_console();
+        let total = state.plugins.plugins().len();
+        assert_eq!(state.plugins.visible().count(), total);
+        state.plugins.filter = FormatFilter::Clap;
+        assert!(
+            state
+                .plugins
+                .visible()
+                .all(|p| p.format == DspPluginFormat::Clap)
+        );
+        state.plugins.filter = FormatFilter::All;
+        "calf studio".clone_into(&mut state.plugins.query);
+        assert_eq!(state.plugins.visible().count(), 2);
+        "COMPRESSOR_STEREO".clone_into(&mut state.plugins.query);
+        assert_eq!(state.plugins.visible().count(), 1);
+        assert_eq!(
+            state
+                .plugins
+                .display_name(DspPluginFormat::Clap, "com.example.missing/thing"),
+            "thing"
+        );
+    }
+
+    #[test]
+    fn plugin_scan_requests_once_and_rescans_keep_the_list() {
+        let mut state = UiState::demo_console();
+        state.plugins = PluginLibrary::default();
+        state.ensure_plugin_scan();
+        state.ensure_plugin_scan();
+        assert_eq!(state.drain_commands(), vec![UiCommand::ScanPlugins]);
+        assert!(state.plugins.scanning);
+
+        let info = DspPluginInfo {
+            id: "b".to_owned(),
+            name: "Beta".to_owned(),
+            format: DspPluginFormat::Lv2,
+            bundle_path: "/b.lv2".to_owned(),
+            vendor: None,
+            version: None,
+        };
+        let alpha = DspPluginInfo {
+            id: "a".to_owned(),
+            name: "alpha".to_owned(),
+            ..info.clone()
+        };
+        state.apply_plugin_scan(Ok(vec![info, alpha]));
+        assert!(!state.plugins.scanning);
+        let names: Vec<_> = state
+            .plugins
+            .plugins()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "Beta"]);
+        assert_eq!(
+            state.plugins.selected.as_ref().map(|k| k.id.as_str()),
+            Some("a")
+        );
+
+        state.push_command(UiCommand::ScanPlugins);
+        state.apply_plugin_scan(Err("boom".to_owned()));
+        assert_eq!(
+            state.plugins.plugins().len(),
+            2,
+            "a failed rescan keeps the list"
+        );
+        assert!(state.toast.as_deref().is_some_and(|t| t.contains("boom")));
+
+        state.reset_plugin_cache();
+        assert!(matches!(state.plugins.scan, Fetch::Idle));
+    }
+
+    #[test]
+    fn plugin_params_are_requested_once_and_usages_found() {
+        let mut state = UiState::demo_console();
+        state.drain_commands();
+        state.request_plugin_params(DspPluginFormat::Clap, "in.lsp-plug.gate_stereo");
+        state.request_plugin_params(DspPluginFormat::Clap, "in.lsp-plug.gate_stereo");
+        assert_eq!(state.drain_commands().len(), 1);
+
+        // The drawer on the demo's Dragonfly slot already has cached params: no request.
+        state.open_fx("music", 0);
+        state.drain_commands();
+        state.ensure_fx_plugin_params();
+        assert_eq!(state.drain_commands().len(), 0);
+
+        let key = PluginKey {
+            format: DspPluginFormat::Lv2,
+            id: "urn:dragonfly:room".to_owned(),
+        };
+        let usages = state.plugin_usages(&key);
+        assert_eq!(usages.len(), 1);
+        assert_eq!((usages[0].target.as_str(), usages[0].slot), ("music", 0));
+
+        state.browse_plugins("mic");
+        assert_eq!(state.view, ActiveView::Plugins);
+        assert_eq!(state.plugins.insert_target.as_deref(), Some("mic"));
     }
 
     #[test]

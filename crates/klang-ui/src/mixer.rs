@@ -8,7 +8,7 @@
 use cpui::{Align, IconName, Rect, Sizing, Theme, Ui};
 use klang_protocol::{AppStreamInfo, NodeId, VirtualNodeInfo, VirtualNodeKind};
 
-use crate::state::{ActiveView, Device, StripDensity, UiCommand, UiState};
+use crate::state::{ActiveView, Device, PluginKey, StripDensity, UiCommand, UiState};
 use crate::theme::strip_accent;
 use crate::widgets::{
     Axis, GainReduction, PillTone, caption, db_scale, fit_text, format_gain, gain_fader, h_meter,
@@ -37,9 +37,16 @@ pub(crate) enum MixerAction {
     SelectBand(usize),
     CreateStrip(VirtualNodeKind),
     BeginRename(String),
-    UpdateRename { draft: String, focused: bool },
+    UpdateRename {
+        draft: String,
+        focused: bool,
+    },
     CommitRename,
     CancelRename,
+    /// Open the Plugins view aimed at inserting into this chain.
+    BrowsePlugins(String),
+    /// Open the Plugins view on one plugin.
+    ShowPlugin(PluginKey),
 }
 
 /// Renders the Mixer workspace.
@@ -111,6 +118,19 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
             }
             MixerAction::CommitRename => state.commit_rename(),
             MixerAction::CancelRename => state.cancel_rename(),
+            MixerAction::BrowsePlugins(target) => state.browse_plugins(&target),
+            MixerAction::ShowPlugin(key) => {
+                if !state.plugins.filter.admits(key.format) {
+                    state.plugins.filter = crate::state::FormatFilter::All;
+                }
+                if !state.plugins.query.is_empty()
+                    && !state.plugins.visible().any(|p| PluginKey::of(p) == key)
+                {
+                    state.plugins.query.clear();
+                }
+                state.plugins.selected = Some(key);
+                state.view = ActiveView::Plugins;
+            }
             MixerAction::CreateStrip(kind) => {
                 let (prefix, name) = match kind {
                     VirtualNodeKind::Sink => ("sink", "Sink"),

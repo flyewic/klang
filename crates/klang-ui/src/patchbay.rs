@@ -28,9 +28,9 @@ use klang_protocol::{
     DspEffectParams, DspSlot, LinkId, NodeId, NodeKind, PortDirection, PortId, VirtualNodeKind,
 };
 
-use crate::dsp_drawer::{effect_presets, effect_title, render_dsp_drawer};
+use crate::dsp_drawer::{add_effect_items, effect_title, render_dsp_drawer};
 use crate::mixer::{MixerAction, apply_actions};
-use crate::state::{PortGrouping, UiCommand, UiState};
+use crate::state::{PluginLibrary, PortGrouping, UiCommand, UiState, format_label};
 use crate::theme::strip_accent;
 use crate::widgets::{PillTone, fit_text, hline, idx_f32, pill};
 
@@ -257,11 +257,12 @@ fn effect_detail(effect: &DspEffectParams) -> String {
         } => format!("{:.0} dB · {ratio:.1}:1", threshold_db.get()),
         DspEffectParams::Limiter { ceiling_db, .. } => format!("{:+.1} dB", ceiling_db.get()),
         DspEffectParams::DeEsser { freq_hz, .. } => format!("{:.1} kHz", freq_hz / 1_000.0),
-        DspEffectParams::External { plugin_id, .. } => plugin_id
-            .rsplit(['/', '.', ':'])
-            .next()
-            .unwrap_or(plugin_id)
-            .to_owned(),
+        DspEffectParams::External {
+            format, parameters, ..
+        } => match parameters.len() {
+            0 => format_label(*format).to_owned(),
+            n => format!("{n} set"),
+        },
     }
 }
 
@@ -392,7 +393,7 @@ impl Graph {
                 .and_then(|n| n.chain.as_ref())
                 .map(|c| c.target.as_str());
             if let Some(slots) = target.and_then(|t| chain_slots(state, t)) {
-                add_chain(&mut nodes, oi, slots, drag);
+                add_chain(&mut nodes, oi, slots, &state.plugins, drag);
             }
         }
         let (width, height, col_x) = layout(&mut nodes, state, drag);
@@ -627,7 +628,13 @@ fn chain_slots<'s>(state: &'s UiState, target: &str) -> Option<&'s [DspSlot]> {
 
 /// Appends one effect node per slot of `nodes[oi]`'s chain, and moves the owner's ports on the
 /// chain side to the chain's outer end so links to the owner are drawn from the last effect.
-fn add_chain(nodes: &mut Vec<GraphNode>, oi: usize, slots: &[DspSlot], drag: Option<&FxDrag>) {
+fn add_chain(
+    nodes: &mut Vec<GraphNode>,
+    oi: usize,
+    slots: &[DspSlot],
+    plugins: &PluginLibrary,
+    drag: Option<&FxDrag>,
+) {
     let len = slots.len();
     let Some(owner) = nodes.get_mut(oi) else {
         return;
@@ -663,7 +670,17 @@ fn add_chain(nodes: &mut Vec<GraphNode>, oi: usize, slots: &[DspSlot], drag: Opt
         };
         nodes.push(GraphNode {
             id,
-            title: effect_title(&slot.effect).to_owned(),
+            title: match &slot.effect {
+                DspEffectParams::External {
+                    plugin_id, format, ..
+                } => plugins.display_name(*format, plugin_id),
+                other @ (DspEffectParams::ParametricEq { .. }
+                | DspEffectParams::NoiseSuppression { .. }
+                | DspEffectParams::NoiseGate { .. }
+                | DspEffectParams::Compressor { .. }
+                | DspEffectParams::Limiter { .. }
+                | DspEffectParams::DeEsser { .. }) => effect_title(other).to_owned(),
+            },
             kind_label: "",
             color,
             column,
@@ -1352,16 +1369,7 @@ fn render_insert_chips(
                     .tooltip("Insert an effect here")
                     .response();
                 ui.dropdown_menu(&trigger).children(|ui| {
-                    for (label, effect) in effect_presets() {
-                        if ui.menu_item(label).clicked() {
-                            actions.push(MixerAction::Command(UiCommand::AddEffect {
-                                target: target.id.to_owned(),
-                                effect,
-                                index: Some(index),
-                            }));
-                            actions.push(MixerAction::SelectSlot(index));
-                        }
-                    }
+                    add_effect_items(state, target.id, Some(index), actions, ui);
                 });
             });
         });

@@ -90,6 +90,33 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         s.midi.bindings.clear();
         s.midi.last_input = None;
     }),
+    ("plugins", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Plugins;
+    }),
+    ("plugins-search", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Plugins;
+        "lsp".clone_into(&mut s.plugins.query);
+        s.plugins.selected = Some(crate::state::PluginKey {
+            format: klang_protocol::DspPluginFormat::Clap,
+            id: "in.lsp-plug.compressor_stereo".to_owned(),
+        });
+    }),
+    ("plugins-empty", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Plugins;
+        s.plugins = crate::state::PluginLibrary {
+            scan: crate::state::Fetch::Ready(Vec::new()),
+            ..crate::state::PluginLibrary::default()
+        };
+    }),
+    ("patchbay-fx-plugin", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.open_fx("music", 0);
+        s.patchbay.reveal = Some("music".to_owned());
+    }),
     ("settings", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;
