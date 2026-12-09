@@ -649,7 +649,7 @@ async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
     let virtuals = client.list_virtual().await.unwrap();
     assert!(virtuals.iter().any(|v| v.id == "mic" && v.muted));
 
-    // Load preset and remove a binding.
+    // Load preset (replaces existing bindings -> 5) and remove one binding.
     let preset_state = client
         .load_midi_preset(&LoadMidiPresetParams {
             preset: "sz-minicontrol".to_owned(),
@@ -669,6 +669,84 @@ async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
     let persisted = store.load_midi().unwrap();
     assert_eq!(persisted.idle_deadband, 4);
     assert_eq!(persisted.bindings.len(), 4);
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn midi_learn_rejects_invalid_action_and_broken_toml_is_not_overwritten() {
+    use klang_protocol::{
+        MidiAction, MidiTakeover, MidiTaper, SetMidiConfigParams, StartMidiLearnParams,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let broken_path = cfg_dir.join("midi.toml");
+    let broken_raw = "idle_deadband = 999\n";
+    fs::write(&broken_path, broken_raw).unwrap();
+
+    let sock = dir.path().join("runtime").join("control.sock");
+    let engine = test_engine(dir.path());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+
+    let sock_clone = sock.clone();
+    let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
+    let server_task = tokio::spawn(async move {
+        serve_control_socket(
+            &sock_clone,
+            engine,
+            plugins,
+            scripts,
+            midi,
+            events_tx,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    wait_for_socket(&sock).await;
+
+    let client = KlangClient::connect(
+        ClientConfig::new("midi-guard", ClientSource::Gui)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+
+    // Invalid action must be rejected before starting learn.
+    let learn_err = client
+        .start_midi_learn(&StartMidiLearnParams {
+            binding_id: None,
+            action: Some(MidiAction::Gain {
+                target: String::new(),
+                min_db: -60.0,
+                max_db: 6.0,
+                taper: MidiTaper::AudioDb,
+                takeover: MidiTakeover::Pickup,
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert!(learn_err.to_string().contains("empty"));
+
+    // Mutating config must refuse to overwrite the invalid midi.toml and roll back deadband.
+    assert!(
+        client
+            .set_midi_config(&SetMidiConfigParams {
+                idle_deadband: Some(5),
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&broken_path).unwrap(), broken_raw);
+    assert_eq!(client.midi_state().await.unwrap().idle_deadband, 2);
 
     drop(client);
     shutdown_tx.send(()).unwrap();

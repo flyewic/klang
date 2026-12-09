@@ -4,14 +4,15 @@
 pub(crate) mod router;
 mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use klang_config::{ConfigStore, MAX_MIDI_IDLE_DEADBAND};
 use klang_protocol::{
-    AddMidiBindingParams, ClientSource, Decibels, EventNotification, EventTopic,
+    AddMidiBindingParams, ClientSource, Decibels, EventNotification, EventTopic, ListNodesParams,
     LoadMidiPresetParams, MidiBinding, MidiBindingIdParams, MidiInputSummary, MidiPortInfo,
-    MidiState, Pan, ProfileNameParams, RequestId, Revision, RpcError, RpcErrorCode, RpcOutcome,
-    RpcRequest, RpcResponse, SetBypassParams, SetGainParams, SetMidiConfigParams,
+    MidiState, NodeInfo, Pan, ProfileNameParams, RequestId, Revision, RpcError, RpcErrorCode,
+    RpcOutcome, RpcRequest, RpcResponse, SetBypassParams, SetGainParams, SetMidiConfigParams,
     SetMidiPortParams, SetPanParams, StartMidiLearnParams, ToggleTargetParams, UndoRedoParams,
     VirtualNodeInfo, methods::method,
 };
@@ -19,11 +20,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::engine_actor::EngineHandle;
 use crate::midi::router::{
-    MidiDispatch, MidiMessage, MidiRouter, available_presets, build_preset, validate_binding,
+    MidiDispatch, MidiMessage, MidiRouter, available_presets, build_preset, validate_action,
+    validate_binding,
 };
 use crate::midi::transport::{
     MidiTransportCommand, MidiTransportEvent, MidiTransportHandle, RawMidiPort,
@@ -31,6 +34,9 @@ use crate::midi::transport::{
 };
 
 const MIDI_ACTOR_CAPACITY: usize = 64;
+const IDLE_DEADBAND_TIMEOUT: Duration = Duration::from_millis(500);
+const INPUT_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
+const MAX_TRACKED_SELF_REVISIONS: usize = 64;
 
 enum HostMsg {
     Rpc {
@@ -74,11 +80,11 @@ impl MidiHost {
         mode: MidiBackendMode,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<HostMsg>(MIDI_ACTOR_CAPACITY);
-        let config = match store.load_midi() {
-            Ok(cfg) => cfg,
+        let (config, config_load_error) = match store.load_midi() {
+            Ok(cfg) => (cfg, None),
             Err(err) => {
-                warn!(error = %err, "failed to load midi.toml; using defaults");
-                klang_config::MidiConfig::default()
+                warn!(error = %err, "failed to load midi.toml; refusing to overwrite until fixed");
+                (klang_config::MidiConfig::default(), Some(err.to_string()))
             }
         };
 
@@ -98,6 +104,7 @@ impl MidiHost {
 
         let actor = MidiActor {
             store,
+            config_load_error,
             engine,
             events_tx,
             router: MidiRouter::from_config(&config),
@@ -105,6 +112,10 @@ impl MidiHost {
             ports: initial_ports,
             available,
             last_input: None,
+            last_input_at: None,
+            last_input_notify_at: None,
+            pending_input_notify: false,
+            self_revisions: VecDeque::new(),
             transport,
         };
         tokio::spawn(actor.run(rx, transport_event_rx));
@@ -193,6 +204,7 @@ impl MidiHost {
 
 struct MidiActor {
     store: ConfigStore,
+    config_load_error: Option<String>,
     engine: EngineHandle,
     events_tx: broadcast::Sender<EventNotification>,
     router: MidiRouter,
@@ -200,6 +212,10 @@ struct MidiActor {
     ports: Vec<RawMidiPort>,
     available: bool,
     last_input: Option<MidiInputSummary>,
+    last_input_at: Option<Instant>,
+    last_input_notify_at: Option<Instant>,
+    pending_input_notify: bool,
+    self_revisions: VecDeque<Revision>,
     transport: Option<MidiTransportHandle>,
 }
 
@@ -211,6 +227,9 @@ impl MidiActor {
     ) {
         self.refresh_software_state().await;
         let mut events_rx = self.events_tx.subscribe();
+        let mut housekeep = tokio::time::interval(INPUT_NOTIFY_INTERVAL);
+        housekeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        housekeep.tick().await;
 
         loop {
             tokio::select! {
@@ -253,21 +272,70 @@ impl MidiActor {
                 ev = events_rx.recv() => {
                     match ev {
                         Ok(notif)
-                            if notif.source != ClientSource::Control
-                                && matches!(notif.topic, EventTopic::Mixer | EventTopic::Profile | EventTopic::Virtual) =>
+                            if matches!(
+                                notif.topic,
+                                EventTopic::Mixer
+                                    | EventTopic::Profile
+                                    | EventTopic::Virtual
+                                    | EventTopic::Graph
+                            ) =>
                         {
-                            self.refresh_software_state().await;
+                            if !self.consume_self_revision(notif.revision) {
+                                self.refresh_software_state().await;
+                            }
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            self.self_revisions.clear();
                             self.refresh_software_state().await;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                _ = housekeep.tick() => {
+                    self.tick_housekeeping();
+                }
             }
         }
         self.stop_transport();
+    }
+
+    fn tick_housekeeping(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_input_at
+            && now.duration_since(last) >= IDLE_DEADBAND_TIMEOUT
+        {
+            self.router.mark_all_idle();
+            self.last_input_at = None;
+        }
+        if self.pending_input_notify
+            && self
+                .last_input_notify_at
+                .is_none_or(|t| now.duration_since(t) >= INPUT_NOTIFY_INTERVAL)
+        {
+            self.pending_input_notify = false;
+            self.last_input_notify_at = Some(now);
+            self.emit_midi_event("input");
+        }
+    }
+
+    fn record_self_revision(&mut self, rev: Revision) {
+        if rev.0 == 0 {
+            return;
+        }
+        if self.self_revisions.len() >= MAX_TRACKED_SELF_REVISIONS {
+            self.self_revisions.pop_front();
+        }
+        self.self_revisions.push_back(rev);
+    }
+
+    fn consume_self_revision(&mut self, rev: Revision) -> bool {
+        if let Some(pos) = self.self_revisions.iter().position(|&r| r == rev) {
+            self.self_revisions.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     fn stop_transport(&mut self) {
@@ -300,6 +368,14 @@ impl MidiActor {
     }
 
     fn save_config(&self) -> Result<(), RpcError> {
+        if let Some(reason) = &self.config_load_error {
+            return Err(RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!(
+                    "refusing to overwrite invalid midi.toml ({reason}); fix or remove the file first"
+                ),
+            ));
+        }
         let cfg = self.router.to_config(&self.enabled_ports);
         self.store.save_midi(&cfg).map_err(|err| {
             RpcError::new(
@@ -320,28 +396,58 @@ impl MidiActor {
 
     async fn handle_midi_input(&mut self, port_id: &str, port_name: &str, message: MidiMessage) {
         let result = self.router.handle_message(port_id, port_name, message);
+        if result.suppressed_jitter {
+            return;
+        }
+        let now = Instant::now();
         self.last_input = Some(result.summary);
+        self.last_input_at = Some(now);
 
         if result.learned {
             if let Err(err) = self.save_config() {
                 warn!(error = %err.message, "failed to persist learned MIDI binding");
             }
+            self.pending_input_notify = false;
+            self.last_input_notify_at = Some(now);
             self.emit_midi_event("learned");
             return;
         }
 
+        let mut needs_refresh = false;
         for dispatch in result.dispatches {
-            self.execute_dispatch(dispatch).await;
+            needs_refresh |= self.execute_dispatch(dispatch).await;
         }
-        self.emit_midi_event("input");
+        if needs_refresh {
+            self.refresh_software_state().await;
+        }
+
+        if self
+            .last_input_notify_at
+            .is_none_or(|t| now.duration_since(t) >= INPUT_NOTIFY_INTERVAL)
+        {
+            self.pending_input_notify = false;
+            self.last_input_notify_at = Some(now);
+            self.emit_midi_event("input");
+        } else {
+            self.pending_input_notify = true;
+        }
     }
 
-    async fn execute_dispatch(&self, dispatch: MidiDispatch) {
+    /// Dispatches one action to `klang-engine`. Returns `true` if software gain/pan state should
+    /// be re-synced from the engine (e.g. after Undo, Redo, or LoadProfile).
+    async fn execute_dispatch(&mut self, dispatch: MidiDispatch) -> bool {
+        let mut confirm_gain: Option<(String, f32)> = None;
+        let mut confirm_pan: Option<(String, f32)> = None;
+        let mut is_continuous_self = false;
+        let mut needs_refresh_on_ok = false;
+
         let req = match dispatch {
             MidiDispatch::SetGain { target, gain_db } => {
                 let Ok(db) = Decibels::new(gain_db) else {
-                    return;
+                    return false;
                 };
+                confirm_gain = Some((target.clone(), gain_db));
+                is_continuous_self = true;
                 make_internal_req(
                     method::MIXER_SET_GAIN,
                     &SetGainParams {
@@ -352,8 +458,10 @@ impl MidiActor {
             }
             MidiDispatch::SetPan { target, pan } => {
                 let Ok(p) = Pan::new(pan) else {
-                    return;
+                    return false;
                 };
+                confirm_pan = Some((target.clone(), pan));
+                is_continuous_self = true;
                 make_internal_req(method::MIXER_SET_PAN, &SetPanParams { target, pan: p })
             }
             MidiDispatch::SetMute { target, action } => make_internal_req(
@@ -381,26 +489,43 @@ impl MidiActor {
                 },
             ),
             MidiDispatch::LoadProfile { name } => {
+                needs_refresh_on_ok = true;
                 make_internal_req(method::PROFILE_LOAD, &ProfileNameParams { name })
             }
             MidiDispatch::Undo => {
+                needs_refresh_on_ok = true;
                 make_internal_req(method::HISTORY_UNDO, &UndoRedoParams { count: 1 })
             }
             MidiDispatch::Redo => {
+                needs_refresh_on_ok = true;
                 make_internal_req(method::HISTORY_REDO, &UndoRedoParams { count: 1 })
             }
         };
 
         let Some(req) = req else {
-            return;
+            return false;
         };
         let outcome = self.engine.handle_request(ClientSource::Control, req).await;
+        let succeeded = matches!(outcome.response.outcome, RpcOutcome::Result(_));
+        if succeeded {
+            if let Some((target, gain_db)) = confirm_gain {
+                self.router.confirm_gain(&target, gain_db);
+            }
+            if let Some((target, pan)) = confirm_pan {
+                self.router.confirm_pan(&target, pan);
+            }
+            if is_continuous_self {
+                for event in &outcome.events {
+                    self.record_self_revision(event.revision);
+                }
+            }
+        } else if let RpcOutcome::Error(err) = &outcome.response.outcome {
+            debug!(code = ?err.code, message = %err.message, "MIDI action rejected by engine");
+        }
         for event in outcome.events {
             drop(self.events_tx.send(event));
         }
-        if let RpcOutcome::Error(err) = outcome.response.outcome {
-            debug!(code = ?err.code, message = %err.message, "MIDI action rejected by engine");
-        }
+        succeeded && needs_refresh_on_ok
     }
 
     async fn refresh_software_state(&mut self) {
@@ -412,11 +537,32 @@ impl MidiActor {
                 pans.insert(v.id, v.pan.get());
             }
         }
+        if let Some(nodes) = self.fetch_graph_nodes().await {
+            for n in nodes {
+                if !n.klang_managed {
+                    let db = n.gain_db.get();
+                    gains.insert(n.name, db);
+                    gains.insert(n.id.0.to_string(), db);
+                }
+            }
+        }
         self.router.sync_software_state(gains, pans);
     }
 
     async fn fetch_virtual_nodes(&self) -> Option<Vec<VirtualNodeInfo>> {
         let req = RpcRequest::without_params(RequestId::Number(0), method::VIRTUAL_LIST);
+        let outcome = self
+            .engine
+            .handle_request(ClientSource::Internal, req)
+            .await;
+        match outcome.response.outcome {
+            RpcOutcome::Result(val) => serde_json::from_value(val).ok(),
+            RpcOutcome::Error(_) => None,
+        }
+    }
+
+    async fn fetch_graph_nodes(&self) -> Option<Vec<NodeInfo>> {
+        let req = make_internal_req(method::GRAPH_LIST_NODES, &ListNodesParams::default())?;
         let outcome = self
             .engine
             .handle_request(ClientSource::Internal, req)
@@ -442,6 +588,7 @@ impl MidiActor {
                     .find(|p| p.id == params.port_id || p.name == params.port_id)
                     .map_or_else(|| params.port_id.clone(), |p| p.name.clone());
 
+                let prev_ports = self.enabled_ports.clone();
                 if params.enabled {
                     if !self.enabled_ports.iter().any(|n| n == &port_name) {
                         self.enabled_ports.push(port_name);
@@ -450,13 +597,14 @@ impl MidiActor {
                     self.enabled_ports.retain(|n| n != &port_name);
                 }
 
+                if let Err(err) = self.save_config() {
+                    self.enabled_ports = prev_ports;
+                    return RpcResponse::err(Some(req.id.clone()), err);
+                }
                 if let Some(handle) = &self.transport {
                     drop(handle.cmd_tx.send(MidiTransportCommand::SyncEnabledPorts(
                         self.enabled_ports.clone(),
                     )));
-                }
-                if let Err(err) = self.save_config() {
-                    return RpcResponse::err(Some(req.id.clone()), err);
                 }
                 self.emit_midi_event("port_toggled");
                 ok_json(req.id.clone(), &self.snapshot_state())
@@ -561,6 +709,14 @@ impl MidiActor {
                     Ok(p) => p,
                     Err(resp) => return resp,
                 };
+                if let Some(ref action) = params.action
+                    && let Err(msg) = validate_action(action)
+                {
+                    return RpcResponse::err(
+                        Some(req.id.clone()),
+                        RpcError::new(RpcErrorCode::INVALID_PARAMS, msg),
+                    );
+                }
                 if let Err(msg) = self.router.start_learn(params.binding_id, params.action) {
                     return RpcResponse::err(
                         Some(req.id.clone()),
@@ -580,6 +736,7 @@ impl MidiActor {
                     Ok(p) => p,
                     Err(resp) => return resp,
                 };
+                let prev_deadband = self.router.idle_deadband();
                 if let Some(deadband) = params.idle_deadband {
                     if deadband > MAX_MIDI_IDLE_DEADBAND {
                         return RpcResponse::err(
@@ -595,6 +752,7 @@ impl MidiActor {
                     self.router.set_idle_deadband(deadband);
                 }
                 if let Err(err) = self.save_config() {
+                    self.router.set_idle_deadband(prev_deadband);
                     return RpcResponse::err(Some(req.id.clone()), err);
                 }
                 self.emit_midi_event("config_updated");
@@ -621,8 +779,10 @@ impl MidiActor {
                         ),
                     );
                 };
+                let prev_bindings = self.router.bindings().to_vec();
                 self.router.replace_bindings(bindings);
                 if let Err(err) = self.save_config() {
+                    self.router.replace_bindings(prev_bindings);
                     return RpcResponse::err(Some(req.id.clone()), err);
                 }
                 self.emit_midi_event("preset_loaded");
