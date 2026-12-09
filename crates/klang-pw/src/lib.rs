@@ -139,6 +139,29 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
         Ok(())
     }
 
+    /// Attaches, replaces, or (with `None`) removes the inline DSP insert on a hardware sink or
+    /// source (device FX).
+    ///
+    /// Everything played to a sink, or captured from a source, then passes through
+    /// `processor`. The device keeps its node ID and name in snapshots.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] for an unknown node, [`PwError::InvalidSpec`] for a node
+    /// that is not a hardware sink or source, or [`PwError::Backend`] if the backend cannot
+    /// insert processing.
+    fn attach_device_processor(
+        &mut self,
+        device: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        match processor {
+            None => Ok(()),
+            Some(_) => Err(PwError::Backend(format!(
+                "device FX is not supported by this backend (node {device})"
+            ))),
+        }
+    }
+
     /// Pumps one planar stereo audio block through a node's attached [`AudioProcessor`]
     /// (supported by [`MockPipeWire`] for headless DSP/telemetry tests; no-op on live PipeWire).
     ///

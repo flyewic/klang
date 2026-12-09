@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 
 use klang_config::{
-    ProfileConfig, RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig,
+    DeviceFxConfig, ProfileConfig, RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig,
     VirtualNodeKindConfig,
 };
 use klang_protocol::{
@@ -360,7 +360,19 @@ impl KlangEngine {
             stream_targets: BTreeMap::new(),
             hardware_volumes: BTreeMap::new(),
             virtual_links: Vec::new(),
+            device_chains: BTreeMap::new(),
         };
+        for device in &profile.device_fx {
+            let mut chain = Vec::with_capacity(device.dsp_chain.len());
+            for slot_cfg in &device.dsp_chain {
+                chain.push(dsp_slot_from_config(slot_cfg)?);
+            }
+            if !chain.is_empty() {
+                desired
+                    .device_chains
+                    .insert(device.node_name.clone(), chain);
+            }
+        }
 
         for v in &profile.virtual_nodes {
             let raw_gain = Decibels::new(v.gain_db).unwrap_or(Decibels::ZERO);
@@ -472,7 +484,19 @@ impl KlangEngine {
                 dsp_chain,
             });
         }
+        let mut device_fx = Vec::with_capacity(self.state.device_chains.len());
+        for (node_name, chain) in &self.state.device_chains {
+            let mut dsp_chain = Vec::with_capacity(chain.len());
+            for slot in chain {
+                dsp_chain.push(dsp_slot_to_config(slot)?);
+            }
+            device_fx.push(DeviceFxConfig {
+                node_name: node_name.clone(),
+                dsp_chain,
+            });
+        }
         Ok(ProfileConfig {
+            device_fx,
             virtual_nodes,
             rules: self
                 .state

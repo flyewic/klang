@@ -164,14 +164,16 @@ pub struct DspSlot {
 /// Parameters for `dsp.get_chain`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TargetNodeParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
 }
 
 /// Parameters for `dsp.add_effect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddEffectParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
     /// Effect parameters to append or insert.
     pub effect: DspEffectParams,
@@ -183,7 +185,8 @@ pub struct AddEffectParams {
 /// Parameters for `dsp.update_effect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UpdateEffectParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
     /// Effect slot ID to update.
     pub slot_id: String,
@@ -194,7 +197,8 @@ pub struct UpdateEffectParams {
 /// Parameters for `dsp.set_bypass`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetBypassParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
     /// Optional slot ID; when `None`, toggles bypass for the entire node chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,7 +210,8 @@ pub struct SetBypassParams {
 /// Parameters for `dsp.reorder`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReorderEffectsParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
     /// Desired ordered list of existing `slot_id`s.
     pub slot_ids: Vec<String>,
@@ -215,7 +220,8 @@ pub struct ReorderEffectsParams {
 /// Parameters for `dsp.remove_effect`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RemoveEffectParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
     /// Effect slot ID to remove.
     pub slot_id: String,
@@ -224,7 +230,8 @@ pub struct RemoveEffectParams {
 /// Parameters for `dsp.import_autoeq`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ImportAutoEqParams {
-    /// Klang virtual node logical ID.
+    /// Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire
+    /// `node.name` or numeric node ID.
     pub target: String,
     /// Raw EqualizerAPO / AutoEQ `.txt` file contents.
     pub contents: String,

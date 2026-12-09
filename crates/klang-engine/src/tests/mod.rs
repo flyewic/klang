@@ -1,5 +1,6 @@
 //! Headless integration test suite for `KlangEngine`, split by domain.
 
+mod device_fx;
 mod history;
 mod mixer_dsp;
 mod profiles;

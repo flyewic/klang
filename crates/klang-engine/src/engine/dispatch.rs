@@ -17,9 +17,9 @@ use serde_json::Value;
 
 use super::autoeq::format_autoeq;
 use super::convert::{
-    apply_toggle, build_port_counts, convert_link, convert_node, convert_virtual_kind,
-    dsp_effect_to_table, make_event, map_cfg_err, map_pw_err, parse_optional_params, parse_params,
-    to_ok, validate_dsp_effect,
+    apply_toggle, build_port_counts, convert_link, convert_virtual_kind, dsp_effect_to_table,
+    make_event, map_cfg_err, map_pw_err, parse_optional_params, parse_params, to_ok,
+    validate_dsp_effect,
 };
 use super::{GainCeilingPolicy, KlangEngine};
 use crate::state::ProfileDiskOp;
@@ -88,7 +88,7 @@ impl KlangEngine {
                 let mut nodes: Vec<NodeInfo> = snap
                     .nodes
                     .iter()
-                    .map(|n| convert_node(n, &port_counts))
+                    .map(|n| self.node_info(n, &port_counts))
                     .collect();
                 if let Some(kind) = filter.kind {
                     nodes.retain(|n| n.kind == kind);
@@ -461,8 +461,7 @@ impl KlangEngine {
         match method_name {
             method::DSP_GET_CHAIN => {
                 let p: TargetNodeParams = parse_params(params)?;
-                let node = self.find_virtual(&p.target)?;
-                to_ok(&node.dsp_chain, Vec::new())
+                to_ok(&self.dsp_chain(&p.target)?, Vec::new())
             }
             method::DSP_ADD_EFFECT => {
                 let p: AddEffectParams = parse_params(params)?;
@@ -527,16 +526,20 @@ impl KlangEngine {
             }
             method::DSP_EXPORT_AUTOEQ => {
                 let p: TargetNodeParams = parse_params(params)?;
-                let node = self.find_virtual(&p.target)?;
-                let eq = node.dsp_chain.iter().find_map(|slot| match &slot.effect {
-                    DspEffectParams::ParametricEq { preamp_db, bands } => Some((*preamp_db, bands)),
-                    DspEffectParams::NoiseSuppression { .. }
-                    | DspEffectParams::NoiseGate { .. }
-                    | DspEffectParams::Compressor { .. }
-                    | DspEffectParams::Limiter { .. }
-                    | DspEffectParams::DeEsser { .. }
-                    | DspEffectParams::External { .. } => None,
-                });
+                let eq = self
+                    .dsp_chain(&p.target)?
+                    .iter()
+                    .find_map(|slot| match &slot.effect {
+                        DspEffectParams::ParametricEq { preamp_db, bands } => {
+                            Some((*preamp_db, bands))
+                        }
+                        DspEffectParams::NoiseSuppression { .. }
+                        | DspEffectParams::NoiseGate { .. }
+                        | DspEffectParams::Compressor { .. }
+                        | DspEffectParams::Limiter { .. }
+                        | DspEffectParams::DeEsser { .. }
+                        | DspEffectParams::External { .. } => None,
+                    });
                 let Some((preamp_db, bands)) = eq else {
                     return Err(RpcError::new(
                         RpcErrorCode::NOT_FOUND,

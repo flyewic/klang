@@ -94,6 +94,20 @@ WirePlumber only routes to (and makes defaults of) adapter nodes with a negotiab
 
 The backend's graph snapshot **folds each insert into its virtual node**. A sink's outputs (or a source's inputs) are presented as the insert's ports, links to them are reported against the virtual node, and the internal hop is hidden. Clients and `klang-engine` therefore see one node, and linking to a presented port creates the PipeWire link on the insert. `MockPipeWire` runs the same processors directly on each virtual node.
 
+### Device FX (inserts on hardware devices)
+
+A hardware device's chain runs in a **device insert**: a hidden Klang virtual node (null-audio-sink adapter plus its `.dsp` filter), linked into the device by `klang-pw`:
+
+```text
+[Apps / Klang buses] ─▶ [klang.sink.fx.<device> ─▶ .dsp] ─▶ [Hardware sink]
+[Hardware source] ─▶ [.dsp ─▶ klang.source.fx.<device>] ─▶ [Apps]
+```
+
+- **Attaching moves traffic onto the insert.** That covers the default sink or source, stream `target.object` overrides naming the device, and existing client links. The backend waits for the insert's ports first, because WirePlumber configures them asynchronously.
+- **Removing moves traffic back.** It also happens on undo, when the last effect is removed, and on daemon shutdown.
+- **The device keeps its identity.** A second fold in the backend snapshot presents the insert as the device itself, so clients never see it. Klang links to the device, `set_default_node`, and stream targets are redirected to the insert automatically.
+- **The engine keys chains by `node.name`.** It re-attaches them on every committed change and on the periodic reconcile tick, so devices that reappear under a new node ID get their FX back.
+
 The real-time callback is `klang-pw`'s only `unsafe` code (`live/filter.rs`; `pipewire-rs` has no safe `pw_filter` wrapper). Processors reach the RT thread through a lock-free `rtrb` ring, and replaced processors travel back through a second ring to be dropped on the main loop, so nothing is freed on the RT thread.
 
 ### Threading & Lock-Free Boundary

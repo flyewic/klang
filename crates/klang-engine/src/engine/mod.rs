@@ -9,22 +9,22 @@ mod ops;
 mod query;
 mod reconcile;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use klang_config::{ConfigStore, GlobalConfig};
 use klang_protocol::{
-    ClientSource, Decibels, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
+    ClientSource, Decibels, DspSlot, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
     RpcRequest, RpcResponse, VirtualNodeInfo,
 };
-use klang_pw::{NodeId as PwNodeId, PipeWireBackend};
+use klang_pw::{MediaClass, NodeId as PwNodeId, PipeWireBackend};
 use serde_json::Value;
 use tracing::warn;
 
 use crate::state::{EngineState, HistoryStack, StreamTargetRecord};
 use crate::telemetry::TelemetryHub;
 use convert::map_cfg_err;
-use dsp_runtime::ManagedNodeDsp;
+use dsp_runtime::{DeviceDsp, ManagedNodeDsp};
 
 /// Per-transaction touch log capturing only the PipeWire streams and hardware devices
 /// actually modified during a single `mutate` or `history.batch` call.
@@ -92,6 +92,11 @@ pub struct KlangEngine {
     pub(super) history: HistoryStack,
     pub(super) tx_log: TxTouchLog,
     dsp_nodes: HashMap<NodeId, ManagedNodeDsp>,
+    /// Attached device FX processors, by device `node.name`.
+    device_dsp: HashMap<String, DeviceDsp>,
+    /// `(node.name, node ID)` device inserts that failed to attach; retried only after the next
+    /// committed change or when the device reappears under a new ID.
+    failed_device_inserts: HashSet<(String, NodeId)>,
     /// Largest block size any DSP chain has been prepared for. It never shrinks, so a
     /// processor's first-reported block size fits every chain it later receives.
     dsp_block_frames: usize,
@@ -153,6 +158,8 @@ impl KlangEngine {
             history,
             tx_log: TxTouchLog::default(),
             dsp_nodes: HashMap::new(),
+            device_dsp: HashMap::new(),
+            failed_device_inserts: HashSet::new(),
             dsp_block_frames: 0,
             telemetry: Arc::new(TelemetryHub::new()),
             next_rule_seq: 1,
@@ -203,11 +210,23 @@ impl KlangEngine {
     /// # Errors
     /// Returns [`RpcError`] if reading the PipeWire graph or updating stream metadata fails.
     pub fn reconcile_streams(&mut self) -> Result<usize, RpcError> {
+        // Devices come and go (hotplug, profile switches); keep device FX attached to them.
+        self.sync_device_dsp();
         self.apply_routing_rules()
     }
 
     /// Destroys all Klang-managed virtual nodes cleanly in PipeWire during daemon shutdown.
     pub fn shutdown(&mut self) {
+        // Remove device inserts first so defaults and links return to the bare devices.
+        for (name, entry) in self.device_dsp.drain() {
+            self.telemetry.unregister_node(entry.device_id);
+            if let Err(err) = self
+                .backend
+                .attach_device_processor(PwNodeId(entry.device_id.0), None)
+            {
+                warn!(device = %name, error = %err, "failed to remove device FX on shutdown");
+            }
+        }
         for vnode in &mut self.state.virtual_nodes {
             if let Some(node_id) = vnode.node_id.take() {
                 self.dsp_nodes.remove(&node_id);
@@ -327,6 +346,89 @@ impl KlangEngine {
             })
     }
 
+    /// Resolves a DSP target to the `node.name` of a hardware sink or source: an existing
+    /// device chain key, or a live device by `node.name` or numeric node ID.
+    fn resolve_dsp_device(&self, target: &str) -> Result<String, RpcError> {
+        if self.state.device_chains.contains_key(target) {
+            return Ok(target.to_owned());
+        }
+        let snap = self.backend.snapshot().map_err(convert::map_pw_err)?;
+        let node = target
+            .parse::<u32>()
+            .ok()
+            .and_then(|raw| snap.node(PwNodeId(raw)))
+            .or_else(|| snap.node_by_name(target));
+        match node {
+            Some(n)
+                if matches!(
+                    n.media_class,
+                    MediaClass::AudioSink | MediaClass::AudioSource
+                ) =>
+            {
+                Ok(n.name.clone())
+            }
+            Some(_) | None => Err(RpcError::new(
+                RpcErrorCode::NOT_FOUND,
+                format!("virtual node or hardware device {target:?} not found"),
+            )),
+        }
+    }
+
+    /// Index of the virtual node a DSP target names, by logical ID or numeric node ID.
+    fn dsp_virtual_index(&self, target: &str) -> Option<usize> {
+        let by_id = self.state.virtual_nodes.iter().position(|n| n.id == target);
+        by_id.or_else(|| {
+            let raw = target.parse::<u32>().ok()?;
+            self.state
+                .virtual_nodes
+                .iter()
+                .position(|n| n.node_id == Some(NodeId(raw)))
+        })
+    }
+
+    /// The DSP chain a `dsp.*` target names: a virtual node's, or a hardware device's (device
+    /// FX). A device without effects yields an empty chain.
+    pub(super) fn dsp_chain(&self, target: &str) -> Result<&[DspSlot], RpcError> {
+        if let Some(idx) = self.dsp_virtual_index(target)
+            && let Some(node) = self.state.virtual_nodes.get(idx)
+        {
+            return Ok(&node.dsp_chain);
+        }
+        let name = self.resolve_dsp_device(target)?;
+        Ok(self
+            .state
+            .device_chains
+            .get(&name)
+            .map_or(&[][..], Vec::as_slice))
+    }
+
+    /// Mutable form of [`Self::dsp_chain`]; creates an empty device chain on first use (pruned
+    /// again at commit if it stays empty).
+    pub(super) fn dsp_chain_mut(&mut self, target: &str) -> Result<&mut Vec<DspSlot>, RpcError> {
+        if let Some(idx) = self.dsp_virtual_index(target) {
+            return self
+                .state
+                .virtual_nodes
+                .get_mut(idx)
+                .map(|node| &mut node.dsp_chain)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::NOT_FOUND,
+                        format!("virtual node {target:?} not found"),
+                    )
+                });
+        }
+        let name = self.resolve_dsp_device(target)?;
+        Ok(self.state.device_chains.entry(name).or_default())
+    }
+
+    /// Drops device chains left empty by a transaction.
+    pub(super) fn prune_device_chains(&mut self) {
+        self.state
+            .device_chains
+            .retain(|_, chain| !chain.is_empty());
+    }
+
     pub(super) fn bump_revision(&mut self) -> Revision {
         self.revision = self.revision.next();
         self.revision
@@ -346,12 +448,17 @@ impl KlangEngine {
         loop {
             let id = format!("slot-{}", self.next_slot_seq);
             self.next_slot_seq += 1;
-            if !self
+            let in_virtual = self
                 .state
                 .virtual_nodes
                 .iter()
-                .any(|n| n.dsp_chain.iter().any(|s| s.slot_id == id))
-            {
+                .any(|n| n.dsp_chain.iter().any(|s| s.slot_id == id));
+            let in_device = self
+                .state
+                .device_chains
+                .values()
+                .any(|chain| chain.iter().any(|s| s.slot_id == id));
+            if !in_virtual && !in_device {
                 return id;
             }
         }

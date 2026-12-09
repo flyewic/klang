@@ -63,8 +63,13 @@ pub(crate) fn print_nodes(nodes: &[NodeInfo]) {
     for node in nodes {
         let mute = if node.muted { " [M]" } else { "" };
         let managed = if node.klang_managed { " *" } else { "" };
+        let fx = if node.dsp_chain.is_empty() {
+            String::new()
+        } else {
+            format!(" fx={}", node.dsp_chain.len())
+        };
         println!(
-            "{:>4}  {:<14?}  {:<24}  {:>8}{mute}{managed}  ({})",
+            "{:>4}  {:<14?}  {:<24}  {:>8}{mute}{managed}{fx}  ({})",
             node.id,
             node.kind,
             sanitize_terminal(&node.name),

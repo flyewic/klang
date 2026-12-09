@@ -18,8 +18,8 @@ pub const SYSTEM_CONFIG_DIR: &str = "/etc/klang";
 pub use error::{ConfigError, Result};
 pub use fs::validate_slug;
 pub use model::{
-    DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig, RoutingRuleConfig,
-    RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
+    DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig,
+    RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
 };
 pub use plugin::{
     DiscoveredPlugin, PLUGIN_API_VERSION, PluginConfigMeta, PluginManifest, PluginMeta,
@@ -86,6 +86,7 @@ mod tests {
                 pattern: "discord*".to_owned(),
                 target: "comms".to_owned(),
             }],
+            device_fx: Vec::new(),
         };
 
         store.save_profile("streaming", &profile).unwrap();

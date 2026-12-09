@@ -495,6 +495,7 @@ impl UiState {
                 gain_db: zero,
                 muted: false,
                 channels: 2,
+                dsp_chain: Vec::new(),
             },
             NodeInfo {
                 id: NodeId(2),
@@ -505,6 +506,7 @@ impl UiState {
                 gain_db: zero,
                 muted: false,
                 channels: 1,
+                dsp_chain: Vec::new(),
             },
             NodeInfo {
                 id: NodeId(10),
@@ -515,6 +517,7 @@ impl UiState {
                 gain_db: zero,
                 muted: false,
                 channels: 2,
+                dsp_chain: Vec::new(),
             },
             NodeInfo {
                 id: NodeId(11),
@@ -525,6 +528,7 @@ impl UiState {
                 gain_db: zero,
                 muted: false,
                 channels: 2,
+                dsp_chain: Vec::new(),
             },
         ];
 

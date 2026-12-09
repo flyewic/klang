@@ -119,6 +119,14 @@ Built cleanly on top of virtual/hardware nodes:
 | `dsp.presets.list` / `dsp.presets.load` / `dsp.presets.save` | Manage reusable per-effect TOML presets. |
 | `dsp.plugins.list` | Discover installed native CLAP and LV2 DSP plugins (`DspPluginInfo[]`). |
 
+**Targets and device FX.** Every `target` names a Klang virtual node by logical ID (or numeric node ID). It can also name a **hardware sink or source** by PipeWire `node.name` or numeric node ID; that edits the device's own chain (device FX). Everything played to the sink, or captured from the source, then passes through the chain. This includes apps routed straight to the device and the default device.
+
+- Device chains are keyed by `node.name`, so they survive replugging and are saved in profiles as `[[device_fx]]` entries (`node_name`, `dsp_chain`).
+- They are undoable like any other change.
+- Snapshots report them on the device's `NodeInfo.dsp_chain`, which is omitted when empty.
+- Meters for a device's chain are published under the device's node ID.
+- Device FX supports mono and stereo devices.
+
 ### 7. `profile.*` — Topology Profiles
 
 | Method | Description |

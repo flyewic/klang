@@ -342,20 +342,16 @@ impl KlangEngine {
             bypassed: false,
             effect: p.effect,
         };
-        let node = self.find_virtual_mut(&p.target)?;
-        let idx = p
-            .index
-            .unwrap_or(node.dsp_chain.len())
-            .min(node.dsp_chain.len());
-        node.dsp_chain.insert(idx, slot.clone());
+        let chain = self.dsp_chain_mut(&p.target)?;
+        let idx = p.index.unwrap_or(chain.len()).min(chain.len());
+        chain.insert(idx, slot.clone());
         to_json_value(&slot)
     }
 
     pub(super) fn op_update_effect(&mut self, p: UpdateEffectParams) -> Result<Value, RpcError> {
         validate_dsp_effect(&p.effect)?;
-        let node = self.find_virtual_mut(&p.target)?;
-        let slot = node
-            .dsp_chain
+        let chain = self.dsp_chain_mut(&p.target)?;
+        let slot = chain
             .iter_mut()
             .find(|s| s.slot_id == p.slot_id)
             .ok_or_else(|| {
@@ -369,10 +365,9 @@ impl KlangEngine {
     }
 
     pub(super) fn op_set_bypass(&mut self, p: &SetBypassParams) -> Result<Value, RpcError> {
-        let node = self.find_virtual_mut(&p.target)?;
+        let chain = self.dsp_chain_mut(&p.target)?;
         if let Some(slot_id) = &p.slot_id {
-            let slot = node
-                .dsp_chain
+            let slot = chain
                 .iter_mut()
                 .find(|s| &s.slot_id == slot_id)
                 .ok_or_else(|| {
@@ -383,9 +378,9 @@ impl KlangEngine {
                 })?;
             slot.bypassed = apply_toggle(slot.bypassed, p.action);
         } else {
-            let any_active = node.dsp_chain.iter().any(|s| !s.bypassed);
+            let any_active = chain.iter().any(|s| !s.bypassed);
             let next_bypassed = apply_toggle(!any_active, p.action);
-            for slot in &mut node.dsp_chain {
+            for slot in &mut *chain {
                 slot.bypassed = next_bypassed;
             }
         }
@@ -396,8 +391,8 @@ impl KlangEngine {
         &mut self,
         p: &ReorderEffectsParams,
     ) -> Result<Value, RpcError> {
-        let node = self.find_virtual_mut(&p.target)?;
-        if p.slot_ids.len() != node.dsp_chain.len() {
+        let chain = self.dsp_chain_mut(&p.target)?;
+        if p.slot_ids.len() != chain.len() {
             return Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
                 "slot_ids must contain every existing slot exactly once",
@@ -411,27 +406,26 @@ impl KlangEngine {
                     format!("duplicate dsp slot {id:?} in slot_ids"),
                 ));
             }
-            if !node.dsp_chain.iter().any(|s| &s.slot_id == id) {
+            if !chain.iter().any(|s| &s.slot_id == id) {
                 return Err(RpcError::new(
                     RpcErrorCode::NOT_FOUND,
                     format!("dsp slot {id:?} not found"),
                 ));
             }
         }
-        let mut reordered = Vec::with_capacity(node.dsp_chain.len());
+        let mut reordered = Vec::with_capacity(chain.len());
         for id in &p.slot_ids {
-            if let Some(pos) = node.dsp_chain.iter().position(|s| &s.slot_id == id) {
-                reordered.push(node.dsp_chain.remove(pos));
+            if let Some(pos) = chain.iter().position(|s| &s.slot_id == id) {
+                reordered.push(chain.remove(pos));
             }
         }
-        node.dsp_chain = reordered;
+        *chain = reordered;
         Ok(Value::Null)
     }
 
     pub(super) fn op_remove_effect(&mut self, p: &RemoveEffectParams) -> Result<Value, RpcError> {
-        let node = self.find_virtual_mut(&p.target)?;
-        let pos = node
-            .dsp_chain
+        let chain = self.dsp_chain_mut(&p.target)?;
+        let pos = chain
             .iter()
             .position(|s| s.slot_id == p.slot_id)
             .ok_or_else(|| {
@@ -440,7 +434,7 @@ impl KlangEngine {
                     format!("dsp slot {:?} not found", p.slot_id),
                 )
             })?;
-        node.dsp_chain.remove(pos);
+        chain.remove(pos);
         Ok(Value::Null)
     }
 
@@ -454,14 +448,13 @@ impl KlangEngine {
         validate_dsp_effect(&effect)?;
         let target_disc = std::mem::discriminant(&effect);
         let existing_idx = self
-            .find_virtual(target)?
-            .dsp_chain
+            .dsp_chain(target)?
             .iter()
             .position(|s| std::mem::discriminant(&s.effect) == target_disc);
 
         if let Some(idx) = existing_idx {
-            let node = self.find_virtual_mut(target)?;
-            if let Some(slot) = node.dsp_chain.get_mut(idx) {
+            let chain = self.dsp_chain_mut(target)?;
+            if let Some(slot) = chain.get_mut(idx) {
                 slot.effect = effect;
                 slot.bypassed = false;
                 return to_json_value(slot);
@@ -474,8 +467,8 @@ impl KlangEngine {
             bypassed: false,
             effect,
         };
-        let node = self.find_virtual_mut(target)?;
-        node.dsp_chain.push(slot.clone());
+        let chain = self.dsp_chain_mut(target)?;
+        chain.push(slot.clone());
         to_json_value(&slot)
     }
 

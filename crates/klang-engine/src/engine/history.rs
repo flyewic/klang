@@ -40,6 +40,7 @@ impl KlangEngine {
                 return Err(err);
             }
         };
+        self.prune_device_chains();
         let mut after = self.state.clone();
         before.stream_targets = mem::take(&mut self.tx_log.before_streams);
         before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
@@ -88,6 +89,7 @@ impl KlangEngine {
             }
         }
 
+        self.prune_device_chains();
         let mut after = self.state.clone();
         before.stream_targets = mem::take(&mut self.tx_log.before_streams);
         before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
@@ -358,7 +360,8 @@ fn diff_state_topics(before: &EngineState, after: &EngineState) -> Vec<EventTopi
     }) || after
         .virtual_nodes
         .iter()
-        .any(|b| !before.virtual_nodes.iter().any(|a| a.id == b.id) && !b.dsp_chain.is_empty());
+        .any(|b| !before.virtual_nodes.iter().any(|a| a.id == b.id) && !b.dsp_chain.is_empty())
+        || before.device_chains != after.device_chains;
     if dsp_changed {
         topics.push(EventTopic::Dsp);
     }

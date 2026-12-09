@@ -1,7 +1,9 @@
 //! Read-only status, snapshot, and active stream query builders.
 
+use std::collections::HashMap;
+
 use klang_protocol::{
-    AppStreamInfo, AudioStatus, DaemonSnapshot, NodeId, ProfileSummary, RpcError,
+    AppStreamInfo, AudioStatus, DaemonSnapshot, NodeId, NodeInfo, ProfileSummary, RpcError,
 };
 use klang_pw::{GraphSnapshot, MediaClass};
 
@@ -42,7 +44,7 @@ impl KlangEngine {
             nodes: snap
                 .nodes
                 .iter()
-                .map(|n| convert_node(n, &port_counts))
+                .map(|n| self.node_info(n, &port_counts))
                 .collect(),
             links: snap.links.iter().map(convert_link).collect(),
             virtual_nodes: self.state.virtual_nodes.clone(),
@@ -50,6 +52,23 @@ impl KlangEngine {
             rules: self.state.rules.clone(),
             profiles,
         })
+    }
+
+    /// Converts a PipeWire node, attaching its device FX chain for hardware sinks and sources.
+    pub(super) fn node_info(
+        &self,
+        n: &klang_pw::PwNode,
+        port_counts: &HashMap<klang_pw::NodeId, (usize, usize)>,
+    ) -> NodeInfo {
+        let mut info = convert_node(n, port_counts);
+        if matches!(
+            n.media_class,
+            MediaClass::AudioSink | MediaClass::AudioSource
+        ) && let Some(chain) = self.state.device_chains.get(&n.name)
+        {
+            info.dsp_chain.clone_from(chain);
+        }
+        info
     }
 
     pub(super) fn collect_apps(&self, snap: &GraphSnapshot) -> Vec<AppStreamInfo> {
