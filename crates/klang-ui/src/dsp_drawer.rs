@@ -5,10 +5,10 @@
 use cpui::accesskit::Role;
 use cpui::{Color, FillRule, Font, IconName, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui};
 use klang_dsp::{BiquadCoeffs, BiquadKind};
-use klang_protocol::{Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind, VirtualNodeInfo};
+use klang_protocol::{Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind};
 
 use crate::mixer::MixerAction;
-use crate::state::{UiCommand, UiState};
+use crate::state::{FxTarget, UiCommand, UiState};
 use crate::widgets::{PillTone, idx_f32, pill, round_tenth};
 
 /// Lowest and highest frequency on the EQ canvas.
@@ -96,12 +96,12 @@ impl Editing<'_> {
 /// Renders the docked effects drawer for `node`.
 pub(crate) fn render_dsp_drawer(
     state: &UiState,
-    node: &VirtualNodeInfo,
+    node: &FxTarget<'_>,
     theme: &Theme,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
-    let slots = node.dsp_chain.as_slice();
+    let slots = node.dsp_chain;
     let current = slots.get(state.selected_dsp_slot);
 
     ui.column()
@@ -120,7 +120,7 @@ pub(crate) fn render_dsp_drawer(
                     match current {
                         Some(slot) => {
                             let editing = Editing {
-                                target: &node.id,
+                                target: node.id,
                                 slot,
                             };
                             if let DspEffectParams::ParametricEq { preamp_db, bands } = &slot.effect
@@ -149,7 +149,7 @@ pub(crate) fn render_dsp_drawer(
 
 fn render_toolbar(
     state: &UiState,
-    node: &VirtualNodeInfo,
+    node: &FxTarget<'_>,
     current: Option<&DspSlot>,
     theme: &Theme,
     actions: &mut Vec<MixerAction>,
@@ -163,13 +163,13 @@ fn render_toolbar(
         .items_center()
         .gap(4)
         .children(|ui| {
-            ui.text(&node.label)
+            ui.text(node.label)
                 .text_size(12)
                 .font_semibold()
                 .text_color(theme.foreground);
             ui.row().w(10).children(|_| {});
             render_chain_tabs(state, node, theme, actions, ui);
-            render_add_effect(&node.id, actions, ui);
+            render_add_effect(node.id, actions, ui);
             ui.spacer();
             if let Some(slot) = current {
                 render_slot_reorder(state, node, actions, ui);
@@ -183,7 +183,7 @@ fn render_toolbar(
                     .clicked()
                 {
                     actions.push(MixerAction::Command(UiCommand::RemoveEffect {
-                        target: node.id.clone(),
+                        target: node.id.to_owned(),
                         slot_id: slot.slot_id.clone(),
                     }));
                 }
@@ -204,7 +204,7 @@ fn render_toolbar(
 
 fn render_chain_tabs(
     state: &UiState,
-    node: &VirtualNodeInfo,
+    node: &FxTarget<'_>,
     theme: &Theme,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
@@ -243,7 +243,7 @@ fn render_chain_tabs(
                         });
                     if bypass.clicked() {
                         actions.push(MixerAction::Command(UiCommand::ToggleEffectBypass {
-                            target: node.id.clone(),
+                            target: node.id.to_owned(),
                             slot_id: slot.slot_id.clone(),
                         }));
                     }
@@ -360,7 +360,7 @@ pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 6] {
 
 fn render_slot_reorder(
     state: &UiState,
-    node: &VirtualNodeInfo,
+    node: &FxTarget<'_>,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
@@ -398,7 +398,7 @@ fn render_slot_reorder(
         let mut slot_ids: Vec<String> = node.dsp_chain.iter().map(|s| s.slot_id.clone()).collect();
         slot_ids.swap(idx, to);
         actions.push(MixerAction::Command(UiCommand::ReorderEffects {
-            target: node.id.clone(),
+            target: node.id.to_owned(),
             slot_ids,
         }));
         actions.push(MixerAction::SelectSlot(to));
@@ -621,7 +621,7 @@ fn render_band_row(
         .w_fill()
         .h(32)
         .items_center()
-        .gap(14)
+        .gap(12)
         .children(|ui| {
             ui.row().gap(2).items_center().children(|ui| {
                 for (i, band) in bands.iter().enumerate() {
@@ -655,27 +655,45 @@ fn render_band_row(
                 let mut x = freq_to_x(band.freq_hz);
                 let mut gain = band.gain_db.get();
                 let mut q = band.q;
-                ui.row().items_center().gap(6).children(|ui| {
-                    label(ui, "Freq");
-                    ui.slider(&mut x, 0.0..=1.0)
-                        .w(100)
-                        .aria_label("Band frequency");
-                    readout(ui, &format_freq(band.freq_hz), 64.0);
-                });
-                if has_gain(band.kind) {
-                    ui.row().items_center().gap(6).children(|ui| {
-                        label(ui, "Gain");
-                        ui.slider(&mut gain, -EQ_RANGE_DB..=EQ_RANGE_DB)
-                            .w(100)
-                            .aria_label("Band gain");
-                        readout(ui, &format!("{:+.1} dB", band.gain_db.get()), 56.0);
+                ui.row()
+                    .items_center()
+                    .gap(6)
+                    .w_fill()
+                    .min_w(0)
+                    .max_w(210)
+                    .children(|ui| {
+                        label(ui, "Freq");
+                        ui.slider(&mut x, 0.0..=1.0)
+                            .w_fill()
+                            .aria_label("Band frequency");
+                        readout(ui, &format_freq(band.freq_hz), 64.0);
                     });
+                if has_gain(band.kind) {
+                    ui.row()
+                        .items_center()
+                        .gap(6)
+                        .w_fill()
+                        .min_w(0)
+                        .max_w(200)
+                        .children(|ui| {
+                            label(ui, "Gain");
+                            ui.slider(&mut gain, -EQ_RANGE_DB..=EQ_RANGE_DB)
+                                .w_fill()
+                                .aria_label("Band gain");
+                            readout(ui, &format!("{:+.1} dB", band.gain_db.get()), 56.0);
+                        });
                 }
-                ui.row().items_center().gap(6).children(|ui| {
-                    label(ui, "Q");
-                    ui.slider(&mut q, 0.1..=10.0).w(80).aria_label("Band Q");
-                    readout(ui, &format!("{:.2}", band.q), 34.0);
-                });
+                ui.row()
+                    .items_center()
+                    .gap(6)
+                    .w_fill()
+                    .min_w(0)
+                    .max_w(140)
+                    .children(|ui| {
+                        label(ui, "Q");
+                        ui.slider(&mut q, 0.1..=10.0).w_fill().aria_label("Band Q");
+                        readout(ui, &format!("{:.2}", band.q), 34.0);
+                    });
                 let on_label = if band.enabled { "On" } else { "Off" };
                 if pill(
                     ui,
@@ -703,14 +721,19 @@ fn render_band_row(
                 }
             }
 
-            ui.spacer();
-            ui.row().items_center().gap(6).children(|ui| {
-                label(ui, "Preamp");
-                ui.slider(&mut next_preamp, -18.0..=6.0)
-                    .w(80)
-                    .aria_label("EQ preamp");
-                readout(ui, &format!("{preamp_db:+.1} dB"), 56.0);
-            });
+            ui.row()
+                .items_center()
+                .gap(6)
+                .w_fill()
+                .min_w(0)
+                .max_w(200)
+                .children(|ui| {
+                    label(ui, "Preamp");
+                    ui.slider(&mut next_preamp, -18.0..=6.0)
+                        .w_fill()
+                        .aria_label("EQ preamp");
+                    readout(ui, &format!("{preamp_db:+.1} dB"), 56.0);
+                });
         });
 
     let preamp_changed = (next_preamp - preamp_db).abs() > 0.05;

@@ -34,6 +34,10 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.select_virtual_for_dsp("comms");
     }),
+    ("mixer-device-fx", |s| {
+        *s = UiState::demo_console();
+        s.open_device_fx("alsa_output.usb-sennheiser");
+    }),
     ("mixer-rename", |s| {
         *s = UiState::demo_console();
         s.begin_rename("comms");

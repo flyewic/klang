@@ -32,6 +32,7 @@ pub(crate) enum MixerAction {
     Command(UiCommand),
     Select(String),
     OpenEffects(String),
+    OpenDeviceFx(String),
     CloseEffects,
     SelectSlot(usize),
     SelectBand(usize),
@@ -57,9 +58,9 @@ pub(crate) fn view_mixer(state: &mut UiState, ui: &mut Ui<'_>) {
                 .px(6)
                 .children(|ui| render_virtual_group(state, &theme, &mut actions, ui));
             if state.dsp_drawer_open
-                && let Some(selected) = state.selected_virtual()
+                && let Some(target) = state.fx_target()
             {
-                render_dsp_drawer(state, selected, &theme, &mut actions, ui);
+                render_dsp_drawer(state, &target, &theme, &mut actions, ui);
             }
         });
         vline(&theme, ui);
@@ -91,6 +92,7 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
             MixerAction::Command(cmd) => state.push_command(cmd),
             MixerAction::Select(id) => state.select_virtual(&id),
             MixerAction::OpenEffects(id) => state.select_virtual_for_dsp(&id),
+            MixerAction::OpenDeviceFx(name) => state.open_device_fx(&name),
             MixerAction::CloseEffects => state.close_dsp_drawer(),
             MixerAction::SelectSlot(idx) => {
                 state.selected_dsp_slot = idx;
@@ -819,6 +821,24 @@ fn device_row(
                 } else {
                     PillTone::Neutral
                 };
+                let fx_open =
+                    state.dsp_drawer_open && state.fx_device.as_deref() == Some(node.name.as_str());
+                let fx_count = node.dsp_chain.len();
+                let fx_label = if fx_count == 0 {
+                    "FX".to_owned()
+                } else {
+                    format!("FX {fx_count}")
+                };
+                let fx_tone = PillTone::from(fx_open || fx_count > 0);
+                if pill(
+                    ui,
+                    &fx_label,
+                    &format!("Effects on {}", node.label),
+                    fx_tone,
+                    if fx_count == 0 { 26 } else { 38 },
+                ) {
+                    actions.push(MixerAction::OpenDeviceFx(node.name.clone()));
+                }
                 if pill(ui, "M", &format!("Mute {}", node.label), mute, 26) {
                     actions.push(MixerAction::Command(UiCommand::ToggleMute {
                         target: target.clone(),
