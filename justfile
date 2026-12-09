@@ -15,19 +15,55 @@ setup:
     git config core.hooksPath .githooks
     git config commit.template .gitmessage
 
+# Run Klang (starts klangd if not already running, launches klang-gui, cleans up on exit)
+run *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p klangd --bin klangd -p klang-gui --bin klang-gui
+    sock="${KLANG_CONTROL_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/klang/control.sock}"
+    daemon_pid=""
+    cleanup() {
+      if [ -n "${daemon_pid}" ]; then
+        kill "${daemon_pid}" 2>/dev/null || true
+        wait "${daemon_pid}" 2>/dev/null || true
+      fi
+    }
+    trap cleanup EXIT INT TERM
+    if ! pgrep -u "${USER:-$(id -un)}" -x klangd >/dev/null 2>&1; then
+      target/debug/klangd &
+      daemon_pid=$!
+      for _ in $(seq 1 40); do
+        [ -S "${sock}" ] && break
+        sleep 0.05
+      done
+    fi
+    target/debug/klang-gui {{args}}
+
 # Run klangd in the foreground for development
 daemon *args:
     cargo run -p klangd --bin klangd -- {{args}}
+
+# Run klang-gui in the foreground for development
+gui *args:
+    cargo run -p klang-gui --bin klang-gui -- {{args}}
+
+# Run klang-control (MIDI/OSC/hotkeys) in the foreground for development
+control *args:
+    cargo run -p klang-control --bin klang-control -- {{args}}
 
 # Run the klang CLI
 cli *args:
     cargo run -p klang --bin klang -- {{args}}
 
+# Run workspace convention and doc-sync lints
+lint:
+    cargo xtask lint
+
 # Generate docs/api/openrpc.json and docs/api/reference.md from klang-protocol
 schema *args:
     cargo xtask schema {{args}}
 
-# Full workspace gate: fmt, crate layering, schema check, clippy (-D warnings), nextest, cargo-shear
+# Full workspace gate: fmt, crate layering, convention lints, schema check, clippy (-D warnings), nextest, cargo-shear
 check *args:
     cargo xtask check --jobs {{jobs}} {{args}}
 
