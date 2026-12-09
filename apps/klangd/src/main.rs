@@ -54,6 +54,16 @@ struct Args {
     /// Force the in-memory mock PipeWire backend instead of connecting to live PipeWire.
     #[arg(long)]
     mock: bool,
+
+    /// Host third-party CLAP/LV2 DSP plugins in isolated worker subprocesses so crashes or
+    /// hangs bypass the plugin instead of taking down `klangd` (also via `KLANG_ISOLATE_PLUGINS=1`
+    /// or `isolate_plugins = true` in `config.toml`).
+    #[arg(long)]
+    isolate_plugins: bool,
+
+    /// Internal entry point for out-of-process DSP plugin workers.
+    #[arg(long, hide = true, value_name = "SOCKET_PATH")]
+    dsp_worker: Option<PathBuf>,
 }
 
 #[expect(
@@ -62,13 +72,18 @@ struct Args {
 )]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    if let Some(worker_sock) = args.dsp_worker {
+        klang_plugin_host::run_dsp_worker(&worker_sock).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args = Args::parse();
     let socket_path = resolve_path(
         args.socket,
         "KLANG_CONTROL_SOCKET",
@@ -94,8 +109,23 @@ async fn main() -> Result<()> {
     };
 
     let config_root = store.root().to_path_buf();
-    let dsp_host: Arc<dyn klang_dsp::ExternalPluginHost> =
-        Arc::new(klang_plugin_host::NativePluginHost::new());
+    let isolate_plugins = args.isolate_plugins
+        || env_flag_enabled("KLANG_ISOLATE_PLUGINS")
+        || store.load_global().is_ok_and(|g| g.isolate_plugins);
+    let dsp_host: Arc<dyn klang_dsp::ExternalPluginHost> = if isolate_plugins {
+        match klang_plugin_host::IsolatedPluginHost::current_exe() {
+            Ok(isolated) => {
+                info!("native CLAP/LV2 DSP plugin crash isolation enabled");
+                Arc::new(isolated)
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to initialize isolated plugin host; falling back to in-process");
+                Arc::new(klang_plugin_host::NativePluginHost::new())
+            }
+        }
+    } else {
+        Arc::new(klang_plugin_host::NativePluginHost::new())
+    };
     let engine = build_engine(
         backend,
         store,
@@ -253,6 +283,15 @@ fn spawn_reconcile_task(
     })
 }
 
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         drop(tokio::signal::ctrl_c().await);
@@ -300,5 +339,17 @@ mod tests {
         assert_eq!(args.config_dir, Some(PathBuf::from("/tmp/klang-cfg")));
         assert_eq!(args.profile.as_deref(), Some("gaming"));
         assert!(args.mock);
+        assert!(!args.isolate_plugins);
+        assert_eq!(args.dsp_worker, None);
+
+        let isolated = Args::try_parse_from(["klangd", "--isolate-plugins"]).unwrap();
+        assert!(isolated.isolate_plugins);
+
+        let worker =
+            Args::try_parse_from(["klangd", "--dsp-worker", "/tmp/dsp-worker.sock"]).unwrap();
+        assert_eq!(
+            worker.dsp_worker,
+            Some(PathBuf::from("/tmp/dsp-worker.sock"))
+        );
     }
 }
