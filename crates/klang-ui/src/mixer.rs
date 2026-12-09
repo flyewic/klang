@@ -5,7 +5,7 @@
 //! Hardware devices are endpoints, not mix channels, so they live in the rack instead of taking
 //! a full-height strip each; strips route to them with `A1`/`A2` (outputs) or `I1` (inputs) pills.
 
-use cpui::{IconName, Rect, Sizing, Theme, Ui};
+use cpui::{Align, IconName, Rect, Sizing, Theme, Ui};
 use klang_protocol::{AppStreamInfo, NodeId, VirtualNodeInfo, VirtualNodeKind};
 
 use crate::dsp_drawer::render_dsp_drawer;
@@ -135,7 +135,13 @@ fn render_virtual_group(
         .filter(|a| a.target_virtual_id.is_none() && a.target_node_id.is_none())
         .collect();
 
-    ui.column().h_fill().pb(8).children(|ui| {
+    // With no strips the group spans the scroll viewport so the empty state can centre.
+    let width = if state.virtual_nodes.is_empty() {
+        Sizing::FILL
+    } else {
+        Sizing::Fit
+    };
+    ui.column().w(width).h_fill().pb(8).children(|ui| {
         group_header(theme, "CHANNELS", ui, |ui| {
             let add = ui
                 .button("Add channel")
@@ -174,10 +180,11 @@ fn render_virtual_group(
                 }
             }
         });
+        if state.virtual_nodes.is_empty() {
+            render_empty_console(theme, actions, ui);
+            return;
+        }
         ui.row().h_fill().gap(6).children(|ui| {
-            if state.virtual_nodes.is_empty() {
-                render_empty_console(theme, actions, ui);
-            }
             for (idx, v) in state.virtual_nodes.iter().enumerate() {
                 ui.key(("strip", idx), |ui| {
                     channel_strip(state, theme, v, actions, ui);
@@ -188,22 +195,27 @@ fn render_virtual_group(
 }
 
 fn render_empty_console(theme: &Theme, actions: &mut Vec<MixerAction>, ui: &mut Ui<'_>) {
-    ui.column().w(320).h_fill().center().gap(10).children(|ui| {
-        ui.text("No channels yet")
-            .text_size(13)
-            .font_semibold()
-            .text_color(theme.foreground);
-        ui.text("Channels are virtual sinks apps play into, or virtual sources apps record from.")
+    ui.column().fill().center().children(|ui| {
+        ui.column().w(320).items_center().gap(10).children(|ui| {
+            ui.text("No channels yet")
+                .text_size(13)
+                .font_semibold()
+                .text_color(theme.foreground);
+            ui.text(
+                "Channels are virtual sinks apps play into, or virtual sources apps record from.",
+            )
+            .text_align(Align::Center)
             .text_size(11)
             .text_color(theme.muted_foreground);
-        if ui
-            .button("Add virtual sink")
-            .icon(IconName::Plus)
-            .small()
-            .clicked()
-        {
-            actions.push(MixerAction::CreateStrip(VirtualNodeKind::Sink));
-        }
+            if ui
+                .button("Add virtual sink")
+                .icon(IconName::Plus)
+                .small()
+                .clicked()
+            {
+                actions.push(MixerAction::CreateStrip(VirtualNodeKind::Sink));
+            }
+        });
     });
 }
 
