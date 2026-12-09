@@ -7,19 +7,21 @@ use anyhow::{Context as _, Result, bail};
 use klang_client::KlangClient;
 use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateVirtualParams, Decibels,
-    DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams,
-    LoadMidiPresetParams, MidiBindingIdParams, NodeId, PluginIdParams, PluginInfo,
-    PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision, ScriptCheckParams, ScriptInfo,
-    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
+    DeleteVirtualParams, DiscoverEasyEffectsParams, EventNotification, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportProfileParams, LinkId, LinkParams, ListNodesParams,
+    LoadMidiPresetParams, MidiBindingIdParams, MigrateEasyEffectsParams, NodeId, PluginIdParams,
+    PluginInfo, PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision, SavePresetParams,
+    ScriptCheckParams, ScriptInfo, SetDefaultParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SettingsImportParams, TargetNodeParams, ToggleAction, ToggleTargetParams,
+    UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
 use crate::cli::{
-    Command, DspCommand, MidiCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand,
-    ScriptCommand, VirtualCommand,
+    Command, ConfigCommand, DspCommand, EasyEffectsMigrateCommand, MidiCommand, MigrateCommand,
+    PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand, VirtualCommand,
 };
 use crate::output;
 
@@ -109,6 +111,8 @@ pub(crate) async fn dispatch(
             handle_toggle(client, "mono", target, action, mode).await?;
         }
         Command::Profile { action } => handle_profile(client, action, mode).await?,
+        Command::Config { action } => handle_config(client, action, mode).await?,
+        Command::Migrate { action } => handle_migrate(client, action, mode).await?,
         Command::Undo { count } => {
             let entries = client.undo(&UndoRedoParams { count }).await?;
             mode.emit(&entries, |e| output::print_history(e))?;
@@ -530,8 +534,220 @@ async fn handle_profile(
                 println!("deleted profile {name:?}");
             })?;
         }
+        ProfileCommand::Export { name, out } => {
+            let toml = client
+                .export_profile(&ProfileNameParams { name: name.clone() })
+                .await?;
+            write_or_print_text(
+                out.as_deref(),
+                &toml,
+                &serde_json::json!({ "name": name, "toml": toml }),
+                mode,
+            )?;
+        }
+        ProfileCommand::Import { name, file, load } => {
+            let toml = fs::read_to_string(&file)
+                .with_context(|| format!("reading profile TOML {}", file.display()))?;
+            let summary = client
+                .import_profile(&ImportProfileParams { name, toml, load })
+                .await?;
+            mode.emit(&summary, |s| {
+                let state = if s.active { " (active)" } else { "" };
+                println!("imported profile {:?}{state}", s.name);
+            })?;
+        }
     }
     Ok(())
+}
+
+async fn handle_config(
+    client: &KlangClient,
+    action: ConfigCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        ConfigCommand::Export { out } => {
+            let exported = client.export_settings().await?;
+            write_or_print_text(out.as_deref(), &exported.toml, &exported, mode)?;
+        }
+        ConfigCommand::Import {
+            file,
+            mode: import_mode,
+            no_reload,
+        } => {
+            let toml = fs::read_to_string(&file)
+                .with_context(|| format!("reading settings bundle {}", file.display()))?;
+            let result = client
+                .import_settings(&SettingsImportParams {
+                    toml,
+                    mode: import_mode.into(),
+                    reload_active_profile: !no_reload,
+                })
+                .await?;
+            mode.emit(&result, |res| {
+                println!(
+                    "imported settings (global={}, midi={}, profiles={}, presets={})",
+                    res.global_updated,
+                    res.midi_updated,
+                    res.profiles_imported.len(),
+                    res.presets_imported.len(),
+                );
+                for w in &res.warnings {
+                    println!("warning: {}", output::sanitize_terminal(w));
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_migrate(
+    client: &KlangClient,
+    action: MigrateCommand,
+    mode: OutputMode,
+) -> Result<()> {
+    match action {
+        MigrateCommand::Easyeffects { action } => match action {
+            EasyEffectsMigrateCommand::Discover { path } => {
+                let found = client
+                    .discover_easyeffects(&DiscoverEasyEffectsParams {
+                        path: path.map(|p| p.display().to_string()),
+                    })
+                    .await?;
+                mode.emit(&found, print_easyeffects_discovery)?;
+            }
+            EasyEffectsMigrateCommand::Preset {
+                file,
+                target,
+                direction,
+                save_presets,
+                replace,
+            } => {
+                let contents = fs::read_to_string(&file)
+                    .with_context(|| format!("reading EasyEffects preset {}", file.display()))?;
+                let res = client
+                    .import_easyeffects_preset(&ImportEasyEffectsPresetParams {
+                        contents,
+                        direction: direction.map(Into::into),
+                        target,
+                        save_presets_prefix: save_presets,
+                        replace_chain: replace,
+                    })
+                    .await?;
+                mode.emit(&res, |r| {
+                    println!(
+                        "converted {:?} EasyEffects preset: {} effect(s), {} saved preset(s), {} skipped",
+                        r.direction,
+                        r.slots.len(),
+                        r.saved_presets.len(),
+                        r.skipped_plugins.len(),
+                    );
+                    print_easyeffects_diagnostics(&r.skipped_plugins, &r.warnings);
+                })?;
+            }
+            EasyEffectsMigrateCommand::All {
+                path,
+                profile,
+                no_presets,
+                load,
+            } => {
+                let res = client
+                    .migrate_easyeffects(&MigrateEasyEffectsParams {
+                        path: path.map(|p| p.display().to_string()),
+                        profile_name: profile,
+                        save_presets: !no_presets,
+                        load_profile: load,
+                    })
+                    .await?;
+                mode.emit(&res, |r| {
+                    println!(
+                        "migrated EasyEffects into profile {:?} (loaded={}): {} preset(s), {} device(s) mapped, {} saved preset(s), {} skipped plugin(s)",
+                        r.profile_name,
+                        r.profile_loaded,
+                        r.migrated_presets.len(),
+                        r.mapped_devices.len(),
+                        r.saved_presets.len(),
+                        r.skipped_plugins.len(),
+                    );
+                    for dev in &r.mapped_devices {
+                        println!("  device_fx: {}", output::sanitize_terminal(dev));
+                    }
+                    print_easyeffects_diagnostics(&r.skipped_plugins, &r.warnings);
+                })?;
+            }
+        },
+    }
+    Ok(())
+}
+
+fn print_easyeffects_discovery(d: &klang_protocol::EasyEffectsDiscoveryResult) {
+    if d.config_dirs.is_empty() {
+        println!("no EasyEffects config directories found");
+        return;
+    }
+    println!("dirs: {}", d.config_dirs.join(", "));
+    println!(
+        "presets: {}  autoloads: {}",
+        d.presets.len(),
+        d.autoloads.len()
+    );
+    for p in &d.presets {
+        println!(
+            "  [{:?}] {}\t{}",
+            p.direction,
+            output::sanitize_terminal(&p.name),
+            output::sanitize_terminal(&p.path),
+        );
+    }
+    for a in &d.autoloads {
+        println!(
+            "  autoload [{:?}] {} -> {}",
+            a.direction,
+            output::sanitize_terminal(&a.device),
+            output::sanitize_terminal(&a.preset_name),
+        );
+    }
+    for w in &d.warnings {
+        println!("warning: {}", output::sanitize_terminal(w));
+    }
+}
+
+fn print_easyeffects_diagnostics(
+    skipped: &[klang_protocol::SkippedEasyEffectsPluginInfo],
+    warnings: &[String],
+) {
+    for item in skipped {
+        println!(
+            "  skipped {}: {}",
+            output::sanitize_terminal(&item.plugin_key),
+            output::sanitize_terminal(&item.reason),
+        );
+    }
+    for w in warnings {
+        println!("  warning: {}", output::sanitize_terminal(w));
+    }
+}
+
+fn write_or_print_text<T: Serialize>(
+    out: Option<&std::path::Path>,
+    text: &str,
+    json_value: &T,
+    mode: OutputMode,
+) -> Result<()> {
+    if let Some(path) = out {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+        mode.emit(
+            &serde_json::json!({ "written": path.display().to_string() }),
+            |_| println!("wrote {}", path.display()),
+        )
+    } else {
+        mode.emit(json_value, |_| print!("{text}"))
+    }
 }
 
 async fn handle_plugin(
@@ -634,6 +850,49 @@ async fn handle_dsp(client: &KlangClient, action: DspCommand, mode: OutputMode) 
                     );
                 }
             })?;
+        }
+        DspCommand::ImportAutoeq {
+            target,
+            file,
+            save_preset,
+        } => {
+            let contents = fs::read_to_string(&file)
+                .with_context(|| format!("reading AutoEQ profile {}", file.display()))?;
+            let slot = client
+                .import_autoeq(&ImportAutoEqParams {
+                    target: target.clone(),
+                    contents,
+                })
+                .await?;
+            if let Some(preset_name) = save_preset {
+                client
+                    .save_preset(&SavePresetParams {
+                        effect: "parametric_eq".to_owned(),
+                        name: preset_name,
+                        params: slot.effect.clone(),
+                    })
+                    .await?;
+            }
+            mode.emit(&slot, |s| {
+                println!(
+                    "imported AutoEQ onto {} (slot {})",
+                    output::sanitize_terminal(&target),
+                    output::sanitize_terminal(&s.slot_id),
+                );
+            })?;
+        }
+        DspCommand::ExportAutoeq { target, out } => {
+            let text = client
+                .export_autoeq(&TargetNodeParams {
+                    target: target.clone(),
+                })
+                .await?;
+            write_or_print_text(
+                out.as_deref(),
+                &text,
+                &serde_json::json!({ "target": target, "autoeq": text }),
+                mode,
+            )?;
         }
     }
     Ok(())

@@ -57,11 +57,16 @@ klang --source agent --json solo <target> [on|off|toggle]
 klang --source agent --json mono <target> [on|off|toggle]
 ```
 
-### Profiles, Atomic Batches & Undo
+### Profiles, Settings Import/Export, Atomic Batches & Undo
 ```sh
 klang --source agent --json profile load <name>
 klang --source agent --json profile save <name>
 klang --source agent --json profile delete <name>
+klang profile export <name> [--out profile.toml]
+klang --source agent --json profile import <name> <profile.toml> [--load]
+
+klang config export [--out klang-settings.toml]
+klang --source agent --json config import <klang-settings.toml> [--mode merge|replace] [--no-reload]
 
 klang --source agent --json batch --label "Duck music for call" --expected-revision 12 \
   '[{"method":"mixer.set_gain","params":{"target":"music","gain_db":-6.0}},{"method":"mixer.set_mute","params":{"target":"mic","action":"disable"}}]'
@@ -69,6 +74,16 @@ klang --source agent --json batch --label "Duck music for call" --expected-revis
 
 klang --source agent --json undo [count]
 klang --source agent --json redo [count]
+```
+
+### AutoEQ & EasyEffects Migration
+```sh
+klang --source agent --json dsp import-autoeq <target> <headphone-autoeq.txt> [--save-preset <name>]
+klang dsp export-autoeq <target> [--out exported-autoeq.txt]
+
+klang --json migrate easyeffects discover [--path <dir>]
+klang --source agent --json migrate easyeffects preset <preset.json> [--target <node>] [--direction output|input] [--save-presets <prefix>] [--replace]
+klang --source agent --json migrate easyeffects all [--path <dir>] [--profile easyeffects] [--no-presets] [--load]
 ```
 
 ### Integration Plugins & Luau Scripts

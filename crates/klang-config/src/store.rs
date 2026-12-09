@@ -1,5 +1,6 @@
 //! Atomic TOML file store under `$XDG_CONFIG_HOME/klang/`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -7,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
+use crate::bundle::{
+    SETTINGS_BUNDLE_VERSION, SettingsBundle, SettingsImportMode, SettingsImportReport,
+};
 use crate::error::{ConfigError, Result};
 use crate::fs::{
     ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
@@ -233,6 +237,203 @@ impl ConfigStore {
         write_toml_atomic(&self.preset_path(effect, name), preset)
     }
 
+    /// Deletes `presets/<effect>/<name>.toml` from the primary root.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], [`ConfigError::ReadOnly`],
+    /// or I/O errors.
+    pub fn delete_preset(&self, effect: &str, name: &str) -> Result<()> {
+        validate_slug("effect", effect)?;
+        validate_slug("preset", name)?;
+        let path = self.preset_path(effect, name);
+        ensure_writable_target(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == ErrorKind::NotFound => Err(ConfigError::NotFound {
+                kind: "preset",
+                name: format!("{effect}/{name}"),
+            }),
+            Err(source) => Err(map_io_or_readonly(
+                &path,
+                source,
+                "filesystem or directory is read-only",
+            )),
+        }
+    }
+
+    /// Lists effect subdirectories present under `presets/` across primary and fallback roots.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Io`] if a `presets/` directory cannot be read.
+    pub fn list_preset_effects(&self) -> Result<Vec<String>> {
+        let mut effects = list_subdir_names(&self.root.join("presets"))?;
+        if let Some(fallback) = &self.fallback_root {
+            effects.extend(list_subdir_names(&fallback.join("presets"))?);
+            effects.sort();
+            effects.dedup();
+        }
+        Ok(effects)
+    }
+
+    /// Exports a saved profile as pretty-printed TOML.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if the profile cannot be loaded or serialized.
+    pub fn export_profile_toml(&self, name: &str) -> Result<String> {
+        let profile = self.load_profile(name)?;
+        Ok(toml::to_string_pretty(&profile)?)
+    }
+
+    /// Parses, validates, and atomically saves a standalone profile TOML under `name`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if `name` is invalid, TOML parsing/validation fails, or write fails.
+    pub fn import_profile_toml(&self, name: &str, raw_toml: &str) -> Result<ProfileConfig> {
+        validate_slug("profile", name)?;
+        let profile: ProfileConfig = toml::from_str(raw_toml)
+            .map_err(|err| ConfigError::Validation(format!("invalid profile TOML: {err}")))?;
+        profile.validate()?;
+        self.save_profile(name, &profile)?;
+        Ok(profile)
+    }
+
+    /// Exports the full configuration store (`config.toml`, `profiles/`, `presets/`, `midi.toml`)
+    /// into a versioned [`SettingsBundle`].
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if any config file fails to read or validate.
+    pub fn export_bundle(&self) -> Result<SettingsBundle> {
+        let global = self.read_with_fallback::<GlobalConfig>(Path::new("config.toml"))?;
+        if let Some(cfg) = &global {
+            cfg.validate()?;
+        }
+
+        let mut profiles = BTreeMap::new();
+        for name in self.list_profiles()? {
+            let profile = self.load_profile(&name)?;
+            profiles.insert(name, profile);
+        }
+
+        let mut presets = BTreeMap::new();
+        for effect in self.list_preset_effects()? {
+            let mut by_name = BTreeMap::new();
+            for name in self.list_presets(&effect)? {
+                let preset = self.load_preset(&effect, &name)?;
+                by_name.insert(name, preset);
+            }
+            if !by_name.is_empty() {
+                presets.insert(effect, by_name);
+            }
+        }
+
+        let midi = self.read_with_fallback::<MidiConfig>(Path::new("midi.toml"))?;
+        if let Some(cfg) = &midi {
+            cfg.validate()?;
+        }
+
+        Ok(SettingsBundle {
+            version: SETTINGS_BUNDLE_VERSION,
+            global,
+            profiles,
+            presets,
+            midi,
+        })
+    }
+
+    /// Exports the full configuration store as pretty-printed TOML.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if reading or serialization fails.
+    pub fn export_bundle_toml(&self) -> Result<String> {
+        self.export_bundle()?.to_toml_pretty()
+    }
+
+    /// Validates and imports a [`SettingsBundle`] into this store using `mode`.
+    ///
+    /// All entries in `bundle` are validated before any file is written.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if validation fails or writing to the primary root fails.
+    pub fn import_bundle(
+        &self,
+        bundle: &SettingsBundle,
+        mode: SettingsImportMode,
+    ) -> Result<SettingsImportReport> {
+        bundle.validate()?;
+        let mut report = SettingsImportReport::default();
+
+        if mode == SettingsImportMode::Replace {
+            for existing in list_toml_stems(&self.root.join("profiles"))? {
+                if !bundle.profiles.contains_key(&existing) {
+                    match self.delete_profile(&existing) {
+                        Ok(()) => {}
+                        Err(ConfigError::ReadOnly { path, reason }) => {
+                            report.warnings.push(format!(
+                                "could not remove read-only profile {existing:?} ({}): {reason}",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            for effect in list_subdir_names(&self.root.join("presets"))? {
+                for existing in list_toml_stems(&self.root.join("presets").join(&effect))? {
+                    let keep = bundle
+                        .presets
+                        .get(&effect)
+                        .is_some_and(|m| m.contains_key(&existing));
+                    if !keep {
+                        match self.delete_preset(&effect, &existing) {
+                            Ok(()) => {}
+                            Err(ConfigError::ReadOnly { path, reason }) => {
+                                report.warnings.push(format!(
+                                    "could not remove read-only preset {effect}/{existing} ({}): {reason}",
+                                    path.display()
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(global) = &bundle.global {
+            self.save_global(global)?;
+            report.global_updated = true;
+        }
+        if let Some(midi) = &bundle.midi {
+            self.save_midi(midi)?;
+            report.midi_updated = true;
+        }
+        for (name, profile) in &bundle.profiles {
+            self.save_profile(name, profile)?;
+            report.profiles_imported.push(name.clone());
+        }
+        for (effect, entries) in &bundle.presets {
+            for (name, preset) in entries {
+                self.save_preset(effect, name, preset)?;
+                report.presets_imported.push(format!("{effect}/{name}"));
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Parses, validates, and imports a TOML-encoded [`SettingsBundle`] into this store.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if parsing, validation, or atomic write fails.
+    pub fn import_bundle_toml(
+        &self,
+        raw_toml: &str,
+        mode: SettingsImportMode,
+    ) -> Result<SettingsImportReport> {
+        let bundle = SettingsBundle::from_toml_str(raw_toml)?;
+        self.import_bundle(&bundle, mode)
+    }
+
     fn read_with_fallback<T: DeserializeOwned>(&self, rel_path: &Path) -> Result<Option<T>> {
         if let Some(parsed) = read_toml_optional(&self.root.join(rel_path))? {
             return Ok(Some(parsed));
@@ -273,6 +474,34 @@ fn validate_preset_effect(effect: &str, preset: &EffectPresetConfig) -> Result<(
         )));
     }
     Ok(())
+}
+
+fn list_subdir_names(dir: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -427,5 +656,62 @@ mod tests {
             store.delete_profile("gaming"),
             Err(ConfigError::ReadOnly { .. })
         ));
+    }
+
+    #[test]
+    fn bundle_export_import_merge_and_replace_and_profile_toml() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = ConfigStore::new(src_dir.path());
+        src.save_global(&GlobalConfig {
+            default_profile: "streaming".to_owned(),
+            max_gain_db: 9.0,
+            ..GlobalConfig::default()
+        })
+        .unwrap();
+        src.save_profile("streaming", &ProfileConfig::default())
+            .unwrap();
+        src.save_preset(
+            "parametric_eq",
+            "hd650",
+            &EffectPresetConfig {
+                effect: "parametric_eq".to_owned(),
+                description: Some("HD650 AutoEQ".to_owned()),
+                params: toml::Table::new(),
+            },
+        )
+        .unwrap();
+
+        let exported_toml = src.export_bundle_toml().unwrap();
+
+        let dst_dir = tempfile::tempdir().unwrap();
+        let dst = ConfigStore::new(dst_dir.path());
+        dst.save_profile("existing", &ProfileConfig::default())
+            .unwrap();
+
+        let merge_report = dst
+            .import_bundle_toml(&exported_toml, SettingsImportMode::Merge)
+            .unwrap();
+        assert!(merge_report.global_updated);
+        assert_eq!(merge_report.profiles_imported, vec!["streaming"]);
+        assert_eq!(merge_report.presets_imported, vec!["parametric_eq/hd650"]);
+        assert_eq!(
+            dst.list_profiles().unwrap(),
+            vec!["existing".to_owned(), "streaming".to_owned()]
+        );
+
+        let replace_report = dst
+            .import_bundle_toml(&exported_toml, SettingsImportMode::Replace)
+            .unwrap();
+        assert_eq!(replace_report.profiles_imported, vec!["streaming"]);
+        assert_eq!(dst.list_profiles().unwrap(), vec!["streaming".to_owned()]);
+        assert_eq!(dst.load_global().unwrap().default_profile, "streaming");
+
+        let profile_toml = dst.export_profile_toml("streaming").unwrap();
+        dst.import_profile_toml("streaming-copy", &profile_toml)
+            .unwrap();
+        assert_eq!(
+            dst.list_profiles().unwrap(),
+            vec!["streaming".to_owned(), "streaming-copy".to_owned()]
+        );
     }
 }

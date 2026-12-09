@@ -43,6 +43,7 @@ impl KlangEngine {
                 "dsp" => return self.dispatch_dsp(source, method_name, params),
                 "profile" => return self.dispatch_profile(source, method_name, params),
                 "history" => return self.dispatch_history(source, method_name, params),
+                "config" => return self.dispatch_config(source, method_name, params),
                 _ => {}
             }
         }

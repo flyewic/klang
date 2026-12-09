@@ -203,6 +203,18 @@ External services (such as `klang-control` or Tier 1 integration plugins) can cl
 | `services.list` | List all live registered services, their namespaces, capabilities, methods, topics, and lease expiry (`ServiceInfo[]`). |
 | `services.publish_event` | Broadcast an `events.notify` delta on one of the service's authorized topics (`PublishServiceEventParams` -> `null`). |
 
+### 14. `config.*`: Settings Export/Import & EasyEffects Migration
+
+| Method | Description |
+|---|---|
+| `config.export` | Export `config.toml`, saved profiles, per-effect presets, and `midi.toml` as a versioned TOML bundle (`SettingsExportResult`). |
+| `config.import` | Validate and import a versioned TOML settings bundle (`merge` or `replace`), optionally reloading the active profile (`SettingsImportParams` -> `SettingsImportResult`). |
+| `config.export_profile` | Export a single saved profile as pretty-printed TOML (`ProfileNameParams` -> `string`). |
+| `config.import_profile` | Import a standalone profile TOML under a name, optionally activating it (`ImportProfileParams` -> `ProfileSummary`). |
+| `config.easyeffects.discover` | Discover local EasyEffects config directories (XDG + Flatpak or explicit `path`), presets, and device autoload rules (`DiscoverEasyEffectsParams` -> `EasyEffectsDiscoveryResult`). |
+| `config.easyeffects.import_preset` | Convert an EasyEffects preset JSON into Klang DSP slots, optionally applying to a target node (undoable) and/or saving per-effect presets (`ImportEasyEffectsPresetParams` -> `ImportEasyEffectsPresetResult`). |
+| `config.easyeffects.migrate` | Migrate an EasyEffects config directory (presets and autoload device FX mappings) into a Klang profile and per-effect presets (`MigrateEasyEffectsParams` -> `MigrateEasyEffectsResult`). |
+
 ---
 
 ## Standard Error Codes

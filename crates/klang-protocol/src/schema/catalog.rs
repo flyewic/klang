@@ -8,16 +8,19 @@ use crate::PROTOCOL_VERSION;
 use crate::methods::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
     AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
-    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, HelloParams, HelloResult,
-    HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
-    ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams,
-    MidiState, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo,
-    ProfileNameParams, ProfileSummary, PublishServiceEventParams, RegisterServiceParams,
-    RegisteredServiceResult, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
-    RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
-    ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams,
-    SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
+    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
+    EasyEffectsDiscoveryResult, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
+    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
+    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, MigrateEasyEffectsParams,
+    MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
+    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, PublishServiceEventParams,
+    RegisterServiceParams, RegisteredServiceResult, RemoveEffectParams, RemoveRuleParams,
+    ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
+    ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
+    SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
+    SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
+    SettingsImportResult, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
     ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
     VirtualNodeInfo, method,
 };
@@ -48,6 +51,7 @@ pub fn protocol_schema() -> ProtocolSchema {
     methods.extend(plugin_and_script_methods());
     methods.extend(midi_methods());
     methods.extend(service_methods());
+    methods.extend(config_methods());
     ProtocolSchema {
         protocol: PROTOCOL_VERSION.to_owned(),
         methods,
@@ -538,6 +542,53 @@ fn service_methods() -> Vec<MethodSchema> {
             "Publish an event notification on a topic owned by a registered service.",
             Some(schema_value::<PublishServiceEventParams>()),
             None,
+        ),
+    ]
+}
+
+fn config_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::CONFIG_EXPORT,
+            "Export global settings, saved profiles, per-effect presets, and MIDI config as a versioned TOML bundle.",
+            None,
+            Some(schema_value::<SettingsExportResult>()),
+        ),
+        entry(
+            method::CONFIG_IMPORT,
+            "Validate and import a versioned TOML settings bundle into klangd's config store.",
+            Some(schema_value::<SettingsImportParams>()),
+            Some(schema_value::<SettingsImportResult>()),
+        ),
+        entry(
+            method::CONFIG_EXPORT_PROFILE,
+            "Export a single saved topology profile as pretty-printed TOML.",
+            Some(schema_value::<ProfileNameParams>()),
+            Some(schema_value::<String>()),
+        ),
+        entry(
+            method::CONFIG_IMPORT_PROFILE,
+            "Import a standalone topology profile TOML under a name, optionally activating it.",
+            Some(schema_value::<ImportProfileParams>()),
+            Some(schema_value::<ProfileSummary>()),
+        ),
+        entry(
+            method::CONFIG_EASYEFFECTS_DISCOVER,
+            "Discover local EasyEffects config directories, presets, and device autoload rules.",
+            Some(schema_value::<DiscoverEasyEffectsParams>()),
+            Some(schema_value::<EasyEffectsDiscoveryResult>()),
+        ),
+        entry(
+            method::CONFIG_EASYEFFECTS_IMPORT_PRESET,
+            "Convert an EasyEffects preset JSON into Klang DSP effects, optionally applying to a target node or saving as presets.",
+            Some(schema_value::<ImportEasyEffectsPresetParams>()),
+            Some(schema_value::<ImportEasyEffectsPresetResult>()),
+        ),
+        entry(
+            method::CONFIG_EASYEFFECTS_MIGRATE,
+            "Migrate an EasyEffects config directory (presets and autoload device FX) into Klang profiles and presets.",
+            Some(schema_value::<MigrateEasyEffectsParams>()),
+            Some(schema_value::<MigrateEasyEffectsResult>()),
         ),
     ]
 }

@@ -21,6 +21,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`scripts.*`](#scripts) (4 methods)
 - [`midi.*`](#midi) (9 methods)
 - [`services.*`](#services) (5 methods)
+- [`config.*`](#config) (7 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -960,6 +961,101 @@ Publish an event notification on a topic owned by a registered service.
 
 ---
 
+## `config.*` <a id="config"></a>
+
+### `config.export`
+
+Export global settings, saved profiles, per-effect presets, and MIDI config as a versioned TOML bundle.
+
+**Parameters:** None
+
+**Result:** [`SettingsExportResult`](#type-settingsexportresult)
+
+### `config.import`
+
+Validate and import a versioned TOML settings bundle into klangd's config store.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `mode` | [`SettingsImportMode`](#type-settingsimportmode) | no | Whether to merge into or replace existing profiles and presets (defaults to `merge`). |
+| `reload_active_profile` | `boolean` | no | When `true` (default), reloads the active profile if it was updated by the import. |
+| `toml` | `string` | yes | Raw TOML settings bundle text (as produced by `config.export`). |
+
+**Result:** [`SettingsImportResult`](#type-settingsimportresult)
+
+### `config.export_profile`
+
+Export a single saved topology profile as pretty-printed TOML.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | Profile name. |
+
+**Result:** `string`
+
+### `config.import_profile`
+
+Import a standalone topology profile TOML under a name, optionally activating it.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `load` | `boolean` | no | When `true`, immediately activates and reconciles the imported profile. |
+| `name` | `string` | yes | Target profile name (slug, stem of `<name>.toml`). |
+| `toml` | `string` | yes | Raw Klang profile TOML text. |
+
+**Result:** [`ProfileSummary`](#type-profilesummary)
+
+### `config.easyeffects.discover`
+
+Discover local EasyEffects config directories, presets, and device autoload rules.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `path` | `string` \| `null` | no | Optional explicit EasyEffects config directory path; when omitted, scans default XDG and Flatpak locations on the daemon host. |
+
+**Result:** [`EasyEffectsDiscoveryResult`](#type-easyeffectsdiscoveryresult)
+
+### `config.easyeffects.import_preset`
+
+Convert an EasyEffects preset JSON into Klang DSP effects, optionally applying to a target node or saving as presets.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `contents` | `string` | yes | Raw EasyEffects preset `.json` contents. |
+| `direction` | [`EasyEffectsDirection`](#type-easyeffectsdirection) \| `null` | no | Optional direction override (`output` or `input`); auto-detected from JSON root when omitted. |
+| `replace_chain` | `boolean` | no | When `true` and `target` is set, replaces the target's existing DSP chain instead of appending converted effects. |
+| `save_presets_prefix` | `string` \| `null` | no | Optional preset name prefix; when set, each converted effect is also saved as a reusable per-effect preset (`<effect>/<prefix>`). |
+| `target` | `string` \| `null` | no | Optional Klang target node (virtual node ID, hardware `node.name`, or numeric node ID) to apply the converted DSP chain onto (undoable). |
+
+**Result:** [`ImportEasyEffectsPresetResult`](#type-importeasyeffectspresetresult)
+
+### `config.easyeffects.migrate`
+
+Migrate an EasyEffects config directory (presets and autoload device FX) into Klang profiles and presets.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `load_profile` | `boolean` | no | When `true`, immediately loads and activates the migrated profile after saving. |
+| `path` | `string` \| `null` | no | Optional explicit EasyEffects config directory path; scans default XDG/Flatpak dirs when omitted. |
+| `profile_name` | `string` \| `null` | no | Klang profile name to save migrated `device_fx` mappings into (defaults to `"easyeffects"`). |
+| `save_presets` | `boolean` | no | When `true` (default), saves converted per-effect presets into `presets/<effect>/`. |
+
+**Result:** [`MigrateEasyEffectsResult`](#type-migrateeasyeffectsresult)
+
+---
+
 ## Shared Types
 
 ### `AppStreamInfo` <a id="type-appstreaminfo"></a>
@@ -1168,6 +1264,48 @@ One effect slot in a node's ordered inline DSP chain.
 | `effect` | [`DspEffectParams`](#type-dspeffectparams) | yes | Effect parameters. |
 | `slot_id` | `string` | yes | Stable slot identifier within the node's chain. |
 
+### `EasyEffectsAutoloadInfo` <a id="type-easyeffectsautoloadinfo"></a>
+
+Discovered EasyEffects device autoload mapping.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `device` | `string` | yes | PipeWire `node.name` (e.g. `"alsa_output.usb-headphones"`). |
+| `device_description` | `string` \| `null` | no | Optional human-readable device description. |
+| `device_profile` | `string` \| `null` | no | Optional ALSA/PipeWire device profile name. |
+| `direction` | [`EasyEffectsDirection`](#type-easyeffectsdirection) | yes | Output (sink) or input (source) direction. |
+| `preset_name` | `string` | yes | Name of the EasyEffects preset bound to this device. |
+
+### `EasyEffectsDirection` <a id="type-easyeffectsdirection"></a>
+
+EasyEffects signal direction (`output` for playback sinks, `input` for capture sources).
+
+**Variants:**
+
+- `"output"`: Playback / sink pipeline (`output/*.json`).
+- `"input"`: Capture / source pipeline (`input/*.json`).
+
+### `EasyEffectsDiscoveryResult` <a id="type-easyeffectsdiscoveryresult"></a>
+
+Result returned by `config.easyeffects.discover`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `autoloads` | array&lt;[`EasyEffectsAutoloadInfo`](#type-easyeffectsautoloadinfo)&gt; | yes | Discovered device autoload rules. |
+| `config_dirs` | array&lt;`string`&gt; | yes | Existing EasyEffects config directories found on disk. |
+| `presets` | array&lt;[`EasyEffectsPresetInfo`](#type-easyeffectspresetinfo)&gt; | yes | Discovered output and input presets. |
+| `warnings` | array&lt;`string`&gt; | no | Non-fatal discovery warnings. |
+
+### `EasyEffectsPresetInfo` <a id="type-easyeffectspresetinfo"></a>
+
+Discovered EasyEffects preset file metadata.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `direction` | [`EasyEffectsDirection`](#type-easyeffectsdirection) | yes | Output (sink) or input (source) direction. |
+| `name` | `string` | yes | Preset name (file stem without `.json`). |
+| `path` | `string` | yes | Full filesystem path on the daemon host. |
+
 ### `EqBand` <a id="type-eqband"></a>
 
 Single band in a Parametric EQ chain.
@@ -1232,6 +1370,18 @@ Metadata for a single transaction in `klangd`'s undo/redo timeline.
 | `revision` | [`Revision`](#type-revision) | yes | Authoritative revision produced by this transaction. |
 | `source` | [`ClientSource`](#type-clientsource) | yes | Client that initiated this transaction. |
 | `timestamp_ms` | `uint64` (`>= 0`) | yes | Unix timestamp in milliseconds when committed. |
+
+### `ImportEasyEffectsPresetResult` <a id="type-importeasyeffectspresetresult"></a>
+
+Result returned by `config.easyeffects.import_preset`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `direction` | [`EasyEffectsDirection`](#type-easyeffectsdirection) | yes | Direction parsed from the preset (`output` or `input`). |
+| `saved_presets` | array&lt;`string`&gt; | no | Saved preset identifiers (`"<effect>/<name>"`), if `save_presets_prefix` was set. |
+| `skipped_plugins` | array&lt;[`SkippedEasyEffectsPluginInfo`](#type-skippedeasyeffectsplugininfo)&gt; | no | Unsupported EasyEffects plugins skipped during conversion. |
+| `slots` | array&lt;[`DspSlot`](#type-dspslot)&gt; | yes | Converted Klang DSP slots (applied to `target` if one was provided). |
+| `warnings` | array&lt;`string`&gt; | no | Non-fatal conversion notes. |
 
 ### `LinkId` <a id="type-linkid"></a>
 
@@ -1498,6 +1648,21 @@ Mapping curve from normalized `0.0..=1.0` MIDI values to gain in decibels.
 - `"audio_db"`: Smooth perceptual audio fader taper with fine resolution near 0 dB.
 - `"linear"`: Linear interpolation between `min_db` and `max_db`.
 
+### `MigrateEasyEffectsResult` <a id="type-migrateeasyeffectsresult"></a>
+
+Result returned by `config.easyeffects.migrate`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mapped_devices` | array&lt;`string`&gt; | yes | PipeWire `node.name`s mapped into `device_fx` from EasyEffects autoload rules. |
+| `migrated_presets` | array&lt;`string`&gt; | yes | EasyEffects presets converted (`"output/<name>"` or `"input/<name>"`). |
+| `profile_loaded` | `boolean` | yes | Whether the profile was activated on the live engine. |
+| `profile_name` | `string` | yes | Profile name where migrated `device_fx` mappings were saved. |
+| `profile_saved` | `boolean` | yes | Whether the profile was written to disk. |
+| `saved_presets` | array&lt;`string`&gt; | yes | Saved Klang per-effect preset identifiers (`"<effect>/<name>"`). |
+| `skipped_plugins` | array&lt;[`SkippedEasyEffectsPluginInfo`](#type-skippedeasyeffectsplugininfo)&gt; | yes | Unsupported EasyEffects plugins skipped across all presets. |
+| `warnings` | array&lt;`string`&gt; | no | Non-fatal migration warnings. |
+
 ### `NodeId` <a id="type-nodeid"></a>
 
 PipeWire node identifier.
@@ -1733,6 +1898,45 @@ Public summary of a live registered service returned by `services.list`.
 | `methods` | array&lt;`string`&gt; | no | Allowed methods in this namespace (or `["*"]`). |
 | `namespace` | `string` | yes | Claimed RPC namespace. |
 | `topics` | array&lt;[`EventTopic`](#type-eventtopic)&gt; | no | Event topics this service may publish. |
+
+### `SettingsExportResult` <a id="type-settingsexportresult"></a>
+
+Result returned by `config.export`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `toml` | `string` | yes | Versioned TOML settings bundle containing global config, profiles, presets, and MIDI config. |
+
+### `SettingsImportMode` <a id="type-settingsimportmode"></a>
+
+Conflict-resolution strategy for `config.import`.
+
+**Variants:**
+
+- `"merge"`: Merge imported items into the existing config store, preserving unrelated profiles/presets.
+- `"replace"`: Replace existing profiles and presets in the primary store with those in the bundle.
+
+### `SettingsImportResult` <a id="type-settingsimportresult"></a>
+
+Result returned by `config.import`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `global_updated` | `boolean` | yes | Whether `config.toml` was updated. |
+| `midi_updated` | `boolean` | yes | Whether `midi.toml` was updated. |
+| `presets_imported` | array&lt;`string`&gt; | yes | Preset identifiers written to the config store (`"<effect>/<name>"`). |
+| `profiles_imported` | array&lt;`string`&gt; | yes | Profile names written to the config store. |
+| `warnings` | array&lt;`string`&gt; | no | Non-fatal warnings encountered during import. |
+
+### `SkippedEasyEffectsPluginInfo` <a id="type-skippedeasyeffectsplugininfo"></a>
+
+Unsupported EasyEffects plugin skipped during conversion.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `plugin_key` | `string` | yes | Instance key from `plugins_order` (e.g. `"convolver#0"`). |
+| `plugin_type` | `string` | yes | Normalized plugin type without `#<n>` suffix (e.g. `"convolver"`). |
+| `reason` | `string` | yes | Human-readable reason the plugin was skipped. |
 
 ### `ToggleAction` <a id="type-toggleaction"></a>
 

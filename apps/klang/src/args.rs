@@ -2,8 +2,8 @@
 
 use clap::ValueEnum;
 use klang_protocol::{
-    ClientSource, DspPluginFormat, EventTopic, NodeKind, RuleMatchField, ToggleAction,
-    VirtualNodeKind,
+    ClientSource, DspPluginFormat, EasyEffectsDirection, EventTopic, NodeKind, RuleMatchField,
+    SettingsImportMode, ToggleAction, VirtualNodeKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -75,6 +75,36 @@ impl From<DspPluginFormatArg> for DspPluginFormat {
         match value {
             DspPluginFormatArg::Clap => Self::Clap,
             DspPluginFormatArg::Lv2 => Self::Lv2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ImportModeArg {
+    Merge,
+    Replace,
+}
+
+impl From<ImportModeArg> for SettingsImportMode {
+    fn from(value: ImportModeArg) -> Self {
+        match value {
+            ImportModeArg::Merge => Self::Merge,
+            ImportModeArg::Replace => Self::Replace,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum EasyEffectsDirectionArg {
+    Output,
+    Input,
+}
+
+impl From<EasyEffectsDirectionArg> for EasyEffectsDirection {
+    fn from(value: EasyEffectsDirectionArg) -> Self {
+        match value {
+            EasyEffectsDirectionArg::Output => Self::Output,
+            EasyEffectsDirectionArg::Input => Self::Input,
         }
     }
 }

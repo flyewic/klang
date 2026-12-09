@@ -3,6 +3,9 @@
 //! All writes use an atomic temp-file + `sync_all` + rename pattern so crashes or power loss
 //! never leave half-written TOML files under `$XDG_CONFIG_HOME/klang/`.
 
+mod autoeq;
+mod bundle;
+mod easyeffects;
 mod error;
 mod fs;
 mod midi;
@@ -16,6 +19,18 @@ pub const CONFIG_DIR_NAME: &str = "klang";
 /// System-wide read-only fallback configuration directory.
 pub const SYSTEM_CONFIG_DIR: &str = "/etc/klang";
 
+pub use autoeq::{
+    AutoEqBand, AutoEqFilterKind, AutoEqProfile, MAX_AUTOEQ_BANDS, format_autoeq, parse_autoeq,
+};
+pub use bundle::{
+    SETTINGS_BUNDLE_VERSION, SettingsBundle, SettingsImportMode, SettingsImportReport,
+};
+pub use easyeffects::{
+    EasyEffectsAutoload, EasyEffectsDirMigration, EasyEffectsDirection, EasyEffectsDiscovery,
+    EasyEffectsPresetConversion, EasyEffectsPresetRef, SkippedEasyEffectsPlugin,
+    convert_easyeffects_preset, default_easyeffects_dirs, discover_easyeffects,
+    migrate_easyeffects_dirs, parse_easyeffects_autoload, sanitize_slug,
+};
 pub use error::{ConfigError, Result};
 pub use fs::validate_slug;
 pub use midi::{
