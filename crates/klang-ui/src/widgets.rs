@@ -155,7 +155,16 @@ pub(crate) fn pill(
 
 /// A borderless bold text button that fills the available width and truncates its label with
 /// an ellipsis (strip names); returns `true` when activated.
-pub(crate) fn label_button(ui: &mut Ui<'_>, label: &str, color: Color) -> bool {
+/// What happened to a [`label_button`] this frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LabelClick {
+    /// Clicked, or activated with Enter/Space.
+    pub activated: bool,
+    /// Double-clicked.
+    pub double_clicked: bool,
+}
+
+pub(crate) fn label_button(ui: &mut Ui<'_>, label: &str, color: Color) -> LabelClick {
     let hover = ui.theme().muted;
     let resp = ui
         .canvas(Sizing::FILL, 22)
@@ -173,7 +182,12 @@ pub(crate) fn label_button(ui: &mut Ui<'_>, label: &str, color: Color) -> bool {
             let text = fit_text(label, w - 6.0, |t| p.measure(font, t));
             p.text(font, (3.0, (h - 15.0) / 2.0), text, color);
         });
-    resp.clicked() || ui.key_pressed_on(&resp, Key::Enter) || ui.key_pressed_on(&resp, Key::Space)
+    LabelClick {
+        activated: resp.clicked()
+            || ui.key_pressed_on(&resp, Key::Enter)
+            || ui.key_pressed_on(&resp, Key::Space),
+        double_clicked: resp.double_clicked(),
+    }
 }
 
 /// `text`, shortened with a trailing ellipsis until `measure` reports it fits in `max_w`.

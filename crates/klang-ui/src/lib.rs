@@ -15,7 +15,9 @@ use thiserror::Error;
 
 pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_scene};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
-pub use state::{ActiveView, PatchbayState, PortGrouping, StripDensity, UiCommand, UiState};
+pub use state::{
+    ActiveView, PatchbayState, PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
+};
 pub use theme::{
     ThemeMode, dark_discord_theme, dark_theme, light_theme, slate_dark_theme, strip_accent,
     theme_by_name, theme_for_mode,

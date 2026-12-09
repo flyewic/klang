@@ -36,6 +36,10 @@ pub(crate) enum MixerAction {
     SelectSlot(usize),
     SelectBand(usize),
     CreateStrip(VirtualNodeKind),
+    BeginRename(String),
+    UpdateRename { draft: String, focused: bool },
+    CommitRename,
+    CancelRename,
 }
 
 /// Renders the Mixer workspace.
@@ -93,6 +97,15 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
                 state.selected_eq_band = 0;
             }
             MixerAction::SelectBand(idx) => state.selected_eq_band = idx,
+            MixerAction::BeginRename(id) => state.begin_rename(&id),
+            MixerAction::UpdateRename { draft, focused } => {
+                if let Some(r) = &mut state.renaming {
+                    r.draft = draft;
+                    r.had_focus |= focused;
+                }
+            }
+            MixerAction::CommitRename => state.commit_rename(),
+            MixerAction::CancelRename => state.cancel_rename(),
             MixerAction::CreateStrip(kind) => {
                 let (prefix, name) = match kind {
                     VirtualNodeKind::Sink => ("sink", "Sink"),
@@ -100,11 +113,14 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
                 };
                 let id = state.next_unique_virtual_id(prefix);
                 let n = state.virtual_nodes.len() + 1;
-                state.push_command(UiCommand::CreateVirtual {
-                    id,
-                    label: format!("{name} {n}"),
-                    kind,
+                let label = format!("{name} {n}");
+                // Open the name field as soon as the new strip appears.
+                state.renaming = Some(crate::state::RenameDraft {
+                    id: id.clone(),
+                    draft: label.clone(),
+                    had_focus: false,
                 });
+                state.push_command(UiCommand::CreateVirtual { id, label, kind });
             }
         }
     }
@@ -293,21 +309,8 @@ fn channel_strip(
             });
         });
 
-    ui.context_menu(&card).children(|ui| {
-        if ui.menu_item("Effects…").clicked() {
-            actions.push(MixerAction::OpenEffects(v.id.clone()));
-        }
-        ui.menu_separator();
-        if ui
-            .menu_item(format!("Remove {}", v.label))
-            .danger()
-            .clicked()
-        {
-            actions.push(MixerAction::Command(UiCommand::DeleteVirtual {
-                id: v.id.clone(),
-            }));
-        }
-    });
+    ui.context_menu(&card)
+        .children(|ui| channel_menu(v, actions, ui));
 
     if v.kind == VirtualNodeKind::Sink {
         let mut target = ui.drop_target::<AppDrag>(&card);
@@ -331,8 +334,16 @@ fn strip_header(
     ui: &mut Ui<'_>,
 ) {
     let open = selected == Selection::Selected && state.dsp_drawer_open;
+    let editing = state.renaming.as_ref().filter(|r| r.id == v.id);
     ui.row().w_fill().items_center().gap(2).children(|ui| {
-        if label_button(ui, &v.label, theme.foreground) {
+        if let Some(r) = editing {
+            strip_name_editor(r, v, actions, ui);
+            return;
+        }
+        let click = label_button(ui, &v.label, theme.foreground);
+        if click.double_clicked {
+            actions.push(MixerAction::BeginRename(v.id.clone()));
+        } else if click.activated {
             actions.push(MixerAction::Select(v.id.clone()));
         }
         let fx = if v.dsp_chain.is_empty() {
@@ -358,10 +369,71 @@ fn strip_header(
         VirtualNodeKind::Sink => "Virtual sink",
         VirtualNodeKind::Source => "Virtual source",
     };
-    ui.text(sub)
-        .text_size(10)
-        .text_color(theme.muted_foreground.alpha(0.8))
-        .truncate();
+    ui.row().w_fill().h(20).items_center().children(|ui| {
+        ui.text(sub)
+            .text_size(10)
+            .text_color(theme.muted_foreground.alpha(0.8))
+            .truncate();
+        ui.spacer();
+        let more = ui
+            .button("Channel options")
+            .icon(IconName::More)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip("Rename, effects, remove")
+            .response();
+        ui.dropdown_menu(&more)
+            .children(|ui| channel_menu(v, actions, ui));
+    });
+}
+
+/// Shared contents of a strip's right-click menu and its options (`⋯`) menu.
+fn channel_menu(v: &VirtualNodeInfo, actions: &mut Vec<MixerAction>, ui: &mut Ui<'_>) {
+    if ui.menu_item("Rename").icon(IconName::Edit).clicked() {
+        actions.push(MixerAction::BeginRename(v.id.clone()));
+    }
+    if ui.menu_item("Effects…").clicked() {
+        actions.push(MixerAction::OpenEffects(v.id.clone()));
+    }
+    ui.menu_separator();
+    if ui
+        .menu_item(format!("Remove {}", v.label))
+        .icon(IconName::Trash)
+        .danger()
+        .clicked()
+    {
+        actions.push(MixerAction::Command(UiCommand::DeleteVirtual {
+            id: v.id.clone(),
+        }));
+    }
+}
+
+/// Inline name field: Enter or clicking away saves, Esc cancels.
+fn strip_name_editor(
+    r: &crate::state::RenameDraft,
+    v: &VirtualNodeInfo,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let mut draft = r.draft.clone();
+    let resp = ui
+        .text_input(&mut draft)
+        .small()
+        .autofocus()
+        .max_length(48)
+        .aria_label(format!("Rename {}", v.label))
+        .response();
+    let focused = resp.focused();
+    if focused && ui.key_pressed(cpui::Key::Escape) {
+        actions.push(MixerAction::CancelRename);
+        return;
+    }
+    let done = resp.submitted() || (r.had_focus && !focused);
+    actions.push(MixerAction::UpdateRename { draft, focused });
+    if done {
+        actions.push(MixerAction::CommitRename);
+    }
 }
 
 fn strip_fader(

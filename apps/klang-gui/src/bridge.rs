@@ -13,7 +13,7 @@ use klang_protocol::{
     DeleteVirtualParams, EventTopic, HistoryEntry, LinkParams, ListPortsParams, NodeId, Pan,
     PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
     SetBypassParams, SetGainParams, SetPanParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
 };
 use klang_ui::{UiCommand, UiState};
 use tokio::sync::{mpsc as async_mpsc, watch};
@@ -419,6 +419,15 @@ async fn dispatch_command(client: &KlangClient, cmd: UiCommand) -> Result<(), Cl
                 })
                 .await
         }
+        UiCommand::RenameVirtual { id, label } => client
+            .update_virtual(&UpdateVirtualParams {
+                id,
+                label: Some(label),
+                color: None,
+                position: None,
+            })
+            .await
+            .map(|_| ()),
         UiCommand::SetPan { target, pan } => {
             let pan = Pan::new(pan)?;
             client.set_pan(&SetPanParams { target, pan }).await

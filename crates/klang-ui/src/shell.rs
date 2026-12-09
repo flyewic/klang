@@ -192,6 +192,10 @@ impl App for KlangApp {
 }
 
 fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
+    // A name field is being edited: Ctrl+Z and Esc belong to the text field.
+    if state.renaming.is_some() {
+        return;
+    }
     if ui.shortcut_pressed(Shortcut::command('z').shift())
         || ui.shortcut_pressed(Shortcut::command('y'))
     {
@@ -515,7 +519,7 @@ fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
         state.revision.0,
     );
     let hints = match state.view {
-        ActiveView::Mixer => "Drag apps between channels · right-click a channel for more",
+        ActiveView::Mixer => "Drag apps between channels · double-click a name to rename",
         ActiveView::Patchbay => "Esc cancels · Delete unlinks the selected wire",
         ActiveView::Settings => "Ctrl+1 mixer · Ctrl+2 patchbay",
     };
