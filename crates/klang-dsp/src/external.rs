@@ -88,6 +88,114 @@ pub trait ExternalAudioProcessor: Send + fmt::Debug {
     }
 }
 
+/// Descriptor for a single parameter exposed by an external CLAP or LV2 plugin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalParamDescriptor {
+    /// Stable parameter identifier (CLAP numeric ID string or LV2 control port symbol).
+    pub id: String,
+    /// Human-readable parameter name.
+    pub name: String,
+    /// Minimum allowed value.
+    pub min: f32,
+    /// Maximum allowed value.
+    pub max: f32,
+    /// Default value reported by the plugin.
+    pub default: f32,
+    /// Current value reported by the plugin.
+    pub current: f32,
+    /// Whether the parameter behaves as an on/off toggle.
+    pub is_toggle: bool,
+    /// Whether the parameter steps in integer increments.
+    pub is_stepped: bool,
+    /// Optional unit label (e.g. `"dB"`, `"Hz"`, `"ms"`).
+    pub unit: Option<String>,
+}
+
+/// Typed error returned by [`ExternalPluginHost`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalPluginError {
+    /// Requested plugin ID/URI was not found on the host.
+    NotFound(String),
+    /// Plugin ID or configuration parameter was invalid (e.g. NUL byte or invalid sample rate).
+    InvalidId(String),
+    /// Plugin bundle failed to load, inspect, or activate.
+    LoadFailed(String),
+    /// Host actor thread or runtime backend is unavailable.
+    HostUnavailable(String),
+}
+
+impl fmt::Display for ExternalPluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(msg)
+            | Self::InvalidId(msg)
+            | Self::LoadFailed(msg)
+            | Self::HostUnavailable(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ExternalPluginError {}
+
+/// Factory for discovering, inspecting, and instantiating Tier 3 external DSP plugins.
+///
+/// The default headless [`PassthroughPluginHost`] performs pure-Rust filesystem discovery and
+/// constructs [`PassthroughExternalProcessor`] instances for tests; `klangd` injects the native
+/// CLAP/LV2 host from `klang-plugin-host`.
+pub trait ExternalPluginHost: Send + Sync + fmt::Debug {
+    /// Discovers installed CLAP and LV2 plugins on the host.
+    fn discover(&self) -> Vec<ExternalPluginDescriptor>;
+
+    /// Inspects the exposed parameters of a specific plugin off the real-time thread.
+    ///
+    /// # Errors
+    /// Returns [`ExternalPluginError`] if the plugin cannot be found or loaded.
+    fn inspect_params(
+        &self,
+        format: ExternalPluginFormat,
+        plugin_id: &str,
+    ) -> Result<Vec<ExternalParamDescriptor>, ExternalPluginError>;
+
+    /// Instantiates a live RT-safe [`ExternalAudioProcessor`] for `state`.
+    ///
+    /// # Errors
+    /// Returns [`ExternalPluginError`] if the plugin cannot be found, loaded, or activated.
+    fn instantiate(
+        &self,
+        state: &ExternalPluginState,
+        sample_rate_hz: f32,
+        max_block_size: usize,
+    ) -> Result<Box<dyn ExternalAudioProcessor>, ExternalPluginError>;
+}
+
+/// Default headless [`ExternalPluginHost`] using pure-Rust bundle discovery and passthrough
+/// processing (used in tests and builds without native plugin hosting).
+#[derive(Debug, Default)]
+pub struct PassthroughPluginHost;
+
+impl ExternalPluginHost for PassthroughPluginHost {
+    fn discover(&self) -> Vec<ExternalPluginDescriptor> {
+        discover_external_dsp_plugins()
+    }
+
+    fn inspect_params(
+        &self,
+        _format: ExternalPluginFormat,
+        _plugin_id: &str,
+    ) -> Result<Vec<ExternalParamDescriptor>, ExternalPluginError> {
+        Ok(Vec::new())
+    }
+
+    fn instantiate(
+        &self,
+        _state: &ExternalPluginState,
+        _sample_rate_hz: f32,
+        _max_block_size: usize,
+    ) -> Result<Box<dyn ExternalAudioProcessor>, ExternalPluginError> {
+        Ok(Box::new(PassthroughExternalProcessor))
+    }
+}
+
 /// Safe unity-gain passthrough backend used when a plugin slot is loaded headlessly or
 /// before a native CLAP/LV2 host backend is attached.
 #[derive(Debug, Default)]

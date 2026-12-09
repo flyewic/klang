@@ -570,6 +570,33 @@ async fn handle_dsp(client: &KlangClient, action: DspCommand, mode: OutputMode) 
                 }
             })?;
         }
+        DspCommand::PluginParams { format, plugin } => {
+            let params = client
+                .dsp_plugin_params(&klang_protocol::DspPluginParamsRequest {
+                    format: format.into(),
+                    plugin_id: plugin,
+                })
+                .await?;
+            mode.emit(&params, |list| {
+                if list.is_empty() {
+                    println!("no parameters exposed");
+                    return;
+                }
+                for p in list {
+                    let unit = p.unit.as_deref().unwrap_or("");
+                    println!(
+                        "{}\t{}\t[{}, {}]\tdefault={}\tcurrent={}{}",
+                        output::sanitize_terminal(&p.id),
+                        output::sanitize_terminal(&p.name),
+                        p.min,
+                        p.max,
+                        p.default,
+                        p.current,
+                        output::sanitize_terminal(unit),
+                    );
+                }
+            })?;
+        }
     }
     Ok(())
 }

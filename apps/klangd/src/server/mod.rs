@@ -8,8 +8,10 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
+use klang_dsp::ExternalPluginHost;
 use klang_protocol::{
     ClientSource, EventNotification, EventTopic, HelloParams, MAX_LINE_BYTES, RpcError,
     RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, default_runtime_dir,
@@ -29,6 +31,16 @@ use crate::scripts::ScriptHost;
 
 pub(crate) const EVENT_BROADCAST_CAPACITY: usize = 256;
 
+#[derive(Clone)]
+pub(crate) struct ConnectionCtx {
+    pub(crate) engine: EngineHandle,
+    pub(crate) plugins: PluginSupervisor,
+    pub(crate) scripts: ScriptHost,
+    pub(crate) midi: MidiHost,
+    pub(crate) dsp_host: Arc<dyn ExternalPluginHost>,
+    pub(crate) events_tx: broadcast::Sender<EventNotification>,
+}
+
 /// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
 ///
 /// Ensures the parent directory exists (applying `0700` only to newly created directories or the
@@ -37,11 +49,7 @@ pub(crate) const EVENT_BROADCAST_CAPACITY: usize = 256;
 /// the socket.
 pub(crate) async fn serve_control_socket(
     socket_path: &Path,
-    engine: EngineHandle,
-    plugins: PluginSupervisor,
-    scripts: ScriptHost,
-    midi: MidiHost,
-    events_tx: broadcast::Sender<EventNotification>,
+    ctx: ConnectionCtx,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
@@ -54,10 +62,10 @@ pub(crate) async fn serve_control_socket(
     info!(path = %socket_path.display(), "klangd control socket listening");
 
     // Spawn off-RT Luau script event dispatcher subscribed to daemon events.
-    let mut script_events_rx = events_tx.subscribe();
-    let script_engine = engine.clone();
-    let script_host = scripts.clone();
-    let script_events_tx = events_tx.clone();
+    let mut script_events_rx = ctx.events_tx.subscribe();
+    let script_engine = ctx.engine.clone();
+    let script_host = ctx.scripts.clone();
+    let script_events_tx = ctx.events_tx.clone();
     let script_task = tokio::spawn(async move {
         loop {
             match script_events_rx.recv().await {
@@ -83,21 +91,9 @@ pub(crate) async fn serve_control_socket(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
-                        let engine_clone = engine.clone();
-                        let plugins_clone = plugins.clone();
-                        let scripts_clone = scripts.clone();
-                        let midi_clone = midi.clone();
-                        let events_clone = events_tx.clone();
+                        let conn_ctx = ctx.clone();
                         tokio::spawn(async move {
-                            handle_connection(
-                                stream,
-                                engine_clone,
-                                plugins_clone,
-                                scripts_clone,
-                                midi_clone,
-                                events_clone,
-                            )
-                            .await;
+                            handle_connection(stream, conn_ctx).await;
                         });
                     }
                     Err(err) => {
@@ -109,9 +105,9 @@ pub(crate) async fn serve_control_socket(
     }
 
     script_task.abort();
-    midi.shutdown().await;
-    plugins.shutdown_all().await;
-    engine.shutdown().await;
+    ctx.midi.shutdown().await;
+    ctx.plugins.shutdown_all().await;
+    ctx.engine.shutdown().await;
     if socket_path.exists() {
         drop(fs::remove_file(socket_path));
     }
@@ -200,17 +196,10 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
     }
 }
 
-async fn handle_connection(
-    stream: UnixStream,
-    engine: EngineHandle,
-    plugins: PluginSupervisor,
-    scripts: ScriptHost,
-    midi: MidiHost,
-    events_tx: broadcast::Sender<EventNotification>,
-) {
+async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut events_rx = events_tx.subscribe();
+    let mut events_rx = ctx.events_tx.subscribe();
     let mut subscribed: HashSet<EventTopic> = HashSet::new();
     let mut client_source = ClientSource::Script;
 
@@ -250,11 +239,7 @@ async fn handle_connection(
 
                         let response = process_line(
                             &buf,
-                            &engine,
-                            &plugins,
-                            &scripts,
-                            &midi,
-                            &events_tx,
+                            &ctx,
                             &mut client_source,
                             &mut subscribed,
                         )
@@ -289,17 +274,9 @@ async fn handle_connection(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "connection-scoped daemon handles"
-)]
 async fn process_line(
     buf: &[u8],
-    engine: &EngineHandle,
-    plugins: &PluginSupervisor,
-    scripts: &ScriptHost,
-    midi: &MidiHost,
-    events_tx: &broadcast::Sender<EventNotification>,
+    ctx: &ConnectionCtx,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
 ) -> RpcResponse {
@@ -354,28 +331,34 @@ async fn process_line(
     }
 
     if PluginSupervisor::handles_method(&req.method) {
-        return plugins.handle_request(&req).await;
+        return ctx.plugins.handle_request(&req).await;
     }
     if ScriptHost::handles_method(&req.method) {
-        return scripts.handle_request(&req).await;
+        return ctx.scripts.handle_request(&req).await;
     }
     if MidiHost::handles_method(&req.method) {
-        return midi.handle_request(&req).await;
+        return ctx.midi.handle_request(&req).await;
     }
     if req.method == method::DSP_PLUGINS_LIST {
-        return handle_dsp_plugins_list(req.id).await;
+        return handle_dsp_plugins_list(req.id, Arc::clone(&ctx.dsp_host)).await;
+    }
+    if req.method == method::DSP_PLUGINS_PARAMS {
+        return handle_dsp_plugins_params(req.id, req.params, Arc::clone(&ctx.dsp_host)).await;
     }
 
-    let outcome = engine.handle_request(*client_source, req).await;
+    let outcome = ctx.engine.handle_request(*client_source, req).await;
 
     for event in outcome.events {
-        drop(events_tx.send(event));
+        drop(ctx.events_tx.send(event));
     }
     outcome.response
 }
 
-async fn handle_dsp_plugins_list(id: klang_protocol::RequestId) -> RpcResponse {
-    match tokio::task::spawn_blocking(klang_dsp::discover_external_dsp_plugins).await {
+async fn handle_dsp_plugins_list(
+    id: klang_protocol::RequestId,
+    dsp_host: Arc<dyn ExternalPluginHost>,
+) -> RpcResponse {
+    match tokio::task::spawn_blocking(move || dsp_host.discover()).await {
         Ok(discovered) => {
             let list: Vec<klang_protocol::DspPluginInfo> = discovered
                 .into_iter()
@@ -412,6 +395,73 @@ async fn handle_dsp_plugins_list(id: klang_protocol::RequestId) -> RpcResponse {
             RpcError::new(
                 RpcErrorCode::INTERNAL_ERROR,
                 format!("plugin discovery task failed: {err}"),
+            ),
+        ),
+    }
+}
+
+async fn handle_dsp_plugins_params(
+    id: klang_protocol::RequestId,
+    params: Option<Value>,
+    dsp_host: Arc<dyn ExternalPluginHost>,
+) -> RpcResponse {
+    let req: klang_protocol::DspPluginParamsRequest = match params
+        .ok_or_else(|| "missing params".to_owned())
+        .and_then(|v| serde_json::from_value(v).map_err(|err| err.to_string()))
+    {
+        Ok(req) => req,
+        Err(msg) => {
+            return RpcResponse::err(Some(id), RpcError::new(RpcErrorCode::INVALID_PARAMS, msg));
+        }
+    };
+    let fmt = match req.format {
+        klang_protocol::DspPluginFormat::Clap => klang_dsp::ExternalPluginFormat::Clap,
+        klang_protocol::DspPluginFormat::Lv2 => klang_dsp::ExternalPluginFormat::Lv2,
+    };
+    match tokio::task::spawn_blocking(move || dsp_host.inspect_params(fmt, &req.plugin_id)).await {
+        Ok(Ok(discovered)) => {
+            let list: Vec<klang_protocol::DspPluginParamInfo> = discovered
+                .into_iter()
+                .map(|d| klang_protocol::DspPluginParamInfo {
+                    id: d.id,
+                    name: d.name,
+                    min: d.min,
+                    max: d.max,
+                    default: d.default,
+                    current: d.current,
+                    is_toggle: d.is_toggle,
+                    is_stepped: d.is_stepped,
+                    unit: d.unit,
+                })
+                .collect();
+            match serde_json::to_value(list) {
+                Ok(val) => RpcResponse {
+                    jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+                    id: Some(id),
+                    outcome: klang_protocol::RpcOutcome::Result(val),
+                },
+                Err(err) => RpcResponse::err(
+                    Some(id),
+                    RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
+                ),
+            }
+        }
+        Ok(Err(err)) => {
+            let code = match err {
+                klang_dsp::ExternalPluginError::NotFound(_) => RpcErrorCode::NOT_FOUND,
+                klang_dsp::ExternalPluginError::InvalidId(_) => RpcErrorCode::INVALID_PARAMS,
+                klang_dsp::ExternalPluginError::LoadFailed(_)
+                | klang_dsp::ExternalPluginError::HostUnavailable(_) => {
+                    RpcErrorCode::INTERNAL_ERROR
+                }
+            };
+            RpcResponse::err(Some(id), RpcError::new(code, err.to_string()))
+        }
+        Err(err) => RpcResponse::err(
+            Some(id),
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("plugin parameter inspection task failed: {err}"),
             ),
         ),
     }

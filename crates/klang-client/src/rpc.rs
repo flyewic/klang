@@ -3,16 +3,16 @@
 use klang_protocol::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
     AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
-    DspPluginInfo, DspSlot, EventTopic, HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams,
-    ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams, LoadPresetParams,
-    MidiBinding, MidiBindingIdParams, MidiState, NodeInfo, PluginIdParams, PluginInfo,
-    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
-    ProtocolSchema, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule,
-    SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult,
-    SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
-    SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams,
-    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EventTopic, HistoryEntry,
+    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, NodeInfo,
+    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
+    ProfileSummary, ProtocolSchema, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
+    ScriptTypesResult, SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -112,6 +112,8 @@ impl KlangClient {
     }
 
     rpc_param_methods! {
+        /// Queries `dsp.plugins.params`.
+        pub async fn dsp_plugin_params(&self, params: &DspPluginParamsRequest) -> Result<Vec<DspPluginParamInfo>> => method::DSP_PLUGINS_PARAMS;
         /// Invokes `scripts.check`.
         pub async fn check_script(&self, params: &ScriptCheckParams) -> Result<ScriptCheckResult> => method::SCRIPTS_CHECK;
         /// Queries `plugins.status`.

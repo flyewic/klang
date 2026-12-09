@@ -86,6 +86,7 @@ klang --json script check <file.luau>
 klang script types [--out ~/.config/klang/scripts/klang.d.luau]
 
 klang --json dsp plugins             # Discovered Tier 3 CLAP & LV2 DSP plugins
+klang --json dsp plugin-params --format clap --plugin <id>  # Inspect plugin parameters
 ```
 
 ### Effects (virtual nodes and hardware devices)

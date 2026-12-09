@@ -118,6 +118,7 @@ Built cleanly on top of virtual/hardware nodes:
 | `dsp.export_autoeq` | Export a node's Parametric EQ to AutoEQ `.txt` format. |
 | `dsp.presets.list` / `dsp.presets.load` / `dsp.presets.save` | Manage reusable per-effect TOML presets. |
 | `dsp.plugins.list` | Discover installed native CLAP and LV2 DSP plugins (`DspPluginInfo[]`). |
+| `dsp.plugins.params` | Inspect exposed parameter metadata for a discovered CLAP or LV2 plugin (`DspPluginParamInfo[]`). |
 
 **Targets and device FX.** Every `target` names a Klang virtual node by logical ID (or numeric node ID). It can also name a **hardware sink or source** by PipeWire `node.name` or numeric node ID; that edits the device's own chain (device FX). Everything played to the sink, or captured from the source, then passes through the chain. This includes apps routed straight to the device and the default device.
 

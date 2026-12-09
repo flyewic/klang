@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use klang_config::{ConfigStore, GlobalConfig};
+use klang_dsp::{ExternalPluginHost, PassthroughPluginHost};
 use klang_protocol::{
     ClientSource, Decibels, DspSlot, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
     RpcRequest, RpcResponse, VirtualNodeInfo,
@@ -100,6 +101,7 @@ pub struct KlangEngine {
     /// Largest block size any DSP chain has been prepared for. It never shrinks, so a
     /// processor's first-reported block size fits every chain it later receives.
     dsp_block_frames: usize,
+    pub(super) plugin_host: Arc<dyn ExternalPluginHost>,
     telemetry: Arc<TelemetryHub>,
     next_rule_seq: u64,
     next_slot_seq: u64,
@@ -111,7 +113,16 @@ impl KlangEngine {
     /// Loads `config.toml` (falling back to defaults if absent) and, if the configured
     /// `default_profile` exists on disk, loads and reconciles it into PipeWire.
     pub fn new(backend: Box<dyn PipeWireBackend>, store: ConfigStore) -> Self {
-        let mut engine = Self::init_empty(backend, store);
+        Self::with_plugin_host(backend, store, Arc::new(PassthroughPluginHost))
+    }
+
+    /// Initializes a [`KlangEngine`] with a custom [`ExternalPluginHost`] (e.g. native CLAP/LV2).
+    pub fn with_plugin_host(
+        backend: Box<dyn PipeWireBackend>,
+        store: ConfigStore,
+        plugin_host: Arc<dyn ExternalPluginHost>,
+    ) -> Self {
+        let mut engine = Self::init_empty(backend, store, plugin_host);
         let default_profile = engine.global.default_profile.clone();
         if let Ok(profile) = engine.store.load_profile(&default_profile) {
             drop(engine.apply_profile_config(
@@ -136,17 +147,40 @@ impl KlangEngine {
         store: ConfigStore,
         startup_profile: Option<&str>,
     ) -> Result<Self, RpcError> {
+        Self::with_startup_profile_and_host(
+            backend,
+            store,
+            startup_profile,
+            Arc::new(PassthroughPluginHost),
+        )
+    }
+
+    /// Initializes a [`KlangEngine`] with an optional startup profile and custom
+    /// [`ExternalPluginHost`].
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if an explicit `startup_profile` cannot be loaded or reconciled.
+    pub fn with_startup_profile_and_host(
+        backend: Box<dyn PipeWireBackend>,
+        store: ConfigStore,
+        startup_profile: Option<&str>,
+        plugin_host: Arc<dyn ExternalPluginHost>,
+    ) -> Result<Self, RpcError> {
         let Some(name) = startup_profile else {
-            return Ok(Self::new(backend, store));
+            return Ok(Self::with_plugin_host(backend, store, plugin_host));
         };
-        let mut engine = Self::init_empty(backend, store);
+        let mut engine = Self::init_empty(backend, store, plugin_host);
         let profile = engine.store.load_profile(name).map_err(map_cfg_err)?;
         engine.apply_profile_config(Some(name.to_owned()), &profile, GainCeilingPolicy::Clamp)?;
         engine.sync_all_virtual_dsp();
         Ok(engine)
     }
 
-    fn init_empty(backend: Box<dyn PipeWireBackend>, store: ConfigStore) -> Self {
+    fn init_empty(
+        backend: Box<dyn PipeWireBackend>,
+        store: ConfigStore,
+        plugin_host: Arc<dyn ExternalPluginHost>,
+    ) -> Self {
         let global = store.load_global().unwrap_or_default();
         let history = HistoryStack::new(global.undo_limit);
         Self {
@@ -161,6 +195,7 @@ impl KlangEngine {
             device_dsp: HashMap::new(),
             failed_device_inserts: HashSet::new(),
             dsp_block_frames: 0,
+            plugin_host,
             telemetry: Arc::new(TelemetryHub::new()),
             next_rule_seq: 1,
             next_slot_seq: 1,

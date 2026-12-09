@@ -73,6 +73,7 @@
           pipewireBuildInputs = with pkgs; [
             pipewire
             alsa-lib
+            lilv
           ];
 
           guiRuntimeLibs = with pkgs; [
@@ -261,6 +262,7 @@
           rustToolchain = mkDevRustToolchain pkgs;
           runtimeLibs = with pkgs; [
             pipewire
+            lilv
             alsa-lib
             stdenv.cc.cc.lib
             libxkbcommon

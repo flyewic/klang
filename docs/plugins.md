@@ -106,10 +106,10 @@ External DSP plugins integrate behind `klang_dsp::AudioEffect`:
 
 ### Hosting & Isolation
 
-- `klang-dsp::external` discovers installed CLAP (recursively across `$CLAP_PATH`, `~/.clap`, `~/.nix-profile/lib/clap`, `/usr/local/lib/clap`, `/usr/lib/clap`, `/usr/lib64/clap`, `/run/current-system/sw/lib/clap`) and LV2 (`$LV2_PATH` replacing defaults per spec, otherwise `~/.lv2`, `~/.nix-profile/lib/lv2`, `/usr/local/lib/lv2`, `/usr/lib/lv2`, `/usr/lib64/lv2`, `/run/current-system/sw/lib/lv2`) bundles in pure Rust (parsing LV2 `manifest.ttl` and subject-matched `rdfs:seeAlso` metadata without loading untrusted shared libraries during discovery).
-- `dsp.plugins.list` (and `klang dsp plugins`) runs discovery off the engine actor thread via `spawn_blocking` and returns all discovered CLAP and LV2 plugins.
-- `DspEffectParams::External` serializes `plugin_id`, `format`, named parameter overrides, and optional base64 state blobs alongside Klang presets and profiles.
-- `ExternalPluginBridge` wraps `ExternalAudioProcessor` behind `klang_dsp::AudioEffect` with a cooperative atomic fault-bypass guard (`is_faulted`) and output sample sanitization. Until native FFI hosting (`clack-host` / out-of-process DSP host for SIGSEGV isolation) is attached, `External` slots run through `PassthroughExternalProcessor`.
+- `klang-plugin-host` implements `klang_dsp::ExternalPluginHost` using safe Rust host wrappers: `clack-host` + `clack-extensions` for CLAP (with a dedicated CLAP main-thread actor handling bundle loading, state restore, activation, and deactivation while `PluginAudioProcessor` runs on the RT thread) and `livi` (`lilv`) for LV2 (supporting `urid:map`, `options`, `buf-size`, `worker:schedule`, control ports, and the `state` extension).
+- `dsp.plugins.list` (and `klang dsp plugins`) and `dsp.plugins.params` (and `klang dsp plugin-params --format clap|lv2 --plugin <id>`) run off the engine actor thread via `spawn_blocking`.
+- `DspEffectParams::External` serializes `plugin_id`, `format`, named parameter overrides, and optional base64 state blobs alongside Klang presets and profiles. Updating parameters or bypass on an existing external slot sends lock-free in-place `DspCommand` updates over `rtrb` without tearing down or reloading the plugin instance.
+- `ExternalPluginBridge` wraps `ExternalAudioProcessor` behind `klang_dsp::AudioEffect` with a cooperative atomic fault-bypass guard (`is_faulted`) and output sample sanitization. Headless tests use `PassthroughPluginHost` (pure-Rust bundle discovery + `PassthroughExternalProcessor`); `klangd` injects `NativePluginHost`.
 
 ---
 

@@ -5,7 +5,8 @@ use std::collections::HashSet;
 
 use klang_dsp::{
     AudioEffect, BiquadKind, BypassState, DspChain, DspCommand, DspNodeController,
-    DspNodeProcessor, InitialNodeGain, dsp_node_channel,
+    DspNodeProcessor, ExternalPluginBridge, ExternalPluginFormat, ExternalPluginHost,
+    ExternalPluginState, InitialNodeGain, ParamKey, dsp_node_channel,
 };
 use klang_effects::{
     CompressorEffect, DeEsserEffect, EqBandConfig, LimiterEffect, NoiseGateEffect,
@@ -57,13 +58,16 @@ pub(super) struct DeviceDsp {
 /// Constructs an RT-ready [`DspChain`] from protocol [`DspSlot`] definitions.
 pub(super) fn build_dsp_chain(
     slots: &[DspSlot],
+    plugin_host: &dyn ExternalPluginHost,
     sample_rate_hz: f32,
     max_block_size: usize,
 ) -> DspChain {
-    let mut chain = DspChain::new(sample_rate_hz, max_block_size);
+    let safe_rate = klang_dsp::sanitize_sample_rate(sample_rate_hz);
+    let safe_block = max_block_size.max(1);
+    let mut chain = DspChain::new(safe_rate, safe_block);
 
     for slot in slots {
-        let effect = instantiate_effect(&slot.effect);
+        let effect = instantiate_effect(&slot.effect, plugin_host, safe_rate, safe_block);
         match chain.push(slot.slot_id.clone(), effect) {
             Ok(()) => {
                 if slot.bypassed {
@@ -79,7 +83,98 @@ pub(super) fn build_dsp_chain(
     chain
 }
 
-fn instantiate_effect(params: &DspEffectParams) -> Box<dyn AudioEffect> {
+/// Applies slot changes to a live [`DspNodeController`], preferring lock-free in-place
+/// parameter/bypass updates over full chain rebuilds when external plugin instances can stay
+/// loaded.
+fn sync_chain_slots(
+    controller: &mut DspNodeController,
+    last_slots: &mut Vec<DspSlot>,
+    target_slots: &[DspSlot],
+    plugin_host: &dyn ExternalPluginHost,
+    sample_rate_hz: f32,
+    max_block_size: usize,
+) {
+    if *last_slots == target_slots {
+        return;
+    }
+    if let Some(cmds) = plan_in_place_slot_updates(last_slots, target_slots)
+        && controller.try_send_all(cmds)
+    {
+        last_slots.clone_from_slice(target_slots);
+        return;
+    }
+    let chain = build_dsp_chain(target_slots, plugin_host, sample_rate_hz, max_block_size);
+    if controller.send(DspCommand::SwapChain(chain)) {
+        last_slots.clear();
+        last_slots.extend_from_slice(target_slots);
+    }
+}
+
+/// Computes in-place RT commands when `old` and `new` have identical slot structure and only
+/// bypass flags or external plugin parameter values changed.
+fn plan_in_place_slot_updates(old: &[DspSlot], new: &[DspSlot]) -> Option<Vec<DspCommand>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut cmds = Vec::new();
+    for (slot_index, (prev, next)) in old.iter().zip(new.iter()).enumerate() {
+        if prev.slot_id != next.slot_id {
+            return None;
+        }
+        if prev.bypassed != next.bypassed {
+            let bypass = if next.bypassed {
+                BypassState::Bypassed
+            } else {
+                BypassState::Active
+            };
+            cmds.push(DspCommand::SetSlotBypass { slot_index, bypass });
+        }
+        if prev.effect == next.effect {
+            continue;
+        }
+        match (&prev.effect, &next.effect) {
+            (
+                DspEffectParams::External {
+                    plugin_id: old_id,
+                    format: old_fmt,
+                    parameters: old_params,
+                    state_blob_b64: old_blob,
+                },
+                DspEffectParams::External {
+                    plugin_id: new_id,
+                    format: new_fmt,
+                    parameters: new_params,
+                    state_blob_b64: new_blob,
+                },
+            ) if old_id == new_id && old_fmt == new_fmt && old_blob == new_blob => {
+                // If a parameter key was removed, rebuild so the plugin resets to its default.
+                if old_params.keys().any(|k| !new_params.contains_key(k)) {
+                    return None;
+                }
+                for (param_id, &val) in new_params {
+                    if old_params.get(param_id).copied() == Some(val) {
+                        continue;
+                    }
+                    let key = ParamKey::new(param_id)?;
+                    cmds.push(DspCommand::SetSlotParameter {
+                        slot_index,
+                        key,
+                        value: val,
+                    });
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(cmds)
+}
+
+fn instantiate_effect(
+    params: &DspEffectParams,
+    plugin_host: &dyn ExternalPluginHost,
+    sample_rate_hz: f32,
+    max_block_size: usize,
+) -> Box<dyn AudioEffect> {
     match params {
         DspEffectParams::ParametricEq { preamp_db, bands } => {
             let configs: Vec<EqBandConfig> = bands
@@ -155,17 +250,26 @@ fn instantiate_effect(params: &DspEffectParams) -> Box<dyn AudioEffect> {
             state_blob_b64,
         } => {
             let ext_fmt = match format {
-                klang_protocol::DspPluginFormat::Clap => klang_dsp::ExternalPluginFormat::Clap,
-                klang_protocol::DspPluginFormat::Lv2 => klang_dsp::ExternalPluginFormat::Lv2,
+                klang_protocol::DspPluginFormat::Clap => ExternalPluginFormat::Clap,
+                klang_protocol::DspPluginFormat::Lv2 => ExternalPluginFormat::Lv2,
             };
-            Box::new(klang_dsp::ExternalPluginBridge::passthrough(
-                klang_dsp::ExternalPluginState {
-                    plugin_id: plugin_id.clone(),
-                    format: ext_fmt,
-                    parameters: parameters.clone(),
-                    state_blob_b64: state_blob_b64.clone(),
-                },
-            ))
+            let state = ExternalPluginState {
+                plugin_id: plugin_id.clone(),
+                format: ext_fmt,
+                parameters: parameters.clone(),
+                state_blob_b64: state_blob_b64.clone(),
+            };
+            match plugin_host.instantiate(&state, sample_rate_hz, max_block_size) {
+                Ok(backend) => Box::new(ExternalPluginBridge::new(state, backend)),
+                Err(err) => {
+                    warn!(
+                        plugin_id = %state.plugin_id,
+                        error = %err,
+                        "failed to instantiate external DSP plugin; falling back to passthrough"
+                    );
+                    Box::new(ExternalPluginBridge::passthrough(state))
+                }
+            }
         }
     }
 }
@@ -248,12 +352,14 @@ impl KlangEngine {
 
             if let Some(entry) = self.dsp_nodes.get_mut(&node_id) {
                 entry.controller.drain_trash();
-                if entry.last_slots != v.dsp_chain {
-                    let chain = build_dsp_chain(&v.dsp_chain, sample_rate_hz, max_block_size);
-                    if entry.controller.send(DspCommand::SwapChain(chain)) {
-                        entry.last_slots.clone_from(&v.dsp_chain);
-                    }
-                }
+                sync_chain_slots(
+                    &mut entry.controller,
+                    &mut entry.last_slots,
+                    &v.dsp_chain,
+                    self.plugin_host.as_ref(),
+                    sample_rate_hz,
+                    max_block_size,
+                );
                 if (entry.last_gain_db - gain_db).abs() > 1e-6
                     && entry.controller.send(DspCommand::SetGainDb(gain_db))
                 {
@@ -268,7 +374,12 @@ impl KlangEngine {
                     max_block_size,
                     InitialNodeGain { gain_db, muted },
                 );
-                let chain = build_dsp_chain(&v.dsp_chain, sample_rate_hz, max_block_size);
+                let chain = build_dsp_chain(
+                    &v.dsp_chain,
+                    self.plugin_host.as_ref(),
+                    sample_rate_hz,
+                    max_block_size,
+                );
                 let _ = ctrl.send(DspCommand::SwapChain(chain));
 
                 let meter = ctrl.meter_snapshot();
@@ -357,51 +468,77 @@ impl KlangEngine {
             };
             if let Some(entry) = self.device_dsp.get_mut(&name) {
                 entry.controller.drain_trash();
-                if entry.last_slots != *slots {
-                    let chain = build_dsp_chain(slots, sample_rate_hz, max_block_size);
-                    if entry.controller.send(DspCommand::SwapChain(chain)) {
-                        entry.last_slots.clone_from(slots);
-                    }
-                }
+                sync_chain_slots(
+                    &mut entry.controller,
+                    &mut entry.last_slots,
+                    slots,
+                    self.plugin_host.as_ref(),
+                    sample_rate_hz,
+                    max_block_size,
+                );
                 continue;
             }
             let key = (name, device_id);
             if self.failed_device_inserts.contains(&key) {
                 continue;
             }
-            let (proc, mut ctrl, tap) = dsp_node_channel(
+            let last_slots = slots.clone();
+            if !self.attach_new_device_dsp(
+                &key.0,
+                device_id,
+                &last_slots,
                 sample_rate_hz,
                 max_block_size,
-                InitialNodeGain {
-                    gain_db: 0.0,
-                    muted: false,
-                },
-            );
-            let chain = build_dsp_chain(slots, sample_rate_hz, max_block_size);
-            let last_slots = slots.clone();
-            let _ = ctrl.send(DspCommand::SwapChain(chain));
-            let meter = ctrl.meter_snapshot();
-            if let Err(err) = self.backend.attach_device_processor(
-                PwNodeId(device_id.0),
-                Some(Box::new(PwDspAdapter {
-                    inner: proc,
-                    max_block_frames: max_block_size,
-                })),
             ) {
-                warn!(device = %key.0, error = %err, "failed to attach device FX");
                 self.failed_device_inserts.insert(key);
-                continue;
             }
-            self.telemetry
-                .register_node(device_id, meter, tap, sample_rate_hz);
-            self.device_dsp.insert(
-                key.0,
-                DeviceDsp {
-                    device_id,
-                    controller: ctrl,
-                    last_slots,
-                },
-            );
         }
+    }
+
+    fn attach_new_device_dsp(
+        &mut self,
+        name: &str,
+        device_id: NodeId,
+        slots: &[DspSlot],
+        sample_rate_hz: f32,
+        max_block_size: usize,
+    ) -> bool {
+        let (proc, mut ctrl, tap) = dsp_node_channel(
+            sample_rate_hz,
+            max_block_size,
+            InitialNodeGain {
+                gain_db: 0.0,
+                muted: false,
+            },
+        );
+        let chain = build_dsp_chain(
+            slots,
+            self.plugin_host.as_ref(),
+            sample_rate_hz,
+            max_block_size,
+        );
+        let _ = ctrl.send(DspCommand::SwapChain(chain));
+        let meter = ctrl.meter_snapshot();
+        if let Err(err) = self.backend.attach_device_processor(
+            PwNodeId(device_id.0),
+            Some(Box::new(PwDspAdapter {
+                inner: proc,
+                max_block_frames: max_block_size,
+            })),
+        ) {
+            warn!(device = %name, error = %err, "failed to attach device FX");
+            return false;
+        }
+        self.telemetry
+            .register_node(device_id, meter, tap, sample_rate_hz);
+        self.device_dsp.insert(
+            name.to_owned(),
+            DeviceDsp {
+                device_id,
+                controller: ctrl,
+                last_slots: slots.to_vec(),
+            },
+        );
+        true
     }
 }

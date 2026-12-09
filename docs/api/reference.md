@@ -13,7 +13,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (5 methods)
 - [`mixer.*`](#mixer) (6 methods)
-- [`dsp.*`](#dsp) (12 methods)
+- [`dsp.*`](#dsp) (13 methods)
 - [`profile.*`](#profile) (4 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
@@ -520,6 +520,19 @@ List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.
 **Parameters:** None
 
 **Result:** array&lt;[`DspPluginInfo`](#type-dspplugininfo)&gt;
+
+### `dsp.plugins.params`
+
+Inspect exposed parameter metadata for a Tier 3 native CLAP or LV2 DSP plugin.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `format` | [`DspPluginFormat`](#type-dsppluginformat) | yes | Native plugin format (`clap` or `lv2`). |
+| `plugin_id` | `string` | yes | Stable plugin identifier (CLAP ID or LV2 URI). |
+
+**Result:** array&lt;[`DspPluginParamInfo`](#type-dsppluginparaminfo)&gt;
 
 ---
 
@@ -1059,6 +1072,22 @@ Discovered native CLAP or LV2 plugin metadata returned by `dsp.plugins.list`.
 | `name` | `string` | yes | Human-readable plugin display name. |
 | `vendor` | `string` \| `null` | no | Optional vendor name. |
 | `version` | `string` \| `null` | no | Optional plugin version string. |
+
+### `DspPluginParamInfo` <a id="type-dsppluginparaminfo"></a>
+
+Exposed parameter metadata for a Tier 3 CLAP or LV2 plugin (`dsp.plugins.params`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `current` | `float` | yes | Current value reported by the plugin. |
+| `default` | `float` | yes | Default value reported by the plugin. |
+| `id` | `string` | yes | Stable parameter identifier (CLAP numeric ID string or LV2 control port symbol). |
+| `is_stepped` | `boolean` | yes | Whether the parameter steps in integer increments. |
+| `is_toggle` | `boolean` | yes | Whether the parameter behaves as an on/off toggle. |
+| `max` | `float` | yes | Maximum allowed value. |
+| `min` | `float` | yes | Minimum allowed value. |
+| `name` | `string` | yes | Human-readable parameter label. |
+| `unit` | `string` \| `null` | no | Optional unit label (e.g. `"dB"`, `"Hz"`, `"ms"`). |
 
 ### `DspSlot` <a id="type-dspslot"></a>
 

@@ -8,16 +8,16 @@ use crate::PROTOCOL_VERSION;
 use crate::methods::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
     AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
-    DspPluginInfo, DspSlot, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams, LinkInfo,
-    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
-    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, NodeInfo, PluginIdParams,
-    PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams,
-    SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
-    VirtualNodeInfo, method,
+    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, HelloParams, HelloResult,
+    HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
+    ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams,
+    MidiState, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo,
+    ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
+    ScriptTypesResult, SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -305,6 +305,12 @@ fn dsp_methods() -> Vec<MethodSchema> {
             "List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.",
             None,
             Some(schema_value::<Vec<DspPluginInfo>>()),
+        ),
+        entry(
+            method::DSP_PLUGINS_PARAMS,
+            "Inspect exposed parameter metadata for a Tier 3 native CLAP or LV2 DSP plugin.",
+            Some(schema_value::<DspPluginParamsRequest>()),
+            Some(schema_value::<Vec<DspPluginParamInfo>>()),
         ),
     ]
 }
