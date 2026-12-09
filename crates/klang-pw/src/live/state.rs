@@ -10,8 +10,9 @@ use pw::node::{Node, NodeListener};
 use pw::proxy::ProxyListener;
 use pw::spa::utils::result::AsyncSeq;
 
+use super::filter::LiveFilter;
 use crate::error::{PwError, Result};
-use crate::model::{GraphSnapshot, LinkId, NodeId};
+use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind};
 
 pub(super) struct BoundNode {
     pub(super) node: Node,
@@ -35,7 +36,29 @@ pub(super) struct AwaitingNode {
     pub(super) expected_ports: usize,
     pub(super) sync_seq: Option<AsyncSeq>,
     pub(super) synced: bool,
+    /// Hidden nodes (DSP inserts, no `media.class`) never appear in `GraphSnapshot::nodes`;
+    /// only their ports are awaited.
+    pub(super) hidden: bool,
     pub(super) reply: mpsc::Sender<Result<NodeId>>,
+}
+
+/// A registered DSP insert and the internal links Klang keeps between it and its virtual node.
+pub(super) struct InsertWiring {
+    pub(super) filter_id: NodeId,
+    pub(super) kind: VirtualNodeKind,
+    /// Internal link proxies by `(output port, input port)`.
+    pub(super) links: HashMap<(PortId, PortId), ManagedLink>,
+}
+
+impl InsertWiring {
+    /// `(output node, input node)` of the internal hop: sink monitor into the filter, or the
+    /// filter into the source input.
+    pub(super) fn hop(&self, virtual_id: NodeId) -> (NodeId, NodeId) {
+        match self.kind {
+            VirtualNodeKind::Sink => (virtual_id, self.filter_id),
+            VirtualNodeKind::Source => (self.filter_id, virtual_id),
+        }
+    }
 }
 
 pub(super) struct ManagedLink {
@@ -80,6 +103,14 @@ impl MetadataState {
 pub(super) struct LiveProxies {
     pub(super) managed_nodes: HashMap<NodeId, ManagedNode>,
     pub(super) pending_nodes: HashMap<u32, PendingVirtualNode>,
+    /// DSP insert filters by their virtual node's ID.
+    pub(super) filters: HashMap<NodeId, LiveFilter>,
+    /// Insert filters connecting but not yet registered, by their virtual node's ID.
+    pub(super) pending_filters: HashMap<NodeId, LiveFilter>,
+    /// Failed insert filters, dropped at the next command (never inside their own callback).
+    pub(super) retired_filters: Vec<LiveFilter>,
+    /// Wiring of each registered insert, by its virtual node's ID.
+    pub(super) insert_wiring: HashMap<NodeId, InsertWiring>,
     pub(super) awaiting_nodes: Vec<AwaitingNode>,
     pub(super) bound_nodes: HashMap<NodeId, BoundNode>,
     pub(super) links: HashMap<LinkId, ManagedLink>,
@@ -98,6 +129,10 @@ impl LiveProxies {
         Self {
             managed_nodes: HashMap::new(),
             pending_nodes: HashMap::new(),
+            filters: HashMap::new(),
+            pending_filters: HashMap::new(),
+            retired_filters: Vec::new(),
+            insert_wiring: HashMap::new(),
             awaiting_nodes: Vec::new(),
             bound_nodes: HashMap::new(),
             links: HashMap::new(),
@@ -143,6 +178,10 @@ impl LiveProxies {
         self.awaiting_nodes.clear();
         self.pending_nodes.clear();
         self.managed_nodes.clear();
+        self.pending_filters.clear();
+        self.retired_filters.clear();
+        self.insert_wiring.clear();
+        self.filters.clear();
         self.bound_nodes.clear();
         self.default_metadata = None;
         self.settings_metadata = None;

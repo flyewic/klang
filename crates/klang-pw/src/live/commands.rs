@@ -1,6 +1,6 @@
 //! Command handlers executed on the PipeWire main-loop thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock, mpsc};
@@ -16,12 +16,17 @@ use pw::registry::RegistryRc;
 use pw::spa::param::ParamType;
 use pw::spa::pod::Pod;
 
+use tracing::warn;
+
 use super::PwCommand;
+use super::filter::LiveFilter;
 use super::pod::build_volume_pod;
 use super::state::{
-    AwaitingNode, LiveProxies, ManagedLink, ManagedNode, PendingLinkBatch, PendingVirtualNode,
+    AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, PendingLinkBatch,
+    PendingVirtualNode,
 };
 use super::thread::try_complete_awaiting_nodes;
+use crate::AudioProcessor;
 use crate::error::{PwError, Result};
 use crate::model::{
     GraphSnapshot, LinkId, NodeId, PortDirection, PortId, VirtualNodeKind, VirtualNodeSpec,
@@ -36,11 +41,39 @@ pub(super) fn handle_pw_command(
     proxies: &Rc<RefCell<LiveProxies>>,
     graph: &Arc<RwLock<GraphSnapshot>>,
 ) {
+    // Insert filters that failed during a callback are destroyed here, outside any callback,
+    // and any processors retired by the real-time thread are reclaimed promptly.
+    let retired = {
+        let mut state = proxies.borrow_mut();
+        for filter in state.filters.values_mut() {
+            filter.collect_retired();
+        }
+        std::mem::take(&mut state.retired_filters)
+    };
+    drop(retired);
+
     match cmd {
         PwCommand::CreateVirtualNode { spec, reply } => {
             create_live_virtual_node(core, proxies, graph, &spec, reply);
         }
+        PwCommand::CreateDspInsert {
+            virtual_id,
+            spec,
+            reply,
+        } => create_dsp_insert(core, proxies, graph, virtual_id, &spec, &reply),
+        PwCommand::AttachProcessor {
+            node_id,
+            processor,
+            reply,
+        } => drop(reply.send(attach_processor(proxies, node_id, processor))),
         PwCommand::DestroyVirtualNode { id, reply } => {
+            let (insert, pending) = {
+                let mut state = proxies.borrow_mut();
+                state.insert_wiring.remove(&id);
+                (state.filters.remove(&id), state.pending_filters.remove(&id))
+            };
+            drop(insert);
+            drop(pending);
             let res = if proxies.borrow_mut().managed_nodes.remove(&id).is_some() {
                 proxies.borrow_mut().bound_nodes.remove(&id);
                 if let Ok(mut guard) = graph.write() {
@@ -113,6 +146,19 @@ pub(super) fn handle_pw_command(
     }
 }
 
+fn attach_processor(
+    proxies: &Rc<RefCell<LiveProxies>>,
+    node_id: NodeId,
+    processor: Option<Box<dyn AudioProcessor>>,
+) -> Result<()> {
+    match proxies.borrow_mut().filters.get_mut(&node_id) {
+        Some(filter) => filter.attach(processor).map_err(PwError::Backend),
+        None => Err(PwError::Backend(format!(
+            "node {node_id} has no DSP insert"
+        ))),
+    }
+}
+
 fn create_live_virtual_node(
     core: &CoreRc,
     proxies: &Rc<RefCell<LiveProxies>>,
@@ -138,6 +184,9 @@ fn create_live_virtual_node(
         "audio.channels" => channels_str.as_str(),
         "audio.position" => positions,
         "node.passive" => "true",
+        // Sinks feed downstream (via their DSP insert) from monitor ports, which are
+        // pre-volume by default: carry the native volume and mute so Klang gain is audible.
+        "monitor.channel-volumes" => "true",
         "object.linger" => "false",
         MANAGED_PROPERTY => "true",
     };
@@ -186,6 +235,7 @@ fn create_live_virtual_node(
                         expected_ports: pending.expected_ports,
                         sync_seq,
                         synced: false,
+                        hidden: false,
                         reply: tx,
                     });
                 try_complete_awaiting_nodes(&proxies_bound, &graph_bound, None);
@@ -211,6 +261,181 @@ fn create_live_virtual_node(
             reply: Some(reply),
         },
     );
+}
+
+/// Tracks whether `LiveFilter::create`'s `pw_filter_connect` fired a callback synchronously
+/// before `create_dsp_insert` could store the filter in `pending_filters`.
+#[derive(Clone, Copy)]
+enum FilterInitState {
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// Creates the hidden DSP insert filter for `virtual_id` and replies with the filter's node ID
+/// once PipeWire has registered it and all of its ports.
+fn create_dsp_insert(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+    virtual_id: NodeId,
+    spec: &VirtualNodeSpec,
+    reply: &mpsc::Sender<Result<NodeId>>,
+) {
+    let expected_ports = usize::from(spec.channels) * 2;
+    let kind = spec.kind;
+    let init_state = Rc::new(Cell::new(FilterInitState::Pending));
+
+    let ready_proxies = Rc::clone(proxies);
+    let ready_graph = Arc::clone(graph);
+    let ready_core = core.clone();
+    let ready_reply = reply.clone();
+    let ready_init = Rc::clone(&init_state);
+    let on_ready = Box::new(move |filter_id: NodeId| {
+        ready_init.set(FilterInitState::Ready);
+        let sync_seq = ready_core.sync(0).ok();
+        {
+            let mut state = ready_proxies.borrow_mut();
+            if let Some(filter) = state.pending_filters.remove(&virtual_id) {
+                state.filters.insert(virtual_id, filter);
+            }
+            state.insert_wiring.insert(
+                virtual_id,
+                InsertWiring {
+                    filter_id,
+                    kind,
+                    links: HashMap::new(),
+                },
+            );
+            state.awaiting_nodes.push(AwaitingNode {
+                global_id: filter_id,
+                expected_ports,
+                sync_seq,
+                synced: false,
+                hidden: true,
+                reply: ready_reply,
+            });
+        }
+        ensure_insert_links(&ready_core, &ready_proxies, &ready_graph);
+        try_complete_awaiting_nodes(&ready_proxies, &ready_graph, None);
+    });
+
+    let error_proxies = Rc::clone(proxies);
+    let error_reply = reply.clone();
+    let error_init = Rc::clone(&init_state);
+    let on_error = Box::new(move |message: String| {
+        error_init.set(FilterInitState::Failed);
+        let mut state = error_proxies.borrow_mut();
+        if let Some(filter) = state.pending_filters.remove(&virtual_id) {
+            state.retired_filters.push(filter);
+        }
+        drop(error_reply.send(Err(PwError::Backend(format!(
+            "DSP insert for node {virtual_id} failed: {message}"
+        )))));
+    });
+
+    match LiveFilter::create(core, spec, on_ready, on_error) {
+        Ok(filter) => match init_state.get() {
+            FilterInitState::Pending => {
+                proxies
+                    .borrow_mut()
+                    .pending_filters
+                    .insert(virtual_id, filter);
+            }
+            FilterInitState::Ready => {
+                proxies.borrow_mut().filters.insert(virtual_id, filter);
+            }
+            FilterInitState::Failed => {
+                drop(filter);
+            }
+        },
+        Err(message) => drop(reply.send(Err(PwError::Backend(message)))),
+    }
+}
+
+/// Creates every missing internal link between registered inserts and their virtual nodes.
+///
+/// Runs whenever a port or insert registers, so wiring completes however late the virtual
+/// node's ports appear and is restored if PipeWire recreates them.
+pub(super) fn ensure_insert_links(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+) {
+    let missing: Vec<(NodeId, NodeId, NodeId, PortId, PortId)> = {
+        let Ok(guard) = graph.read() else {
+            return;
+        };
+        let state = proxies.borrow();
+        state
+            .insert_wiring
+            .iter()
+            .flat_map(|(&virtual_id, wiring)| {
+                let (from, to) = wiring.hop(virtual_id);
+                // Wait for both port sets: a lone port would trigger `match_port_pairs`'
+                // mono-to-stereo fan-out and cross-wire the channels.
+                let count = |node: NodeId, direction: PortDirection| {
+                    guard
+                        .ports
+                        .iter()
+                        .filter(|p| p.node_id == node && p.direction == direction)
+                        .count()
+                };
+                let complete =
+                    count(from, PortDirection::Output) == count(to, PortDirection::Input);
+                let pairs = if complete {
+                    guard.match_port_pairs(from, to)
+                } else {
+                    Vec::new()
+                };
+                pairs
+                    .into_iter()
+                    .filter(|pair| {
+                        !wiring.links.contains_key(pair)
+                            && !guard
+                                .links
+                                .iter()
+                                .any(|l| l.output_port == pair.0 && l.input_port == pair.1)
+                    })
+                    .map(move |(out_port, in_port)| (virtual_id, from, to, out_port, in_port))
+            })
+            .collect()
+    };
+
+    for (virtual_id, from, to, out_port, in_port) in missing {
+        let (out_node_str, in_node_str) = (from.0.to_string(), to.0.to_string());
+        let (out_port_str, in_port_str) = (out_port.0.to_string(), in_port.0.to_string());
+        let props = properties! {
+            "link.output.node" => out_node_str.as_str(),
+            "link.output.port" => out_port_str.as_str(),
+            "link.input.node" => in_node_str.as_str(),
+            "link.input.port" => in_port_str.as_str(),
+            "object.linger" => "false",
+        };
+        let link = match core.create_object::<Link>("link-factory", &props) {
+            Ok(link) => link,
+            Err(err) => {
+                warn!(node = virtual_id.0, error = %err, "failed to link DSP insert");
+                continue;
+            }
+        };
+        let listener = link
+            .upcast_ref()
+            .add_listener_local()
+            .error(move |_seq, _res, message| {
+                warn!(node = virtual_id.0, %message, "DSP insert link failed");
+            })
+            .register();
+        if let Some(wiring) = proxies.borrow_mut().insert_wiring.get_mut(&virtual_id) {
+            wiring.links.insert(
+                (out_port, in_port),
+                ManagedLink {
+                    _link: link,
+                    _listener: listener,
+                },
+            );
+        }
+    }
 }
 
 fn create_live_links(

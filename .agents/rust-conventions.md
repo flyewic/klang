@@ -8,6 +8,7 @@ Concise, project-specific conventions for Rust 2024 in this workspace. Everythin
 
 - Workspace default is `unsafe_code = "forbid"`.
 - **Single narrow exception:** `crates/klang-pw` may use `#![deny(unsafe_code)]` with item-level `#[expect(unsafe_code, reason = "...")]` **only** if `pipewire-rs` FFI strictly requires it for raw audio buffers or `spa` pods.
+  - Used today only by `crates/klang-pw/src/live/filter.rs` (`pw_filter` DSP inserts). Because Cargo cannot override one inherited lint, `crates/klang-pw/Cargo.toml` carries a copy of the workspace lint tables with `unsafe_code = "deny"`; `cargo xtask lint` fails if that copy drifts.
 - Every `unsafe` block must have a `// SAFETY:` comment stating the exact invariant and why it holds. Zero `unsafe` anywhere else.
 
 ## 2. Async vs Sync Boundary

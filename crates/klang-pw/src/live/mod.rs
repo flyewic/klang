@@ -4,7 +4,10 @@
 //! safely via a `pipewire::channel` command queue and a shared [`GraphSnapshot`] lock.
 //!
 //! WirePlumber coexistence:
-//! - Virtual nodes are created with `klang.managed = "true"` and `node.passive = "true"`.
+//! - Virtual nodes are null-audio-sink adapters created with `klang.managed = "true"` and
+//!   `node.passive = "true"`, so WirePlumber can route to them and make them defaults.
+//! - Each virtual node also gets a hidden real-time `pw_filter` DSP insert (see `filter`) with
+//!   no `media.class`, linked in by Klang and folded into the virtual node by `view`.
 //! - App routing writes `target.object` on PipeWire's `default` `Metadata` object so
 //!   WirePlumber honors Klang's routing instead of re-linking streams behind our back.
 //! - Default sink/source selection writes `default.configured.audio.sink` /
@@ -12,10 +15,12 @@
 
 mod bindings;
 mod commands;
+mod filter;
 mod parse;
 mod pod;
 mod state;
 mod thread;
+mod view;
 
 use std::fmt;
 use std::sync::{Arc, RwLock, mpsc};
@@ -25,9 +30,10 @@ use std::time::Duration;
 use pipewire as pw;
 use tracing::{debug, warn};
 
-use crate::PipeWireBackend;
+use self::view::{InsertMap, fold_inserts};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind, VirtualNodeSpec};
+use crate::{AudioProcessor, PipeWireBackend};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -67,6 +73,16 @@ pub(super) enum PwCommand {
         muted: Option<bool>,
         reply: mpsc::Sender<Result<()>>,
     },
+    CreateDspInsert {
+        virtual_id: NodeId,
+        spec: VirtualNodeSpec,
+        reply: mpsc::Sender<Result<NodeId>>,
+    },
+    AttachProcessor {
+        node_id: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+        reply: mpsc::Sender<Result<()>>,
+    },
     Shutdown,
 }
 
@@ -74,6 +90,8 @@ pub(super) enum PwCommand {
 pub struct LivePipeWire {
     tx: pw::channel::Sender<PwCommand>,
     graph: Arc<RwLock<GraphSnapshot>>,
+    /// Hidden DSP insert filter of each virtual node (see `view`).
+    inserts: InsertMap,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -117,6 +135,7 @@ impl LivePipeWire {
         match ready_rx.recv_timeout(COMMAND_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 tx: pw_tx,
+                inserts: InsertMap::new(),
                 graph,
                 thread: Some(handle),
             }),
@@ -138,6 +157,26 @@ impl LivePipeWire {
                 ))
             }
         }
+    }
+
+    fn raw_snapshot(&self) -> Result<GraphSnapshot> {
+        self.graph
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))
+    }
+
+    /// Creates the hidden DSP insert for virtual node `id`. The PipeWire thread links it in by
+    /// channel (after a sink's monitor, in front of a source's input) as ports register.
+    fn create_dsp_insert(&mut self, id: NodeId, spec: &VirtualNodeSpec) -> Result<()> {
+        let spec_owned = spec.clone();
+        let filter_id = self.send_cmd(|reply| PwCommand::CreateDspInsert {
+            virtual_id: id,
+            spec: spec_owned,
+            reply,
+        })?;
+        self.inserts.insert(id, filter_id);
+        Ok(())
     }
 
     fn send_cmd<T>(&self, build: impl FnOnce(mpsc::Sender<Result<T>>) -> PwCommand) -> Result<T> {
@@ -175,10 +214,8 @@ impl PipeWireBackend for LivePipeWire {
     }
 
     fn snapshot(&self) -> Result<GraphSnapshot> {
-        self.graph
-            .read()
-            .map(|guard| guard.clone())
-            .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))
+        self.raw_snapshot()
+            .map(|raw| fold_inserts(&raw, &self.inserts))
     }
 
     fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
@@ -194,13 +231,19 @@ impl PipeWireBackend for LivePipeWire {
             )));
         }
         let spec_owned = spec.clone();
-        self.send_cmd(|reply| PwCommand::CreateVirtualNode {
+        let id = self.send_cmd(|reply| PwCommand::CreateVirtualNode {
             spec: spec_owned,
             reply,
-        })
+        })?;
+        // Without its insert the node still routes audio, just without inline DSP.
+        if let Err(err) = self.create_dsp_insert(id, spec) {
+            warn!(node = id.0, error = %err, "virtual node created without a DSP insert");
+        }
+        Ok(id)
     }
 
     fn destroy_virtual_node(&mut self, id: NodeId) -> Result<()> {
+        self.inserts.remove(&id);
         self.send_cmd(|reply| PwCommand::DestroyVirtualNode { id, reply })
     }
 
@@ -235,9 +278,22 @@ impl PipeWireBackend for LivePipeWire {
         if missing_pairs.is_empty() {
             return Ok(existing_ids);
         }
+        // Presented ports may belong to a hidden insert: link the nodes that own them.
+        let raw = self.raw_snapshot()?;
+        let owner = |port: PortId, fallback: NodeId| {
+            raw.ports
+                .iter()
+                .find(|p| p.id == port)
+                .map_or(fallback, |p| p.node_id)
+        };
+        let (real_output, real_input) = missing_pairs
+            .first()
+            .map_or((output_node, input_node), |&(out_port, in_port)| {
+                (owner(out_port, output_node), owner(in_port, input_node))
+            });
         self.send_cmd(|reply| PwCommand::LinkPorts {
-            output_node,
-            input_node,
+            output_node: real_output,
+            input_node: real_input,
             existing_ids,
             pairs: missing_pairs,
             reply,
@@ -307,6 +363,18 @@ impl PipeWireBackend for LivePipeWire {
             node_id,
             gain_db,
             muted,
+            reply,
+        })
+    }
+
+    fn attach_audio_processor(
+        &mut self,
+        node_id: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        self.send_cmd(|reply| PwCommand::AttachProcessor {
+            node_id,
+            processor,
             reply,
         })
     }

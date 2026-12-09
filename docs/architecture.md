@@ -78,12 +78,23 @@ Instead, `klangd` **co-exists cleanly** with WirePlumber:
 
 ## Inline Real-Time DSP (`pw_filter`)
 
-DSP runs **inline inside PipeWire's real-time graph** rather than in a detached buffer loop (currently active via `DspNodeProcessor` in `MockPipeWire`; live PipeWire virtual nodes currently use `support.null-audio-sink` adapters until `pw_filter` attachment is wired):
+DSP runs **inline inside PipeWire's real-time graph** rather than in a detached buffer loop.
+
+WirePlumber only routes to (and makes defaults of) adapter nodes with a negotiable format, which a bare `pw_filter` is not. So each Klang virtual node is two PipeWire nodes:
+
+- a **`support.null-audio-sink` adapter** (`klang.sink.<id>` / `klang.source.<id>`): the device apps and WirePlumber see, with native volume and mute. Sinks set `monitor.channel-volumes = true` so their monitor ports carry that volume.
+- a **hidden `pw_filter` DSP insert** (`<node.name>.dsp`): it has no `media.class`, so WirePlumber ignores it. It has one input and one output DSP port per channel, and its `PW_FILTER_FLAG_RT_PROCESS` callback runs the attached `DspNodeProcessor` in place.
+
+`klang-pw` links the insert in by channel on the PipeWire thread, re-checking whenever a port registers so the wiring survives late or recreated ports:
 
 ```text
-[App Stream] ──▶ [klang.sink.comms (pw_filter: Gain + EQ + Comp + Meter)] ──▶ [Hardware Sink / Bus]
-[Hardware Mic] ─▶ [klang.source.mic  (pw_filter: Denoise + Gate + EQ + Limiter)] ──▶ [Discord / OBS]
+[App Stream] ─▶ [klang.sink.comms] ─monitor─▶ [klang.sink.comms.dsp (EQ + Comp + Meter)] ─▶ [Hardware Sink / Bus]
+[Hardware Mic] ─▶ [klang.source.mic.dsp (Denoise + Gate + Limiter)] ─▶ [klang.source.mic] ─▶ [Discord / OBS]
 ```
+
+The backend's graph snapshot **folds each insert into its virtual node**. A sink's outputs (or a source's inputs) are presented as the insert's ports, links to them are reported against the virtual node, and the internal hop is hidden. Clients and `klang-engine` therefore see one node, and linking to a presented port creates the PipeWire link on the insert. `MockPipeWire` runs the same processors directly on each virtual node.
+
+The real-time callback is `klang-pw`'s only `unsafe` code (`live/filter.rs`; `pipewire-rs` has no safe `pw_filter` wrapper). Processors reach the RT thread through a lock-free `rtrb` ring, and replaced processors travel back through a second ring to be dropped on the main loop, so nothing is freed on the RT thread.
 
 ### Threading & Lock-Free Boundary
 
