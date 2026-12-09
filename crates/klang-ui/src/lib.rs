@@ -7,9 +7,11 @@ mod mixer;
 mod patchbay;
 mod plugins;
 mod settings;
+mod settings_transfer;
 mod shell;
 mod state;
 mod theme;
+mod transfer;
 mod widgets;
 
 use cpui::Options;
@@ -24,6 +26,10 @@ pub use state::{
 pub use theme::{
     ThemeMode, dark_discord_theme, dark_theme, light_theme, slate_dark_theme, strip_accent,
     theme_by_name, theme_for_mode,
+};
+pub use transfer::{
+    ChainEdit, DEFAULT_EASYEFFECTS_PROFILE, MigrateOptions, ProfileImportDraft, ReportSection,
+    ReportTone, TransferCommand, TransferOp, TransferReport, TransferResult, TransferState,
 };
 
 /// Typed error returned by `klang-ui` window and headless rendering operations.
@@ -153,6 +159,33 @@ mod tests {
             dark_bytes, slate_bytes,
             "slate-dark theme must differ from dark"
         );
+    }
+
+    #[test]
+    fn settings_offers_backup_profile_import_and_easyeffects_migration() {
+        let mut state = UiState::demo_console();
+        state.view = ActiveView::Settings;
+        state.demo_easyeffects();
+        let mut app = KlangApp::new(state);
+        let mut target = Offscreen::new(1280.0, 2400.0, 1.0).unwrap();
+        let mut ctx = Context::new(dark_theme());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let tree = dump_tree(&ctx);
+        let has = |label: &str| tree.iter().any(|n| n.label.as_deref() == Some(label));
+        for label in [
+            "Export…",
+            "Import…",
+            "Export streaming",
+            "Import mode",
+            "Apply Bass Boost to",
+            "Migration profile name",
+            "Save effect presets",
+            "Migrate",
+        ] {
+            assert!(has(label), "missing {label:?}");
+        }
     }
 
     #[test]
