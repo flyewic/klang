@@ -150,7 +150,7 @@ Built cleanly on top of virtual/hardware nodes:
 
 | Method | Description |
 |---|---|
-| `events.subscribe` | Subscribe to push notifications by topic (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `history`, `status`, `midi`). |
+| `events.subscribe` | Subscribe to push notifications by topic (`graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `history`, `status`, `midi`, `services`). |
 | `events.unsubscribe` | Unsubscribe from one or more topics. |
 
 Each `events.notify` payload includes `revision`, `topic`, `source`, and a compact delta so clients stay in sync without polling.
@@ -175,7 +175,9 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 | `scripts.check` | Static `--!strict` lint and sandboxed dry-run load (`{ path?, source? }` -> `ScriptCheckResult`). |
 | `scripts.types` | Return canonical `klang.d.luau` type definitions (`{ filename, content }`). |
 
-### 12. `midi.*`: MIDI Devices, Bindings & Interactive MIDI Learn
+### 12. `midi.*`: MIDI Devices, Bindings & Interactive MIDI Learn (Served by `klang-control`)
+
+The `midi.*` namespace is served by `klang-control` via `services.register` (namespace `"midi"`, capability `"midi.v1"`). Clients call these methods through `klangd`'s `control.sock` transparently; if `klang-control` is not running, calls return `METHOD_NOT_FOUND` (`-32601`).
 
 | Method | Description |
 |---|---|
@@ -189,6 +191,18 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 | `midi.set_config` | Update global MIDI settings such as `idle_deadband` (`0..=16` 7-bit ticks) and persist `midi.toml` (`SetMidiConfigParams` -> `MidiState`). |
 | `midi.load_preset` | Load a built-in controller preset (e.g. `sz-minicontrol`) mapped onto current virtual channels (`{ preset }` -> `MidiState`). |
 
+### 13. `services.*`: Dynamic Service Broker & RPC Proxying
+
+External services (such as `klang-control` or Tier 1 integration plugins) can claim a non-reserved RPC namespace on `klangd`'s `control.sock`. `klangd` proxies incoming `<namespace>.*` requests over the registering service's bidirectional socket connection, advertises its capabilities in `system.hello`, and cleans up automatically on EOF or TTL lease expiry.
+
+| Method | Description |
+|---|---|
+| `services.register` | Claim a non-reserved RPC namespace with a TTL lease (`5..=300` s, default `30` s), capability flags, allowed methods, event topics, and per-call timeout (`500..=30000` ms, default `5000` ms) (`RegisterServiceParams` -> `RegisteredServiceResult`). |
+| `services.heartbeat` | Renew an active service lease on the owning connection (`{ lease_id }` -> `ServiceHeartbeatResult`). |
+| `services.unregister` | Release a service lease early and fail any in-flight proxied calls (`{ lease_id }` -> `null`). |
+| `services.list` | List all live registered services, their namespaces, capabilities, methods, topics, and lease expiry (`ServiceInfo[]`). |
+| `services.publish_event` | Broadcast an `events.notify` delta on one of the service's authorized topics (`PublishServiceEventParams` -> `null`). |
+
 ---
 
 ## Standard Error Codes
@@ -201,6 +215,9 @@ Each `events.notify` payload includes `revision`, `topic`, `source`, and a compa
 | `-32003` | `SAFETY_LIMIT` | Parameter exceeded safety guardrails (e.g. gain above ceiling) |
 | `-32004` | `PIPEWIRE_UNAVAILABLE` | Live PipeWire daemon disconnected or rejected operation |
 | `-32005` | `NOTHING_TO_UNDO` | Undo or redo stack is empty |
+| `-32006` | `SERVICE_UNAVAILABLE` | Registered external service disconnected or its lease expired mid-call |
+| `-32007` | `SERVICE_TIMEOUT` | Registered external service did not reply within its `request_timeout_ms` budget |
+| `-32008` | `NAMESPACE_CONFLICT` | Requested service namespace is reserved by `klangd` or already claimed by another live service |
 
 ---
 

@@ -210,6 +210,9 @@ pub(crate) enum Command {
         action: MidiCommand,
     },
 
+    /// List external services dynamically registered with `klangd` via `services.register`.
+    Services,
+
     /// Stream live `events.notify` push deltas from `klangd`.
     Watch {
         /// Topics to subscribe to (defaults to all topics).

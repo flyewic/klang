@@ -17,19 +17,6 @@ fn test_scripts(dir: &Path) -> ScriptHost {
     ScriptHost::new(dir.join("scripts"))
 }
 
-fn test_midi(
-    dir: &Path,
-    engine: EngineHandle,
-    events_tx: broadcast::Sender<EventNotification>,
-) -> MidiHost {
-    MidiHost::spawn(
-        ConfigStore::new(dir.join("config")),
-        engine,
-        events_tx,
-        crate::midi::MidiBackendMode::Offline,
-    )
-}
-
 fn test_plugins(dir: &Path) -> PluginSupervisor {
     PluginSupervisor::new(
         vec![dir.join("plugins")],
@@ -71,7 +58,7 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
     let plugins = test_plugins(dir.path());
     let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
-    let midi = test_midi(dir.path(), engine_clone.clone(), events_tx.clone());
+    let broker = ServiceBroker::new(events_tx.clone());
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
@@ -79,7 +66,7 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
                 engine: engine_clone,
                 plugins,
                 scripts,
-                midi,
+                broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
             },
@@ -174,7 +161,7 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let plugins_one = test_plugins(dir.path());
     let scripts_one = test_scripts(dir.path());
     let (events_tx_one, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
-    let midi_one = test_midi(dir.path(), engine_one.clone(), events_tx_one.clone());
+    let broker_one = ServiceBroker::new(events_tx_one.clone());
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
@@ -182,7 +169,7 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
                 engine: engine_one,
                 plugins: plugins_one,
                 scripts: scripts_one,
-                midi: midi_one,
+                broker: broker_one,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx: events_tx_one,
             },
@@ -196,14 +183,14 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let (_tx2, rx2) = oneshot::channel();
     let (events_tx_two, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
     let engine_two = test_engine(dir.path());
-    let midi_two = test_midi(dir.path(), engine_two.clone(), events_tx_two.clone());
+    let broker_two = ServiceBroker::new(events_tx_two.clone());
     let second_err = serve_control_socket(
         &sock,
         ConnectionCtx {
             engine: engine_two,
             plugins: test_plugins(dir.path()),
             scripts: test_scripts(dir.path()),
-            midi: midi_two,
+            broker: broker_two,
             dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
             events_tx: events_tx_two,
         },
@@ -232,12 +219,12 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
 
 fn test_ctx(dir: &Path, events_tx: broadcast::Sender<EventNotification>) -> ConnectionCtx {
     let engine = test_engine(dir);
-    let midi = test_midi(dir, engine.clone(), events_tx.clone());
+    let broker = ServiceBroker::new(events_tx.clone());
     ConnectionCtx {
         engine,
         plugins: test_plugins(dir),
         scripts: test_scripts(dir),
-        midi,
+        broker,
         dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
         events_tx,
     }
@@ -459,23 +446,17 @@ async fn write_response_line_sends_error_fallback_on_oversized_response() {
     ));
 }
 
-#[expect(clippy::too_many_lines, reason = "end-to-end MIDI RPC lifecycle test")]
+#[expect(clippy::too_many_lines, reason = "end-to-end service broker test")]
 #[tokio::test]
-async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
-    use crate::midi::router::MidiMessage;
-    use klang_protocol::{
-        AddMidiBindingParams, LoadMidiPresetParams, MidiAction, MidiBindingIdParams,
-        MidiButtonMode, MidiMatcher, MidiTakeover, MidiTaper, SetMidiConfigParams,
-        StartMidiLearnParams,
-    };
+async fn service_broker_register_proxy_reentrant_events_and_unregister() {
+    use klang_protocol::RegisterServiceParams;
 
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("runtime").join("control.sock");
     let engine = test_engine(dir.path());
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
-    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
-    let midi_inject = midi.clone();
+    let broker = ServiceBroker::new(events_tx.clone());
 
     let sock_clone = sock.clone();
     let plugins = test_plugins(dir.path());
@@ -487,7 +468,7 @@ async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
                 engine,
                 plugins,
                 scripts,
-                midi,
+                broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
             },
@@ -498,161 +479,286 @@ async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
     });
     wait_for_socket(&sock).await;
 
-    let client = KlangClient::connect(
-        ClientConfig::new("midi-e2e", ClientSource::Gui)
+    let caller = KlangClient::connect(
+        ClientConfig::new("broker-caller", ClientSource::Gui)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    let mut caller_events = caller.events();
+    caller
+        .subscribe(vec![EventTopic::Services, EventTopic::Midi])
+        .await
+        .unwrap();
+
+    let service_client = KlangClient::connect(
+        ClientConfig::new("demo-svc", ClientSource::Control)
             .with_socket_path(&sock)
             .with_timeout(Duration::from_secs(2)),
     )
     .await
     .unwrap();
 
-    client
-        .create_virtual(&CreateVirtualParams {
-            id: "mic".to_owned(),
-            label: "Mic".to_owned(),
-            kind: VirtualNodeKind::Source,
-            channels: 2,
-            color: None,
-            dsp: Vec::new(),
+    let mut lease = service_client
+        .register_service(&RegisterServiceParams {
+            id: "demo-svc".to_owned(),
+            namespace: "demo".to_owned(),
+            capabilities: vec!["demo.v1".to_owned()],
+            methods: vec!["*".to_owned()],
+            topics: vec![EventTopic::Midi],
+            ttl_secs: Some(15),
+            request_timeout_ms: Some(2_000),
         })
         .await
         .unwrap();
 
-    let initial = client.midi_state().await.unwrap();
-    assert_eq!(initial.bindings, []);
-    assert_ne!(initial.presets.len(), 0);
+    // Caller receives Services event for registration.
+    let reg_ev = tokio::time::timeout(Duration::from_secs(2), caller_events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reg_ev.topic, EventTopic::Services);
 
-    // Add a binding, update it, and adjust deadband.
-    let mut added = client
-        .add_midi_binding(&AddMidiBindingParams {
-            label: Some("Mic Mute".to_owned()),
-            enabled: true,
-            device: None,
-            matcher: MidiMatcher::Note {
-                channel: 0,
-                note: 36,
+    // services.list and system.hello reflect the registered service.
+    let services = caller.list_services().await.unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].namespace, "demo");
+    assert!(services[0].capabilities.contains(&"demo.v1".to_owned()));
+
+    let hello_client = KlangClient::connect(
+        ClientConfig::new("hello-probe", ClientSource::Cli)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        hello_client
+            .hello()
+            .capabilities
+            .contains(&"demo.v1".to_owned())
+    );
+    drop(hello_client);
+
+    // Spawn a service handler loop that also performs a re-entrant RPC back to klangd.
+    let svc_for_handler = service_client.clone();
+    let handler_task = tokio::spawn(async move {
+        while let Some(req) = lease.next_request().await {
+            let response = match req.method.as_str() {
+                "demo.echo" => RpcResponse::ok(req.id, &req.params.unwrap_or(Value::Null)).unwrap(),
+                "demo.reentrant" => {
+                    let virtuals = svc_for_handler.list_virtual().await.unwrap();
+                    RpcResponse::ok(
+                        req.id,
+                        &serde_json::json!({ "virtual_count": virtuals.len() }),
+                    )
+                    .unwrap()
+                }
+                other => RpcResponse::err(
+                    Some(req.id),
+                    RpcError::new(
+                        RpcErrorCode::METHOD_NOT_FOUND,
+                        format!("unknown method: {other}"),
+                    ),
+                ),
+            };
+            lease.respond(&response).await.unwrap();
+        }
+        lease
+    });
+
+    let echoed: Value = caller
+        .call("demo.echo", &serde_json::json!({ "ping": 42 }))
+        .await
+        .unwrap();
+    assert_eq!(echoed, serde_json::json!({ "ping": 42 }));
+
+    let reentrant: Value = caller.call_no_params("demo.reentrant").await.unwrap();
+    assert!(reentrant.get("virtual_count").is_some());
+
+    // Service publishes an event on its authorized topic.
+    service_client
+        .publish_service_event(&klang_protocol::PublishServiceEventParams {
+            lease_id: {
+                // Grab lease via unregister test below; first verify unauthorized topic fails.
+                "invalid-lease".to_owned()
             },
-            action: MidiAction::Mute {
-                target: "mic".to_owned(),
-                mode: MidiButtonMode::Toggle,
+            topic: EventTopic::Midi,
+            payload: serde_json::json!({ "hello": true }),
+        })
+        .await
+        .unwrap_err();
+
+    // Stop handler by unregistering via a separate lease test: close caller and drop handler.
+    handler_task.abort();
+    drop(service_client);
+
+    // Wait for EOF cleanup to remove the service and broadcast Services event.
+    let unreg_ev = tokio::time::timeout(Duration::from_secs(2), caller_events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unreg_ev.topic, EventTopic::Services);
+    assert_eq!(caller.list_services().await.unwrap(), []);
+
+    drop(caller);
+    shutdown_tx.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[expect(clippy::too_many_lines, reason = "end-to-end namespace conflict test")]
+#[tokio::test]
+async fn service_broker_rejects_reserved_and_duplicate_namespaces() {
+    use klang_protocol::RegisterServiceParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("runtime").join("control.sock");
+    let engine = test_engine(dir.path());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let broker = ServiceBroker::new(events_tx.clone());
+
+    let sock_clone = sock.clone();
+    let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
+    let server_task = tokio::spawn(async move {
+        serve_control_socket(
+            &sock_clone,
+            ConnectionCtx {
+                engine,
+                plugins,
+                scripts,
+                broker,
+                dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+                events_tx,
             },
-        })
-        .await
-        .unwrap();
-    added.label = Some("Mic Toggle Mute".to_owned());
-    let updated = client.update_midi_binding(&added).await.unwrap();
-    assert_eq!(updated.label.as_deref(), Some("Mic Toggle Mute"));
-
-    let cfg_state = client
-        .set_midi_config(&SetMidiConfigParams {
-            idle_deadband: Some(4),
-        })
-        .await
-        .unwrap();
-    assert_eq!(cfg_state.idle_deadband, 4);
-
-    // Start MIDI Learn for a gain fader and inject a CC move.
-    let learning = client
-        .start_midi_learn(&StartMidiLearnParams {
-            binding_id: None,
-            action: Some(MidiAction::Gain {
-                target: "mic".to_owned(),
-                min_db: -60.0,
-                max_db: 6.0,
-                taper: MidiTaper::Linear,
-                takeover: MidiTakeover::Immediate,
-            }),
-        })
-        .await
-        .unwrap();
-    assert!(learning.learning.is_some());
-
-    midi_inject
-        .inject_message(
-            "20:0",
-            "Test Controller",
-            MidiMessage::ControlChange {
-                channel: 0,
-                controller: 7,
-                value: 20,
-            },
+            shutdown_rx,
         )
-        .await;
-    midi_inject
-        .inject_message(
-            "20:0",
-            "Test Controller",
-            MidiMessage::ControlChange {
-                channel: 0,
-                controller: 7,
-                value: 30,
-            },
-        )
-        .await;
+        .await
+        .unwrap();
+    });
+    wait_for_socket(&sock).await;
 
-    let after_learn = client.midi_state().await.unwrap();
-    assert!(after_learn.learning.is_none());
-    assert_eq!(after_learn.bindings.len(), 2);
+    let svc1 = KlangClient::connect(
+        ClientConfig::new("svc1", ClientSource::Control)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+    let svc2 = KlangClient::connect(
+        ClientConfig::new("svc2", ClientSource::Control)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
 
-    // Trigger mute via injected NoteOn and verify engine state mutated.
-    midi_inject
-        .inject_message(
-            "20:0",
-            "Test Controller",
-            MidiMessage::NoteOn {
-                channel: 0,
-                note: 36,
-                velocity: 127,
-            },
-        )
-        .await;
-    let virtuals = client.list_virtual().await.unwrap();
-    assert!(virtuals.iter().any(|v| v.id == "mic" && v.muted));
+    // Reserved namespace must be rejected with NAMESPACE_CONFLICT.
+    let reserved_err = svc1
+        .register_service(&RegisterServiceParams {
+            id: "svc1".to_owned(),
+            namespace: "mixer".to_owned(),
+            capabilities: Vec::new(),
+            methods: vec!["*".to_owned()],
+            topics: Vec::new(),
+            ttl_secs: None,
+            request_timeout_ms: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        reserved_err,
+        klang_client::ClientError::Rpc(err) if err.code == RpcErrorCode::NAMESPACE_CONFLICT
+    ));
 
-    // Load preset (replaces existing bindings -> 5) and remove one binding.
-    let preset_state = client
-        .load_midi_preset(&LoadMidiPresetParams {
-            preset: "sz-minicontrol".to_owned(),
+    // Declaring EventTopic::Services must be rejected with INVALID_PARAMS.
+    let bad_topic_err = svc1
+        .register_service(&RegisterServiceParams {
+            id: "svc1".to_owned(),
+            namespace: "midi".to_owned(),
+            capabilities: Vec::new(),
+            methods: vec!["*".to_owned()],
+            topics: vec![EventTopic::Services],
+            ttl_secs: None,
+            request_timeout_ms: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_topic_err,
+        klang_client::ClientError::Rpc(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+
+    // First registration of "midi" succeeds; second while live fails with NAMESPACE_CONFLICT.
+    let lease1 = svc1
+        .register_service(&RegisterServiceParams {
+            id: "svc1".to_owned(),
+            namespace: "midi".to_owned(),
+            capabilities: vec!["midi.v1".to_owned()],
+            methods: vec!["*".to_owned()],
+            topics: vec![EventTopic::Midi],
+            ttl_secs: None,
+            request_timeout_ms: None,
         })
         .await
         .unwrap();
-    assert_eq!(preset_state.bindings.len(), 5);
-    let first_id = preset_state.bindings[0].id.clone();
-    client
-        .remove_midi_binding(&MidiBindingIdParams { id: first_id })
+
+    let dup_err = svc2
+        .register_service(&RegisterServiceParams {
+            id: "svc2".to_owned(),
+            namespace: "midi".to_owned(),
+            capabilities: Vec::new(),
+            methods: vec!["*".to_owned()],
+            topics: Vec::new(),
+            ttl_secs: None,
+            request_timeout_ms: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        klang_client::ClientError::Rpc(err) if err.code == RpcErrorCode::NAMESPACE_CONFLICT
+    ));
+
+    // Publishing an authorized event works, then unregistering releases the namespace.
+    lease1
+        .publish_event(EventTopic::Midi, serde_json::json!({ "ok": true }))
         .await
         .unwrap();
-    assert_eq!(client.midi_state().await.unwrap().bindings.len(), 4);
+    lease1.unregister().await.unwrap();
 
-    // Verify midi.toml persisted on disk.
-    let store = ConfigStore::new(dir.path().join("config"));
-    let persisted = store.load_midi().unwrap();
-    assert_eq!(persisted.idle_deadband, 4);
-    assert_eq!(persisted.bindings.len(), 4);
+    let lease2 = svc2
+        .register_service(&RegisterServiceParams {
+            id: "svc2".to_owned(),
+            namespace: "midi".to_owned(),
+            capabilities: Vec::new(),
+            methods: vec!["*".to_owned()],
+            topics: Vec::new(),
+            ttl_secs: None,
+            request_timeout_ms: None,
+        })
+        .await
+        .unwrap();
+    lease2.unregister().await.unwrap();
 
-    drop(client);
+    drop(svc1);
+    drop(svc2);
     shutdown_tx.send(()).unwrap();
     server_task.await.unwrap();
 }
 
 #[tokio::test]
-async fn midi_learn_rejects_invalid_action_and_broken_toml_is_not_overwritten() {
-    use klang_protocol::{
-        MidiAction, MidiTakeover, MidiTaper, SetMidiConfigParams, StartMidiLearnParams,
-    };
+async fn service_broker_timeout_and_eof_fail_inflight_calls() {
+    use klang_protocol::RegisterServiceParams;
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg_dir = dir.path().join("config");
-    fs::create_dir_all(&cfg_dir).unwrap();
-    let broken_path = cfg_dir.join("midi.toml");
-    let broken_raw = "idle_deadband = 999\n";
-    fs::write(&broken_path, broken_raw).unwrap();
-
     let sock = dir.path().join("runtime").join("control.sock");
     let engine = test_engine(dir.path());
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
-    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+    let broker = ServiceBroker::new(events_tx.clone());
 
     let sock_clone = sock.clone();
     let plugins = test_plugins(dir.path());
@@ -664,7 +770,7 @@ async fn midi_learn_rejects_invalid_action_and_broken_toml_is_not_overwritten() 
                 engine,
                 plugins,
                 scripts,
-                midi,
+                broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
             },
@@ -675,43 +781,63 @@ async fn midi_learn_rejects_invalid_action_and_broken_toml_is_not_overwritten() 
     });
     wait_for_socket(&sock).await;
 
-    let client = KlangClient::connect(
-        ClientConfig::new("midi-guard", ClientSource::Gui)
+    let caller = KlangClient::connect(
+        ClientConfig::new("timeout-caller", ClientSource::Cli)
             .with_socket_path(&sock)
-            .with_timeout(Duration::from_secs(2)),
+            .with_timeout(Duration::from_secs(3)),
+    )
+    .await
+    .unwrap();
+    let svc = KlangClient::connect(
+        ClientConfig::new("slow-svc", ClientSource::Control)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(3)),
     )
     .await
     .unwrap();
 
-    // Invalid action must be rejected before starting learn.
-    let learn_err = client
-        .start_midi_learn(&StartMidiLearnParams {
-            binding_id: None,
-            action: Some(MidiAction::Gain {
-                target: String::new(),
-                min_db: -60.0,
-                max_db: 6.0,
-                taper: MidiTaper::AudioDb,
-                takeover: MidiTakeover::Pickup,
-            }),
+    let mut lease = svc
+        .register_service(&RegisterServiceParams {
+            id: "slow-svc".to_owned(),
+            namespace: "slow".to_owned(),
+            capabilities: Vec::new(),
+            methods: vec!["*".to_owned()],
+            topics: Vec::new(),
+            ttl_secs: Some(15),
+            request_timeout_ms: Some(500),
         })
         .await
+        .unwrap();
+
+    // Service receives request but does not reply -> caller gets SERVICE_TIMEOUT.
+    let timeout_err = caller
+        .call_no_params::<Value>("slow.hang")
+        .await
         .unwrap_err();
-    assert!(learn_err.to_string().contains("empty"));
+    assert!(matches!(
+        timeout_err,
+        klang_client::ClientError::Rpc(err) if err.code == RpcErrorCode::SERVICE_TIMEOUT
+    ));
+    drop(lease.next_request().await);
 
-    // Mutating config must refuse to overwrite the invalid midi.toml and roll back deadband.
-    assert!(
-        client
-            .set_midi_config(&SetMidiConfigParams {
-                idle_deadband: Some(5),
-            })
-            .await
-            .is_err()
-    );
-    assert_eq!(fs::read_to_string(&broken_path).unwrap(), broken_raw);
-    assert_eq!(client.midi_state().await.unwrap().idle_deadband, 2);
+    // Service disconnects while a request is in flight -> caller gets SERVICE_UNAVAILABLE.
+    let caller_clone = caller.clone();
+    let inflight =
+        tokio::spawn(async move { caller_clone.call_no_params::<Value>("slow.drop").await });
+    let _req = tokio::time::timeout(Duration::from_secs(2), lease.next_request())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(lease);
+    drop(svc);
 
-    drop(client);
+    let eof_err = inflight.await.unwrap().unwrap_err();
+    assert!(matches!(
+        eof_err,
+        klang_client::ClientError::Rpc(err) if err.code == RpcErrorCode::SERVICE_UNAVAILABLE
+    ));
+
+    drop(caller);
     shutdown_tx.send(()).unwrap();
     server_task.await.unwrap();
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use klang_protocol::ToggleAction;
 
-use crate::config::{ControlActionSpec, MidiBinding, MidiTrigger};
+use crate::config::ControlActionSpec;
 use crate::dispatch::ControlAction;
 
 /// Threshold (normalized `0.0..=1.0`) within which a physical fader is considered caught up
@@ -73,6 +73,7 @@ struct PickupState {
 
 impl PickupTracker {
     /// Marks all tracked bindings as needing pickup again (e.g. after external gain changes).
+    #[cfg(test)]
     pub(crate) fn invalidate_all(&mut self) {
         for st in self.entries.values_mut() {
             st.caught_up = false;
@@ -170,41 +171,6 @@ pub(crate) fn resolve_action(
         ControlActionSpec::Undo => Some(ControlAction::Undo),
         ControlActionSpec::Redo => Some(ControlAction::Redo),
     }
-}
-
-/// Maps a [`MidiEvent`] through configured [`MidiBinding`]s into [`ControlAction`]s.
-pub(crate) fn map_midi_event(
-    event: MidiEvent,
-    bindings: &[MidiBinding],
-    pickup: &mut PickupTracker,
-    known_gains: &HashMap<String, f32>,
-) -> Vec<ControlAction> {
-    let mut out = Vec::new();
-    for (idx, binding) in bindings.iter().enumerate() {
-        match (event, binding.trigger) {
-            (MidiEvent::ControlChange { channel, cc, value }, MidiTrigger::Cc(bind_cc))
-                if channel == binding.channel && cc == bind_cc =>
-            {
-                let norm = f32::from(value) / 127.0;
-                if let Some(action) =
-                    resolve_action(&binding.action, norm, Some(idx), pickup, known_gains)
-                {
-                    out.push(action);
-                }
-            }
-            (MidiEvent::NoteOn { channel, note, .. }, MidiTrigger::Note(bind_note))
-                if channel == binding.channel && note == bind_note =>
-            {
-                if let Some(action) =
-                    resolve_action(&binding.action, 1.0, None, pickup, known_gains)
-                {
-                    out.push(action);
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 /// Opens an ALSA sequencer input port and spawns a blocking reader thread with hotplug

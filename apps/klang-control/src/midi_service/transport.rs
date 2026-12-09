@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::midi::router::MidiMessage;
+use crate::midi_service::router::MidiMessage;
 
 /// A discovered hardware or virtual MIDI input port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +58,7 @@ pub(crate) fn spawn_alsa_transport(
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<Vec<RawMidiPort>, String>>(1);
 
     let join = std::thread::Builder::new()
-        .name("klangd-midi".to_owned())
+        .name("klang-control-midi".to_owned())
         .spawn(move || run_alsa_loop(initial_enabled, &event_tx, &cmd_rx, &ready_tx))
         .map_err(|err| format!("spawning ALSA MIDI thread: {err}"))?;
 
@@ -86,7 +86,7 @@ pub(crate) fn spawn_alsa_transport(
     _initial_enabled: Vec<String>,
     _event_tx: tokio_mpsc::UnboundedSender<MidiTransportEvent>,
 ) -> Result<(MidiTransportHandle, Vec<RawMidiPort>), String> {
-    Err("klangd built without `alsa-midi` feature".to_owned())
+    Err("klang-control built without `alsa-midi` feature".to_owned())
 }
 
 #[cfg(feature = "alsa-midi")]
@@ -114,7 +114,7 @@ fn run_alsa_loop(
             return;
         }
     };
-    if let Ok(name) = CString::new("klangd")
+    if let Ok(name) = CString::new("klang-control")
         && let Err(err) = seq.set_client_name(&name)
     {
         debug!(error = %err, "failed to set ALSA MIDI client name");
@@ -134,7 +134,7 @@ fn run_alsa_loop(
     info!(
         client = my_client,
         port = my_port,
-        "klangd ALSA MIDI sequencer ready"
+        "klang-control ALSA MIDI sequencer ready"
     );
 
     // Subscribe to System Announce (0:1) for MIDI port hotplug notifications.

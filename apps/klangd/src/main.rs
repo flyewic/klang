@@ -1,7 +1,7 @@
 //! `klangd` headless PipeWire audio routing and real-time DSP daemon.
 
+mod broker;
 mod engine_actor;
-mod midi;
 mod plugins;
 mod scripts;
 mod server;
@@ -94,7 +94,6 @@ async fn main() -> Result<()> {
     };
 
     let config_root = store.root().to_path_buf();
-    let midi_store = store.clone();
     let dsp_host: Arc<dyn klang_dsp::ExternalPluginHost> =
         Arc::new(klang_plugin_host::NativePluginHost::new());
     let engine = build_engine(
@@ -145,12 +144,7 @@ async fn main() -> Result<()> {
     });
 
     let (events_tx, _) = broadcast::channel::<EventNotification>(server::EVENT_BROADCAST_CAPACITY);
-    let midi_mode = if args.mock {
-        midi::MidiBackendMode::Offline
-    } else {
-        midi::MidiBackendMode::LiveAlsa
-    };
-    let midi_host = midi::MidiHost::spawn(midi_store, engine.clone(), events_tx.clone(), midi_mode);
+    let broker = broker::ServiceBroker::new(events_tx.clone());
     let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone(), events_tx.clone()));
 
     let result = server::serve_control_socket(
@@ -159,7 +153,7 @@ async fn main() -> Result<()> {
             engine: engine.clone(),
             plugins,
             scripts,
-            midi: midi_host,
+            broker,
             dsp_host,
             events_tx,
         },

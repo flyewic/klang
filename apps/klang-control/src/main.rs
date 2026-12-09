@@ -5,6 +5,7 @@
 mod config;
 mod dispatch;
 mod midi;
+mod midi_service;
 mod osc;
 
 use std::collections::HashMap;
@@ -16,10 +17,9 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use clap::Parser;
 use klang_client::{ClientConfig, KlangClient};
+use klang_config::ConfigStore;
 use klang_protocol::{ClientSource, default_control_socket_path};
-use tokio::sync::mpsc;
-#[cfg(feature = "alsa-midi")]
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -27,7 +27,8 @@ const ACTION_CHANNEL_CAPACITY: usize = 256;
 
 use crate::config::{ConfigPresence, default_control_config_path, load_config};
 use crate::dispatch::{ControlAction, GainCache, run_dispatcher, send_action};
-use crate::midi::{PickupTracker, map_midi_event, resolve_action};
+use crate::midi::{PickupTracker, resolve_action};
+use crate::midi_service::{MidiBackendMode, run_midi_service};
 
 /// External MIDI, OSC, and hotkey control-surface bridge for `klangd`.
 #[derive(Debug, Parser)]
@@ -41,9 +42,13 @@ struct Args {
     #[arg(long)]
     socket: Option<PathBuf>,
 
-    /// Path to `control.toml` mapping config.
+    /// Path to `control.toml` mapping config (OSC and hotkeys).
     #[arg(long)]
     config: Option<PathBuf>,
+
+    /// Override Klang config directory (where `midi.toml` is stored).
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
 
     /// Override OSC UDP bind address (e.g. `127.0.0.1:9000`).
     #[arg(long)]
@@ -99,51 +104,36 @@ async fn main() -> Result<()> {
     let (action_tx, action_rx) = mpsc::channel::<ControlAction>(ACTION_CHANNEL_CAPACITY);
     let gain_cache = Arc::new(GainCache::default());
 
-    #[cfg(feature = "alsa-midi")]
-    if !args.no_midi {
-        let (midi_tx, mut midi_rx) = mpsc::unbounded_channel();
-        match midi::spawn_alsa_midi_listener(midi_tx) {
-            Ok(_handle) => {
-                let bindings = cfg.midi.clone();
-                let learn = args.learn;
-                let cache = Arc::clone(&gain_cache);
-                let tx = action_tx.clone();
-                tokio::spawn(async move {
-                    let mut pickup = PickupTracker::default();
-                    let mut seen_epoch = 0_u64;
-                    while let Some(ev) = midi_rx.recv().await {
-                        if learn {
-                            let mut out = std::io::stdout().lock();
-                            drop(writeln!(out, "{}", ev.describe()));
-                            continue;
-                        }
-                        let (epoch, snapshot) = cache.snapshot();
-                        if epoch != seen_epoch {
-                            pickup.invalidate_all();
-                            seen_epoch = epoch;
-                        }
-                        for act in map_midi_event(ev, &bindings, &mut pickup, &snapshot) {
-                            match tx.try_send(act) {
-                                Ok(()) => {}
-                                Err(TrySendError::Full(_)) => {
-                                    warn!("action queue full; dropping MIDI action");
-                                }
-                                Err(TrySendError::Closed(_)) => return,
-                            }
-                        }
-                    }
-                });
-            }
-            Err(err) if args.learn => return Err(err),
-            Err(err) => warn!(error = %err, "ALSA MIDI disabled"),
+    if args.learn {
+        #[cfg(feature = "alsa-midi")]
+        {
+            let (midi_tx, mut midi_rx) = mpsc::unbounded_channel();
+            let _handle = midi::spawn_alsa_midi_listener(midi_tx)?;
+            tokio::spawn(async move {
+                while let Some(ev) = midi_rx.recv().await {
+                    let mut out = std::io::stdout().lock();
+                    drop(writeln!(out, "{}", ev.describe()));
+                }
+            });
+            info!("MIDI Learn active: move a fader or press a pad (Ctrl+C to exit)");
+            drop(tokio::signal::ctrl_c().await);
+            return Ok(());
         }
+        #[cfg(not(feature = "alsa-midi"))]
+        unreachable!();
     }
 
-    if args.learn {
-        info!("MIDI Learn active: move a fader or press a pad (Ctrl+C to exit)");
-        drop(tokio::signal::ctrl_c().await);
-        return Ok(());
-    }
+    let (midi_shutdown_tx, midi_shutdown_rx) = oneshot::channel();
+    let midi_task = if args.no_midi {
+        drop(midi_shutdown_rx);
+        None
+    } else {
+        let store = resolve_config_store(args.config_dir);
+        let midi_sock = socket_path.clone();
+        Some(tokio::spawn(async move {
+            run_midi_service(midi_sock, store, MidiBackendMode::Live, midi_shutdown_rx).await;
+        }))
+    };
 
     if !args.no_osc && cfg.osc.enabled {
         let bind_addr = args.osc_bind.unwrap_or(cfg.osc.bind);
@@ -169,7 +159,23 @@ async fn main() -> Result<()> {
             info!("klang-control shutting down");
         }
     }
+    let _sent = midi_shutdown_tx.send(());
+    if let Some(task) = midi_task {
+        drop(task.await);
+    }
     Ok(())
+}
+
+fn resolve_config_store(cli_dir: Option<PathBuf>) -> ConfigStore {
+    let dir = cli_dir.filter(|p| !p.as_os_str().is_empty()).or_else(|| {
+        std::env::var_os("KLANG_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    });
+    match dir {
+        Some(path) => ConfigStore::new(path),
+        None => ConfigStore::default_location(),
+    }
 }
 
 fn resolve_socket_path(cli_socket: Option<PathBuf>) -> PathBuf {

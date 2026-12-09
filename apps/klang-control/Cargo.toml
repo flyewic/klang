@@ -15,8 +15,10 @@ alsa = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 klang-client.workspace = true
+klang-config.workspace = true
 klang-protocol.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true

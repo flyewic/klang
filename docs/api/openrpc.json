@@ -779,6 +779,11 @@
             "const": "midi",
             "description": "MIDI devices, bindings, learn state, or live input changed.",
             "type": "string"
+          },
+          {
+            "const": "services",
+            "description": "Registered external services or capabilities changed.",
+            "type": "string"
           }
         ]
       },
@@ -1848,6 +1853,40 @@
         ],
         "type": "object"
       },
+      "RegisteredServiceResult": {
+        "description": "Result returned by `services.register`.",
+        "properties": {
+          "expires_at_ms": {
+            "description": "Unix epoch timestamp in milliseconds when this lease expires unless renewed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lease_id": {
+            "description": "Opaque lease identifier bound to the registering socket connection.",
+            "type": "string"
+          },
+          "request_timeout_ms": {
+            "description": "Effective per-call proxy timeout in milliseconds.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ttl_secs": {
+            "description": "Effective lease TTL in seconds.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lease_id",
+          "ttl_secs",
+          "request_timeout_ms",
+          "expires_at_ms"
+        ],
+        "type": "object"
+      },
       "Revision": {
         "description": "Monotonically increasing authoritative state revision owned by `klangd`.",
         "format": "uint64",
@@ -1992,6 +2031,82 @@
         "required": [
           "filename",
           "content"
+        ],
+        "type": "object"
+      },
+      "ServiceHeartbeatResult": {
+        "description": "Result returned by `services.heartbeat`.",
+        "properties": {
+          "expires_at_ms": {
+            "description": "Updated Unix epoch timestamp in milliseconds when the lease expires.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lease_id": {
+            "description": "Lease identifier that was renewed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "lease_id",
+          "expires_at_ms"
+        ],
+        "type": "object"
+      },
+      "ServiceInfo": {
+        "description": "Public summary of a live registered service returned by `services.list`.",
+        "properties": {
+          "capabilities": {
+            "default": [],
+            "description": "Advertised capability flags.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "connected_at_ms": {
+            "description": "Unix epoch timestamp in milliseconds when the service registered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at_ms": {
+            "description": "Unix epoch timestamp in milliseconds when the current lease expires.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Service identifier slug.",
+            "type": "string"
+          },
+          "methods": {
+            "default": [],
+            "description": "Allowed methods in this namespace (or `[\"*\"]`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "namespace": {
+            "description": "Claimed RPC namespace.",
+            "type": "string"
+          },
+          "topics": {
+            "default": [],
+            "description": "Event topics this service may publish.",
+            "items": {
+              "$ref": "#/components/schemas/EventTopic"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "namespace",
+          "connected_at_ms",
+          "expires_at_ms"
         ],
         "type": "object"
       },
@@ -4455,6 +4570,217 @@
       "tags": [
         {
           "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "services.register",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Capability flags advertised in `services.list` and `system.hello` (e.g. `[\"midi.v1\"]`).",
+          "name": "capabilities",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Service identifier slug (e.g. `\"klang-control\"`, `\"obs-bridge\"`).",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Allowed method names under `<namespace>.*` (or `[\"*\"]` to accept any method in the namespace).",
+          "name": "methods",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "RPC namespace owned by this service (lowercase slug, no dots, e.g. `\"midi\"`).",
+          "name": "namespace",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional per-call proxy timeout in milliseconds (`500..=30000`, default `5000`).",
+          "name": "request_timeout_ms",
+          "required": false,
+          "schema": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Event topics this service is allowed to publish via `services.publish_event`.",
+          "name": "topics",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/EventTopic"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Optional lease TTL in seconds (`5..=300`, default `30`).",
+          "name": "ttl_secs",
+          "required": false,
+          "schema": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RegisteredServiceResult"
+        }
+      },
+      "summary": "Register an external service namespace and capability set on the current control.sock connection.",
+      "tags": [
+        {
+          "name": "services"
+        }
+      ]
+    },
+    {
+      "name": "services.heartbeat",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Lease identifier returned by `services.register`.",
+          "name": "lease_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ServiceHeartbeatResult"
+        }
+      },
+      "summary": "Renew the lease TTL for an active registered service.",
+      "tags": [
+        {
+          "name": "services"
+        }
+      ]
+    },
+    {
+      "name": "services.unregister",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Lease identifier returned by `services.register`.",
+          "name": "lease_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Release a registered service namespace cleanly before disconnecting.",
+      "tags": [
+        {
+          "name": "services"
+        }
+      ]
+    },
+    {
+      "name": "services.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ServiceInfo"
+          },
+          "title": "Array_of_ServiceInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List currently registered external services and their advertised capabilities.",
+      "tags": [
+        {
+          "name": "services"
+        }
+      ]
+    },
+    {
+      "name": "services.publish_event",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Active lease identifier proving ownership of the topic.",
+          "name": "lease_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Arbitrary JSON event payload.",
+          "name": "payload",
+          "required": false,
+          "schema": {
+            "default": null
+          }
+        },
+        {
+          "description": "Event topic to broadcast to subscribers.",
+          "name": "topic",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/EventTopic"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Publish an event notification on a topic owned by a registered service.",
+      "tags": [
+        {
+          "name": "services"
         }
       ]
     }

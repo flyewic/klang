@@ -9,34 +9,38 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail};
 use klang_dsp::ExternalPluginHost;
 use klang_protocol::{
-    ClientSource, EventNotification, EventTopic, HelloParams, MAX_LINE_BYTES, RpcError,
-    RpcErrorCode, RpcNotification, RpcRequest, RpcResponse, SubscribeParams, default_runtime_dir,
-    encode_line, methods::method,
+    ClientSource, EventNotification, EventTopic, HelloParams, HelloResult, MAX_LINE_BYTES,
+    RpcError, RpcErrorCode, RpcNotification, RpcOutcome, RpcRequest, RpcResponse, SubscribeParams,
+    WireMessage, default_runtime_dir, encode_line, methods::method,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
+use crate::broker::{LEASE_SWEEP_INTERVAL, ServiceBroker};
 use crate::engine_actor::EngineHandle;
-use crate::midi::MidiHost;
 use crate::plugins::PluginSupervisor;
 use crate::scripts::ScriptHost;
 
 pub(crate) const EVENT_BROADCAST_CAPACITY: usize = 256;
+const CONNECTION_WRITER_CAPACITY: usize = 64;
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub(crate) struct ConnectionCtx {
     pub(crate) engine: EngineHandle,
     pub(crate) plugins: PluginSupervisor,
     pub(crate) scripts: ScriptHost,
-    pub(crate) midi: MidiHost,
+    pub(crate) broker: ServiceBroker,
     pub(crate) dsp_host: Arc<dyn ExternalPluginHost>,
     pub(crate) events_tx: broadcast::Sender<EventNotification>,
 }
@@ -82,6 +86,17 @@ pub(crate) async fn serve_control_socket(
         }
     });
 
+    let sweep_broker = ctx.broker.clone();
+    let sweep_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(LEASE_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            sweep_broker.sweep_expired();
+        }
+    });
+
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
@@ -104,8 +119,8 @@ pub(crate) async fn serve_control_socket(
         }
     }
 
+    sweep_task.abort();
     script_task.abort();
-    ctx.midi.shutdown().await;
     ctx.plugins.shutdown_all().await;
     ctx.engine.shutdown().await;
     if socket_path.exists() {
@@ -197,8 +212,23 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
 }
 
 async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    let (writer_tx, mut writer_rx) = mpsc::channel::<WireMessage>(CONNECTION_WRITER_CAPACITY);
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = writer_rx.recv().await {
+            let res = match &msg {
+                WireMessage::Response(resp) => write_response_line(&mut write_half, resp).await,
+                WireMessage::Request(req) => write_json_line(&mut write_half, req).await,
+                WireMessage::Notification(notif) => write_json_line(&mut write_half, notif).await,
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+    });
+
     let mut events_rx = ctx.events_tx.subscribe();
     let mut subscribed: HashSet<EventTopic> = HashSet::new();
     let mut client_source = ClientSource::Script;
@@ -212,7 +242,7 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
                 None,
                 RpcError::new(RpcErrorCode::INVALID_REQUEST, "message exceeds 4 MiB limit"),
             );
-            drop(write_json_line(&mut write_half, &resp).await);
+            drop(writer_tx.send(WireMessage::Response(resp)).await);
             break;
         }
 
@@ -233,20 +263,27 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
                                 None,
                                 RpcError::new(RpcErrorCode::INVALID_REQUEST, "message exceeds 4 MiB limit"),
                             );
-                            drop(write_json_line(&mut write_half, &resp).await);
+                            drop(writer_tx.send(WireMessage::Response(resp)).await);
                             break;
                         }
 
-                        let response = process_line(
+                        let action = handle_incoming_line(
                             &buf,
+                            conn_id,
+                            &writer_tx,
                             &ctx,
                             &mut client_source,
                             &mut subscribed,
                         )
                         .await;
                         buf.clear();
-                        if write_response_line(&mut write_half, &response).await.is_err() {
-                            break;
+                        match action {
+                            LineAction::None => {}
+                            LineAction::Respond(response) => {
+                                if writer_tx.send(WireMessage::Response(response)).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -255,7 +292,7 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
                 match event_res {
                     Ok(event) if subscribed.contains(&event.topic) => {
                         if let Ok(notif) = RpcNotification::new(method::EVENTS_NOTIFY, &event)
-                            && write_json_line(&mut write_half, &notif).await.is_err()
+                            && writer_tx.send(WireMessage::Notification(notif)).await.is_err()
                         {
                             break;
                         }
@@ -272,46 +309,128 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
             }
         }
     }
+
+    ctx.broker.disconnect(conn_id);
+    drop(writer_tx);
+    drop(writer_task.await);
 }
 
+enum LineAction {
+    None,
+    Respond(RpcResponse),
+}
+
+async fn handle_incoming_line(
+    buf: &[u8],
+    conn_id: u64,
+    writer_tx: &mpsc::Sender<WireMessage>,
+    ctx: &ConnectionCtx,
+    client_source: &mut ClientSource,
+    subscribed: &mut HashSet<EventTopic>,
+) -> LineAction {
+    let Ok(line) = std::str::from_utf8(buf) else {
+        return LineAction::Respond(RpcResponse::err(
+            None,
+            RpcError::new(RpcErrorCode::PARSE_ERROR, "invalid UTF-8"),
+        ));
+    };
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let raw_json: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(err) => {
+            return LineAction::Respond(RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::PARSE_ERROR, err.to_string()),
+            ));
+        }
+    };
+
+    // If this connection is a registered service replying to a proxied request, deliver the
+    // response immediately without blocking the reader loop.
+    if raw_json.get("method").is_none()
+        && (raw_json.get("result").is_some() || raw_json.get("error").is_some())
+        && let Ok(resp) = serde_json::from_value::<RpcResponse>(raw_json.clone())
+        && resp.validate().is_ok()
+    {
+        ctx.broker.complete_response(conn_id, resp);
+        return LineAction::None;
+    }
+
+    let req: RpcRequest = match serde_json::from_value(raw_json) {
+        Ok(req) => req,
+        Err(err) => {
+            return LineAction::Respond(RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+            ));
+        }
+    };
+    if let Err(err) = req.validate() {
+        return LineAction::Respond(RpcResponse::err(
+            Some(req.id),
+            RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+        ));
+    }
+
+    if ServiceBroker::handles_method(&req.method) {
+        return LineAction::Respond(ctx.broker.handle_request(
+            conn_id,
+            *client_source,
+            writer_tx,
+            &req,
+        ));
+    }
+
+    // Spawn proxied service calls so neither the caller nor a re-entrant service stalls this
+    // connection's reader loop.
+    if is_proxied_namespace(&req.method, &ctx.broker) {
+        let broker = ctx.broker.clone();
+        let reply_tx = writer_tx.clone();
+        tokio::spawn(async move {
+            let resp = broker.proxy_if_registered(&req).await.unwrap_or_else(|| {
+                RpcResponse::err(
+                    Some(req.id),
+                    RpcError::new(
+                        RpcErrorCode::SERVICE_UNAVAILABLE,
+                        "registered service disconnected before dispatch",
+                    ),
+                )
+            });
+            drop(reply_tx.send(WireMessage::Response(resp)).await);
+        });
+        return LineAction::None;
+    }
+
+    LineAction::Respond(dispatch_builtin_request(req, ctx, client_source, subscribed).await)
+}
+
+fn is_proxied_namespace(method_name: &str, broker: &ServiceBroker) -> bool {
+    let Some((ns, _)) = method_name.split_once('.') else {
+        return false;
+    };
+    broker.has_namespace(ns)
+}
+
+#[cfg(test)]
 async fn process_line(
     buf: &[u8],
     ctx: &ConnectionCtx,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
 ) -> RpcResponse {
-    let Ok(line) = std::str::from_utf8(buf) else {
-        return RpcResponse::err(
-            None,
-            RpcError::new(RpcErrorCode::PARSE_ERROR, "invalid UTF-8"),
-        );
-    };
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let raw_json: Value = match serde_json::from_str(trimmed) {
-        Ok(val) => val,
-        Err(err) => {
-            return RpcResponse::err(
-                None,
-                RpcError::new(RpcErrorCode::PARSE_ERROR, err.to_string()),
-            );
-        }
-    };
-    let req: RpcRequest = match serde_json::from_value(raw_json) {
-        Ok(req) => req,
-        Err(err) => {
-            return RpcResponse::err(
-                None,
-                RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
-            );
-        }
-    };
-    if let Err(err) = req.validate() {
-        return RpcResponse::err(
-            Some(req.id),
-            RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
-        );
+    let (writer_tx, _writer_rx) = mpsc::channel(4);
+    match handle_incoming_line(buf, 0, &writer_tx, ctx, client_source, subscribed).await {
+        LineAction::Respond(resp) => resp,
+        LineAction::None => RpcResponse::ok_null(0_i64),
     }
+}
 
+async fn dispatch_builtin_request(
+    req: RpcRequest,
+    ctx: &ConnectionCtx,
+    client_source: &mut ClientSource,
+    subscribed: &mut HashSet<EventTopic>,
+) -> RpcResponse {
     // Handle connection-local subscription methods directly.
     match req.method.as_str() {
         method::EVENTS_SUBSCRIBE => {
@@ -326,6 +445,20 @@ async fn process_line(
             {
                 *client_source = hello.source;
             }
+            let mut outcome = ctx.engine.handle_request(*client_source, req).await;
+            if let RpcOutcome::Result(ref mut val) = outcome.response.outcome
+                && let Ok(mut hello_res) = serde_json::from_value::<HelloResult>(val.clone())
+            {
+                for cap in ctx.broker.active_capabilities() {
+                    if !hello_res.capabilities.contains(&cap) {
+                        hello_res.capabilities.push(cap);
+                    }
+                }
+                if let Ok(updated) = serde_json::to_value(hello_res) {
+                    *val = updated;
+                }
+            }
+            return outcome.response;
         }
         _ => {}
     }
@@ -335,9 +468,6 @@ async fn process_line(
     }
     if ScriptHost::handles_method(&req.method) {
         return ctx.scripts.handle_request(&req).await;
-    }
-    if MidiHost::handles_method(&req.method) {
-        return ctx.midi.handle_request(&req).await;
     }
     if req.method == method::DSP_PLUGINS_LIST {
         return handle_dsp_plugins_list(req.id, Arc::clone(&ctx.dsp_host)).await;
@@ -382,7 +512,7 @@ async fn handle_dsp_plugins_list(
                 Ok(val) => RpcResponse {
                     jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
                     id: Some(id),
-                    outcome: klang_protocol::RpcOutcome::Result(val),
+                    outcome: RpcOutcome::Result(val),
                 },
                 Err(err) => RpcResponse::err(
                     Some(id),
@@ -438,7 +568,7 @@ async fn handle_dsp_plugins_params(
                 Ok(val) => RpcResponse {
                     jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
                     id: Some(id),
-                    outcome: klang_protocol::RpcOutcome::Result(val),
+                    outcome: RpcOutcome::Result(val),
                 },
                 Err(err) => RpcResponse::err(
                     Some(id),

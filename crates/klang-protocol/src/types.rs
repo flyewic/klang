@@ -294,6 +294,8 @@ pub enum EventTopic {
     Status,
     /// MIDI devices, bindings, learn state, or live input changed.
     Midi,
+    /// Registered external services or capabilities changed.
+    Services,
 }
 
 /// Returns the default runtime directory for Klang sockets (`$XDG_RUNTIME_DIR/klang`).

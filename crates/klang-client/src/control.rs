@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use klang_protocol::{
-    ClientSource, EventNotification, HelloParams, HelloResult, MAX_LINE_BYTES, PROTOCOL_VERSION,
-    RequestId, RpcOutcome, RpcRequest, RpcResponse, WireMessage, decode_line,
+    ClientSource, EventNotification, EventTopic, HelloParams, HelloResult, MAX_LINE_BYTES,
+    PROTOCOL_VERSION, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    RequestId, RpcOutcome, RpcRequest, RpcResponse, ServiceLeaseParams, WireMessage, decode_line,
     default_control_socket_path, encode_line, methods::method,
 };
 use serde::Serialize;
@@ -18,15 +19,19 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::error::{ClientError, Result};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const OUTBOUND_CHANNEL_CAPACITY: usize = 128;
+const INCOMING_REQUEST_CAPACITY: usize = 64;
 
 type PendingMap = Arc<Mutex<HashMap<RequestId, oneshot::Sender<RpcResponse>>>>;
 type EventBus = Arc<Mutex<Option<broadcast::Sender<EventNotification>>>>;
+type IncomingRequestSink = Arc<Mutex<Option<mpsc::Sender<RpcRequest>>>>;
 
 /// Configuration for connecting [`KlangClient`] to `klangd`.
 #[derive(Debug, Clone)]
@@ -76,9 +81,85 @@ pub struct KlangClient {
     outbound: mpsc::Sender<String>,
     pending: PendingMap,
     events: EventBus,
+    incoming_requests: IncomingRequestSink,
     next_id: Arc<AtomicI64>,
     request_timeout: Duration,
     hello: HelloResult,
+}
+
+/// Active service registration lease owned by an external addon connected via [`KlangClient`].
+///
+/// Automatically renews its TTL lease with `services.heartbeat` in the background and streams
+/// proxied `<namespace>.*` requests from `klangd`.
+#[derive(Debug)]
+pub struct ServiceLease {
+    client: KlangClient,
+    registration: RegisteredServiceResult,
+    requests: mpsc::Receiver<RpcRequest>,
+    heartbeat_task: JoinHandle<()>,
+}
+
+impl ServiceLease {
+    /// Returns the opaque lease identifier assigned by `klangd`.
+    pub fn lease_id(&self) -> &str {
+        &self.registration.lease_id
+    }
+
+    /// Returns the full registration metadata returned by `services.register`.
+    pub const fn registration(&self) -> &RegisteredServiceResult {
+        &self.registration
+    }
+
+    /// Waits for the next proxied [`RpcRequest`] forwarded by `klangd`.
+    ///
+    /// Returns `None` once the underlying socket disconnects.
+    pub async fn next_request(&mut self) -> Option<RpcRequest> {
+        self.requests.recv().await
+    }
+
+    /// Sends a JSON-RPC response back to `klangd` for a proxied request.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if encoding or socket transmission fails.
+    pub async fn respond(&self, response: &RpcResponse) -> Result<()> {
+        self.client.send_response(response).await
+    }
+
+    /// Publishes an event on a topic declared during registration.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the RPC fails.
+    pub async fn publish_event(&self, topic: EventTopic, payload: Value) -> Result<()> {
+        self.client
+            .publish_service_event(&PublishServiceEventParams {
+                lease_id: self.registration.lease_id.clone(),
+                topic,
+                payload,
+            })
+            .await
+    }
+
+    /// Stops the heartbeat task and calls `services.unregister` cleanly.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if `services.unregister` fails.
+    pub async fn unregister(self) -> Result<()> {
+        self.heartbeat_task.abort();
+        self.client
+            .unregister_service(&ServiceLeaseParams {
+                lease_id: self.registration.lease_id.clone(),
+            })
+            .await
+    }
+}
+
+impl Drop for ServiceLease {
+    fn drop(&mut self) {
+        self.heartbeat_task.abort();
+        if let Ok(mut guard) = self.client.incoming_requests.lock() {
+            *guard = None;
+        }
+    }
 }
 
 impl KlangClient {
@@ -95,6 +176,7 @@ impl KlangClient {
         let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_CHANNEL_CAPACITY);
         let events: EventBus = Arc::new(Mutex::new(Some(events_tx.clone())));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let incoming_requests: IncomingRequestSink = Arc::new(Mutex::new(None));
 
         tokio::spawn(writer_task(write_half, outbound_rx));
         tokio::spawn(reader_task(
@@ -102,6 +184,7 @@ impl KlangClient {
             Arc::clone(&pending),
             events_tx,
             Arc::clone(&events),
+            Arc::clone(&incoming_requests),
         ));
 
         let placeholder_hello = HelloResult {
@@ -115,6 +198,7 @@ impl KlangClient {
             outbound: outbound_tx,
             pending,
             events,
+            incoming_requests,
             next_id: Arc::new(AtomicI64::new(1)),
             request_timeout: config.request_timeout,
             hello: placeholder_hello,
@@ -231,6 +315,79 @@ impl KlangClient {
         }
     }
 
+    /// Sends a JSON-RPC 2.0 response frame back to `klangd` (used by registered services
+    /// replying to proxied requests).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on encoding or transport failure.
+    pub async fn send_response(&self, response: &RpcResponse) -> Result<()> {
+        let encoded = encode_line(response)?;
+        self.outbound
+            .send(encoded)
+            .await
+            .map_err(|_err| ClientError::Disconnected)
+    }
+
+    /// Registers an external service namespace on this connection, starts automatic TTL lease
+    /// heartbeats (`ttl_secs / 3`), and returns a [`ServiceLease`] streaming proxied requests.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if `services.register` fails or the socket disconnects.
+    pub async fn register_service(&self, params: &RegisterServiceParams) -> Result<ServiceLease> {
+        let (req_tx, req_rx) = mpsc::channel::<RpcRequest>(INCOMING_REQUEST_CAPACITY);
+        {
+            let mut guard = self
+                .incoming_requests
+                .lock()
+                .map_err(|_err| ClientError::Disconnected)?;
+            if guard.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                return Err(ClientError::Rpc(klang_protocol::RpcError::new(
+                    klang_protocol::RpcErrorCode::INVALID_REQUEST,
+                    "a service lease is already active on this KlangClient connection",
+                )));
+            }
+            *guard = Some(req_tx);
+        }
+
+        let registration = match self.register_service_raw(params).await {
+            Ok(reg) => reg,
+            Err(err) => {
+                if let Ok(mut guard) = self.incoming_requests.lock() {
+                    *guard = None;
+                }
+                return Err(err);
+            }
+        };
+
+        let interval_secs = u64::from(registration.ttl_secs / 3).max(1);
+        let hb_client = self.clone();
+        let hb_lease_id = registration.lease_id.clone();
+        let heartbeat_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if hb_client
+                    .heartbeat_service(&ServiceLeaseParams {
+                        lease_id: hb_lease_id.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        Ok(ServiceLease {
+            client: self.clone(),
+            registration,
+            requests: req_rx,
+            heartbeat_task,
+        })
+    }
+
     fn remove_pending(&self, id: &RequestId) {
         if let Ok(mut guard) = self.pending.lock() {
             guard.remove(id);
@@ -254,6 +411,7 @@ async fn reader_task(
     pending: PendingMap,
     events_tx: broadcast::Sender<EventNotification>,
     events_bus: EventBus,
+    incoming_requests: IncomingRequestSink,
 ) {
     let mut reader = BufReader::new(read_half);
     let max_read = u64::try_from(MAX_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
@@ -295,17 +453,29 @@ async fn reader_task(
                             drop(events_tx.send(event));
                         }
                     }
-                    WireMessage::Notification(_) | WireMessage::Request(_) => {}
+                    WireMessage::Request(request) => {
+                        let tx = incoming_requests
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.clone());
+                        if let Some(tx) = tx {
+                            drop(tx.try_send(request));
+                        }
+                    }
+                    WireMessage::Notification(_) => {}
                 }
             }
         }
     }
 
-    // Wake all in-flight callers and event subscribers immediately on disconnect.
+    // Wake all in-flight callers, event subscribers, and service request listeners on disconnect.
     if let Ok(mut guard) = pending.lock() {
         guard.clear();
     }
     if let Ok(mut guard) = events_bus.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = incoming_requests.lock() {
         *guard = None;
     }
     drop(events_tx);
@@ -328,6 +498,7 @@ mod tests {
             outbound: outbound_tx,
             pending: Arc::clone(&pending),
             events: Arc::new(Mutex::new(Some(events_tx))),
+            incoming_requests: Arc::new(Mutex::new(None)),
             next_id: Arc::new(AtomicI64::new(1)),
             request_timeout: timeout,
             hello: HelloResult {

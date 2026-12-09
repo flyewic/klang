@@ -361,8 +361,8 @@ fn render_unavailable(state: &UiState, ui: &mut Ui<'_>) {
     let (title, desc) = if state.connected {
         (
             "MIDI unavailable",
-            "klangd could not open the ALSA sequencer. Check that the snd-seq kernel module is \
-             loaded, then restart klangd.",
+            "Start klang-control to enable ALSA MIDI devices and mappings. If klang-control is \
+             already running, check that the snd-seq kernel module is loaded.",
         )
     } else {
         (

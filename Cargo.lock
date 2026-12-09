@@ -1619,8 +1619,10 @@ dependencies = [
  "anyhow",
  "clap",
  "klang-client",
+ "klang-config",
  "klang-protocol",
  "serde",
+ "serde_json",
  "tokio",
  "toml 0.8.23",
  "tracing",
@@ -1726,7 +1728,6 @@ dependencies = [
 name = "klangd"
 version = "0.1.0"
 dependencies = [
- "alsa",
  "anyhow",
  "clap",
  "klang-client",

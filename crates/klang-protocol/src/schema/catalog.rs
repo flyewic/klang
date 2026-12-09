@@ -12,12 +12,14 @@ use crate::methods::{
     HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams,
     ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams,
     MidiState, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo,
-    ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    ProfileNameParams, ProfileSummary, PublishServiceEventParams, RegisterServiceParams,
+    RegisteredServiceResult, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
     RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
-    ScriptTypesResult, SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams,
-    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
+    ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams,
+    SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
+    VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -45,6 +47,7 @@ pub fn protocol_schema() -> ProtocolSchema {
     methods.extend(profile_history_event_methods());
     methods.extend(plugin_and_script_methods());
     methods.extend(midi_methods());
+    methods.extend(service_methods());
     ProtocolSchema {
         protocol: PROTOCOL_VERSION.to_owned(),
         methods,
@@ -500,6 +503,41 @@ fn midi_methods() -> Vec<MethodSchema> {
             "Load a built-in hardware controller preset mapped onto current virtual channels.",
             Some(schema_value::<LoadMidiPresetParams>()),
             Some(schema_value::<MidiState>()),
+        ),
+    ]
+}
+
+fn service_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::SERVICES_REGISTER,
+            "Register an external service namespace and capability set on the current control.sock connection.",
+            Some(schema_value::<RegisterServiceParams>()),
+            Some(schema_value::<RegisteredServiceResult>()),
+        ),
+        entry(
+            method::SERVICES_HEARTBEAT,
+            "Renew the lease TTL for an active registered service.",
+            Some(schema_value::<ServiceLeaseParams>()),
+            Some(schema_value::<ServiceHeartbeatResult>()),
+        ),
+        entry(
+            method::SERVICES_UNREGISTER,
+            "Release a registered service namespace cleanly before disconnecting.",
+            Some(schema_value::<ServiceLeaseParams>()),
+            None,
+        ),
+        entry(
+            method::SERVICES_LIST,
+            "List currently registered external services and their advertised capabilities.",
+            None,
+            Some(schema_value::<Vec<ServiceInfo>>()),
+        ),
+        entry(
+            method::SERVICES_PUBLISH_EVENT,
+            "Publish an event notification on a topic owned by a registered service.",
+            Some(schema_value::<PublishServiceEventParams>()),
+            None,
         ),
     ]
 }

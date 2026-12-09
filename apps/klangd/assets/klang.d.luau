@@ -14,6 +14,7 @@ export type EventTopic =
 	| "profile"
 	| "status"
 	| "midi"
+	| "services"
 
 export type EventName = EventTopic
 

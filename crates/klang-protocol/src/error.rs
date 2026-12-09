@@ -100,6 +100,12 @@ impl RpcErrorCode {
     pub const PIPEWIRE_UNAVAILABLE: Self = Self(-32_004);
     /// Undo or redo stack is empty (`-32005`).
     pub const NOTHING_TO_UNDO: Self = Self(-32_005);
+    /// Proxied service is disconnected, expired, or overloaded (`-32006`).
+    pub const SERVICE_UNAVAILABLE: Self = Self(-32_006);
+    /// Proxied service did not respond within its request timeout (`-32007`).
+    pub const SERVICE_TIMEOUT: Self = Self(-32_007);
+    /// Requested service namespace is reserved or already claimed (`-32008`).
+    pub const NAMESPACE_CONFLICT: Self = Self(-32_008);
 
     /// Returns the raw integer JSON-RPC error code.
     pub const fn as_i32(self) -> i32 {

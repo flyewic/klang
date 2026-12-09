@@ -10,7 +10,7 @@ mod telemetry;
 /// Re-exported protocol version supported by this client SDK.
 pub const CLIENT_PROTOCOL_VERSION: &str = klang_protocol::PROTOCOL_VERSION;
 
-pub use control::{ClientConfig, KlangClient};
+pub use control::{ClientConfig, KlangClient, ServiceLease};
 pub use error::{ClientError, Result};
 pub use telemetry::TelemetryClient;
 

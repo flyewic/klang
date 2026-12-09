@@ -7,12 +7,14 @@ use klang_protocol::{
     ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
     LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, NodeInfo,
     PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
-    ProfileSummary, ProtocolSchema, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    ProfileSummary, ProtocolSchema, PublishServiceEventParams, RegisterServiceParams,
+    RegisteredServiceResult, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
     RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
-    ScriptTypesResult, SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams,
-    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams, SetBypassParams,
+    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams,
+    SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
+    VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -109,6 +111,8 @@ impl KlangClient {
         pub async fn midi_state(&self) -> Result<MidiState> => method::MIDI_STATE;
         /// Invokes `midi.learn_cancel`.
         pub async fn cancel_midi_learn(&self) -> Result<MidiState> => method::MIDI_LEARN_CANCEL;
+        /// Queries `services.list`.
+        pub async fn list_services(&self) -> Result<Vec<ServiceInfo>> => method::SERVICES_LIST;
     }
 
     rpc_param_methods! {
@@ -168,6 +172,10 @@ impl KlangClient {
         pub async fn set_midi_config(&self, params: &SetMidiConfigParams) -> Result<MidiState> => method::MIDI_SET_CONFIG;
         /// Invokes `midi.load_preset`.
         pub async fn load_midi_preset(&self, params: &LoadMidiPresetParams) -> Result<MidiState> => method::MIDI_LOAD_PRESET;
+        /// Invokes `services.register`.
+        pub async fn register_service_raw(&self, params: &RegisterServiceParams) -> Result<RegisteredServiceResult> => method::SERVICES_REGISTER;
+        /// Invokes `services.heartbeat`.
+        pub async fn heartbeat_service(&self, params: &ServiceLeaseParams) -> Result<ServiceHeartbeatResult> => method::SERVICES_HEARTBEAT;
     }
 
     rpc_void_methods! {
@@ -213,6 +221,10 @@ impl KlangClient {
         pub async fn delete_profile(&self, params: &ProfileNameParams) -> Result<()> => method::PROFILE_DELETE;
         /// Invokes `midi.remove_binding`.
         pub async fn remove_midi_binding(&self, params: &MidiBindingIdParams) -> Result<()> => method::MIDI_REMOVE_BINDING;
+        /// Invokes `services.unregister`.
+        pub async fn unregister_service(&self, params: &ServiceLeaseParams) -> Result<()> => method::SERVICES_UNREGISTER;
+        /// Invokes `services.publish_event`.
+        pub async fn publish_service_event(&self, params: &PublishServiceEventParams) -> Result<()> => method::SERVICES_PUBLISH_EVENT;
     }
 
     /// Subscribes to `events.notify` push deltas for `topics`.
