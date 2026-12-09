@@ -9,7 +9,7 @@
 //! 4. `apps/klangd/assets/klang.d.luau` stays in sync with `ClientSource` and hookable `EventTopic`s.
 //! 5. Untrusted fields printed in `apps/klang/src/commands.rs` pass through `sanitize_terminal`.
 //! 6. Key docs do not reintroduce stale or contradicted status/design claims.
-//! 7. `klang-pw`'s copied lint tables match the workspace's, except `unsafe_code = "deny"`.
+//! 7. `klang-pw` and `klang-plugin-host` copied lint tables match the workspace's, except `unsafe_code = "deny"`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,8 @@ const STALE_DOC_PHRASES: &[&str] = &[
     "*(planned for M5)*",
     "*(planned M5)*",
     "*(parked until M4)*",
+    "built-in ALSA MIDI",
+    "until native `clack-host` FFI",
 ];
 
 pub(crate) fn run() -> Result<()> {

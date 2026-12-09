@@ -243,7 +243,7 @@ fn dsp_methods() -> Vec<MethodSchema> {
     vec![
         entry(
             method::DSP_GET_CHAIN,
-            "Inspect the ordered inline DSP chain on a Klang-managed node.",
+            "Inspect the ordered inline DSP chain on a virtual node or hardware device (device FX).",
             Some(schema_value::<TargetNodeParams>()),
             Some(schema_value::<Vec<DspSlot>>()),
         ),

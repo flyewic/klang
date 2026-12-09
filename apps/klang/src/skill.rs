@@ -67,7 +67,7 @@ klang profile export <name> [--out profile.toml]
 klang --source agent --json profile import <name> <profile.toml> [--load]
 
 klang --json config show
-klang --source agent --json config set [--auto-save true|false] [--default-profile <name>] [--max-gain-db 12.0]
+klang --source agent --json config set [--auto-save true|false] [--default-profile <name>] [--max-gain-db 12.0] [--remember-app-routes true|false]
 klang config export [--out klang-settings.toml]
 klang --source agent --json config import <klang-settings.toml> [--mode merge|replace] [--no-reload]
 
@@ -129,6 +129,7 @@ klang --json midi disable <port>     # Disable a MIDI port
 klang --json midi deadband <ticks>   # Set ADC jitter idle deadband (0..=16)
 klang --json midi preset <name>      # Load a built-in controller preset (e.g. sz-minicontrol)
 klang --json midi remove <id>        # Remove a MIDI binding by ID
+klang --json midi cancel-learn       # Cancel any active MIDI Learn session
 ```
 
 ### Live Events
