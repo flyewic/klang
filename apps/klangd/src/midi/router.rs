@@ -118,7 +118,27 @@ pub(crate) enum MidiDispatch {
 pub(crate) struct MidiRouteResult {
     pub summary: MidiInputSummary,
     pub learned: bool,
+    pub suppressed_jitter: bool,
     pub dispatches: Vec<MidiDispatch>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContinuousSample {
+    prev_norm: Option<f32>,
+    norm: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonEdge {
+    Pressed,
+    Released,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ContinuousSampleOutcome {
+    NotContinuous,
+    FilteredDeadband,
+    Sample(ContinuousSample),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -247,6 +267,23 @@ impl MidiRouter {
         self.learn = None;
     }
 
+    /// Marks all continuous controls as idle so the ADC jitter deadband re-engages.
+    pub(crate) fn mark_all_idle(&mut self) {
+        for state in self.continuous.values_mut() {
+            state.active = false;
+        }
+    }
+
+    /// Records a gain value confirmed by `klang-engine` for soft-takeover pickup comparison.
+    pub(crate) fn confirm_gain(&mut self, target: &str, gain_db: f32) {
+        self.software_gains.insert(target.to_owned(), gain_db);
+    }
+
+    /// Records a pan value confirmed by `klang-engine` for soft-takeover pickup comparison.
+    pub(crate) fn confirm_pan(&mut self, target: &str, pan: f32) {
+        self.software_pans.insert(target.to_owned(), pan);
+    }
+
     pub(crate) fn start_learn(
         &mut self,
         binding_id: Option<String>,
@@ -300,6 +337,7 @@ impl MidiRouter {
                     matched_binding_id: learned_id,
                 },
                 learned: true,
+                suppressed_jitter: false,
                 dispatches: Vec::new(),
             };
         }
@@ -317,6 +355,7 @@ impl MidiRouter {
                     matched_binding_id: None,
                 },
                 learned: false,
+                suppressed_jitter: false,
                 dispatches: Vec::new(),
             };
         }
@@ -334,6 +373,41 @@ impl MidiRouter {
             })
             .collect();
 
+        // Compute continuous sample (including idle ADC deadband) and button edge once per
+        // incoming message so multiple bindings on the same physical control see identical
+        // `prev_norm`/`norm` and press/release transitions.
+        let has_continuous = matching_indices.iter().any(|&idx| {
+            self.bindings
+                .get(idx)
+                .is_some_and(|b| is_continuous_action(&b.action))
+        });
+        let continuous_outcome = if has_continuous {
+            self.sample_continuous(port_name, matcher, message)
+        } else {
+            ContinuousSampleOutcome::NotContinuous
+        };
+        let suppressed_jitter = matches!(
+            continuous_outcome,
+            ContinuousSampleOutcome::FilteredDeadband
+        );
+        let continuous_sample = match continuous_outcome {
+            ContinuousSampleOutcome::Sample(s) => Some(s),
+            ContinuousSampleOutcome::NotContinuous | ContinuousSampleOutcome::FilteredDeadband => {
+                None
+            }
+        };
+
+        let has_button = matching_indices.iter().any(|&idx| {
+            self.bindings
+                .get(idx)
+                .is_some_and(|b| !is_continuous_action(&b.action))
+        });
+        let button_edge = if has_button {
+            self.eval_button_edge(port_name, matcher, message)
+        } else {
+            None
+        };
+
         let mut dispatches = Vec::new();
         let mut first_matched_id = None;
         for idx in matching_indices {
@@ -343,7 +417,7 @@ impl MidiRouter {
             if first_matched_id.is_none() {
                 first_matched_id = Some(binding.id.clone());
             }
-            if let Some(dispatch) = self.eval_binding(&binding, port_name, matcher, message) {
+            if let Some(dispatch) = self.eval_binding(&binding, continuous_sample, button_edge) {
                 dispatches.push(dispatch);
             }
         }
@@ -358,6 +432,7 @@ impl MidiRouter {
                 matched_binding_id: first_matched_id,
             },
             learned: false,
+            suppressed_jitter,
             dispatches,
         }
     }
@@ -433,9 +508,8 @@ impl MidiRouter {
     fn eval_binding(
         &mut self,
         binding: &MidiBinding,
-        port_name: &str,
-        matcher: MidiMatcher,
-        message: MidiMessage,
+        continuous_sample: Option<ContinuousSample>,
+        button_edge: Option<ButtonEdge>,
     ) -> Option<MidiDispatch> {
         match &binding.action {
             MidiAction::Gain {
@@ -445,63 +519,49 @@ impl MidiRouter {
                 taper,
                 takeover,
             } => {
+                let sample = continuous_sample?;
                 let lo = min_db.min(*max_db);
                 let hi = min_db.max(*max_db);
                 let soft_norm = self
                     .software_gains
                     .get(target)
                     .map(|&db| invert_gain_taper(*taper, lo, hi, db));
-                let norm = self.eval_continuous(
-                    &binding.id,
-                    port_name,
-                    matcher,
-                    message,
-                    *takeover,
-                    soft_norm,
-                )?;
+                let norm = self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?;
                 let gain_db = evaluate_gain_taper(*taper, lo, hi, norm).clamp(-120.0, 18.0);
-                self.software_gains.insert(target.clone(), gain_db);
                 Some(MidiDispatch::SetGain {
                     target: target.clone(),
                     gain_db,
                 })
             }
             MidiAction::Pan { target, takeover } => {
+                let sample = continuous_sample?;
                 let soft_norm = self
                     .software_pans
                     .get(target)
                     .map(|&p| f32::midpoint(p, 1.0).clamp(0.0, 1.0));
-                let norm = self.eval_continuous(
-                    &binding.id,
-                    port_name,
-                    matcher,
-                    message,
-                    *takeover,
-                    soft_norm,
-                )?;
+                let norm = self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?;
                 let pan = (norm * 2.0 - 1.0).clamp(-1.0, 1.0);
-                self.software_pans.insert(target.clone(), pan);
                 Some(MidiDispatch::SetPan {
                     target: target.clone(),
                     pan,
                 })
             }
             MidiAction::Mute { target, mode } => {
-                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                let action = eval_button_action(button_edge?, *mode)?;
                 Some(MidiDispatch::SetMute {
                     target: target.clone(),
                     action,
                 })
             }
             MidiAction::Solo { target, mode } => {
-                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                let action = eval_button_action(button_edge?, *mode)?;
                 Some(MidiDispatch::SetSolo {
                     target: target.clone(),
                     action,
                 })
             }
             MidiAction::Mono { target, mode } => {
-                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                let action = eval_button_action(button_edge?, *mode)?;
                 Some(MidiDispatch::SetMono {
                     target: target.clone(),
                     action,
@@ -512,51 +572,43 @@ impl MidiRouter {
                 slot_id,
                 mode,
             } => {
-                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                let action = eval_button_action(button_edge?, *mode)?;
                 Some(MidiDispatch::SetDspBypass {
                     target: target.clone(),
                     slot_id: slot_id.clone(),
                     action,
                 })
             }
-            MidiAction::LoadProfile { name } => {
-                let pressed = self.eval_button_edge(port_name, matcher, message)?;
-                pressed.then(|| MidiDispatch::LoadProfile { name: name.clone() })
-            }
-            MidiAction::Undo => {
-                let pressed = self.eval_button_edge(port_name, matcher, message)?;
-                pressed.then_some(MidiDispatch::Undo)
-            }
-            MidiAction::Redo => {
-                let pressed = self.eval_button_edge(port_name, matcher, message)?;
-                pressed.then_some(MidiDispatch::Redo)
-            }
+            MidiAction::LoadProfile { name } => (button_edge? == ButtonEdge::Pressed)
+                .then(|| MidiDispatch::LoadProfile { name: name.clone() }),
+            MidiAction::Undo => (button_edge? == ButtonEdge::Pressed).then_some(MidiDispatch::Undo),
+            MidiAction::Redo => (button_edge? == ButtonEdge::Pressed).then_some(MidiDispatch::Redo),
         }
     }
 
-    fn eval_continuous(
+    fn sample_continuous(
         &mut self,
-        binding_id: &str,
         port_name: &str,
         matcher: MidiMatcher,
         message: MidiMessage,
-        takeover: MidiTakeover,
-        software_norm: Option<f32>,
-    ) -> Option<f32> {
+    ) -> ContinuousSampleOutcome {
         let key = (port_name.to_owned(), matcher);
-        let (prev_norm, norm) = match message {
+        match message {
             MidiMessage::ControlChange { value, .. } => {
                 let norm = f32::from(value) / 127.0;
                 if let Some(state) = self.continuous.get_mut(&key) {
                     let diff = value.abs_diff(state.last_raw);
                     if !state.active && diff < self.idle_deadband {
-                        return None;
+                        return ContinuousSampleOutcome::FilteredDeadband;
                     }
                     let prev = state.last_norm;
                     state.last_raw = value;
                     state.active = true;
                     state.last_norm = norm;
-                    (Some(prev), norm)
+                    ContinuousSampleOutcome::Sample(ContinuousSample {
+                        prev_norm: Some(prev),
+                        norm,
+                    })
                 } else {
                     self.continuous.insert(
                         key,
@@ -566,26 +618,40 @@ impl MidiRouter {
                             last_norm: norm,
                         },
                     );
-                    (None, norm)
+                    ContinuousSampleOutcome::Sample(ContinuousSample {
+                        prev_norm: None,
+                        norm,
+                    })
                 }
             }
             MidiMessage::PitchBend { value, .. } => {
                 let norm = ((f32::from(value) + 8192.0) / 16383.0).clamp(0.0, 1.0);
-                (None, norm)
+                ContinuousSampleOutcome::Sample(ContinuousSample {
+                    prev_norm: None,
+                    norm,
+                })
             }
             MidiMessage::NoteOn { .. }
             | MidiMessage::NoteOff { .. }
-            | MidiMessage::ProgramChange { .. } => return None,
-        };
+            | MidiMessage::ProgramChange { .. } => ContinuousSampleOutcome::NotContinuous,
+        }
+    }
 
+    fn eval_pickup(
+        &mut self,
+        binding_id: &str,
+        sample: ContinuousSample,
+        takeover: MidiTakeover,
+        software_norm: Option<f32>,
+    ) -> Option<f32> {
         if takeover == MidiTakeover::Pickup
             && let Some(soft) = software_norm
         {
             let already_picked = self.picked_up.get(binding_id).copied().unwrap_or(false);
             if !already_picked {
-                let close = (norm - soft).abs() <= PICKUP_TOLERANCE;
-                let crossed = prev_norm.is_some_and(|prev| {
-                    (prev <= soft && norm >= soft) || (prev >= soft && norm <= soft)
+                let close = (sample.norm - soft).abs() <= PICKUP_TOLERANCE;
+                let crossed = sample.prev_norm.is_some_and(|prev| {
+                    (prev <= soft && sample.norm >= soft) || (prev >= soft && sample.norm <= soft)
                 });
                 if !close && !crossed {
                     return None;
@@ -593,28 +659,7 @@ impl MidiRouter {
                 self.picked_up.insert(binding_id.to_owned(), true);
             }
         }
-
-        Some(norm)
-    }
-
-    fn eval_button_action(
-        &mut self,
-        port_name: &str,
-        matcher: MidiMatcher,
-        message: MidiMessage,
-        mode: MidiButtonMode,
-    ) -> Option<ToggleAction> {
-        let pressed = self.eval_button_edge(port_name, matcher, message)?;
-        match mode {
-            MidiButtonMode::Toggle | MidiButtonMode::Trigger => {
-                pressed.then_some(ToggleAction::Toggle)
-            }
-            MidiButtonMode::Momentary => Some(if pressed {
-                ToggleAction::Enable
-            } else {
-                ToggleAction::Disable
-            }),
-        }
+        Some(sample.norm)
     }
 
     fn eval_button_edge(
@@ -622,12 +667,12 @@ impl MidiRouter {
         port_name: &str,
         matcher: MidiMatcher,
         message: MidiMessage,
-    ) -> Option<bool> {
+    ) -> Option<ButtonEdge> {
         let pressed = match message {
             MidiMessage::ControlChange { value, .. } => value >= 64,
             MidiMessage::NoteOn { velocity, .. } => velocity > 0,
             MidiMessage::NoteOff { .. } => false,
-            MidiMessage::ProgramChange { .. } => return Some(true),
+            MidiMessage::ProgramChange { .. } => return Some(ButtonEdge::Pressed),
             MidiMessage::PitchBend { .. } => return None,
         };
         let key = (port_name.to_owned(), matcher);
@@ -636,7 +681,24 @@ impl MidiRouter {
             return None;
         }
         self.button_down.insert(key, pressed);
-        Some(pressed)
+        Some(if pressed {
+            ButtonEdge::Pressed
+        } else {
+            ButtonEdge::Released
+        })
+    }
+}
+
+const fn eval_button_action(edge: ButtonEdge, mode: MidiButtonMode) -> Option<ToggleAction> {
+    match mode {
+        MidiButtonMode::Toggle | MidiButtonMode::Trigger => match edge {
+            ButtonEdge::Pressed => Some(ToggleAction::Toggle),
+            ButtonEdge::Released => None,
+        },
+        MidiButtonMode::Momentary => Some(match edge {
+            ButtonEdge::Pressed => ToggleAction::Enable,
+            ButtonEdge::Released => ToggleAction::Disable,
+        }),
     }
 }
 
@@ -971,6 +1033,21 @@ pub(crate) fn validate_binding(binding: &MidiBinding) -> Result<(), String> {
     cfg.validate().map_err(|e| e.to_string())
 }
 
+pub(crate) fn validate_action(action: &MidiAction) -> Result<(), String> {
+    let probe = MidiBinding {
+        id: "probe".to_owned(),
+        label: None,
+        enabled: true,
+        device: None,
+        matcher: MidiMatcher::Cc {
+            channel: 0,
+            controller: 0,
+        },
+        action: action.clone(),
+    };
+    validate_binding(&probe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,5 +1224,121 @@ mod tests {
             let inv = invert_gain_taper(MidiTaper::AudioDb, -60.0, 6.0, db);
             assert!((inv - norm).abs() < 1e-4, "norm={norm}, db={db}, inv={inv}");
         }
+    }
+
+    #[test]
+    fn idle_deadband_filters_jitter_after_mark_all_idle() {
+        let mut router = MidiRouter::from_config(&MidiConfig {
+            idle_deadband: 3,
+            ..MidiConfig::default()
+        });
+        router.add_binding(MidiBinding {
+            id: "midi-1".to_owned(),
+            label: None,
+            enabled: true,
+            device: None,
+            matcher: MidiMatcher::Cc {
+                channel: 0,
+                controller: 7,
+            },
+            action: MidiAction::Gain {
+                target: "mic".to_owned(),
+                min_db: -60.0,
+                max_db: 0.0,
+                taper: MidiTaper::Linear,
+                takeover: MidiTakeover::Immediate,
+            },
+        });
+
+        let first = router.handle_message(
+            "20:0",
+            "Pad",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 50,
+            },
+        );
+        assert_eq!(first.dispatches.len(), 1);
+        assert!(!first.suppressed_jitter);
+
+        router.mark_all_idle();
+
+        // 1-tick ADC jitter while idle must be suppressed.
+        let jitter = router.handle_message(
+            "20:0",
+            "Pad",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 51,
+            },
+        );
+        assert!(jitter.suppressed_jitter);
+        assert_eq!(jitter.dispatches, []);
+
+        // Intentional move >= deadband wakes the control back up.
+        let intentional = router.handle_message(
+            "20:0",
+            "Pad",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 54,
+            },
+        );
+        assert!(!intentional.suppressed_jitter);
+        assert_eq!(intentional.dispatches.len(), 1);
+    }
+
+    #[test]
+    fn two_bindings_on_same_fader_both_cross_pickup_on_sweep() {
+        let mut router = MidiRouter::from_config(&MidiConfig::default());
+        for (id, target) in [("midi-1", "mic"), ("midi-2", "comms")] {
+            router.add_binding(MidiBinding {
+                id: id.to_owned(),
+                label: None,
+                enabled: true,
+                device: None,
+                matcher: MidiMatcher::Cc {
+                    channel: 0,
+                    controller: 3,
+                },
+                action: MidiAction::Gain {
+                    target: target.to_owned(),
+                    min_db: -60.0,
+                    max_db: 0.0,
+                    taper: MidiTaper::Linear,
+                    takeover: MidiTakeover::Pickup,
+                },
+            });
+        }
+        let mut gains = HashMap::new();
+        gains.insert("mic".to_owned(), -30.0); // 50%
+        gains.insert("comms".to_owned(), -30.0); // 50%
+        router.sync_software_state(gains, HashMap::new());
+
+        let low = router.handle_message(
+            "20:0",
+            "Controller",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 3,
+                value: 20,
+            },
+        );
+        assert_eq!(low.dispatches, []);
+
+        // Fast sweep past 50% must pick up BOTH bindings, not only the first.
+        let high = router.handle_message(
+            "20:0",
+            "Controller",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 3,
+                value: 110,
+            },
+        );
+        assert_eq!(high.dispatches.len(), 2);
     }
 }
