@@ -6,6 +6,7 @@ use cpui::{App, IconName, Key, Shortcut, Theme, Ui};
 use crate::midi::view_midi;
 use crate::mixer::view_mixer;
 use crate::patchbay::view_patchbay;
+use crate::plugins::view_plugins;
 use crate::settings::view_settings;
 use crate::state::{ActiveView, StripDensity, UiCommand, UiState};
 use crate::theme::{ThemeMode, theme_for_mode};
@@ -150,6 +151,9 @@ impl App for KlangApp {
         }
 
         handle_shortcuts(&mut self.state, ui);
+        // The plugin list feeds the Plugins view and every add-effect menu.
+        self.state.ensure_plugin_scan();
+        self.state.ensure_fx_plugin_params();
         let theme = ui.theme();
         let maximized = ui.window_maximized();
         let show_outer_border =
@@ -172,10 +176,14 @@ impl App for KlangApp {
                     .h_fill()
                     .bg(theme.border)
                     .children(|_| {});
+                if self.state.view != ActiveView::Plugins {
+                    self.state.plugins.search_focused = false;
+                }
                 match self.state.view {
                     ActiveView::Mixer => view_mixer(&mut self.state, main),
                     ActiveView::Patchbay => view_patchbay(&mut self.state, main),
                     ActiveView::Midi => view_midi(&mut self.state, main),
+                    ActiveView::Plugins => view_plugins(&mut self.state, main),
                     ActiveView::Settings => view_settings(&mut self.state, main),
                 }
             });
@@ -209,6 +217,7 @@ fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
         ('1', ActiveView::Mixer),
         ('2', ActiveView::Patchbay),
         ('3', ActiveView::Midi),
+        ('4', ActiveView::Plugins),
         (',', ActiveView::Settings),
     ] {
         if ui.shortcut_pressed(Shortcut::command(key)) {
@@ -448,6 +457,7 @@ fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
                 (ActiveView::Mixer, "Mixer (Ctrl+1)", IconName::Volume),
                 (ActiveView::Patchbay, "Patchbay (Ctrl+2)", IconName::Diagram),
                 (ActiveView::Midi, "MIDI (Ctrl+3)", IconName::Music),
+                (ActiveView::Plugins, "Plugins (Ctrl+4)", IconName::Modules),
             ] {
                 let btn = ui.button(label).icon(icon).icon_only().tooltip(label);
                 let btn = if state.view == view { btn } else { btn.ghost() };
@@ -526,7 +536,8 @@ fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
             "Move a control to bind it · Esc cancels MIDI Learn"
         }
         ActiveView::Midi => "Learn binds a moved control · double-click a name to rename",
-        ActiveView::Settings => "Ctrl+1 mixer · Ctrl+2 patchbay · Ctrl+3 MIDI",
+        ActiveView::Plugins => "Pick a plugin, choose a chain, then Add to chain",
+        ActiveView::Settings => "Ctrl+1 mixer · Ctrl+2 patchbay · Ctrl+3 MIDI · Ctrl+4 plugins",
     };
     ui.row()
         .w_fill()

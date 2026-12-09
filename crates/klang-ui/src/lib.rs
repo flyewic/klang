@@ -5,6 +5,7 @@ mod headless;
 mod midi;
 mod mixer;
 mod patchbay;
+mod plugins;
 mod settings;
 mod shell;
 mod state;
@@ -17,7 +18,8 @@ use thiserror::Error;
 pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_scene};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
 pub use state::{
-    ActiveView, PatchbayState, PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
+    ActiveView, Fetch, FormatFilter, PatchbayState, PluginKey, PluginLibrary, PluginUsage,
+    PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
 };
 pub use theme::{
     ThemeMode, dark_discord_theme, dark_theme, light_theme, slate_dark_theme, strip_accent,

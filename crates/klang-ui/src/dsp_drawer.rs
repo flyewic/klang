@@ -5,10 +5,15 @@
 use cpui::accesskit::Role;
 use cpui::{Color, FillRule, Font, IconName, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui};
 use klang_dsp::{BiquadCoeffs, BiquadKind};
-use klang_protocol::{Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind};
+use std::collections::BTreeMap;
+
+use klang_protocol::{
+    Decibels, DspEffectParams, DspPluginInfo, DspPluginParamInfo, DspSlot, EqBand, EqFilterKind,
+};
 
 use crate::mixer::MixerAction;
-use crate::state::{FxTarget, UiCommand, UiState};
+use crate::plugins::{format_chip, format_param_value};
+use crate::state::{Fetch, FxTarget, PluginKey, UiCommand, UiState, format_label};
 use crate::widgets::{PillTone, idx_f32, pill, round_tenth};
 
 /// Lowest and highest frequency on the EQ canvas.
@@ -129,6 +134,8 @@ pub(crate) fn render_dsp_drawer(
                                     render_eq_canvas(state, &editing, preamp_db.get(), bands, theme, actions, ui);
                                     render_band_row(state, &editing, preamp_db.get(), bands, theme, actions, ui);
                                 });
+                            } else if let DspEffectParams::External { .. } = &slot.effect {
+                                render_external_editor(state, &editing, theme, actions, ui);
                             } else {
                                 render_effect_editor(&editing, theme, actions, ui);
                             }
@@ -138,7 +145,7 @@ pub(crate) fn render_dsp_drawer(
                                 ui.empty(format!("No effects on {}", node.label))
                                     .icon(IconName::Plus)
                                     .description(
-                                        "Use + above to add a parametric EQ, gate, compressor, limiter, de-esser, or noise suppression.",
+                                        "Use + above to add a parametric EQ, gate, compressor, limiter, de-esser, noise suppression, or a CLAP / LV2 plugin.",
                                     );
                             });
                         }
@@ -169,7 +176,7 @@ fn render_toolbar(
                 .text_color(theme.foreground);
             ui.row().w(10).children(|_| {});
             render_chain_tabs(state, node, theme, actions, ui);
-            render_add_effect(node.id, actions, ui);
+            render_add_effect(state, node.id, actions, ui);
             ui.spacer();
             if let Some(slot) = current {
                 render_slot_reorder(state, node, actions, ui);
@@ -255,8 +262,10 @@ fn render_chain_tabs(
                         | DspEffectParams::NoiseGate { .. }
                         | DspEffectParams::Compressor { .. }
                         | DspEffectParams::Limiter { .. }
-                        | DspEffectParams::DeEsser { .. }
-                        | DspEffectParams::External { .. } => title.to_owned(),
+                        | DspEffectParams::DeEsser { .. } => title.to_owned(),
+                        DspEffectParams::External {
+                            plugin_id, format, ..
+                        } => state.plugins.display_name(*format, plugin_id),
                     };
                     if ui.button(&label).ghost().small().clicked() {
                         actions.push(MixerAction::SelectSlot(idx));
@@ -267,7 +276,12 @@ fn render_chain_tabs(
 }
 
 /// `+` menu appending a new effect with sensible starting parameters.
-fn render_add_effect(target: &str, actions: &mut Vec<MixerAction>, ui: &mut Ui<'_>) {
+fn render_add_effect(
+    state: &UiState,
+    target: &str,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
     let trigger = ui
         .button("Add effect")
         .icon(IconName::Plus)
@@ -277,16 +291,80 @@ fn render_add_effect(target: &str, actions: &mut Vec<MixerAction>, ui: &mut Ui<'
         .tooltip("Add effect")
         .response();
     ui.dropdown_menu(&trigger).children(|ui| {
-        for (label, effect) in effect_presets() {
-            if ui.menu_item(label).clicked() {
-                actions.push(MixerAction::Command(UiCommand::AddEffect {
-                    target: target.to_owned(),
-                    effect,
-                    index: None,
-                }));
-            }
-        }
+        add_effect_items(state, target, None, actions, ui);
     });
+}
+
+/// Items of every add/insert-effect menu: the built-in effects, then discovered CLAP and LV2
+/// plugins grouped by vendor, then a jump to the Plugins view. `index` `None` appends.
+pub(crate) fn add_effect_items(
+    state: &UiState,
+    target: &str,
+    index: Option<usize>,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let add = |effect: DspEffectParams, out: &mut Vec<MixerAction>| {
+        out.push(MixerAction::Command(UiCommand::AddEffect {
+            target: target.to_owned(),
+            effect,
+            index,
+        }));
+        if let Some(i) = index {
+            out.push(MixerAction::SelectSlot(i));
+        }
+    };
+    ui.menu_label("Built-in");
+    for (label, effect) in effect_presets() {
+        if ui.menu_item(label).clicked() {
+            add(effect, actions);
+        }
+    }
+    ui.menu_separator();
+    ui.menu_label("Plugins");
+    let plugins = state.plugins.plugins();
+    if plugins.is_empty() {
+        let note = if state.plugins.scanning {
+            "Scanning…"
+        } else {
+            "No CLAP or LV2 plugins found"
+        };
+        ui.menu_item(note).disabled(true);
+    } else {
+        let mut vendors: BTreeMap<String, Vec<&DspPluginInfo>> = BTreeMap::new();
+        for p in plugins {
+            let vendor = p.vendor.as_deref().filter(|v| !v.trim().is_empty());
+            vendors
+                .entry(vendor.unwrap_or("Other").to_owned())
+                .or_default()
+                .push(p);
+        }
+        for (vendor, list) in &vendors {
+            ui.submenu(vendor).children(|ui| {
+                for p in list {
+                    let label = format!("{}  ·  {}", p.name, format_label(p.format));
+                    if ui.menu_item(label).clicked() {
+                        add(
+                            DspEffectParams::External {
+                                plugin_id: p.id.clone(),
+                                format: p.format,
+                                parameters: BTreeMap::new(),
+                                state_blob_b64: None,
+                            },
+                            actions,
+                        );
+                    }
+                }
+            });
+        }
+    }
+    if ui
+        .menu_item("Browse plugins…")
+        .icon(IconName::Modules)
+        .clicked()
+    {
+        actions.push(MixerAction::BrowsePlugins(target.to_owned()));
+    }
 }
 
 /// Menu label and default parameters for every built-in effect.
@@ -1148,30 +1226,278 @@ fn render_effect_editor(
                     });
                 }
             }
-            DspEffectParams::External {
-                plugin_id,
-                format,
-                parameters,
-                ..
-            } => {
-                ui.column().fill().gap(6).children(|ui| {
-                    ui.text(format!("{plugin_id} ({format:?})"))
-                        .text_size(12)
-                        .text_color(theme.foreground);
-                    ui.text(format!(
-                        "{} parameter overrides; edit with `klang dsp update`.",
-                        parameters.len()
-                    ))
-                    .text_size(11)
-                    .text_color(theme.muted_foreground);
-                });
-            }
-            DspEffectParams::ParametricEq { .. } => {}
+            DspEffectParams::ParametricEq { .. } | DspEffectParams::External { .. } => {}
         });
 
     if let Some(effect) = updated {
         actions.push(editing.update(effect));
     }
+}
+
+/// Parameter editor for a CLAP / LV2 slot: identity row with reset, then one slider (or switch)
+/// per exposed parameter, using the metadata `dsp.plugins.params` reports.
+fn render_external_editor(
+    state: &UiState,
+    editing: &Editing<'_>,
+    theme: &Theme,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let DspEffectParams::External {
+        plugin_id,
+        format,
+        parameters,
+        state_blob_b64,
+    } = &editing.slot.effect
+    else {
+        return;
+    };
+    let key = PluginKey {
+        format: *format,
+        id: plugin_id.clone(),
+    };
+    let info = state.plugins.find(*format, plugin_id);
+    let name = state.plugins.display_name(*format, plugin_id);
+    let fetch = state.plugins.params.get(&key);
+    let rebuild = |next_params: BTreeMap<String, f32>| DspEffectParams::External {
+        plugin_id: plugin_id.clone(),
+        format: *format,
+        parameters: next_params,
+        state_blob_b64: state_blob_b64.clone(),
+    };
+
+    let changed_count = external_changed_count(fetch, parameters);
+
+    ui.key(
+        ("ext-editor", editing.target, editing.slot.slot_id.as_str()),
+        |ui| {
+            ui.column().fill().px(14).pb(8).gap(8).children(|ui| {
+                render_external_header(
+                    *format,
+                    &name,
+                    info.and_then(|i| i.vendor.as_deref()),
+                    changed_count,
+                    &key,
+                    editing,
+                    &rebuild,
+                    theme,
+                    actions,
+                    ui,
+                );
+                if info.is_none() && state.plugins.scan.ready().is_some() {
+                    render_missing_plugin_banner(plugin_id, theme, ui);
+                }
+                match fetch {
+                    Some(Fetch::Ready(list)) if !list.is_empty() => {
+                        ui.scroll().w_fill().h_fill().children(|ui| {
+                            ui.flow().w_fill().gap(14).pb(4).children(|ui| {
+                                for p in list {
+                                    ui.key(("ext-param", p.id.as_str()), |ui| {
+                                        let value =
+                                            parameters.get(&p.id).copied().unwrap_or(p.default);
+                                        if let Some(v) = external_param(ui, theme, p, value) {
+                                            let mut next = parameters.clone();
+                                            next.insert(p.id.clone(), v);
+                                            actions.push(editing.update(rebuild(next)));
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    Some(Fetch::Ready(_)) => {
+                        ui.text("This plugin exposes no automatable parameters.")
+                            .text_size(11)
+                            .text_color(theme.muted_foreground);
+                    }
+                    Some(Fetch::Failed(err)) => {
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            ui.icon(IconName::Warning)
+                                .size(12)
+                                .text_color(theme.warning);
+                            ui.text(format!("Could not read parameters: {err}"))
+                                .text_size(11)
+                                .truncate()
+                                .text_color(theme.foreground);
+                            ui.spacer();
+                            if ui.button("Retry").small().ghost().clicked() {
+                                actions.push(MixerAction::Command(UiCommand::FetchPluginParams(
+                                    key.clone(),
+                                )));
+                            }
+                        });
+                    }
+                    None | Some(Fetch::Idle | Fetch::Loading) => {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.spinner().size(12);
+                            ui.text("Reading parameters…")
+                                .text_size(11)
+                                .text_color(theme.muted_foreground);
+                        });
+                    }
+                }
+            });
+        },
+    );
+}
+
+fn external_changed_count(
+    fetch: Option<&Fetch<Vec<DspPluginParamInfo>>>,
+    parameters: &BTreeMap<String, f32>,
+) -> usize {
+    match fetch {
+        Some(Fetch::Ready(list)) => list
+            .iter()
+            .filter(|p| {
+                parameters
+                    .get(&p.id)
+                    .is_some_and(|&v| (v - p.default).abs() > f32::EPSILON)
+            })
+            .count(),
+        None | Some(Fetch::Idle | Fetch::Loading | Fetch::Failed(_)) => parameters.len(),
+    }
+}
+
+fn render_missing_plugin_banner(plugin_id: &str, theme: &Theme, ui: &mut Ui<'_>) {
+    ui.row().w_fill().items_center().gap(6).children(|ui| {
+        ui.icon(IconName::Warning)
+            .size(12)
+            .text_color(theme.warning);
+        ui.text(format!(
+            "{plugin_id} is not installed here; klangd passes audio through this slot."
+        ))
+        .text_size(11)
+        .truncate()
+        .text_color(theme.warning);
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split out of render_external_editor to keep each UI section concise"
+)]
+fn render_external_header(
+    format: klang_protocol::DspPluginFormat,
+    name: &str,
+    vendor: Option<&str>,
+    changed_count: usize,
+    key: &PluginKey,
+    editing: &Editing<'_>,
+    rebuild: &impl Fn(BTreeMap<String, f32>) -> DspEffectParams,
+    theme: &Theme,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        format_chip(ui, format);
+        ui.text(name)
+            .text_size(13)
+            .font_semibold()
+            .truncate()
+            .text_color(theme.foreground);
+        if let Some(vendor) = vendor {
+            ui.text(vendor)
+                .text_size(11)
+                .truncate()
+                .text_color(theme.muted_foreground);
+        }
+        ui.spacer();
+        if changed_count > 0 {
+            ui.text(format!("{changed_count} changed"))
+                .text_size(11)
+                .text_color(theme.accent);
+        }
+        if ui
+            .button("Reset")
+            .icon(IconName::RotateCcw)
+            .ghost()
+            .small()
+            .disabled(changed_count == 0)
+            .tooltip("Return every parameter to the plugin's default")
+            .clicked()
+        {
+            actions.push(editing.update(rebuild(BTreeMap::new())));
+        }
+        if ui
+            .button("Show in library")
+            .icon(IconName::Modules)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip("Show in the plugin library")
+            .clicked()
+        {
+            actions.push(MixerAction::ShowPlugin(key.clone()));
+        }
+    });
+}
+
+/// One plugin parameter cell (name, readout, and a slider or switch). Returns the new value
+/// when the user changed it.
+fn external_param(
+    ui: &mut Ui<'_>,
+    theme: &Theme,
+    p: &DspPluginParamInfo,
+    value: f32,
+) -> Option<f32> {
+    let modified = (value - p.default).abs() > f32::EPSILON;
+    let mut out = None;
+    ui.column().w(196).gap(4).children(|ui| {
+        ui.row().w_fill().items_center().gap(6).children(|ui| {
+            let name_color = if modified {
+                theme.accent
+            } else {
+                theme.muted_foreground
+            };
+            ui.text(&p.name)
+                .text_size(11)
+                .truncate()
+                .text_color(name_color)
+                .tooltip(format!("{} · ID {}", p.name, p.id));
+            ui.spacer();
+            if p.is_toggle {
+                let mut on = value > f32::midpoint(p.min, p.max);
+                if ui.switch(&mut on, "").aria_label(&p.name).changed() {
+                    out = Some(if on { p.max } else { p.min });
+                }
+            } else {
+                ui.text(format_param_value(p, value))
+                    .mono()
+                    .text_size(11)
+                    .text_color(theme.foreground);
+            }
+        });
+        if !p.is_toggle {
+            let valid_range = p.min.is_finite() && p.max.is_finite() && p.max > p.min;
+            if valid_range {
+                let mut v = value.clamp(p.min, p.max);
+                {
+                    let slider = ui
+                        .slider(&mut v, p.min..=p.max)
+                        .w_fill()
+                        .aria_label(&p.name);
+                    if p.is_stepped {
+                        slider.step(1.0);
+                    }
+                }
+                let (v, eps) = if p.is_stepped {
+                    (v.round().clamp(p.min, p.max), 0.5)
+                } else {
+                    (v, ((p.max - p.min).abs() / 1_000.0).max(f32::EPSILON))
+                };
+                if (v - value).abs() > eps {
+                    out = Some(v);
+                }
+            } else {
+                let mut dummy = 0.0_f32;
+                ui.slider(&mut dummy, 0.0..=1.0)
+                    .w_fill()
+                    .disabled(true)
+                    .aria_label(&p.name);
+            }
+        }
+    });
+    out
 }
 
 fn transfer_canvas(

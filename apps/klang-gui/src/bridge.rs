@@ -10,14 +10,15 @@ use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
     AddEffectParams, AssignAppParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
-    DeleteVirtualParams, EventNotification, EventTopic, HistoryEntry, LinkParams, ListPortsParams,
-    LoadMidiPresetParams, MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo, ProfileNameParams,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
-    SetMidiConfigParams, SetMidiPortParams, SetPanParams, StartMidiLearnParams, TelemetryFrame,
-    TelemetrySubscribe, ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams,
+    DeleteVirtualParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest,
+    EventNotification, EventTopic, HistoryEntry, LinkParams, ListPortsParams, LoadMidiPresetParams,
+    MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo, ProfileNameParams, RemoveEffectParams,
+    RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetPanParams, StartMidiLearnParams, TelemetryFrame, TelemetrySubscribe,
+    ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateVirtualParams,
 };
-use klang_ui::{UiCommand, UiState};
+use klang_ui::{PluginKey, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
 use tracing::{debug, warn};
 
@@ -46,6 +47,18 @@ struct BridgeMailbox {
     latest_snapshot: Option<SnapshotBundle>,
     latest_telemetry: Option<TelemetryFrame>,
     latest_midi: Option<MidiState>,
+    /// Latest `dsp.plugins.list` answer.
+    plugin_scan: Option<Result<Vec<DspPluginInfo>, String>>,
+    /// `dsp.plugins.params` answers not yet applied, one per requested plugin.
+    plugin_params: Vec<(PluginKey, Result<Vec<DspPluginParamInfo>, String>)>,
+    /// Incremented on every disconnect so fast reconnects still reset the UI's plugin cache
+    /// and stale detached tasks from the old connection are dropped.
+    connection_gen: u64,
+    /// Last `connection_gen` applied by `poll_updates()`.
+    seen_connection_gen: u64,
+    /// Incremented on every `ScanPlugins` and disconnect so pre-rescan `FetchPluginParams`
+    /// answers cannot overwrite a fresher scan.
+    scan_gen: u64,
     disconnected: bool,
     last_error: Option<String>,
 }
@@ -113,6 +126,10 @@ impl GuiBridge {
         if guard.waker.is_none() {
             guard.waker = Some(waker);
         }
+        if guard.seen_connection_gen != guard.connection_gen {
+            guard.seen_connection_gen = guard.connection_gen;
+            state.reset_plugin_cache();
+        }
         if let Some(bundle) = guard.latest_snapshot.take() {
             state.daemon_version = bundle.version;
             state.toast = None;
@@ -126,6 +143,12 @@ impl GuiBridge {
         }
         if let Some(frame) = guard.latest_telemetry.take() {
             state.apply_telemetry(frame);
+        }
+        if let Some(scan) = guard.plugin_scan.take() {
+            state.apply_plugin_scan(scan);
+        }
+        for (key, params) in guard.plugin_params.drain(..) {
+            state.apply_plugin_params(key, params);
         }
         if guard.disconnected {
             guard.disconnected = false;
@@ -464,6 +487,10 @@ fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
         guard.latest_snapshot = None;
         guard.latest_telemetry = None;
         guard.latest_midi = None;
+        guard.plugin_scan = None;
+        guard.plugin_params.clear();
+        guard.connection_gen = guard.connection_gen.wrapping_add(1);
+        guard.scan_gen = guard.scan_gen.wrapping_add(1);
         guard.disconnected = true;
         guard.wake();
     }
@@ -659,6 +686,56 @@ async fn dispatch_command(
                 .load_midi_preset(&LoadMidiPresetParams { preset })
                 .await,
         ),
+        // Plugin queries run in the background: scanning bundles can take seconds, and fader
+        // drags queued behind them must not wait.
+        UiCommand::ScanPlugins => {
+            let client = client.clone();
+            let mailbox = Arc::clone(mailbox);
+            let (conn_gen, scan_gen) = mailbox.lock().map_or((0, 0), |mut guard| {
+                guard.scan_gen = guard.scan_gen.wrapping_add(1);
+                guard.plugin_params.clear();
+                (guard.connection_gen, guard.scan_gen)
+            });
+            tokio::spawn(async move {
+                let result = client
+                    .list_dsp_plugins()
+                    .await
+                    .map_err(|err| err.to_string());
+                if let Ok(mut guard) = mailbox.lock()
+                    && guard.connection_gen == conn_gen
+                    && guard.scan_gen == scan_gen
+                {
+                    guard.plugin_scan = Some(result);
+                    guard.wake();
+                }
+            });
+            Ok(())
+        }
+        UiCommand::FetchPluginParams(key) => {
+            let client = client.clone();
+            let request = DspPluginParamsRequest {
+                format: key.format,
+                plugin_id: key.id.clone(),
+            };
+            let mailbox = Arc::clone(mailbox);
+            let (conn_gen, scan_gen) = mailbox
+                .lock()
+                .map_or((0, 0), |guard| (guard.connection_gen, guard.scan_gen));
+            tokio::spawn(async move {
+                let result = client
+                    .dsp_plugin_params(&request)
+                    .await
+                    .map_err(|err| err.to_string());
+                if let Ok(mut guard) = mailbox.lock()
+                    && guard.connection_gen == conn_gen
+                    && guard.scan_gen == scan_gen
+                {
+                    guard.plugin_params.push((key, result));
+                    guard.wake();
+                }
+            });
+            Ok(())
+        }
         UiCommand::InspectFft(_) | UiCommand::Refresh => Ok(()),
     }
 }
