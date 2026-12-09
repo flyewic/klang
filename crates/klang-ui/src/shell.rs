@@ -3,6 +3,7 @@
 
 use cpui::{App, IconName, Key, Shortcut, Theme, Ui};
 
+use crate::midi::view_midi;
 use crate::mixer::view_mixer;
 use crate::patchbay::view_patchbay;
 use crate::settings::view_settings;
@@ -174,6 +175,7 @@ impl App for KlangApp {
                 match self.state.view {
                     ActiveView::Mixer => view_mixer(&mut self.state, main),
                     ActiveView::Patchbay => view_patchbay(&mut self.state, main),
+                    ActiveView::Midi => view_midi(&mut self.state, main),
                     ActiveView::Settings => view_settings(&mut self.state, main),
                 }
             });
@@ -193,7 +195,7 @@ impl App for KlangApp {
 
 fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
     // A name field is being edited: Ctrl+Z and Esc belong to the text field.
-    if state.renaming.is_some() {
+    if state.editing_text() {
         return;
     }
     if ui.shortcut_pressed(Shortcut::command('z').shift())
@@ -206,6 +208,7 @@ fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
     for (key, view) in [
         ('1', ActiveView::Mixer),
         ('2', ActiveView::Patchbay),
+        ('3', ActiveView::Midi),
         (',', ActiveView::Settings),
     ] {
         if ui.shortcut_pressed(Shortcut::command(key)) {
@@ -444,6 +447,7 @@ fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
             for (view, label, icon) in [
                 (ActiveView::Mixer, "Mixer (Ctrl+1)", IconName::Volume),
                 (ActiveView::Patchbay, "Patchbay (Ctrl+2)", IconName::Diagram),
+                (ActiveView::Midi, "MIDI (Ctrl+3)", IconName::Music),
             ] {
                 let btn = ui.button(label).icon(icon).icon_only().tooltip(label);
                 let btn = if state.view == view { btn } else { btn.ghost() };
@@ -518,7 +522,11 @@ fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
     let hints = match state.view {
         ActiveView::Mixer => "Drag apps between channels · double-click a name to rename",
         ActiveView::Patchbay => "Esc cancels · Delete unlinks the selected wire",
-        ActiveView::Settings => "Ctrl+1 mixer · Ctrl+2 patchbay",
+        ActiveView::Midi if state.midi.learning.is_some() => {
+            "Move a control to bind it · Esc cancels MIDI Learn"
+        }
+        ActiveView::Midi => "Learn binds a moved control · double-click a name to rename",
+        ActiveView::Settings => "Ctrl+1 mixer · Ctrl+2 patchbay · Ctrl+3 MIDI",
     };
     ui.row()
         .w_fill()

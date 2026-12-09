@@ -2,6 +2,7 @@
 
 mod dsp_drawer;
 mod headless;
+mod midi;
 mod mixer;
 mod patchbay;
 mod settings;

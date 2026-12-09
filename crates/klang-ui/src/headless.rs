@@ -70,6 +70,26 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         s.view = ActiveView::Patchbay;
         s.patchbay.grouping = PortGrouping::Bundled;
     }),
+    ("midi", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+    }),
+    ("midi-learning", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi.last_input = None;
+        s.push_command(crate::state::UiCommand::StartMidiLearn {
+            binding_id: Some("midi-5".to_owned()),
+            action: None,
+        });
+    }),
+    ("midi-empty", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi.ports.clear();
+        s.midi.bindings.clear();
+        s.midi.last_input = None;
+    }),
     ("settings", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;
