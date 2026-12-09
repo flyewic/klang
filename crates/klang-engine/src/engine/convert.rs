@@ -288,6 +288,7 @@ pub(super) fn convert_node(
         gain_db: Decibels::new(n.gain_db).unwrap_or(Decibels::ZERO),
         muted: n.muted,
         channels,
+        dsp_chain: Vec::new(),
     }
 }
 

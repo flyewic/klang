@@ -454,6 +454,30 @@ impl PipeWireBackend for MockPipeWire {
         Ok(())
     }
 
+    fn attach_device_processor(
+        &mut self,
+        device: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        let Some(node) = self.graph.node(device) else {
+            return Err(PwError::UnknownNode(device));
+        };
+        if !matches!(
+            node.media_class,
+            MediaClass::AudioSink | MediaClass::AudioSource
+        ) {
+            return Err(PwError::InvalidSpec(format!(
+                "node {device} is not a hardware sink or source"
+            )));
+        }
+        if let Some(proc) = processor {
+            self.processors.insert(device, proc);
+        } else {
+            self.processors.remove(&device);
+        }
+        Ok(())
+    }
+
     fn pump_audio(&mut self, node_id: NodeId, left: &mut [f32], right: &mut [f32]) -> Result<()> {
         if self.graph.node(node_id).is_none() {
             return Err(PwError::UnknownNode(node_id));

@@ -857,6 +857,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "dsp_chain": {
+            "description": "Inline DSP chain on a hardware sink or source (device FX). Always empty for other\nnodes; a virtual node's chain lives on its `VirtualNodeInfo`.",
+            "items": {
+              "$ref": "#/components/schemas/DspSlot"
+            },
+            "type": "array"
+          },
           "gain_db": {
             "$ref": "#/components/schemas/Decibels",
             "description": "Current volume/gain in dB."
@@ -2439,7 +2446,7 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2490,7 +2497,7 @@
           }
         },
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2532,7 +2539,7 @@
           }
         },
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2577,7 +2584,7 @@
           }
         },
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2614,7 +2621,7 @@
           }
         },
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2648,7 +2655,7 @@
           }
         },
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2682,7 +2689,7 @@
           }
         },
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {
@@ -2708,7 +2715,7 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Klang virtual node logical ID.",
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
           "name": "target",
           "required": true,
           "schema": {

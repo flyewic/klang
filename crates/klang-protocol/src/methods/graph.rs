@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::methods::dsp::DspSlot;
 use crate::types::{
     Decibels, LinkId, NodeId, NodeKind, PortDirection, PortId, ToggleAction, VirtualNodeKind,
 };
@@ -26,6 +27,10 @@ pub struct NodeInfo {
     pub muted: bool,
     /// Number of audio channels (e.g. `1` mono, `2` stereo).
     pub channels: u16,
+    /// Inline DSP chain on a hardware sink or source (device FX). Always empty for other
+    /// nodes; a virtual node's chain lives on its `VirtualNodeInfo`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dsp_chain: Vec<DspSlot>,
 }
 
 /// Summary of a PipeWire port.

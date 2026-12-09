@@ -12,7 +12,7 @@ use klang_effects::{
     NoiseSuppressionEffect, ParametricEqEffect,
 };
 use klang_protocol::{DspEffectParams, DspSlot, EqFilterKind, NodeId};
-use klang_pw::{AudioProcessor, NodeId as PwNodeId};
+use klang_pw::{AudioProcessor, MediaClass, NodeId as PwNodeId};
 use tracing::warn;
 
 use super::KlangEngine;
@@ -44,6 +44,14 @@ pub(super) struct ManagedNodeDsp {
     last_slots: Vec<DspSlot>,
     last_gain_db: f32,
     last_muted: bool,
+}
+
+/// Device FX processor attached to a hardware sink or source.
+#[derive(Debug)]
+pub(super) struct DeviceDsp {
+    pub(super) device_id: NodeId,
+    controller: DspNodeController,
+    last_slots: Vec<DspSlot>,
 }
 
 /// Constructs an RT-ready [`DspChain`] from protocol [`DspSlot`] definitions.
@@ -287,6 +295,113 @@ impl KlangEngine {
                     },
                 );
             }
+        }
+
+        // A committed change may have fixed whatever made a device insert fail.
+        self.failed_device_inserts.clear();
+        self.sync_device_dsp();
+    }
+
+    /// Reconciles device FX processors with `self.state.device_chains` and the devices
+    /// currently present: attaches new chains, swaps edited ones lock-free, and removes
+    /// processors whose chain was cleared or whose device disappeared or changed ID.
+    pub(super) fn sync_device_dsp(&mut self) {
+        let Ok(snap) = self.backend.snapshot() else {
+            return;
+        };
+        let live_device = |name: &str| {
+            snap.node_by_name(name)
+                .filter(|n| {
+                    matches!(
+                        n.media_class,
+                        MediaClass::AudioSink | MediaClass::AudioSource
+                    )
+                })
+                .map(|n| NodeId(n.id.0))
+        };
+
+        let stale: Vec<String> = self
+            .device_dsp
+            .iter()
+            .filter(|(name, entry)| {
+                !self.state.device_chains.contains_key(name.as_str())
+                    || live_device(name) != Some(entry.device_id)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in stale {
+            if let Some(entry) = self.device_dsp.remove(&name) {
+                self.telemetry.unregister_node(entry.device_id);
+                if let Err(err) = self
+                    .backend
+                    .attach_device_processor(PwNodeId(entry.device_id.0), None)
+                {
+                    warn!(device = %name, error = %err, "failed to remove device FX");
+                }
+            }
+        }
+
+        let pending: Vec<(String, NodeId)> = self
+            .state
+            .device_chains
+            .keys()
+            .filter_map(|name| live_device(name).map(|id| (name.clone(), id)))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
+        for (name, device_id) in pending {
+            let Some(slots) = self.state.device_chains.get(&name) else {
+                continue;
+            };
+            if let Some(entry) = self.device_dsp.get_mut(&name) {
+                entry.controller.drain_trash();
+                if entry.last_slots != *slots {
+                    let chain = build_dsp_chain(slots, sample_rate_hz, max_block_size);
+                    if entry.controller.send(DspCommand::SwapChain(chain)) {
+                        entry.last_slots.clone_from(slots);
+                    }
+                }
+                continue;
+            }
+            let key = (name, device_id);
+            if self.failed_device_inserts.contains(&key) {
+                continue;
+            }
+            let (proc, mut ctrl, tap) = dsp_node_channel(
+                sample_rate_hz,
+                max_block_size,
+                InitialNodeGain {
+                    gain_db: 0.0,
+                    muted: false,
+                },
+            );
+            let chain = build_dsp_chain(slots, sample_rate_hz, max_block_size);
+            let last_slots = slots.clone();
+            let _ = ctrl.send(DspCommand::SwapChain(chain));
+            let meter = ctrl.meter_snapshot();
+            if let Err(err) = self.backend.attach_device_processor(
+                PwNodeId(device_id.0),
+                Some(Box::new(PwDspAdapter {
+                    inner: proc,
+                    max_block_frames: max_block_size,
+                })),
+            ) {
+                warn!(device = %key.0, error = %err, "failed to attach device FX");
+                self.failed_device_inserts.insert(key);
+                continue;
+            }
+            self.telemetry
+                .register_node(device_id, meter, tap, sample_rate_hz);
+            self.device_dsp.insert(
+                key.0,
+                DeviceDsp {
+                    device_id,
+                    controller: ctrl,
+                    last_slots,
+                },
+            );
         }
     }
 }

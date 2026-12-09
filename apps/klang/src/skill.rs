@@ -88,6 +88,15 @@ klang script types [--out ~/.config/klang/scripts/klang.d.luau]
 klang --json dsp plugins             # Discovered Tier 3 CLAP & LV2 DSP plugins
 ```
 
+### Effects (virtual nodes and hardware devices)
+Effects are edited through `dsp.*` RPCs in a batch. `target` is a virtual node ID, or a hardware
+sink/source `node.name` or numeric ID (device FX: processes everything played to or captured from
+that device). `klang nodes` shows `fx=N` on devices that have effects.
+```sh
+klang --json batch --label "Headphone limiter" \
+  '[{"method":"dsp.add_effect","params":{"target":"alsa_output.usb-headphones","effect":{"type":"limiter","ceiling_db":-1.0,"release_ms":50.0}}}]'
+```
+
 ### Live Events
 ```sh
 klang --json watch [graph|virtual|route|mixer|dsp|profile|history|status ...]

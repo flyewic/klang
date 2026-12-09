@@ -148,6 +148,17 @@ pub struct VirtualNodeConfig {
     pub dsp_chain: Vec<DspSlotConfig>,
 }
 
+/// Persisted inline DSP chain on a hardware sink or source (device FX).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceFxConfig {
+    /// Stable PipeWire `node.name` of the device (e.g. `"alsa_output.usb-headphones"`).
+    pub node_name: String,
+    /// Ordered inline DSP chain applied to everything played to (sinks) or captured from
+    /// (sources) the device.
+    #[serde(default)]
+    pub dsp_chain: Vec<DspSlotConfig>,
+}
+
 /// Full topology profile persisted at `$XDG_CONFIG_HOME/klang/profiles/<name>.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileConfig {
@@ -157,6 +168,9 @@ pub struct ProfileConfig {
     /// Persistent application auto-routing rules.
     #[serde(default)]
     pub rules: Vec<RoutingRuleConfig>,
+    /// Inline DSP chains on hardware devices, keyed by `node.name`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_fx: Vec<DeviceFxConfig>,
 }
 
 impl ProfileConfig {
@@ -219,6 +233,29 @@ impl ProfileConfig {
                     return Err(ConfigError::Validation(format!(
                         "virtual node {:?} has duplicate DSP slot_id {:?}",
                         node.id, slot.slot_id
+                    )));
+                }
+            }
+        }
+        let mut seen_devices = std::collections::HashSet::new();
+        for device in &self.device_fx {
+            if device.node_name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "device_fx node_name must not be empty".to_owned(),
+                ));
+            }
+            if !seen_devices.insert(device.node_name.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate device_fx entry for {:?}",
+                    device.node_name
+                )));
+            }
+            let mut seen_slots = std::collections::HashSet::new();
+            for slot in &device.dsp_chain {
+                if slot.slot_id.trim().is_empty() || !seen_slots.insert(slot.slot_id.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "device_fx {:?} has an empty or duplicate DSP slot_id {:?}",
+                        device.node_name, slot.slot_id
                     )));
                 }
             }
@@ -330,6 +367,7 @@ mod tests {
             let profile = ProfileConfig {
                 virtual_nodes: vec![sample_node(valid)],
                 rules: Vec::new(),
+                device_fx: Vec::new(),
             };
             assert!(profile.validate().is_ok(), "expected {valid:?} to be valid");
         }
@@ -338,6 +376,7 @@ mod tests {
             let profile = ProfileConfig {
                 virtual_nodes: vec![sample_node(invalid)],
                 rules: Vec::new(),
+                device_fx: Vec::new(),
             };
             assert!(
                 matches!(profile.validate(), Err(ConfigError::Validation(_))),
@@ -353,6 +392,7 @@ mod tests {
         let dup_profile = ProfileConfig {
             virtual_nodes: vec![node],
             rules: Vec::new(),
+            device_fx: Vec::new(),
         };
         assert!(matches!(
             dup_profile.validate(),
@@ -367,6 +407,7 @@ mod tests {
         let ok_profile = ProfileConfig {
             virtual_nodes: vec![node_a, node_b],
             rules: Vec::new(),
+            device_fx: Vec::new(),
         };
         assert!(ok_profile.validate().is_ok());
     }
@@ -376,12 +417,14 @@ mod tests {
         let dup = ProfileConfig {
             virtual_nodes: Vec::new(),
             rules: vec![sample_rule("rule-1"), sample_rule("rule-1")],
+            device_fx: Vec::new(),
         };
         assert!(matches!(dup.validate(), Err(ConfigError::Validation(_))));
 
         let empty = ProfileConfig {
             virtual_nodes: Vec::new(),
             rules: vec![sample_rule("   ")],
+            device_fx: Vec::new(),
         };
         assert!(matches!(empty.validate(), Err(ConfigError::Validation(_))));
     }
@@ -394,6 +437,7 @@ mod tests {
             let profile = ProfileConfig {
                 virtual_nodes: vec![node],
                 rules: Vec::new(),
+                device_fx: Vec::new(),
             };
             assert!(
                 matches!(profile.validate(), Err(ConfigError::Validation(_))),

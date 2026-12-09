@@ -306,6 +306,7 @@ fn profile_load_rejects_gain_above_ceiling_and_startup_clamps() {
             pattern: "firefox".to_owned(),
             target: "loud".to_owned(),
         }],
+        device_fx: Vec::new(),
     };
     store.save_profile("too_loud", &dangerous).unwrap();
     store.save_profile("default", &dangerous).unwrap();

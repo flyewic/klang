@@ -375,7 +375,7 @@ Inspect the ordered inline DSP chain on a Klang-managed node.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** array&lt;[`DspSlot`](#type-dspslot)&gt;
 
@@ -389,7 +389,7 @@ Append or insert a DSP effect into a node's chain.
 |---|---|---|---|
 | `effect` | [`DspEffectParams`](#type-dspeffectparams) | yes | Effect parameters to append or insert. |
 | `index` | `uint` (`>= 0`) \| `null` | no | Optional zero-based insertion index (appends to end when `None`). |
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** [`DspSlot`](#type-dspslot)
 
@@ -403,7 +403,7 @@ Update parameters of an existing DSP effect slot.
 |---|---|---|---|
 | `effect` | [`DspEffectParams`](#type-dspeffectparams) | yes | Replacement effect parameters. |
 | `slot_id` | `string` | yes | Effect slot ID to update. |
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** [`DspSlot`](#type-dspslot)
 
@@ -417,7 +417,7 @@ Bypass or enable a single effect slot or the entire node DSP chain.
 |---|---|---|---|
 | `action` | [`ToggleAction`](#type-toggleaction) | yes | Enable, disable, or toggle bypass. |
 | `slot_id` | `string` \| `null` | no | Optional slot ID; when `None`, toggles bypass for the entire node chain. |
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** `null`
 
@@ -430,7 +430,7 @@ Reorder effect slots in a node's DSP chain.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `slot_ids` | array&lt;`string`&gt; | yes | Desired ordered list of existing `slot_id`s. |
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** `null`
 
@@ -443,7 +443,7 @@ Remove an effect slot from a node's DSP chain.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `slot_id` | `string` | yes | Effect slot ID to remove. |
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** `null`
 
@@ -456,7 +456,7 @@ Parse and apply an AutoEQ / EqualizerAPO .txt profile to a node's Parametric EQ.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `contents` | `string` | yes | Raw EqualizerAPO / AutoEQ `.txt` file contents. |
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** [`DspSlot`](#type-dspslot)
 
@@ -468,7 +468,7 @@ Export a node's Parametric EQ to AutoEQ .txt format.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `target` | `string` | yes | Klang virtual node logical ID. |
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** `string`
 
@@ -1059,6 +1059,7 @@ Summary of a PipeWire node.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `channels` | `uint16` (`0..=65535`) | yes | Number of audio channels (e.g. `1` mono, `2` stereo). |
+| `dsp_chain` | array&lt;[`DspSlot`](#type-dspslot)&gt; | no | Inline DSP chain on a hardware sink or source (device FX). Always empty for other nodes; a virtual node's chain lives on its `VirtualNodeInfo`. |
 | `gain_db` | [`Decibels`](#type-decibels) | yes | Current volume/gain in dB. |
 | `id` | [`NodeId`](#type-nodeid) | yes | Live PipeWire node ID. |
 | `kind` | [`NodeKind`](#type-nodekind) | yes | High-level node kind. |

@@ -15,6 +15,7 @@
 
 mod bindings;
 mod commands;
+mod device;
 mod filter;
 mod parse;
 mod pod;
@@ -22,6 +23,7 @@ mod state;
 mod thread;
 mod view;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self as std_thread, JoinHandle};
@@ -30,7 +32,8 @@ use std::time::Duration;
 use pipewire as pw;
 use tracing::{debug, warn};
 
-use self::view::{InsertMap, fold_inserts};
+use self::device::DeviceInsert;
+use self::view::{InsertMap, fold_devices, fold_inserts};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind, VirtualNodeSpec};
 use crate::{AudioProcessor, PipeWireBackend};
@@ -92,6 +95,8 @@ pub struct LivePipeWire {
     graph: Arc<RwLock<GraphSnapshot>>,
     /// Hidden DSP insert filter of each virtual node (see `view`).
     inserts: InsertMap,
+    /// Device FX inserts by hardware device node ID (see `device`).
+    device_inserts: HashMap<NodeId, DeviceInsert>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -136,6 +141,7 @@ impl LivePipeWire {
             Ok(Ok(())) => Ok(Self {
                 tx: pw_tx,
                 inserts: InsertMap::new(),
+                device_inserts: HashMap::new(),
                 graph,
                 thread: Some(handle),
             }),
@@ -197,6 +203,7 @@ impl LivePipeWire {
 
 impl Drop for LivePipeWire {
     fn drop(&mut self) {
+        self.remove_all_device_inserts();
         if self.tx.send(PwCommand::Shutdown).is_err() {
             debug!("PipeWire main loop already exited");
         }
@@ -214,8 +221,9 @@ impl PipeWireBackend for LivePipeWire {
     }
 
     fn snapshot(&self) -> Result<GraphSnapshot> {
-        self.raw_snapshot()
-            .map(|raw| fold_inserts(&raw, &self.inserts))
+        let mut view = fold_inserts(&self.raw_snapshot()?, &self.inserts);
+        fold_devices(&mut view, &self.device_folds());
+        Ok(view)
     }
 
     fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
@@ -323,7 +331,9 @@ impl PipeWireBackend for LivePipeWire {
         stream_node: NodeId,
         target_object: Option<&str>,
     ) -> Result<()> {
-        let target_owned = target_object.map(ToOwned::to_owned);
+        // A device with FX is reached through its insert.
+        let target_owned =
+            target_object.map(|name| self.insert_name_for(name).unwrap_or(name).to_owned());
         self.send_cmd(|reply| PwCommand::SetTargetObject {
             stream_node,
             target_object: target_owned,
@@ -340,7 +350,9 @@ impl PipeWireBackend for LivePipeWire {
                 node.media_class
             )));
         }
-        let node_name = node.name.clone();
+        let node_name = self
+            .insert_name_of(node_id)
+            .map_or_else(|| node.name.clone(), ToOwned::to_owned);
         self.send_cmd(|reply| PwCommand::SetDefaultNode {
             kind,
             node_name,
@@ -377,5 +389,13 @@ impl PipeWireBackend for LivePipeWire {
             processor,
             reply,
         })
+    }
+
+    fn attach_device_processor(
+        &mut self,
+        device: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        self.attach_device(device, processor)
     }
 }

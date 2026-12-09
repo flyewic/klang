@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use klang_config::ProfileConfig;
 use klang_protocol::{
-    ClientSource, Decibels, HistoryEntry, NodeId, Revision, RoutingRule, VirtualNodeInfo,
+    ClientSource, Decibels, DspSlot, HistoryEntry, NodeId, Revision, RoutingRule, VirtualNodeInfo,
 };
 
 /// Window within which repeated edits to the same parameter from the same client coalesce.
@@ -36,6 +36,9 @@ pub struct EngineState {
     pub hardware_volumes: BTreeMap<NodeId, (Decibels, bool)>,
     /// PipeWire links (`(output_node_name, input_node_name)`) touching Klang virtual nodes.
     pub virtual_links: Vec<(String, String)>,
+    /// Inline DSP chains on hardware sinks and sources (device FX), keyed by `node.name`.
+    /// Entries are never empty; a device without effects has no entry.
+    pub device_chains: BTreeMap<String, Vec<DspSlot>>,
 }
 
 /// Optional profile file mutation paired with an [`UndoRecord`] so `profile.delete` is undoable.
