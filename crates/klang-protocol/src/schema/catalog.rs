@@ -7,22 +7,22 @@ use super::{MethodSchema, ProtocolSchema};
 use crate::PROTOCOL_VERSION;
 use crate::methods::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
-    AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
-    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
-    EasyEffectsDiscoveryResult, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
-    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
-    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
-    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, MigrateEasyEffectsParams,
-    MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
-    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, PublishServiceEventParams,
-    RegisterServiceParams, RegisteredServiceResult, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
-    ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
-    SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
-    SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
-    SettingsImportResult, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
-    VirtualNodeInfo, method,
+    AudioStatus, BatchParams, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
+    DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
+    DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, GlobalSettings, HelloParams,
+    HelloResult, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
+    ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo, LinkParams, ListNodesParams,
+    ListPortsParams, ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
+    MidiBindingIdParams, MidiState, MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo,
+    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
+    ProfileSummary, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult,
+    ServiceInfo, ServiceLeaseParams, SetBypassParams, SetDefaultParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -331,6 +331,12 @@ fn profile_history_event_methods() -> Vec<MethodSchema> {
             Some(schema_value::<Vec<ProfileSummary>>()),
         ),
         entry(
+            method::PROFILE_CREATE,
+            "Create a new named topology profile (copying current state or empty), optionally activating it.",
+            Some(schema_value::<CreateProfileParams>()),
+            Some(schema_value::<ProfileSummary>()),
+        ),
+        entry(
             method::PROFILE_LOAD,
             "Switch active profile and reconcile PipeWire nodes, links, and DSP chains.",
             Some(schema_value::<ProfileNameParams>()),
@@ -548,6 +554,18 @@ fn service_methods() -> Vec<MethodSchema> {
 
 fn config_methods() -> Vec<MethodSchema> {
     vec![
+        entry(
+            method::CONFIG_GET,
+            "Return current global daemon settings from config.toml (including auto_save and default_profile).",
+            None,
+            Some(schema_value::<GlobalSettings>()),
+        ),
+        entry(
+            method::CONFIG_UPDATE,
+            "Update one or more global daemon settings and persist config.toml.",
+            Some(schema_value::<UpdateGlobalSettingsParams>()),
+            Some(schema_value::<GlobalSettings>()),
+        ),
         entry(
             method::CONFIG_EXPORT,
             "Export global settings, saved profiles, per-effect presets, and MIDI config as a versioned TOML bundle.",

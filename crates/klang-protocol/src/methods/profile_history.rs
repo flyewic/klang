@@ -26,6 +26,24 @@ pub struct ProfileNameParams {
     pub name: String,
 }
 
+/// Parameters for `profile.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateProfileParams {
+    /// New profile name (slug, stem of `<name>.toml`). Fails if a profile with this name exists.
+    pub name: String,
+    /// When `true` (default), copies the current live topology into the new profile; when `false`,
+    /// starts with an empty topology.
+    #[serde(default = "default_true")]
+    pub copy_current: bool,
+    /// When `true` (default), immediately switches to and activates the newly created profile.
+    #[serde(default = "default_true")]
+    pub load: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 // ---------------------------------------------------------------------------
 // history.*
 // ---------------------------------------------------------------------------

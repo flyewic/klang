@@ -57,14 +57,17 @@ klang --source agent --json solo <target> [on|off|toggle]
 klang --source agent --json mono <target> [on|off|toggle]
 ```
 
-### Profiles, Settings Import/Export, Atomic Batches & Undo
+### Profiles, Settings, Auto-Save, Atomic Batches & Undo
 ```sh
+klang --source agent --json profile create <name> [--empty] [--no-load]
 klang --source agent --json profile load <name>
 klang --source agent --json profile save <name>
 klang --source agent --json profile delete <name>
 klang profile export <name> [--out profile.toml]
 klang --source agent --json profile import <name> <profile.toml> [--load]
 
+klang --json config show
+klang --source agent --json config set [--auto-save true|false] [--default-profile <name>] [--max-gain-db 12.0]
 klang config export [--out klang-settings.toml]
 klang --source agent --json config import <klang-settings.toml> [--mode merge|replace] [--no-reload]
 

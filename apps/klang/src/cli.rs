@@ -337,6 +337,17 @@ pub(crate) enum RouteCommand {
 pub(crate) enum ProfileCommand {
     /// List saved topology profiles.
     List,
+    /// Create a new named profile (copies current topology by default, or pass `--empty`).
+    Create {
+        /// New profile name (must not already exist).
+        name: String,
+        /// Start with an empty topology instead of copying the current live setup.
+        #[arg(long)]
+        empty: bool,
+        /// Create the profile without immediately activating it.
+        #[arg(long)]
+        no_load: bool,
+    },
     /// Load a saved profile.
     Load {
         /// Profile name.
@@ -374,6 +385,23 @@ pub(crate) enum ProfileCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCommand {
+    /// Show current global daemon settings (`config.toml`).
+    Show,
+    /// Update one or more global daemon settings (`--auto-save`, `--default-profile`, etc.).
+    Set {
+        /// Enable or disable automatic saving of active profile and `config.toml`.
+        #[arg(long)]
+        auto_save: Option<bool>,
+        /// Default profile loaded on `klangd` startup.
+        #[arg(long)]
+        default_profile: Option<String>,
+        /// Maximum allowed gain ceiling in dB (`0.0..=18.0`).
+        #[arg(long)]
+        max_gain_db: Option<f32>,
+        /// Enable or disable remembering app routes as persistent rules.
+        #[arg(long)]
+        remember_app_routes: Option<bool>,
+    },
     /// Export global settings, profiles, presets, and MIDI config as a versioned TOML bundle.
     Export {
         /// Optional output `.toml` file path (prints to stdout when omitted).

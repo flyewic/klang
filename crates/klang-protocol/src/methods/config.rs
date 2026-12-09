@@ -5,6 +5,46 @@ use serde::{Deserialize, Serialize};
 
 use super::dsp::DspSlot;
 
+/// Global daemon settings stored in `config.toml` (returned by `config.get` and `config.update`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GlobalSettings {
+    /// Name of the profile loaded automatically on `klangd` startup.
+    pub default_profile: String,
+    /// Maximum allowed gain in dB enforced by `klangd` (`0.0..=18.0`).
+    pub max_gain_db: f32,
+    /// Maximum undo/redo history depth kept in memory by `klangd`.
+    pub undo_limit: usize,
+    /// Preferred telemetry frame rate in Hz (`1..=120`).
+    pub telemetry_fps: u8,
+    /// Whether routing an app automatically remembers a persistent auto-routing rule.
+    pub remember_app_routes: bool,
+    /// Whether `klangd` automatically persists changes to the active profile and `config.toml`.
+    pub auto_save: bool,
+}
+
+/// Partial update parameters for `config.update`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateGlobalSettingsParams {
+    /// Optional replacement `default_profile` name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+    /// Optional replacement `max_gain_db` ceiling (`0.0..=18.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gain_db: Option<f32>,
+    /// Optional replacement `undo_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_limit: Option<usize>,
+    /// Optional replacement `telemetry_fps` (`1..=120`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_fps: Option<u8>,
+    /// Optional replacement `remember_app_routes` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember_app_routes: Option<bool>,
+    /// Optional replacement `auto_save` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_save: Option<bool>,
+}
+
 /// Conflict-resolution strategy for `config.import`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

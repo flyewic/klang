@@ -67,6 +67,7 @@ mod tests {
             undo_limit: 50,
             telemetry_fps: 30,
             remember_app_routes: false,
+            auto_save: false,
         };
         store.save_global(&updated).unwrap();
         assert_eq!(store.load_global().unwrap(), updated);

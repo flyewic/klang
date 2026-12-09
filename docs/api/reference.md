@@ -14,14 +14,14 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`route.*`](#route) (5 methods)
 - [`mixer.*`](#mixer) (6 methods)
 - [`dsp.*`](#dsp) (13 methods)
-- [`profile.*`](#profile) (4 methods)
+- [`profile.*`](#profile) (5 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
 - [`plugins.*`](#plugins) (6 methods)
 - [`scripts.*`](#scripts) (4 methods)
 - [`midi.*`](#midi) (9 methods)
 - [`services.*`](#services) (5 methods)
-- [`config.*`](#config) (7 methods)
+- [`config.*`](#config) (9 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -548,6 +548,20 @@ List saved topology profiles.
 
 **Result:** array&lt;[`ProfileSummary`](#type-profilesummary)&gt;
 
+### `profile.create`
+
+Create a new named topology profile (copying current state or empty), optionally activating it.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `copy_current` | `boolean` | no | When `true` (default), copies the current live topology into the new profile; when `false`, starts with an empty topology. |
+| `load` | `boolean` | no | When `true` (default), immediately switches to and activates the newly created profile. |
+| `name` | `string` | yes | New profile name (slug, stem of `<name>.toml`). Fails if a profile with this name exists. |
+
+**Result:** [`ProfileSummary`](#type-profilesummary)
+
 ### `profile.load`
 
 Switch active profile and reconcile PipeWire nodes, links, and DSP chains.
@@ -963,6 +977,31 @@ Publish an event notification on a topic owned by a registered service.
 
 ## `config.*` <a id="config"></a>
 
+### `config.get`
+
+Return current global daemon settings from config.toml (including auto_save and default_profile).
+
+**Parameters:** None
+
+**Result:** [`GlobalSettings`](#type-globalsettings)
+
+### `config.update`
+
+Update one or more global daemon settings and persist config.toml.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `auto_save` | `boolean` \| `null` | no | Optional replacement `auto_save` flag. |
+| `default_profile` | `string` \| `null` | no | Optional replacement `default_profile` name. |
+| `max_gain_db` | `float` \| `null` | no | Optional replacement `max_gain_db` ceiling (`0.0..=18.0`). |
+| `remember_app_routes` | `boolean` \| `null` | no | Optional replacement `remember_app_routes` flag. |
+| `telemetry_fps` | `uint8` (`0..=255`) \| `null` | no | Optional replacement `telemetry_fps` (`1..=120`). |
+| `undo_limit` | `uint` (`>= 0`) \| `null` | no | Optional replacement `undo_limit`. |
+
+**Result:** [`GlobalSettings`](#type-globalsettings)
+
 ### `config.export`
 
 Export global settings, saved profiles, per-effect presets, and MIDI config as a versioned TOML bundle.
@@ -1348,6 +1387,19 @@ Subscription topics for `events.subscribe` / `events.unsubscribe`.
 - `"status"`: Audio engine status (rate, quantum, xruns) changed.
 - `"midi"`: MIDI devices, bindings, learn state, or live input changed.
 - `"services"`: Registered external services or capabilities changed.
+
+### `GlobalSettings` <a id="type-globalsettings"></a>
+
+Global daemon settings stored in `config.toml` (returned by `config.get` and `config.update`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `auto_save` | `boolean` | yes | Whether `klangd` automatically persists changes to the active profile and `config.toml`. |
+| `default_profile` | `string` | yes | Name of the profile loaded automatically on `klangd` startup. |
+| `max_gain_db` | `float` | yes | Maximum allowed gain in dB enforced by `klangd` (`0.0..=18.0`). |
+| `remember_app_routes` | `boolean` | yes | Whether routing an app automatically remembers a persistent auto-routing rule. |
+| `telemetry_fps` | `uint8` (`0..=255`) | yes | Preferred telemetry frame rate in Hz (`1..=120`). |
+| `undo_limit` | `uint` (`>= 0`) | yes | Maximum undo/redo history depth kept in memory by `klangd`. |
 
 ### `HelloResult` <a id="type-helloresult"></a>
 

@@ -20,12 +20,12 @@ pub use jsonrpc::{
 };
 pub use methods::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
-    AudioStatus, BatchOperation, BatchParams, CreateVirtualParams,
+    AudioStatus, BatchOperation, BatchParams, CreateProfileParams, CreateVirtualParams,
     DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS, DaemonSnapshot,
     DeleteVirtualParams, DiscoverEasyEffectsParams, DspEffectParams, DspPluginFormat,
     DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EasyEffectsAutoloadInfo,
     EasyEffectsDirection, EasyEffectsDiscoveryResult, EasyEffectsPresetInfo, EqBand, EqFilterKind,
-    EventNotification, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
+    EventNotification, GlobalSettings, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
     ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
     LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
     LoadPresetParams, MAX_SERVICE_REQUEST_TIMEOUT_MS, MAX_SERVICE_TTL_SECS,
@@ -42,7 +42,7 @@ pub use methods::{
     SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportMode,
     SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo, StartMidiLearnParams,
     SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{

@@ -12,8 +12,9 @@ mod reconcile;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use klang_config::{ConfigStore, GlobalConfig};
+use klang_config::{ConfigError, ConfigStore, GlobalConfig};
 use klang_dsp::{ExternalPluginHost, PassthroughPluginHost};
 use klang_protocol::{
     ClientSource, Decibels, DspSlot, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
@@ -106,7 +107,16 @@ pub struct KlangEngine {
     telemetry: Arc<TelemetryHub>,
     next_rule_seq: u64,
     next_slot_seq: u64,
+    /// Whether in-memory profile state has unsaved changes pending auto-save.
+    pub(super) dirty_profile: bool,
+    /// Whether `self.global` (`config.toml`) has unsaved changes pending auto-save.
+    pub(super) dirty_global: bool,
+    /// Timestamp of the last mutation that dirtied profile or global state (for debouncing).
+    pub(super) last_dirty_at: Option<Instant>,
 }
+
+/// Minimum idle window after the latest mutation before periodic auto-save writes to disk.
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
 impl KlangEngine {
     /// Initializes a [`KlangEngine`] backed by `backend` and `store`.
@@ -200,6 +210,9 @@ impl KlangEngine {
             telemetry: Arc::new(TelemetryHub::new()),
             next_rule_seq: 1,
             next_slot_seq: 1,
+            dirty_profile: false,
+            dirty_global: false,
+            last_dirty_at: None,
         }
     }
 
@@ -248,11 +261,103 @@ impl KlangEngine {
     pub fn reconcile_streams(&mut self) -> Result<usize, RpcError> {
         // Devices come and go (hotplug, profile switches); keep device FX attached to them.
         self.sync_device_dsp();
+        self.flush_autosave_if_due();
         self.apply_routing_rules()
+    }
+
+    /// Marks the active profile as having unsaved mutations (when `global.auto_save` is enabled).
+    pub(super) fn mark_profile_dirty(&mut self) {
+        if self.global.auto_save {
+            self.dirty_profile = true;
+            self.last_dirty_at = Some(Instant::now());
+        }
+    }
+
+    /// Updates `global.default_profile` to `name` and marks `config.toml` dirty when `auto_save`
+    /// is enabled.
+    pub(super) fn remember_active_profile(&mut self, name: &str) {
+        if self.global.auto_save && self.global.default_profile != name {
+            name.clone_into(&mut self.global.default_profile);
+            self.dirty_global = true;
+            self.last_dirty_at = Some(Instant::now());
+        }
+    }
+
+    /// Flushes any pending auto-save writes if the debounce window has elapsed.
+    pub fn flush_autosave_if_due(&mut self) {
+        if !self.global.auto_save || (!self.dirty_profile && !self.dirty_global) {
+            return;
+        }
+        if self
+            .last_dirty_at
+            .is_some_and(|t| t.elapsed() < AUTOSAVE_DEBOUNCE)
+        {
+            return;
+        }
+        self.flush_autosave();
+    }
+
+    /// Immediately persists any pending dirty profile and/or `config.toml` when `auto_save` is
+    /// enabled. Read-only targets (e.g. NixOS store symlinks) are logged and skipped cleanly.
+    pub fn flush_autosave(&mut self) {
+        if !self.global.auto_save {
+            self.dirty_profile = false;
+            self.dirty_global = false;
+            self.last_dirty_at = None;
+            return;
+        }
+        if self.dirty_profile {
+            let target_name = self
+                .state
+                .active_profile
+                .clone()
+                .unwrap_or_else(|| self.global.default_profile.clone());
+            match self.export_profile_config() {
+                Ok(cfg) => match self.store.save_profile(&target_name, &cfg) {
+                    Ok(()) => {
+                        if self.state.active_profile.is_none() {
+                            self.state.active_profile = Some(target_name);
+                        }
+                    }
+                    Err(ConfigError::ReadOnly { path, reason }) => {
+                        warn!(
+                            path = %path.display(),
+                            reason,
+                            "auto-save skipped read-only profile"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, profile = %target_name, "auto-save profile failed");
+                    }
+                },
+                Err(err) => {
+                    warn!(error = %err.message, "auto-save could not export profile state");
+                }
+            }
+            self.dirty_profile = false;
+        }
+        if self.dirty_global {
+            match self.store.save_global(&self.global) {
+                Ok(()) => {}
+                Err(ConfigError::ReadOnly { path, reason }) => {
+                    warn!(
+                        path = %path.display(),
+                        reason,
+                        "auto-save skipped read-only config.toml"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "auto-save config.toml failed");
+                }
+            }
+            self.dirty_global = false;
+        }
+        self.last_dirty_at = None;
     }
 
     /// Destroys all Klang-managed virtual nodes cleanly in PipeWire during daemon shutdown.
     pub fn shutdown(&mut self) {
+        self.flush_autosave();
         // Remove device inserts first so defaults and links return to the bare devices.
         for (name, entry) in self.device_dsp.drain() {
             self.telemetry.unregister_node(entry.device_id);

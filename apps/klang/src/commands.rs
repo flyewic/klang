@@ -6,14 +6,15 @@ use std::io::Read as _;
 use anyhow::{Context as _, Result, bail};
 use klang_client::KlangClient;
 use klang_protocol::{
-    AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateVirtualParams, Decibels,
-    DeleteVirtualParams, DiscoverEasyEffectsParams, EventNotification, ImportAutoEqParams,
-    ImportEasyEffectsPresetParams, ImportProfileParams, LinkId, LinkParams, ListNodesParams,
-    LoadMidiPresetParams, MidiBindingIdParams, MigrateEasyEffectsParams, NodeId, PluginIdParams,
-    PluginInfo, PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision, SavePresetParams,
-    ScriptCheckParams, ScriptInfo, SetDefaultParams, SetGainParams, SetMidiConfigParams,
-    SetMidiPortParams, SettingsImportParams, TargetNodeParams, ToggleAction, ToggleTargetParams,
-    UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
+    AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateProfileParams,
+    CreateVirtualParams, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
+    EventNotification, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
+    LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MidiBindingIdParams,
+    MigrateEasyEffectsParams, NodeId, PluginIdParams, PluginInfo, PluginLogsParams,
+    ProfileNameParams, RemoveRuleParams, Revision, SavePresetParams, ScriptCheckParams, ScriptInfo,
+    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SettingsImportParams,
+    TargetNodeParams, ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -510,6 +511,23 @@ async fn handle_profile(
             let profiles = client.list_profiles().await?;
             mode.emit(&profiles, |p| output::print_profiles(p))?;
         }
+        ProfileCommand::Create {
+            name,
+            empty,
+            no_load,
+        } => {
+            let summary = client
+                .create_profile(&CreateProfileParams {
+                    name,
+                    copy_current: !empty,
+                    load: !no_load,
+                })
+                .await?;
+            mode.emit(&summary, |s| {
+                let state = if s.active { " (active)" } else { "" };
+                println!("created profile {:?}{state}", s.name);
+            })?;
+        }
         ProfileCommand::Load { name } => {
             client
                 .load_profile(&ProfileNameParams { name: name.clone() })
@@ -566,6 +584,46 @@ async fn handle_config(
     mode: OutputMode,
 ) -> Result<()> {
     match action {
+        ConfigCommand::Show => {
+            let cfg = client.get_config().await?;
+            mode.emit(&cfg, |c| {
+                println!(
+                    "default_profile={}  auto_save={}  max_gain_db={:.1}  undo_limit={}  telemetry_fps={}  remember_app_routes={}",
+                    output::sanitize_terminal(&c.default_profile),
+                    c.auto_save,
+                    c.max_gain_db,
+                    c.undo_limit,
+                    c.telemetry_fps,
+                    c.remember_app_routes,
+                );
+            })?;
+        }
+        ConfigCommand::Set {
+            auto_save,
+            default_profile,
+            max_gain_db,
+            remember_app_routes,
+        } => {
+            let cfg = client
+                .update_config(&UpdateGlobalSettingsParams {
+                    default_profile,
+                    max_gain_db,
+                    undo_limit: None,
+                    telemetry_fps: None,
+                    remember_app_routes,
+                    auto_save,
+                })
+                .await?;
+            mode.emit(&cfg, |c| {
+                println!(
+                    "updated settings: default_profile={}  auto_save={}  max_gain_db={:.1}  remember_app_routes={}",
+                    output::sanitize_terminal(&c.default_profile),
+                    c.auto_save,
+                    c.max_gain_db,
+                    c.remember_app_routes,
+                );
+            })?;
+        }
         ConfigCommand::Export { out } => {
             let exported = client.export_settings().await?;
             write_or_print_text(out.as_deref(), &exported.toml, &exported, mode)?;

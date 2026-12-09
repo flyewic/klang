@@ -307,3 +307,120 @@ fn replace_import_clears_removed_active_profile_and_easyeffects_enforces_gain_ce
         klang_protocol::RpcOutcome::Error(err) if err.code == klang_protocol::RpcErrorCode::SAFETY_LIMIT
     ));
 }
+
+#[test]
+fn autosave_persists_active_profile_and_settings_across_restarts_and_profile_create() {
+    let (dir, mut engine) = test_engine();
+    let initial_cfg: klang_protocol::GlobalSettings = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::CONFIG_GET,
+        Value::Null,
+    );
+    assert!(initial_cfg.auto_save);
+
+    let _created: Value = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        json!(CreateVirtualParams {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        }),
+    );
+
+    // Create a new profile copying current topology, then mutate it without manual save.
+    let created_profile: ProfileSummary = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_CREATE,
+        json!(klang_protocol::CreateProfileParams {
+            name: "gaming".to_owned(),
+            copy_current: true,
+            load: true,
+        }),
+    );
+    assert_eq!(created_profile.name, "gaming");
+    assert!(created_profile.active);
+
+    // Duplicate create must be rejected.
+    let dup = super::call(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_CREATE,
+        json!(klang_protocol::CreateProfileParams {
+            name: "gaming".to_owned(),
+            copy_current: false,
+            load: false,
+        }),
+    );
+    assert!(matches!(
+        dup.response.outcome,
+        klang_protocol::RpcOutcome::Error(err) if err.code == klang_protocol::RpcErrorCode::INVALID_PARAMS
+    ));
+
+    let _added: Value = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        json!(CreateVirtualParams {
+            id: "music".to_owned(),
+            label: "Music".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        }),
+    );
+
+    // Shutdown flushes both `profiles/gaming.toml` and `config.toml` (`default_profile = "gaming"`).
+    engine.shutdown();
+
+    let store = klang_config::ConfigStore::new(dir.path());
+    let mut restarted =
+        crate::KlangEngine::new(Box::new(klang_pw::MockPipeWire::seeded_desktop()), store);
+    assert_eq!(restarted.active_profile(), Some("gaming"));
+    let vnodes: Vec<klang_protocol::VirtualNodeInfo> = call_ok(
+        &mut restarted,
+        ClientSource::Cli,
+        method::VIRTUAL_LIST,
+        Value::Null,
+    );
+    assert_eq!(vnodes.len(), 2);
+
+    // Create an empty profile and verify it clears virtual nodes cleanly.
+    let empty_prof: ProfileSummary = call_ok(
+        &mut restarted,
+        ClientSource::Cli,
+        method::PROFILE_CREATE,
+        json!(klang_protocol::CreateProfileParams {
+            name: "clean".to_owned(),
+            copy_current: false,
+            load: true,
+        }),
+    );
+    assert!(empty_prof.active);
+    let after_empty: Vec<klang_protocol::VirtualNodeInfo> = call_ok(
+        &mut restarted,
+        ClientSource::Cli,
+        method::VIRTUAL_LIST,
+        Value::Null,
+    );
+    assert_eq!(after_empty.len(), 0);
+
+    // Disabling auto_save via config.update persists the setting and stops auto-saving mutations.
+    let updated_cfg: klang_protocol::GlobalSettings = call_ok(
+        &mut restarted,
+        ClientSource::Cli,
+        method::CONFIG_UPDATE,
+        json!(klang_protocol::UpdateGlobalSettingsParams {
+            auto_save: Some(false),
+            ..Default::default()
+        }),
+    );
+    assert!(!updated_cfg.auto_save);
+}

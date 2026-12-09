@@ -11,10 +11,11 @@ use klang_config::{
 use klang_protocol::{
     ClientSource, DiscoverEasyEffectsParams, DspSlot, EasyEffectsAutoloadInfo,
     EasyEffectsDirection, EasyEffectsDiscoveryResult, EasyEffectsPresetInfo, EventNotification,
-    EventTopic, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams,
-    MigrateEasyEffectsParams, MigrateEasyEffectsResult, ProfileNameParams, ProfileSummary,
-    RpcError, RpcErrorCode, SettingsExportResult, SettingsImportMode, SettingsImportParams,
-    SettingsImportResult, SkippedEasyEffectsPluginInfo, methods::method,
+    EventTopic, GlobalSettings, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
+    ImportProfileParams, MigrateEasyEffectsParams, MigrateEasyEffectsResult, ProfileNameParams,
+    ProfileSummary, RpcError, RpcErrorCode, SettingsExportResult, SettingsImportMode,
+    SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo,
+    UpdateGlobalSettingsParams, methods::method,
 };
 use serde_json::Value;
 
@@ -33,6 +34,11 @@ impl KlangEngine {
         params: Value,
     ) -> RpcResult {
         match method_name {
+            method::CONFIG_GET => to_ok(&global_settings_from_config(&self.global), Vec::new()),
+            method::CONFIG_UPDATE => {
+                let p: UpdateGlobalSettingsParams = parse_params(params)?;
+                self.handle_config_update(source, p)
+            }
             method::CONFIG_EXPORT => self.handle_config_export(),
             method::CONFIG_IMPORT => {
                 let p: SettingsImportParams = parse_params(params)?;
@@ -67,6 +73,46 @@ impl KlangEngine {
                 format!("unknown method {method_name:?}"),
             )),
         }
+    }
+
+    fn handle_config_update(
+        &mut self,
+        source: ClientSource,
+        p: UpdateGlobalSettingsParams,
+    ) -> RpcResult {
+        let mut next = self.global.clone();
+        if let Some(default_profile) = p.default_profile {
+            validate_slug("profile", &default_profile).map_err(map_cfg_err)?;
+            next.default_profile = default_profile;
+        }
+        if let Some(max_gain_db) = p.max_gain_db {
+            next.max_gain_db = max_gain_db;
+        }
+        if let Some(undo_limit) = p.undo_limit {
+            next.undo_limit = undo_limit;
+        }
+        if let Some(telemetry_fps) = p.telemetry_fps {
+            next.telemetry_fps = telemetry_fps;
+        }
+        if let Some(remember_app_routes) = p.remember_app_routes {
+            next.remember_app_routes = remember_app_routes;
+        }
+        if let Some(auto_save) = p.auto_save {
+            next.auto_save = auto_save;
+        }
+        next.validate().map_err(map_cfg_err)?;
+        self.store.save_global(&next).map_err(map_cfg_err)?;
+        self.global = next;
+        self.dirty_global = false;
+        let settings = global_settings_from_config(&self.global);
+        let rev = self.bump_revision();
+        let evt = make_event(
+            rev,
+            EventTopic::Status,
+            source,
+            serde_json::to_value(&settings).unwrap_or(Value::Null),
+        );
+        to_ok(&settings, vec![evt])
     }
 
     fn handle_config_export(&self) -> RpcResult {
@@ -154,6 +200,9 @@ impl KlangEngine {
             .map_err(map_cfg_err)?;
 
         let events = if p.load {
+            if self.global.auto_save && self.dirty_profile {
+                self.flush_autosave();
+            }
             let (_, evts) = self.mutate(
                 source,
                 format!("Import and load profile {:?}", p.name),
@@ -168,6 +217,8 @@ impl KlangEngine {
                     Ok(Value::Null)
                 },
             )?;
+            self.dirty_profile = false;
+            self.remember_active_profile(&p.name);
             evts
         } else {
             let rev = self.bump_revision();
@@ -300,6 +351,9 @@ impl KlangEngine {
         let mut events = Vec::new();
         let mut profile_loaded = false;
         if p.load_profile {
+            if self.global.auto_save && self.dirty_profile {
+                self.flush_autosave();
+            }
             let (_, mut load_events) = self.mutate(
                 source,
                 format!("Load migrated EasyEffects profile {profile_name:?}"),
@@ -314,6 +368,8 @@ impl KlangEngine {
                     Ok(Value::Null)
                 },
             )?;
+            self.dirty_profile = false;
+            self.remember_active_profile(&profile_name);
             events.append(&mut load_events);
             profile_loaded = true;
         } else {
@@ -427,5 +483,16 @@ fn map_skipped_plugin(
         plugin_key: skipped.plugin_key,
         plugin_type: skipped.plugin_type,
         reason: skipped.reason,
+    }
+}
+
+fn global_settings_from_config(cfg: &klang_config::GlobalConfig) -> GlobalSettings {
+    GlobalSettings {
+        default_profile: cfg.default_profile.clone(),
+        max_gain_db: cfg.max_gain_db,
+        undo_limit: cfg.undo_limit,
+        telemetry_fps: cfg.telemetry_fps,
+        remember_app_routes: cfg.remember_app_routes,
+        auto_save: cfg.auto_save,
     }
 }

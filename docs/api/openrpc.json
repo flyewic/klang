@@ -902,6 +902,50 @@
           }
         ]
       },
+      "GlobalSettings": {
+        "description": "Global daemon settings stored in `config.toml` (returned by `config.get` and `config.update`).",
+        "properties": {
+          "auto_save": {
+            "description": "Whether `klangd` automatically persists changes to the active profile and `config.toml`.",
+            "type": "boolean"
+          },
+          "default_profile": {
+            "description": "Name of the profile loaded automatically on `klangd` startup.",
+            "type": "string"
+          },
+          "max_gain_db": {
+            "description": "Maximum allowed gain in dB enforced by `klangd` (`0.0..=18.0`).",
+            "format": "float",
+            "type": "number"
+          },
+          "remember_app_routes": {
+            "description": "Whether routing an app automatically remembers a persistent auto-routing rule.",
+            "type": "boolean"
+          },
+          "telemetry_fps": {
+            "description": "Preferred telemetry frame rate in Hz (`1..=120`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undo_limit": {
+            "description": "Maximum undo/redo history depth kept in memory by `klangd`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_profile",
+          "max_gain_db",
+          "undo_limit",
+          "telemetry_fps",
+          "remember_app_routes",
+          "auto_save"
+        ],
+        "type": "object"
+      },
       "HelloResult": {
         "description": "Result returned by `system.hello`.",
         "properties": {
@@ -4018,6 +4062,50 @@
       ]
     },
     {
+      "name": "profile.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "When `true` (default), copies the current live topology into the new profile; when `false`,\nstarts with an empty topology.",
+          "name": "copy_current",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "When `true` (default), immediately switches to and activates the newly created profile.",
+          "name": "load",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "New profile name (slug, stem of `<name>.toml`). Fails if a profile with this name exists.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProfileSummary"
+        }
+      },
+      "summary": "Create a new named topology profile (copying current state or empty), optionally activating it.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
       "name": "profile.load",
       "paramStructure": "by-name",
       "params": [
@@ -5097,6 +5185,113 @@
       "tags": [
         {
           "name": "services"
+        }
+      ]
+    },
+    {
+      "name": "config.get",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GlobalSettings"
+        }
+      },
+      "summary": "Return current global daemon settings from config.toml (including auto_save and default_profile).",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.update",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional replacement `auto_save` flag.",
+          "name": "auto_save",
+          "required": false,
+          "schema": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `default_profile` name.",
+          "name": "default_profile",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `max_gain_db` ceiling (`0.0..=18.0`).",
+          "name": "max_gain_db",
+          "required": false,
+          "schema": {
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `remember_app_routes` flag.",
+          "name": "remember_app_routes",
+          "required": false,
+          "schema": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `telemetry_fps` (`1..=120`).",
+          "name": "telemetry_fps",
+          "required": false,
+          "schema": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `undo_limit`.",
+          "name": "undo_limit",
+          "required": false,
+          "schema": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GlobalSettings"
+        }
+      },
+      "summary": "Update one or more global daemon settings and persist config.toml.",
+      "tags": [
+        {
+          "name": "config"
         }
       ]
     },

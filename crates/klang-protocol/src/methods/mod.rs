@@ -15,10 +15,11 @@ mod virtual_node;
 
 pub use config::{
     DiscoverEasyEffectsParams, EasyEffectsAutoloadInfo, EasyEffectsDirection,
-    EasyEffectsDiscoveryResult, EasyEffectsPresetInfo, ImportEasyEffectsPresetParams,
-    ImportEasyEffectsPresetResult, ImportProfileParams, MigrateEasyEffectsParams,
-    MigrateEasyEffectsResult, SettingsExportResult, SettingsImportMode, SettingsImportParams,
-    SettingsImportResult, SkippedEasyEffectsPluginInfo,
+    EasyEffectsDiscoveryResult, EasyEffectsPresetInfo, GlobalSettings,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams,
+    MigrateEasyEffectsParams, MigrateEasyEffectsResult, SettingsExportResult, SettingsImportMode,
+    SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo,
+    UpdateGlobalSettingsParams,
 };
 
 pub use dsp::{
@@ -43,8 +44,8 @@ pub use plugins::{
     PluginRuntimeState,
 };
 pub use profile_history::{
-    BatchOperation, BatchParams, EventNotification, HistoryEntry, ProfileNameParams,
-    ProfileSummary, SubscribeParams, UndoRedoParams,
+    BatchOperation, BatchParams, CreateProfileParams, EventNotification, HistoryEntry,
+    ProfileNameParams, ProfileSummary, SubscribeParams, UndoRedoParams,
 };
 pub use routing::{AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule};
 pub use scripts::{ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult};
@@ -147,6 +148,8 @@ pub mod method {
 
     /// `profile.list`
     pub const PROFILE_LIST: &str = "profile.list";
+    /// `profile.create`
+    pub const PROFILE_CREATE: &str = "profile.create";
     /// `profile.load`
     pub const PROFILE_LOAD: &str = "profile.load";
     /// `profile.save`
@@ -222,6 +225,10 @@ pub mod method {
     /// `services.publish_event`
     pub const SERVICES_PUBLISH_EVENT: &str = "services.publish_event";
 
+    /// `config.get`
+    pub const CONFIG_GET: &str = "config.get";
+    /// `config.update`
+    pub const CONFIG_UPDATE: &str = "config.update";
     /// `config.export`
     pub const CONFIG_EXPORT: &str = "config.export";
     /// `config.import`

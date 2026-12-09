@@ -1,12 +1,12 @@
 //! JSON-RPC method routing split by protocol namespace.
 
-use klang_config::EffectPresetConfig;
+use klang_config::{EffectPresetConfig, ProfileConfig, validate_slug};
 use klang_protocol::{
     AddEffectParams, AddRuleParams, AssignAppParams, BatchParams, ClientSource,
-    CreateVirtualParams, Decibels, DeleteVirtualParams, DspEffectParams, EventNotification,
-    EventTopic, HelloParams, HelloResult, ImportAutoEqParams, LinkInfo, LinkParams,
-    ListNodesParams, ListPortsParams, ListPresetsParams, LoadPresetParams, NodeId, NodeInfo,
-    PROTOCOL_VERSION, PortDirection, PortInfo, ProfileNameParams, ProfileSummary,
+    CreateProfileParams, CreateVirtualParams, Decibels, DeleteVirtualParams, DspEffectParams,
+    EventNotification, EventTopic, HelloParams, HelloResult, ImportAutoEqParams, LinkInfo,
+    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadPresetParams, NodeId,
+    NodeInfo, PROTOCOL_VERSION, PortDirection, PortInfo, ProfileNameParams, ProfileSummary,
     RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RpcError, RpcErrorCode,
     SavePresetParams, SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams,
     SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
@@ -662,6 +662,10 @@ impl KlangEngine {
                     .collect();
                 to_ok(&summaries, Vec::new())
             }
+            method::PROFILE_CREATE => {
+                let p: CreateProfileParams = parse_params(params)?;
+                self.handle_profile_create(source, p)
+            }
             method::PROFILE_SAVE => {
                 let p: ProfileNameParams = parse_params(params)?;
                 let cfg = self.export_profile_config()?;
@@ -669,6 +673,8 @@ impl KlangEngine {
                     .save_profile(&p.name, &cfg)
                     .map_err(map_cfg_err)?;
                 self.state.active_profile = Some(p.name.clone());
+                self.dirty_profile = false;
+                self.remember_active_profile(&p.name);
                 let rev = self.bump_revision();
                 Ok((
                     Value::Null,
@@ -682,21 +688,7 @@ impl KlangEngine {
             }
             method::PROFILE_LOAD => {
                 let p: ProfileNameParams = parse_params(params)?;
-                let profile = self.store.load_profile(&p.name).map_err(map_cfg_err)?;
-                self.mutate(
-                    source,
-                    format!("Load profile {:?}", p.name),
-                    None,
-                    EventTopic::Profile,
-                    |engine| {
-                        engine.apply_profile_config(
-                            Some(p.name.clone()),
-                            &profile,
-                            GainCeilingPolicy::Reject,
-                        )?;
-                        Ok(Value::Null)
-                    },
-                )
+                self.handle_profile_load(source, &p)
             }
             method::PROFILE_DELETE => {
                 let p: ProfileNameParams = parse_params(params)?;
@@ -740,6 +732,104 @@ impl KlangEngine {
             }
             _ => unknown_method(method_name),
         }
+    }
+
+    fn handle_profile_load(&mut self, source: ClientSource, p: &ProfileNameParams) -> RpcResult {
+        if self.global.auto_save
+            && self.dirty_profile
+            && self.state.active_profile.as_deref() != Some(p.name.as_str())
+        {
+            self.flush_autosave();
+        }
+        let profile = self.store.load_profile(&p.name).map_err(map_cfg_err)?;
+        let outcome = self.mutate(
+            source,
+            format!("Load profile {:?}", p.name),
+            None,
+            EventTopic::Profile,
+            |engine| {
+                engine.apply_profile_config(
+                    Some(p.name.clone()),
+                    &profile,
+                    GainCeilingPolicy::Reject,
+                )?;
+                Ok(Value::Null)
+            },
+        )?;
+        self.dirty_profile = false;
+        self.remember_active_profile(&p.name);
+        Ok(outcome)
+    }
+
+    fn handle_profile_create(&mut self, source: ClientSource, p: CreateProfileParams) -> RpcResult {
+        validate_slug("profile", &p.name).map_err(map_cfg_err)?;
+        let existing = self.store.list_profiles().map_err(map_cfg_err)?;
+        if existing.iter().any(|name| name == &p.name) {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("profile {:?} already exists", p.name),
+            ));
+        }
+
+        if p.load && self.global.auto_save && self.dirty_profile {
+            self.flush_autosave();
+        }
+
+        let cfg = if p.copy_current {
+            self.export_profile_config()?
+        } else {
+            ProfileConfig::default()
+        };
+        self.store
+            .save_profile(&p.name, &cfg)
+            .map_err(map_cfg_err)?;
+
+        let events = if p.load {
+            if p.copy_current {
+                self.state.active_profile = Some(p.name.clone());
+                self.dirty_profile = false;
+                self.remember_active_profile(&p.name);
+                let rev = self.bump_revision();
+                vec![make_event(
+                    rev,
+                    EventTopic::Profile,
+                    source,
+                    serde_json::json!({ "created": p.name, "active": true }),
+                )]
+            } else {
+                let (_, evts) = self.mutate(
+                    source,
+                    format!("Create and load profile {:?}", p.name),
+                    None,
+                    EventTopic::Profile,
+                    |engine| {
+                        engine.apply_profile_config(
+                            Some(p.name.clone()),
+                            &cfg,
+                            GainCeilingPolicy::Reject,
+                        )?;
+                        Ok(Value::Null)
+                    },
+                )?;
+                self.dirty_profile = false;
+                self.remember_active_profile(&p.name);
+                evts
+            }
+        } else {
+            let rev = self.bump_revision();
+            vec![make_event(
+                rev,
+                EventTopic::Profile,
+                source,
+                serde_json::json!({ "created": p.name, "active": false }),
+            )]
+        };
+
+        let summary = ProfileSummary {
+            active: self.state.active_profile.as_deref() == Some(p.name.as_str()),
+            name: p.name,
+        };
+        to_ok(&summary, events)
     }
 
     fn dispatch_history(
