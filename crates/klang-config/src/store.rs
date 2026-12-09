@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::bundle::{
     SETTINGS_BUNDLE_VERSION, SettingsBundle, SettingsImportMode, SettingsImportReport,
 };
+use crate::devices::DevicesConfig;
 use crate::error::{ConfigError, Result};
 use crate::fs::{
     ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
@@ -126,6 +127,28 @@ impl ConfigStore {
     pub fn save_midi(&self, config: &MidiConfig) -> Result<()> {
         config.validate()?;
         write_toml_atomic(&self.root.join("midi.toml"), config)
+    }
+
+    /// Loads `devices.toml`, checking the primary root first and then the fallback root.
+    /// Returns [`DevicesConfig::default`] when the file does not exist in either location.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if reading, parsing, or validating fails.
+    pub fn load_devices(&self) -> Result<DevicesConfig> {
+        let Some(cfg) = self.read_with_fallback::<DevicesConfig>(Path::new("devices.toml"))? else {
+            return Ok(DevicesConfig::default());
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Atomically writes `devices.toml` after validating it.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if validation, serialization, or atomic write fails.
+    pub fn save_devices(&self, config: &DevicesConfig) -> Result<()> {
+        config.validate()?;
+        write_toml_atomic(&self.root.join("devices.toml"), config)
     }
 
     /// Lists saved profile names across primary and fallback directories in sorted order.
@@ -331,12 +354,18 @@ impl ConfigStore {
             cfg.validate()?;
         }
 
+        let devices = self.read_with_fallback::<DevicesConfig>(Path::new("devices.toml"))?;
+        if let Some(cfg) = &devices {
+            cfg.validate()?;
+        }
+
         Ok(SettingsBundle {
             version: SETTINGS_BUNDLE_VERSION,
             global,
             profiles,
             presets,
             midi,
+            devices,
         })
     }
 
@@ -397,6 +426,20 @@ impl ConfigStore {
                     }
                 }
             }
+            if bundle.devices.is_none() && self.root.join("devices.toml").exists() {
+                match self.save_devices(&DevicesConfig::default()) {
+                    Ok(()) => {
+                        report.devices_updated = true;
+                    }
+                    Err(ConfigError::ReadOnly { path, reason }) => {
+                        report.warnings.push(format!(
+                            "could not clear read-only devices.toml ({}): {reason}",
+                            path.display()
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         }
 
         if let Some(global) = &bundle.global {
@@ -406,6 +449,10 @@ impl ConfigStore {
         if let Some(midi) = &bundle.midi {
             self.save_midi(midi)?;
             report.midi_updated = true;
+        }
+        if let Some(devices) = &bundle.devices {
+            self.save_devices(devices)?;
+            report.devices_updated = true;
         }
         for (name, profile) in &bundle.profiles {
             self.save_profile(name, profile)?;

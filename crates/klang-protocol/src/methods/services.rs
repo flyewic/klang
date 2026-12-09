@@ -23,7 +23,7 @@ pub const MAX_SERVICE_REQUEST_TIMEOUT_MS: u32 = 30_000;
 /// Built-in RPC namespaces reserved by `klangd` that external services may never claim.
 pub const RESERVED_SERVICE_NAMESPACES: &[&str] = &[
     "system", "graph", "virtual", "route", "mixer", "dsp", "profile", "history", "events",
-    "plugins", "scripts", "services", "config",
+    "plugins", "scripts", "services", "config", "devices",
 ];
 
 /// Parameters for `services.register`.

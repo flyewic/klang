@@ -5,6 +5,7 @@
 
 mod autoeq;
 mod bundle;
+mod devices;
 mod easyeffects;
 mod error;
 mod fs;
@@ -25,6 +26,7 @@ pub use autoeq::{
 pub use bundle::{
     SETTINGS_BUNDLE_VERSION, SettingsBundle, SettingsImportMode, SettingsImportReport,
 };
+pub use devices::{DeviceBindingConfig, DevicesConfig};
 pub use easyeffects::{
     EasyEffectsAutoload, EasyEffectsDirMigration, EasyEffectsDirection, EasyEffectsDiscovery,
     EasyEffectsPresetConversion, EasyEffectsPresetRef, SkippedEasyEffectsPlugin,

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::devices::DevicesConfig;
 use crate::error::{ConfigError, Result};
 use crate::fs::validate_slug;
 use crate::midi::MidiConfig;
@@ -47,6 +48,9 @@ pub struct SettingsBundle {
     /// Optional MIDI device and binding configuration (`midi.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi: Option<MidiConfig>,
+    /// Optional per-device hardware bindings (`devices.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<DevicesConfig>,
 }
 
 impl Default for SettingsBundle {
@@ -57,6 +61,7 @@ impl Default for SettingsBundle {
             profiles: BTreeMap::new(),
             presets: BTreeMap::new(),
             midi: None,
+            devices: None,
         }
     }
 }
@@ -116,6 +121,9 @@ impl SettingsBundle {
         if let Some(midi) = &self.midi {
             midi.validate()?;
         }
+        if let Some(devices) = &self.devices {
+            devices.validate()?;
+        }
         Ok(())
     }
 }
@@ -127,6 +135,9 @@ pub struct SettingsImportReport {
     pub global_updated: bool,
     /// Whether `midi.toml` was updated.
     pub midi_updated: bool,
+    /// Whether `devices.toml` was updated.
+    #[serde(default)]
+    pub devices_updated: bool,
     /// Profile names written to the store.
     pub profiles_imported: Vec<String>,
     /// Preset identifiers written to the store (`"<effect>/<name>"`).
@@ -186,6 +197,7 @@ mod tests {
             profiles,
             presets,
             midi: Some(MidiConfig::default()),
+            devices: None,
         };
 
         let encoded = bundle.to_toml_pretty().unwrap();

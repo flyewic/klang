@@ -8,17 +8,18 @@ use crate::PROTOCOL_VERSION;
 use crate::methods::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
     AudioStatus, BatchParams, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
-    DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
-    DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, GlobalSettings, HelloParams,
-    HelloResult, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
-    ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo, LinkParams, ListNodesParams,
-    ListPortsParams, ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
-    MidiBindingIdParams, MidiState, MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo,
-    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
-    ProfileSummary, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult,
-    ServiceInfo, ServiceLeaseParams, SetBypassParams, SetDefaultParams, SetGainParams,
+    DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo,
+    DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult,
+    GlobalSettings, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
+    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
+    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, MigrateEasyEffectsParams,
+    MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
+    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, PublishServiceEventParams,
+    RegisterServiceParams, RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams,
+    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
+    ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo,
+    ServiceLeaseParams, SetBypassParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
     SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
     SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
     SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
@@ -52,6 +53,7 @@ pub fn protocol_schema() -> ProtocolSchema {
     methods.extend(midi_methods());
     methods.extend(service_methods());
     methods.extend(config_methods());
+    methods.extend(device_methods());
     ProtocolSchema {
         protocol: PROTOCOL_VERSION.to_owned(),
         methods,
@@ -607,6 +609,29 @@ fn config_methods() -> Vec<MethodSchema> {
             "Migrate an EasyEffects config directory (presets and autoload device FX) into Klang profiles and presets.",
             Some(schema_value::<MigrateEasyEffectsParams>()),
             Some(schema_value::<MigrateEasyEffectsResult>()),
+        ),
+    ]
+}
+
+fn device_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::DEVICES_LIST,
+            "List configured hardware device bindings, active PipeWire matches, fallback resolution, and per-device DSP chains.",
+            None,
+            Some(schema_value::<Vec<DeviceBindingInfo>>()),
+        ),
+        entry(
+            method::DEVICES_SET,
+            "Create or update a persistent hardware device binding ([devices.<alias>]) and reconcile sends and device DSP.",
+            Some(schema_value::<SetDeviceBindingParams>()),
+            Some(schema_value::<DeviceBindingInfo>()),
+        ),
+        entry(
+            method::DEVICES_REMOVE,
+            "Remove a persistent hardware device binding by alias and reconcile sends and device DSP.",
+            Some(schema_value::<RemoveDeviceBindingParams>()),
+            None,
         ),
     ]
 }

@@ -3,22 +3,22 @@
 use klang_protocol::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
     AudioStatus, BatchParams, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
-    DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
-    DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic, GlobalSettings,
-    HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
-    ImportProfileParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
-    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState,
-    MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo,
-    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
-    ProtocolSchema, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
-    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult,
-    ServiceInfo, ServiceLeaseParams, SetBypassParams, SetDefaultParams, SetGainParams,
-    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo,
-    methods::method,
+    DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo,
+    DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic,
+    GlobalSettings, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
+    ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo, LinkParams, ListNodesParams,
+    ListPortsParams, ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
+    MidiBindingIdParams, MidiState, MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo,
+    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
+    ProfileSummary, ProtocolSchema, PublishServiceEventParams, RegisterServiceParams,
+    RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams,
+    ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
+    ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
+    SetBypassParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult,
+    SettingsImportParams, SettingsImportResult, StartMidiLearnParams, SubscribeParams,
+    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -121,6 +121,8 @@ impl KlangClient {
         pub async fn get_config(&self) -> Result<GlobalSettings> => method::CONFIG_GET;
         /// Queries `config.export`.
         pub async fn export_settings(&self) -> Result<SettingsExportResult> => method::CONFIG_EXPORT;
+        /// Queries `devices.list`.
+        pub async fn list_devices(&self) -> Result<Vec<DeviceBindingInfo>> => method::DEVICES_LIST;
     }
 
     rpc_param_methods! {
@@ -200,6 +202,8 @@ impl KlangClient {
         pub async fn import_easyeffects_preset(&self, params: &ImportEasyEffectsPresetParams) -> Result<ImportEasyEffectsPresetResult> => method::CONFIG_EASYEFFECTS_IMPORT_PRESET;
         /// Invokes `config.easyeffects.migrate`.
         pub async fn migrate_easyeffects(&self, params: &MigrateEasyEffectsParams) -> Result<MigrateEasyEffectsResult> => method::CONFIG_EASYEFFECTS_MIGRATE;
+        /// Invokes `devices.set`.
+        pub async fn set_device_binding(&self, params: &SetDeviceBindingParams) -> Result<DeviceBindingInfo> => method::DEVICES_SET;
     }
 
     rpc_void_methods! {
@@ -249,6 +253,8 @@ impl KlangClient {
         pub async fn unregister_service(&self, params: &ServiceLeaseParams) -> Result<()> => method::SERVICES_UNREGISTER;
         /// Invokes `services.publish_event`.
         pub async fn publish_service_event(&self, params: &PublishServiceEventParams) -> Result<()> => method::SERVICES_PUBLISH_EVENT;
+        /// Invokes `devices.remove`.
+        pub async fn remove_device_binding(&self, params: &RemoveDeviceBindingParams) -> Result<()> => method::DEVICES_REMOVE;
     }
 
     /// Subscribes to `events.notify` push deltas for `topics`.

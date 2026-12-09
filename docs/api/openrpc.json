@@ -274,6 +274,115 @@
         "format": "float",
         "type": "number"
       },
+      "DeviceBindingInfo": {
+        "description": "Live status and configuration for one hardware device binding (`[devices.<alias>]`).",
+        "properties": {
+          "alias": {
+            "description": "Logical alias slug (e.g. `\"headset\"`, `\"speakers\"`).",
+            "type": "string"
+          },
+          "bluetooth_address": {
+            "description": "Optional case-insensitive glob matching PipeWire `api.bluez5.address`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "Optional case-insensitive glob matching PipeWire `node.description`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_serial": {
+            "description": "Optional case-insensitive glob matching PipeWire `device.serial`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dsp_chain": {
+            "default": [],
+            "description": "Per-device inline DSP chain applied across all profiles when matched.",
+            "items": {
+              "$ref": "#/components/schemas/DspSlot"
+            },
+            "type": "array"
+          },
+          "fallback": {
+            "default": [],
+            "description": "Ordered fallback aliases or PipeWire `node.name`s used when this device is unplugged.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VirtualNodeKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional direction filter (`sink` or `source`) to disambiguate dual-direction hardware."
+          },
+          "matched_node_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Live PipeWire node ID directly matching this binding, if currently connected."
+          },
+          "matched_node_name": {
+            "description": "Live PipeWire `node.name` directly matching this binding, if currently connected.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_name": {
+            "description": "Optional case-insensitive glob matching PipeWire `node.name`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_node_id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Effective live PipeWire node ID after following `fallback` targets if disconnected."
+          },
+          "resolved_node_name": {
+            "description": "Effective live PipeWire `node.name` after following `fallback` targets if disconnected.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "using_fallback": {
+            "description": "Whether `resolved_node_id` came from a fallback device because the primary is unplugged.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "alias",
+          "using_fallback"
+        ],
+        "type": "object"
+      },
       "DspEffectParams": {
         "description": "Built-in inline DSP effect configuration.",
         "oneOf": [
@@ -2408,6 +2517,11 @@
       "SettingsImportResult": {
         "description": "Result returned by `config.import`.",
         "properties": {
+          "devices_updated": {
+            "default": false,
+            "description": "Whether `devices.toml` was updated.",
+            "type": "boolean"
+          },
           "global_updated": {
             "description": "Whether `config.toml` was updated.",
             "type": "boolean"
@@ -5582,6 +5696,164 @@
       "tags": [
         {
           "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "devices.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/DeviceBindingInfo"
+          },
+          "title": "Array_of_DeviceBindingInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List configured hardware device bindings, active PipeWire matches, fallback resolution, and per-device DSP chains.",
+      "tags": [
+        {
+          "name": "devices"
+        }
+      ]
+    },
+    {
+      "name": "devices.set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Logical alias slug (e.g. `\"headset\"`, `\"speakers\"`).",
+          "name": "alias",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional case-insensitive glob matching PipeWire `api.bluez5.address`.",
+          "name": "bluetooth_address",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional case-insensitive glob matching PipeWire `node.description`.",
+          "name": "description",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional case-insensitive glob matching PipeWire `device.serial`.",
+          "name": "device_serial",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional per-device inline DSP chain applied across all profiles. When omitted (`None`),\npreserves any existing `dsp_chain` configured for `alias`.",
+          "name": "dsp_chain",
+          "required": false,
+          "schema": {
+            "items": {
+              "$ref": "#/components/schemas/DspSlot"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Ordered fallback aliases or PipeWire `node.name`s used when this device is unplugged.",
+          "name": "fallback",
+          "required": false,
+          "schema": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        {
+          "description": "Optional direction filter (`sink` or `source`) to disambiguate dual-direction hardware.",
+          "name": "kind",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VirtualNodeKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Optional case-insensitive glob matching PipeWire `node.name`.",
+          "name": "node_name",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DeviceBindingInfo"
+        }
+      },
+      "summary": "Create or update a persistent hardware device binding ([devices.<alias>]) and reconcile sends and device DSP.",
+      "tags": [
+        {
+          "name": "devices"
+        }
+      ]
+    },
+    {
+      "name": "devices.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Logical alias slug to remove.",
+          "name": "alias",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Remove a persistent hardware device binding by alias and reconcile sends and device DSP.",
+      "tags": [
+        {
+          "name": "devices"
         }
       ]
     }

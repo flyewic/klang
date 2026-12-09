@@ -1,9 +1,9 @@
 //! Read-only status, snapshot, and active stream query builders.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use klang_protocol::{
-    AppStreamInfo, AudioStatus, DaemonSnapshot, NodeId, NodeInfo, ProfileSummary, RpcError,
+    AppStreamInfo, AudioStatus, DaemonSnapshot, DspSlot, NodeId, NodeInfo, ProfileSummary, RpcError,
 };
 use klang_pw::{GraphSnapshot, MediaClass};
 
@@ -38,13 +38,14 @@ impl KlangEngine {
             })
             .collect();
         let port_counts = build_port_counts(&snap.ports);
+        let effective_chains = self.effective_device_chains(&snap);
         Ok(DaemonSnapshot {
             revision: self.revision,
             status: self.build_status()?,
             nodes: snap
                 .nodes
                 .iter()
-                .map(|n| self.node_info(n, &port_counts))
+                .map(|n| Self::node_info(n, &port_counts, &effective_chains))
                 .collect(),
             links: snap.links.iter().map(convert_link).collect(),
             virtual_nodes: self.state.virtual_nodes.clone(),
@@ -54,17 +55,18 @@ impl KlangEngine {
         })
     }
 
-    /// Converts a PipeWire node, attaching its device FX chain for hardware sinks and sources.
+    /// Converts a PipeWire node, attaching its effective device FX chain for hardware sinks and
+    /// sources (profile `[[device_fx]]` taking precedence over `[devices.<alias>]`).
     pub(super) fn node_info(
-        &self,
         n: &klang_pw::PwNode,
         port_counts: &HashMap<klang_pw::NodeId, (usize, usize)>,
+        effective_chains: &BTreeMap<String, Vec<DspSlot>>,
     ) -> NodeInfo {
         let mut info = convert_node(n, port_counts);
         if matches!(
             n.media_class,
             MediaClass::AudioSink | MediaClass::AudioSource
-        ) && let Some(chain) = self.state.device_chains.get(&n.name)
+        ) && let Some(chain) = effective_chains.get(&n.name)
         {
             info.dsp_chain.clone_from(chain);
         }

@@ -63,6 +63,8 @@ pub(super) fn parse_node(id: u32, props: &DictRef) -> Option<PwNode> {
             .map(ToOwned::to_owned),
         media_role: props.get("media.role").map(ToOwned::to_owned),
         target_object: props.get(TARGET_OBJECT_METADATA_KEY).map(ToOwned::to_owned),
+        device_serial: props.get("device.serial").map(ToOwned::to_owned),
+        bluetooth_address: props.get("api.bluez5.address").map(ToOwned::to_owned),
         gain_db: 0.0,
         muted: false,
     })

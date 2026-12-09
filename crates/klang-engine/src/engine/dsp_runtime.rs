@@ -411,6 +411,7 @@ impl KlangEngine {
         // A committed change may have fixed whatever made a device insert fail.
         self.failed_device_inserts.clear();
         self.sync_device_dsp();
+        self.sync_virtual_sends();
     }
 
     /// Reconciles device FX processors with `self.state.device_chains` and the devices
@@ -420,6 +421,7 @@ impl KlangEngine {
         let Ok(snap) = self.backend.snapshot() else {
             return;
         };
+        let effective = self.effective_device_chains(&snap);
         let live_device = |name: &str| {
             snap.node_by_name(name)
                 .filter(|n| {
@@ -435,8 +437,7 @@ impl KlangEngine {
             .device_dsp
             .iter()
             .filter(|(name, entry)| {
-                !self.state.device_chains.contains_key(name.as_str())
-                    || live_device(name) != Some(entry.device_id)
+                !effective.contains_key(name.as_str()) || live_device(name) != Some(entry.device_id)
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -452,9 +453,7 @@ impl KlangEngine {
             }
         }
 
-        let pending: Vec<(String, NodeId)> = self
-            .state
-            .device_chains
+        let pending: Vec<(String, NodeId)> = effective
             .keys()
             .filter_map(|name| live_device(name).map(|id| (name.clone(), id)))
             .collect();
@@ -463,7 +462,7 @@ impl KlangEngine {
         }
         let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
         for (name, device_id) in pending {
-            let Some(slots) = self.state.device_chains.get(&name) else {
+            let Some(slots) = effective.get(&name) else {
                 continue;
             };
             if let Some(entry) = self.device_dsp.get_mut(&name) {

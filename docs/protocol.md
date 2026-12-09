@@ -218,6 +218,14 @@ External services (such as `klang-control` or Tier 1 integration plugins) can cl
 | `config.easyeffects.import_preset` | Convert an EasyEffects preset JSON into Klang DSP slots, optionally applying to a target node (undoable) and/or saving per-effect presets (`ImportEasyEffectsPresetParams` -> `ImportEasyEffectsPresetResult`). |
 | `config.easyeffects.migrate` | Migrate an EasyEffects config directory (presets and autoload device FX mappings) into a Klang profile and per-effect presets (`MigrateEasyEffectsParams` -> `MigrateEasyEffectsResult`). |
 
+### 15. `devices.*`: Hardware Device Bindings, Aliases & Fallbacks
+
+| Method | Description |
+|---|---|
+| `devices.list` | List configured hardware device bindings (`devices.toml`), live PipeWire matches, fallback resolution, and per-device DSP chains (`DeviceBindingInfo[]`). |
+| `devices.set` | Create or update a `[devices.<alias>]` hardware binding (globs on `node.name`, `device.serial`, `api.bluez5.address`, `node.description`, ordered `fallback`, and optional `dsp_chain`) and reconcile sends and device DSP (`SetDeviceBindingParams` -> `DeviceBindingInfo`). |
+| `devices.remove` | Remove a hardware device binding by alias and reconcile sends and device DSP (`RemoveDeviceBindingParams` -> `null`). |
+
 ---
 
 ## Standard Error Codes

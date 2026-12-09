@@ -83,6 +83,9 @@ pub struct SettingsImportResult {
     pub global_updated: bool,
     /// Whether `midi.toml` was updated.
     pub midi_updated: bool,
+    /// Whether `devices.toml` was updated.
+    #[serde(default)]
+    pub devices_updated: bool,
     /// Profile names written to the config store.
     pub profiles_imported: Vec<String>,
     /// Preset identifiers written to the config store (`"<effect>/<name>"`).

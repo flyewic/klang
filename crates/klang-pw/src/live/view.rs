@@ -162,6 +162,8 @@ mod tests {
             binary: None,
             media_role: None,
             target_object: None,
+            device_serial: None,
+            bluetooth_address: None,
             gain_db: 0.0,
             muted: false,
         }
