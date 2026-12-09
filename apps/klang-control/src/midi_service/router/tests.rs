@@ -19,6 +19,9 @@ fn pickup_mode_waits_until_physical_crosses_software_gain() {
             taper: MidiTaper::Linear,
             takeover: MidiTakeover::Pickup,
         },
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
     });
     let mut gains = HashMap::new();
     gains.insert("mic".to_owned(), -12.0); // 80% of -60..0
@@ -128,6 +131,9 @@ fn momentary_mute_emits_enable_on_press_and_disable_on_release() {
             target: "mic".to_owned(),
             mode: MidiButtonMode::Momentary,
         },
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
     });
 
     let press = router.handle_message(
@@ -196,6 +202,9 @@ fn idle_deadband_filters_jitter_after_mark_all_idle() {
             taper: MidiTaper::Linear,
             takeover: MidiTakeover::Immediate,
         },
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
     });
 
     let first = router.handle_message(
@@ -259,6 +268,9 @@ fn two_bindings_on_same_fader_both_cross_pickup_on_sweep() {
                 taper: MidiTaper::Linear,
                 takeover: MidiTakeover::Pickup,
             },
+            control: None,
+            layer: 0,
+            input: MidiInputMode::Absolute,
         });
     }
     let mut gains = HashMap::new();
@@ -310,6 +322,9 @@ fn dsp_param_binding_is_continuous_and_dispatches_updates() {
             max: 12.0,
             takeover: MidiTakeover::Pickup,
         },
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
     });
     let mut dsp_params = HashMap::new();
     dsp_params.insert(
@@ -367,6 +382,9 @@ fn sync_software_state_keeps_pickup_for_unchanged_targets_and_resets_diverged_on
                 taper: MidiTaper::Linear,
                 takeover: MidiTakeover::Pickup,
             },
+            control: None,
+            layer: 0,
+            input: MidiInputMode::Absolute,
         });
     }
 
@@ -455,6 +473,9 @@ fn lagging_snapshot_during_fast_move_keeps_pickup() {
             taper: MidiTaper::Linear,
             takeover: MidiTakeover::Pickup,
         },
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
     });
     let mut gains = HashMap::new();
     gains.insert("desktop".to_owned(), -30.0);
@@ -543,4 +564,254 @@ fn push_coalesced_dispatch_keeps_latest_continuous_value_and_respects_barriers()
             },
         ]
     );
+}
+
+fn surface_control(
+    id: &str,
+    kind: klang_protocol::MidiControlKind,
+    controller: u8,
+    input: MidiInputMode,
+) -> klang_protocol::MidiControl {
+    klang_protocol::MidiControl {
+        id: id.to_owned(),
+        label: None,
+        kind,
+        col: 0,
+        row: 0,
+        row_span: 1,
+        col_span: 1,
+        matcher: Some(MidiMatcher::Cc {
+            channel: 0,
+            controller,
+        }),
+        confirmed: true,
+        input,
+        feedback: None,
+    }
+}
+
+fn cc(controller: u8, value: u8) -> MidiMessage {
+    MidiMessage::ControlChange {
+        channel: 0,
+        controller,
+        value,
+    }
+}
+
+fn surface_router(shift_input: MidiInputMode) -> MidiRouter {
+    use klang_protocol::MidiControlKind::{Button, Encoder, Fader};
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    router.upsert_surface(&MidiSurface {
+        id: "s".to_owned(),
+        name: "S".to_owned(),
+        port_match: None,
+        device: Some("Dev".to_owned()),
+        shift: Some("shift".to_owned()),
+        controls: vec![
+            surface_control("fader", Fader, 0, MidiInputMode::Absolute),
+            surface_control(
+                "enc",
+                Encoder,
+                16,
+                MidiInputMode::Relative {
+                    encoding: klang_protocol::MidiRelativeEncoding::TwosComplement,
+                },
+            ),
+            surface_control("mute", Button, 48, MidiInputMode::Latching),
+            surface_control("shift", Button, 70, shift_input),
+        ],
+    });
+    let at = |control: &str| MidiControlRef {
+        surface: "s".to_owned(),
+        control: control.to_owned(),
+    };
+    let gain = |target: &str| MidiAction::Gain {
+        target: target.to_owned(),
+        min_db: -60.0,
+        max_db: 0.0,
+        taper: MidiTaper::Linear,
+        takeover: MidiTakeover::Immediate,
+    };
+    router.assign_control(&at("fader"), 0, Some(gain("mic")));
+    router.assign_control(&at("fader"), 1, Some(gain("music")));
+    router.assign_control(&at("enc"), 0, Some(gain("comms")));
+    router.assign_control(
+        &at("mute"),
+        0,
+        Some(MidiAction::Mute {
+            target: "mic".to_owned(),
+            mode: MidiButtonMode::Toggle,
+        }),
+    );
+    router
+}
+
+fn gain_target(result: &MidiRouteResult) -> Option<&str> {
+    result.dispatches.iter().find_map(|d| match d {
+        MidiDispatch::SetGain { target, .. } => Some(target.as_str()),
+        MidiDispatch::SetPan { .. }
+        | MidiDispatch::SetMute { .. }
+        | MidiDispatch::SetSolo { .. }
+        | MidiDispatch::SetMono { .. }
+        | MidiDispatch::SetDspBypass { .. }
+        | MidiDispatch::SetDspParam { .. }
+        | MidiDispatch::LoadProfile { .. }
+        | MidiDispatch::Undo
+        | MidiDispatch::Redo => None,
+    })
+}
+
+#[test]
+fn assigned_controls_inherit_matcher_device_and_input() {
+    let router = surface_router(MidiInputMode::Absolute);
+    let enc = router
+        .bindings()
+        .iter()
+        .find(|b| b.control.as_ref().is_some_and(|r| r.control == "enc"))
+        .unwrap();
+    assert_eq!(
+        enc.matcher,
+        MidiMatcher::Cc {
+            channel: 0,
+            controller: 16
+        }
+    );
+    assert_eq!(enc.device.as_deref(), Some("Dev"));
+    assert!(matches!(enc.input, MidiInputMode::Relative { .. }));
+    // Re-assigning replaces rather than stacks.
+    let mut router = router;
+    let at = MidiControlRef {
+        surface: "s".to_owned(),
+        control: "enc".to_owned(),
+    };
+    router.assign_control(&at, 0, Some(MidiAction::Undo));
+    router.assign_control(&at, 0, Some(MidiAction::Redo));
+    let on_enc: Vec<_> = router
+        .bindings()
+        .iter()
+        .filter(|b| b.control.as_ref() == Some(&at))
+        .collect();
+    assert_eq!(on_enc.len(), 1);
+    assert_eq!(on_enc[0].action, MidiAction::Redo);
+    router.assign_control(&at, 0, None);
+    assert!(
+        !router
+            .bindings()
+            .iter()
+            .any(|b| b.control.as_ref() == Some(&at))
+    );
+}
+
+#[test]
+fn relearning_a_control_moves_its_bindings() {
+    let mut router = surface_router(MidiInputMode::Absolute);
+    let mut surface = router.surfaces()[0].clone();
+    if let Some(c) = surface.controls.iter_mut().find(|c| c.id == "fader") {
+        c.matcher = Some(MidiMatcher::Cc {
+            channel: 1,
+            controller: 7,
+        });
+    }
+    router.upsert_surface(&surface);
+    let fader_bindings: Vec<_> = router
+        .bindings()
+        .iter()
+        .filter(|b| b.control.as_ref().is_some_and(|r| r.control == "fader"))
+        .collect();
+    assert_eq!(fader_bindings.len(), 2);
+    assert!(fader_bindings.iter().all(|b| b.matcher
+        == MidiMatcher::Cc {
+            channel: 1,
+            controller: 7
+        }));
+    // Removing the control detaches its bindings instead of deleting them.
+    surface.controls.retain(|c| c.id != "fader");
+    router.upsert_surface(&surface);
+    assert_eq!(router.bindings().len(), 4);
+    assert_eq!(
+        router
+            .bindings()
+            .iter()
+            .filter(|b| b.control.is_none())
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn holding_shift_switches_the_fader_to_layer_one() {
+    let mut router = surface_router(MidiInputMode::Absolute);
+    let base = router.handle_message("1:0", "Dev", cc(0, 64));
+    assert_eq!(gain_target(&base), Some("mic"));
+
+    let press = router.handle_message("1:0", "Dev", cc(70, 127));
+    assert!(press.layer_changed);
+    assert_eq!(press.dispatches.len(), 0);
+    assert_eq!(router.layer(), 1);
+    let shifted = router.handle_message("1:0", "Dev", cc(0, 80));
+    assert_eq!(gain_target(&shifted), Some("music"));
+    // Nothing is assigned to the encoder on layer 1.
+    assert_eq!(
+        router
+            .handle_message("1:0", "Dev", cc(16, 1))
+            .dispatches
+            .len(),
+        0
+    );
+
+    let release = router.handle_message("1:0", "Dev", cc(70, 0));
+    assert!(release.layer_changed);
+    assert_eq!(router.layer(), 0);
+    // Wrong device: the shift button is ignored and nothing fires.
+    let other = router.handle_message("2:0", "Other", cc(70, 127));
+    assert!(!other.layer_changed);
+    assert_eq!(router.layer(), 0);
+}
+
+#[test]
+fn latching_shift_toggles_on_every_press() {
+    let mut router = surface_router(MidiInputMode::Latching);
+    router.handle_message("1:0", "Dev", cc(70, 127));
+    assert_eq!(router.layer(), 1);
+    router.handle_message("1:0", "Dev", cc(70, 0));
+    assert_eq!(router.layer(), 0);
+}
+
+#[test]
+fn relative_encoder_steps_from_the_current_gain() {
+    let mut router = surface_router(MidiInputMode::Absolute);
+    let mut gains = HashMap::new();
+    gains.insert("comms".to_owned(), -30.0); // 50% on a linear -60..0 range
+    router.sync_software_state(gains, HashMap::new(), HashMap::new());
+    let up = router.handle_message("1:0", "Dev", cc(16, 3));
+    let [MidiDispatch::SetGain { gain_db, .. }] = up.dispatches.as_slice() else {
+        panic!("expected one gain dispatch, got {:?}", up.dispatches);
+    };
+    assert!((gain_db - -28.2).abs() < 0.01, "{gain_db}");
+    let down = router.handle_message("1:0", "Dev", cc(16, 127));
+    let [
+        MidiDispatch::SetGain {
+            gain_db: down_db, ..
+        },
+    ] = down.dispatches.as_slice()
+    else {
+        panic!("expected one gain dispatch");
+    };
+    assert!((down_db - -28.8).abs() < 0.01, "{down_db}");
+}
+
+#[test]
+fn latching_mute_toggles_on_both_on_and_off_messages() {
+    let mut router = surface_router(MidiInputMode::Absolute);
+    for value in [127, 0, 127] {
+        let r = router.handle_message("1:0", "Dev", cc(48, value));
+        assert_eq!(
+            r.dispatches,
+            [MidiDispatch::SetMute {
+                target: "mic".to_owned(),
+                action: ToggleAction::Toggle,
+            }],
+            "value {value}"
+        );
+    }
 }
