@@ -125,6 +125,13 @@ pub enum UiCommand {
         /// Logical slug ID.
         id: String,
     },
+    /// Rename a virtual node (`virtual.update` with a new label).
+    RenameVirtual {
+        /// Logical slug ID.
+        id: String,
+        /// New display label (trimmed, non-empty).
+        label: String,
+    },
     /// Append a DSP effect to a virtual node.
     AddEffect {
         /// Target virtual ID.
@@ -279,7 +286,20 @@ pub struct UiState {
     pub toast: Option<String>,
     /// Queued outbound commands awaiting dispatch to `klangd`.
     pub pending_commands: Vec<UiCommand>,
+    /// Channel whose name is being edited inline, if any.
+    pub renaming: Option<RenameDraft>,
     next_virtual_seq: u32,
+}
+
+/// An in-progress inline rename of a virtual channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameDraft {
+    /// Logical slug ID of the channel being renamed.
+    pub id: String,
+    /// Text currently in the name field.
+    pub draft: String,
+    /// Whether the name field has held focus, so losing it later commits the edit.
+    pub had_focus: bool,
 }
 
 impl Default for UiState {
@@ -312,6 +332,7 @@ impl Default for UiState {
             patchbay: PatchbayState::default(),
             toast: None,
             pending_commands: Vec::new(),
+            renaming: None,
             next_virtual_seq: 1,
         }
     }
@@ -363,6 +384,11 @@ impl UiState {
                     .and_then(|n| n.dsp_chain.iter_mut().find(|s| s.slot_id == *slot_id))
                 {
                     slot.effect = effect.clone();
+                }
+            }
+            UiCommand::RenameVirtual { id, label } => {
+                if let Some(v) = self.virtual_nodes.iter_mut().find(|v| v.id == *id) {
+                    v.label.clone_from(label);
                 }
             }
             UiCommand::ToggleMute { .. }
@@ -456,6 +482,41 @@ impl UiState {
     /// Replaces the known PipeWire port list (fetched alongside each snapshot).
     pub fn apply_ports(&mut self, ports: Vec<PortInfo>) {
         self.ports = ports;
+    }
+
+    /// Starts editing `virtual_id`'s name inline, seeded with its current label.
+    pub fn begin_rename(&mut self, virtual_id: &str) {
+        let draft = self
+            .virtual_nodes
+            .iter()
+            .find(|v| v.id == virtual_id)
+            .map_or_else(String::new, |v| v.label.clone());
+        self.renaming = Some(RenameDraft {
+            id: virtual_id.to_owned(),
+            draft,
+            had_focus: false,
+        });
+    }
+
+    /// Ends the inline rename, queueing [`UiCommand::RenameVirtual`] when the trimmed draft is
+    /// non-empty and differs from the current label.
+    pub fn commit_rename(&mut self) {
+        let Some(r) = self.renaming.take() else {
+            return;
+        };
+        let label = r.draft.trim().to_owned();
+        let changed = self
+            .virtual_nodes
+            .iter()
+            .any(|v| v.id == r.id && v.label != label);
+        if !label.is_empty() && changed {
+            self.push_command(UiCommand::RenameVirtual { id: r.id, label });
+        }
+    }
+
+    /// Ends the inline rename without changing anything.
+    pub fn cancel_rename(&mut self) {
+        self.renaming = None;
     }
 
     /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
@@ -930,6 +991,49 @@ mod demo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_commits_trimmed_changes_and_skips_empty_or_unchanged_names() {
+        let mut state = UiState::demo_console();
+        state.begin_rename("comms");
+        assert_eq!(
+            state.renaming.as_ref().map(|r| r.draft.as_str()),
+            Some("Comms")
+        );
+
+        if let Some(r) = &mut state.renaming {
+            "  Voice chat ".clone_into(&mut r.draft);
+        }
+        state.commit_rename();
+        assert!(state.renaming.is_none());
+        assert_eq!(
+            state.drain_commands(),
+            [UiCommand::RenameVirtual {
+                id: "comms".to_owned(),
+                label: "Voice chat".to_owned(),
+            }]
+        );
+        assert!(
+            state
+                .virtual_nodes
+                .iter()
+                .any(|v| v.id == "comms" && v.label == "Voice chat")
+        );
+
+        for draft in ["   ", "Voice chat"] {
+            state.begin_rename("comms");
+            if let Some(r) = &mut state.renaming {
+                draft.clone_into(&mut r.draft);
+            }
+            state.commit_rename();
+            assert_eq!(state.drain_commands(), []);
+        }
+
+        state.begin_rename("comms");
+        state.cancel_rename();
+        assert!(state.renaming.is_none());
+        assert_eq!(state.drain_commands(), []);
+    }
 
     #[test]
     fn demo_links_are_channel_matched_and_reference_real_ports() {

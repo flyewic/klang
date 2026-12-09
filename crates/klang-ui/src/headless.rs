@@ -34,6 +34,13 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.select_virtual_for_dsp("comms");
     }),
+    ("mixer-rename", |s| {
+        *s = UiState::demo_console();
+        s.begin_rename("comms");
+        if let Some(r) = &mut s.renaming {
+            "Voice chat".clone_into(&mut r.draft);
+        }
+    }),
     ("mixer-compact", |s| {
         *s = UiState::demo_console();
         s.density = StripDensity::Compact;
