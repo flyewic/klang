@@ -6,12 +6,7 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[features]
-default = ["alsa-midi"]
-alsa-midi = ["dep:alsa"]
-
 [dependencies]
-alsa = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 klang-config.workspace = true

@@ -72,7 +72,6 @@
 
           pipewireBuildInputs = with pkgs; [
             pipewire
-            alsa-lib
             lilv
           ];
 
