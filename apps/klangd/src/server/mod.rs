@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::engine_actor::EngineHandle;
+use crate::midi::MidiHost;
 use crate::plugins::PluginSupervisor;
 use crate::scripts::ScriptHost;
 
@@ -39,6 +40,7 @@ pub(crate) async fn serve_control_socket(
     engine: EngineHandle,
     plugins: PluginSupervisor,
     scripts: ScriptHost,
+    midi: MidiHost,
     events_tx: broadcast::Sender<EventNotification>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
@@ -84,6 +86,7 @@ pub(crate) async fn serve_control_socket(
                         let engine_clone = engine.clone();
                         let plugins_clone = plugins.clone();
                         let scripts_clone = scripts.clone();
+                        let midi_clone = midi.clone();
                         let events_clone = events_tx.clone();
                         tokio::spawn(async move {
                             handle_connection(
@@ -91,6 +94,7 @@ pub(crate) async fn serve_control_socket(
                                 engine_clone,
                                 plugins_clone,
                                 scripts_clone,
+                                midi_clone,
                                 events_clone,
                             )
                             .await;
@@ -105,6 +109,7 @@ pub(crate) async fn serve_control_socket(
     }
 
     script_task.abort();
+    midi.shutdown().await;
     plugins.shutdown_all().await;
     engine.shutdown().await;
     if socket_path.exists() {
@@ -200,6 +205,7 @@ async fn handle_connection(
     engine: EngineHandle,
     plugins: PluginSupervisor,
     scripts: ScriptHost,
+    midi: MidiHost,
     events_tx: broadcast::Sender<EventNotification>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -247,6 +253,7 @@ async fn handle_connection(
                             &engine,
                             &plugins,
                             &scripts,
+                            &midi,
                             &events_tx,
                             &mut client_source,
                             &mut subscribed,
@@ -282,11 +289,16 @@ async fn handle_connection(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection-scoped daemon handles"
+)]
 async fn process_line(
     buf: &[u8],
     engine: &EngineHandle,
     plugins: &PluginSupervisor,
     scripts: &ScriptHost,
+    midi: &MidiHost,
     events_tx: &broadcast::Sender<EventNotification>,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
@@ -346,6 +358,9 @@ async fn process_line(
     }
     if ScriptHost::handles_method(&req.method) {
         return scripts.handle_request(&req).await;
+    }
+    if MidiHost::handles_method(&req.method) {
+        return midi.handle_request(&req).await;
     }
     if req.method == method::DSP_PLUGINS_LIST {
         return handle_dsp_plugins_list(req.id).await;

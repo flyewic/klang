@@ -180,6 +180,54 @@ pub(crate) fn print_event(event: &EventNotification) {
     );
 }
 
+pub(crate) fn print_midi_state(state: &klang_protocol::MidiState) {
+    println!(
+        "MIDI: {}  deadband={}  ports={}  bindings={}",
+        if state.available {
+            "available"
+        } else {
+            "unavailable"
+        },
+        state.idle_deadband,
+        state.ports.len(),
+        state.bindings.len(),
+    );
+    if !state.ports.is_empty() {
+        println!("\nPorts:");
+        for p in &state.ports {
+            let status = if p.enabled { "enabled " } else { "disabled" };
+            println!(
+                "  {:<8}  {:<6}  {}",
+                status,
+                sanitize_terminal(&p.id),
+                sanitize_terminal(&p.name)
+            );
+        }
+    }
+    if !state.bindings.is_empty() {
+        println!("\nBindings:");
+        for b in &state.bindings {
+            let status = if b.enabled { "on " } else { "off" };
+            let label = b.label.as_deref().unwrap_or("-");
+            let trigger = b.matcher.display_label();
+            println!(
+                "  {:<8}  {}  {:<16}  {}",
+                sanitize_terminal(&b.id),
+                status,
+                sanitize_terminal(&trigger),
+                sanitize_terminal(label),
+            );
+        }
+    }
+    if let Some(last) = &state.last_input {
+        println!(
+            "\nLast input: {} ({})",
+            sanitize_terminal(&last.summary),
+            sanitize_terminal(&last.port_name),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use klang_protocol::NodeId;

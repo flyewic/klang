@@ -72,6 +72,7 @@
 
           pipewireBuildInputs = with pkgs; [
             pipewire
+            alsa-lib
           ];
 
           guiRuntimeLibs = with pkgs; [

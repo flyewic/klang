@@ -6,16 +6,18 @@ use serde_json::Value;
 use super::{MethodSchema, ProtocolSchema};
 use crate::PROTOCOL_VERSION;
 use crate::methods::{
-    AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams,
-    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspPluginInfo, DspSlot, HelloParams,
-    HelloResult, HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams,
-    ListPortsParams, ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo,
-    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
+    AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
+    AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
+    DspPluginInfo, DspSlot, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams, LinkInfo,
+    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
+    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, NodeInfo, PluginIdParams,
+    PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
     RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
     ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo, method,
+    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams,
+    SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
+    VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -42,6 +44,7 @@ pub fn protocol_schema() -> ProtocolSchema {
     methods.extend(dsp_methods());
     methods.extend(profile_history_event_methods());
     methods.extend(plugin_and_script_methods());
+    methods.extend(midi_methods());
     ProtocolSchema {
         protocol: PROTOCOL_VERSION.to_owned(),
         methods,
@@ -432,6 +435,65 @@ fn plugin_and_script_methods() -> Vec<MethodSchema> {
             "Return the canonical klang.d.luau type definition file for --!strict checking and luau-lsp.",
             None,
             Some(schema_value::<ScriptTypesResult>()),
+        ),
+    ]
+}
+
+fn midi_methods() -> Vec<MethodSchema> {
+    vec![
+        entry(
+            method::MIDI_STATE,
+            "Return live MIDI availability, discovered input ports, bindings, learn state, last input, and presets.",
+            None,
+            Some(schema_value::<MidiState>()),
+        ),
+        entry(
+            method::MIDI_SET_PORT_ENABLED,
+            "Enable or disable listening on a MIDI input port and persist the preference.",
+            Some(schema_value::<SetMidiPortParams>()),
+            Some(schema_value::<MidiState>()),
+        ),
+        entry(
+            method::MIDI_ADD_BINDING,
+            "Add a new MIDI control binding and persist midi.toml.",
+            Some(schema_value::<AddMidiBindingParams>()),
+            Some(schema_value::<MidiBinding>()),
+        ),
+        entry(
+            method::MIDI_UPDATE_BINDING,
+            "Update an existing MIDI control binding by ID and persist midi.toml.",
+            Some(schema_value::<MidiBinding>()),
+            Some(schema_value::<MidiBinding>()),
+        ),
+        entry(
+            method::MIDI_REMOVE_BINDING,
+            "Remove a MIDI control binding by ID and persist midi.toml.",
+            Some(schema_value::<MidiBindingIdParams>()),
+            None,
+        ),
+        entry(
+            method::MIDI_LEARN_START,
+            "Start an interactive MIDI Learn session to bind an existing row or create a new binding.",
+            Some(schema_value::<StartMidiLearnParams>()),
+            Some(schema_value::<MidiState>()),
+        ),
+        entry(
+            method::MIDI_LEARN_CANCEL,
+            "Cancel any active MIDI Learn session.",
+            None,
+            Some(schema_value::<MidiState>()),
+        ),
+        entry(
+            method::MIDI_SET_CONFIG,
+            "Update global MIDI settings such as ADC idle deadband.",
+            Some(schema_value::<SetMidiConfigParams>()),
+            Some(schema_value::<MidiState>()),
+        ),
+        entry(
+            method::MIDI_LOAD_PRESET,
+            "Load a built-in hardware controller preset mapped onto current virtual channels.",
+            Some(schema_value::<LoadMidiPresetParams>()),
+            Some(schema_value::<MidiState>()),
         ),
     ]
 }

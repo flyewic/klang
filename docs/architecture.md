@@ -146,14 +146,11 @@ Because multiple clients (`klang-gui`, `klang` CLI, scripts/agents, `klang-contr
 
 ---
 
-## External Control Surfaces (`klang-control`)
+## MIDI & External Control Surfaces
 
-Hardware and network control surfaces (ALSA MIDI controllers via `alsa::seq`, OSC 1.0 UDP listeners, and one-shot `--trigger <combo>` hotkey commands for Wayland/WM keybinds) live **outside `klangd`** as an optional client service (`klang-control`) talking over `control.sock`.
+`klangd` includes a built-in ALSA MIDI sequencer host (`midi.*` RPCs, persisted in `$XDG_CONFIG_HOME/klang/midi.toml`) with port hotplug discovery, selective port enrollment, ADC jitter deadband filtering, soft-takeover pickup, interactive MIDI Learn, and hardware surface presets. ALSA MIDI runs on its own off-RT thread so hardware quirks never affect PipeWire audio callbacks.
 
-- **Isolation:** MIDI/OSC driver quirks or crashes cannot take down audio processing.
-- **Lean daemon:** `klangd` has zero ALSA sequencer or OSC dependencies.
-- **Negligible latency:** Local Unix-domain socket round-trips take ~15–50 µs, well below the ~5–10 ms threshold of human fader perception.
-- **Dogfooding:** External control surfaces prove the public socket API is fast and complete enough for real-time physical controllers.
+Additional external control surfaces (OSC 1.0 UDP listeners and one-shot `--trigger <combo>` hotkey commands for Wayland/WM keybinds) live outside `klangd` as an optional client service (`klang-control`) talking over `control.sock`.
 
 ---
 

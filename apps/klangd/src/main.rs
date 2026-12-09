@@ -1,6 +1,7 @@
 //! `klangd` headless PipeWire audio routing and real-time DSP daemon.
 
 mod engine_actor;
+mod midi;
 mod plugins;
 mod scripts;
 mod server;
@@ -54,6 +55,10 @@ struct Args {
     mock: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level daemon startup and shutdown"
+)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -88,6 +93,7 @@ async fn main() -> Result<()> {
     };
 
     let config_root = store.root().to_path_buf();
+    let midi_store = store.clone();
     let engine = match KlangEngine::with_startup_profile(backend, store, args.profile.as_deref()) {
         Ok(engine) => engine,
         Err(err) => {
@@ -137,6 +143,12 @@ async fn main() -> Result<()> {
     });
 
     let (events_tx, _) = broadcast::channel::<EventNotification>(server::EVENT_BROADCAST_CAPACITY);
+    let midi_mode = if args.mock {
+        midi::MidiBackendMode::Offline
+    } else {
+        midi::MidiBackendMode::LiveAlsa
+    };
+    let midi_host = midi::MidiHost::spawn(midi_store, engine.clone(), events_tx.clone(), midi_mode);
     let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone(), events_tx.clone()));
 
     let result = server::serve_control_socket(
@@ -144,6 +156,7 @@ async fn main() -> Result<()> {
         engine.clone(),
         plugins,
         scripts,
+        midi_host,
         events_tx,
         shutdown_rx,
     )

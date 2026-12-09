@@ -203,6 +203,13 @@ pub(crate) enum Command {
         action: DspCommand,
     },
 
+    /// Configure ALSA MIDI devices, mappings, presets, and MIDI Learn.
+    Midi {
+        /// MIDI action.
+        #[command(subcommand)]
+        action: MidiCommand,
+    },
+
     /// Stream live `events.notify` push deltas from `klangd`.
     Watch {
         /// Topics to subscribe to (defaults to all topics).
@@ -384,6 +391,39 @@ pub(crate) enum ScriptCommand {
 pub(crate) enum DspCommand {
     /// List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.
     Plugins,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum MidiCommand {
+    /// Show MIDI availability, discovered ports, bindings, and presets.
+    Status,
+    /// Enable listening on a MIDI input port (by port ID or display name).
+    Enable {
+        /// Port ID (e.g. `20:0`) or display name.
+        port: String,
+    },
+    /// Disable listening on a MIDI input port (by port ID or display name).
+    Disable {
+        /// Port ID (e.g. `20:0`) or display name.
+        port: String,
+    },
+    /// Remove a MIDI binding by ID.
+    Remove {
+        /// Binding ID (e.g. `midi-1`).
+        id: String,
+    },
+    /// Set the global ADC jitter idle deadband in 7-bit ticks (`0..=16`).
+    Deadband {
+        /// Deadband ticks (`0..=16`).
+        ticks: u8,
+    },
+    /// Load a built-in hardware controller preset (e.g. `sz-minicontrol`).
+    Preset {
+        /// Preset ID.
+        name: String,
+    },
+    /// Cancel any active MIDI Learn session.
+    CancelLearn,
 }
 
 #[cfg(test)]

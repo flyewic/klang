@@ -17,6 +17,19 @@ fn test_scripts(dir: &Path) -> ScriptHost {
     ScriptHost::new(dir.join("scripts"))
 }
 
+fn test_midi(
+    dir: &Path,
+    engine: EngineHandle,
+    events_tx: broadcast::Sender<EventNotification>,
+) -> MidiHost {
+    MidiHost::spawn(
+        ConfigStore::new(dir.join("config")),
+        engine,
+        events_tx,
+        crate::midi::MidiBackendMode::Offline,
+    )
+}
+
 fn test_plugins(dir: &Path) -> PluginSupervisor {
     PluginSupervisor::new(
         vec![dir.join("plugins")],
@@ -58,12 +71,14 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
     let plugins = test_plugins(dir.path());
     let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let midi = test_midi(dir.path(), engine_clone.clone(), events_tx.clone());
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
             engine_clone,
             plugins,
             scripts,
+            midi,
             events_tx,
             shutdown_rx,
         )
@@ -156,12 +171,14 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let plugins_one = test_plugins(dir.path());
     let scripts_one = test_scripts(dir.path());
     let (events_tx_one, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let midi_one = test_midi(dir.path(), engine_one.clone(), events_tx_one.clone());
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
             engine_one,
             plugins_one,
             scripts_one,
+            midi_one,
             events_tx_one,
             shutdown_rx,
         )
@@ -172,11 +189,14 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
 
     let (_tx2, rx2) = oneshot::channel();
     let (events_tx_two, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let engine_two = test_engine(dir.path());
+    let midi_two = test_midi(dir.path(), engine_two.clone(), events_tx_two.clone());
     let second_err = serve_control_socket(
         &sock,
-        test_engine(dir.path()),
+        engine_two,
         test_plugins(dir.path()),
         test_scripts(dir.path()),
+        midi_two,
         events_tx_two,
         rx2,
     )
@@ -208,6 +228,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
     let plugins = test_plugins(dir.path());
     let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
+    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
     let mut client_source = ClientSource::Script;
     let mut subscribed = HashSet::new();
 
@@ -218,6 +239,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
         &engine,
         &plugins,
         &scripts,
+        &midi,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -237,6 +259,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
         &engine,
         &plugins,
         &scripts,
+        &midi,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -256,6 +279,7 @@ async fn lagged_event_subscriber_is_disconnected() {
     let plugins = test_plugins(dir.path());
     let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
     let conn_task = tokio::spawn(handle_connection(
@@ -263,6 +287,7 @@ async fn lagged_event_subscriber_is_disconnected() {
         engine,
         plugins,
         scripts,
+        midi,
         events_tx.clone(),
     ));
     let (client_read, mut client_write) = client_stream.into_split();
@@ -319,6 +344,7 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
     let plugins = test_plugins(dir.path());
     let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
+    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
     let conn_task = tokio::spawn(handle_connection(
@@ -326,6 +352,7 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
         engine,
         plugins,
         scripts,
+        midi,
         events_tx.clone(),
     ));
     let (client_read, mut client_write) = client_stream.into_split();
@@ -398,6 +425,7 @@ async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error(
     let plugins = test_plugins(dir.path());
     let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(4);
+    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
     let mut client_source = ClientSource::Script;
     let mut subscribed = HashSet::new();
 
@@ -406,6 +434,7 @@ async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error(
         &engine,
         &plugins,
         &scripts,
+        &midi,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -421,6 +450,7 @@ async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error(
         &engine,
         &plugins,
         &scripts,
+        &midi,
         &events_tx,
         &mut client_source,
         &mut subscribed,
@@ -470,4 +500,177 @@ async fn write_response_line_sends_error_fallback_on_oversized_response() {
         decoded.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INTERNAL_ERROR
     ));
+}
+
+#[expect(clippy::too_many_lines, reason = "end-to-end MIDI RPC lifecycle test")]
+#[tokio::test]
+async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
+    use crate::midi::router::MidiMessage;
+    use klang_protocol::{
+        AddMidiBindingParams, LoadMidiPresetParams, MidiAction, MidiBindingIdParams,
+        MidiButtonMode, MidiMatcher, MidiTakeover, MidiTaper, SetMidiConfigParams,
+        StartMidiLearnParams,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("runtime").join("control.sock");
+    let engine = test_engine(dir.path());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+    let midi_inject = midi.clone();
+
+    let sock_clone = sock.clone();
+    let plugins = test_plugins(dir.path());
+    let scripts = test_scripts(dir.path());
+    let server_task = tokio::spawn(async move {
+        serve_control_socket(
+            &sock_clone,
+            engine,
+            plugins,
+            scripts,
+            midi,
+            events_tx,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+    });
+    wait_for_socket(&sock).await;
+
+    let client = KlangClient::connect(
+        ClientConfig::new("midi-e2e", ClientSource::Gui)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+
+    client
+        .create_virtual(&CreateVirtualParams {
+            id: "mic".to_owned(),
+            label: "Mic".to_owned(),
+            kind: VirtualNodeKind::Source,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let initial = client.midi_state().await.unwrap();
+    assert_eq!(initial.bindings, []);
+    assert_ne!(initial.presets.len(), 0);
+
+    // Add a binding, update it, and adjust deadband.
+    let mut added = client
+        .add_midi_binding(&AddMidiBindingParams {
+            label: Some("Mic Mute".to_owned()),
+            enabled: true,
+            device: None,
+            matcher: MidiMatcher::Note {
+                channel: 0,
+                note: 36,
+            },
+            action: MidiAction::Mute {
+                target: "mic".to_owned(),
+                mode: MidiButtonMode::Toggle,
+            },
+        })
+        .await
+        .unwrap();
+    added.label = Some("Mic Toggle Mute".to_owned());
+    let updated = client.update_midi_binding(&added).await.unwrap();
+    assert_eq!(updated.label.as_deref(), Some("Mic Toggle Mute"));
+
+    let cfg_state = client
+        .set_midi_config(&SetMidiConfigParams {
+            idle_deadband: Some(4),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cfg_state.idle_deadband, 4);
+
+    // Start MIDI Learn for a gain fader and inject a CC move.
+    let learning = client
+        .start_midi_learn(&StartMidiLearnParams {
+            binding_id: None,
+            action: Some(MidiAction::Gain {
+                target: "mic".to_owned(),
+                min_db: -60.0,
+                max_db: 6.0,
+                taper: MidiTaper::Linear,
+                takeover: MidiTakeover::Immediate,
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(learning.learning.is_some());
+
+    midi_inject
+        .inject_message(
+            "20:0",
+            "Test Controller",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 20,
+            },
+        )
+        .await;
+    midi_inject
+        .inject_message(
+            "20:0",
+            "Test Controller",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 30,
+            },
+        )
+        .await;
+
+    let after_learn = client.midi_state().await.unwrap();
+    assert!(after_learn.learning.is_none());
+    assert_eq!(after_learn.bindings.len(), 2);
+
+    // Trigger mute via injected NoteOn and verify engine state mutated.
+    midi_inject
+        .inject_message(
+            "20:0",
+            "Test Controller",
+            MidiMessage::NoteOn {
+                channel: 0,
+                note: 36,
+                velocity: 127,
+            },
+        )
+        .await;
+    let virtuals = client.list_virtual().await.unwrap();
+    assert!(virtuals.iter().any(|v| v.id == "mic" && v.muted));
+
+    // Load preset and remove a binding.
+    let preset_state = client
+        .load_midi_preset(&LoadMidiPresetParams {
+            preset: "sz-minicontrol".to_owned(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(preset_state.bindings.len(), 5);
+    let first_id = preset_state.bindings[0].id.clone();
+    client
+        .remove_midi_binding(&MidiBindingIdParams { id: first_id })
+        .await
+        .unwrap();
+    assert_eq!(client.midi_state().await.unwrap().bindings.len(), 4);
+
+    // Verify midi.toml persisted on disk.
+    let store = ConfigStore::new(dir.path().join("config"));
+    let persisted = store.load_midi().unwrap();
+    assert_eq!(persisted.idle_deadband, 4);
+    assert_eq!(persisted.bindings.len(), 4);
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    server_task.await.unwrap();
 }

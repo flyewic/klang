@@ -783,6 +783,7 @@ fn event_matches_hook(event: &EventNotification, hook_name: &str) -> bool {
         EventTopic::Profile => "profile",
         EventTopic::History => "history",
         EventTopic::Status => "status",
+        EventTopic::Midi => "midi",
     };
     hook_name == topic_name
 }

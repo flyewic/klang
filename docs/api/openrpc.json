@@ -715,6 +715,11 @@
             "const": "status",
             "description": "Audio engine status (rate, quantum, xruns) changed.",
             "type": "string"
+          },
+          {
+            "const": "midi",
+            "description": "MIDI devices, bindings, learn state, or live input changed.",
+            "type": "string"
           }
         ]
       },
@@ -840,6 +845,594 @@
           "method"
         ],
         "type": "object"
+      },
+      "MidiAction": {
+        "description": "Target action executed by `klangd` when a MIDI binding fires.",
+        "oneOf": [
+          {
+            "description": "Continuous fader gain on a virtual strip ID or hardware node ID/name.",
+            "properties": {
+              "max_db": {
+                "default": 6.0,
+                "description": "Maximum gain in dB (default `6.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "min_db": {
+                "default": -60.0,
+                "description": "Minimum gain in dB (default `-60.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "takeover": {
+                "$ref": "#/components/schemas/MidiTakeover",
+                "default": "pickup",
+                "description": "Soft-takeover mode for non-motorized faders."
+              },
+              "taper": {
+                "$ref": "#/components/schemas/MidiTaper",
+                "default": "audio_db",
+                "description": "Gain taper curve."
+              },
+              "target": {
+                "description": "Target virtual ID, PipeWire node name, or numeric node ID.",
+                "type": "string"
+              },
+              "type": {
+                "const": "gain",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Continuous stereo balance pan (`-1.0..=1.0`) on a virtual strip.",
+            "properties": {
+              "takeover": {
+                "$ref": "#/components/schemas/MidiTakeover",
+                "default": "pickup",
+                "description": "Soft-takeover mode."
+              },
+              "target": {
+                "description": "Target virtual strip ID.",
+                "type": "string"
+              },
+              "type": {
+                "const": "pan",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mute control on a virtual strip or hardware node.",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/MidiButtonMode",
+                "default": "toggle",
+                "description": "Button behavior (`toggle` or `momentary`)."
+              },
+              "target": {
+                "description": "Target virtual ID, PipeWire node name, or numeric node ID.",
+                "type": "string"
+              },
+              "type": {
+                "const": "mute",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Solo control on a virtual strip.",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/MidiButtonMode",
+                "default": "toggle",
+                "description": "Button behavior (`toggle` or `momentary`)."
+              },
+              "target": {
+                "description": "Target virtual strip ID.",
+                "type": "string"
+              },
+              "type": {
+                "const": "solo",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Mono sum control on a virtual strip.",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/MidiButtonMode",
+                "default": "toggle",
+                "description": "Button behavior (`toggle` or `momentary`)."
+              },
+              "target": {
+                "description": "Target virtual strip ID.",
+                "type": "string"
+              },
+              "type": {
+                "const": "mono",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Bypass control for a node's DSP chain or a specific effect slot.",
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/MidiButtonMode",
+                "default": "toggle",
+                "description": "Button behavior (`toggle` or `momentary`)."
+              },
+              "slot_id": {
+                "description": "Optional slot ID (`None` toggles the entire chain).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target": {
+                "description": "Target virtual ID or hardware device `node.name`.",
+                "type": "string"
+              },
+              "type": {
+                "const": "dsp_bypass",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Load a named Klang topology profile.",
+            "properties": {
+              "name": {
+                "description": "Profile name.",
+                "type": "string"
+              },
+              "type": {
+                "const": "load_profile",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Undo the most recent transaction.",
+            "properties": {
+              "type": {
+                "const": "undo",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Redo the most recently undone transaction.",
+            "properties": {
+              "type": {
+                "const": "redo",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "MidiBinding": {
+        "description": "One persistent MIDI binding stored in `midi.toml`.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/MidiAction",
+            "description": "Action executed when triggered."
+          },
+          "device": {
+            "description": "Optional MIDI port display name filter (`None` matches any enabled device).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "default": true,
+            "description": "Whether this binding is active.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Stable unique binding identifier (e.g. `\"midi-1\"`).",
+            "type": "string"
+          },
+          "label": {
+            "description": "Optional human-readable description shown in the mappings table.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matcher": {
+            "$ref": "#/components/schemas/MidiMatcher",
+            "description": "MIDI message selector that triggers this binding."
+          }
+        },
+        "required": [
+          "id",
+          "matcher",
+          "action"
+        ],
+        "type": "object"
+      },
+      "MidiButtonMode": {
+        "description": "Behavior for a discrete MIDI button binding.",
+        "oneOf": [
+          {
+            "const": "toggle",
+            "description": "Toggles on rising edge (`CC >= 64` or `NoteOn`).",
+            "type": "string"
+          },
+          {
+            "const": "momentary",
+            "description": "Active while pressed, inactive on release (e.g. push-to-talk or momentary mute).",
+            "type": "string"
+          },
+          {
+            "const": "trigger",
+            "description": "Fires a one-shot action on rising edge.",
+            "type": "string"
+          }
+        ]
+      },
+      "MidiInputSummary": {
+        "description": "Most recent MIDI input event received on an enabled port.",
+        "properties": {
+          "matched_binding_id": {
+            "description": "Binding ID triggered by this input, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matcher": {
+            "$ref": "#/components/schemas/MidiMatcher",
+            "description": "Decoded control matcher."
+          },
+          "port_id": {
+            "description": "Source port ID (e.g. `\"20:0\"`).",
+            "type": "string"
+          },
+          "port_name": {
+            "description": "Source port display name.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "Human-readable activity string (e.g. `\"CC 7 · ch 1 = 96\"`).",
+            "type": "string"
+          },
+          "value": {
+            "description": "Raw control value (`0..=127` for CC/Note/Program, `-8192..=8191` for PitchBend).",
+            "format": "int16",
+            "maximum": 32767,
+            "minimum": -32768,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "port_id",
+          "port_name",
+          "matcher",
+          "value",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "MidiLearnState": {
+        "description": "Active interactive MIDI Learn session state.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiAction"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Action for a newly created binding when `binding_id` is `None`."
+          },
+          "binding_id": {
+            "description": "Existing binding ID being re-learned, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MidiMatcher": {
+        "description": "Identifies a specific MIDI control input independently of its current value.",
+        "oneOf": [
+          {
+            "description": "Control Change on a specific channel (`0..=15`) and controller (`0..=127`).",
+            "properties": {
+              "channel": {
+                "description": "Zero-indexed MIDI channel (`0..=15`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "controller": {
+                "description": "CC controller number (`0..=127`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "cc",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "channel",
+              "controller"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Note On / Note Off on a specific channel (`0..=15`) and note (`0..=127`).",
+            "properties": {
+              "channel": {
+                "description": "Zero-indexed MIDI channel (`0..=15`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "note": {
+                "description": "MIDI note number (`0..=127`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "note",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "channel",
+              "note"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Program Change on a specific channel (`0..=15`).",
+            "properties": {
+              "channel": {
+                "description": "Zero-indexed MIDI channel (`0..=15`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "program_change",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "channel"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "14-bit Pitch Bend on a specific channel (`0..=15`).",
+            "properties": {
+              "channel": {
+                "description": "Zero-indexed MIDI channel (`0..=15`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "pitch_bend",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "channel"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "MidiPortInfo": {
+        "description": "Discovered ALSA MIDI input port.",
+        "properties": {
+          "enabled": {
+            "description": "Whether `klangd` is currently listening to this port.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Port address identifier (e.g. `\"20:0\"`).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable port display name (e.g. `\"SZ-MINICONTROL MIDI 1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "MidiPresetInfo": {
+        "description": "Metadata for a built-in hardware controller preset.",
+        "properties": {
+          "description": {
+            "description": "Short description of the preset layout.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Preset slug identifier (e.g. `\"sz-minicontrol\"`).",
+            "type": "string"
+          },
+          "name": {
+            "description": "Human-readable controller name (e.g. `\"SubZero MiniControl\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description"
+        ],
+        "type": "object"
+      },
+      "MidiState": {
+        "description": "Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs.",
+        "properties": {
+          "available": {
+            "description": "Whether the ALSA MIDI sequencer is available in this `klangd` instance.",
+            "type": "boolean"
+          },
+          "bindings": {
+            "default": [],
+            "description": "Configured MIDI bindings.",
+            "items": {
+              "$ref": "#/components/schemas/MidiBinding"
+            },
+            "type": "array"
+          },
+          "idle_deadband": {
+            "description": "Idle ADC jitter deadband in 7-bit MIDI ticks (`0..=16`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiInputSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most recent incoming MIDI message observed on an enabled port."
+          },
+          "learning": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiLearnState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active MIDI Learn session, if any."
+          },
+          "ports": {
+            "default": [],
+            "description": "Discovered MIDI input ports and their connection state.",
+            "items": {
+              "$ref": "#/components/schemas/MidiPortInfo"
+            },
+            "type": "array"
+          },
+          "presets": {
+            "default": [],
+            "description": "Built-in controller presets available via `midi.load_preset`.",
+            "items": {
+              "$ref": "#/components/schemas/MidiPresetInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "available",
+          "idle_deadband"
+        ],
+        "type": "object"
+      },
+      "MidiTakeover": {
+        "description": "Strategy for reconciling non-motorized physical fader positions with software state.",
+        "oneOf": [
+          {
+            "const": "pickup",
+            "description": "Ignore incoming fader events until the physical fader crosses the current software value.",
+            "type": "string"
+          },
+          {
+            "const": "immediate",
+            "description": "Jump immediately to the physical fader position on every movement.",
+            "type": "string"
+          }
+        ]
+      },
+      "MidiTaper": {
+        "description": "Mapping curve from normalized `0.0..=1.0` MIDI values to gain in decibels.",
+        "oneOf": [
+          {
+            "const": "audio_db",
+            "description": "Smooth perceptual audio fader taper with fine resolution near 0 dB.",
+            "type": "string"
+          },
+          {
+            "const": "linear",
+            "description": "Linear interpolation between `min_db` and `max_db`.",
+            "type": "string"
+          }
+        ]
       },
       "NodeId": {
         "description": "PipeWire node identifier.",
@@ -3431,6 +4024,340 @@
       "tags": [
         {
           "name": "scripts"
+        }
+      ]
+    },
+    {
+      "name": "midi.state",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Return live MIDI availability, discovered input ports, bindings, learn state, last input, and presets.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.set_port_enabled",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Whether to listen to this MIDI port and remember it across restarts.",
+          "name": "enabled",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Port ID (e.g. `\"20:0\"`) or port display name.",
+          "name": "port_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Enable or disable listening on a MIDI input port and persist the preference.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.add_binding",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Target action.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/MidiAction"
+          }
+        },
+        {
+          "description": "Optional MIDI port display name filter (`None` matches any enabled device).",
+          "name": "device",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Whether this binding starts enabled (default `true`).",
+          "name": "enabled",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Optional human-readable label.",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "MIDI message selector.",
+          "name": "matcher",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/MidiMatcher"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiBinding"
+        }
+      },
+      "summary": "Add a new MIDI control binding and persist midi.toml.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.update_binding",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Action executed when triggered.",
+          "name": "action",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/MidiAction"
+          }
+        },
+        {
+          "description": "Optional MIDI port display name filter (`None` matches any enabled device).",
+          "name": "device",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Whether this binding is active.",
+          "name": "enabled",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Stable unique binding identifier (e.g. `\"midi-1\"`).",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional human-readable description shown in the mappings table.",
+          "name": "label",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "MIDI message selector that triggers this binding.",
+          "name": "matcher",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/MidiMatcher"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiBinding"
+        }
+      },
+      "summary": "Update an existing MIDI control binding by ID and persist midi.toml.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.remove_binding",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Binding ID.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Remove a MIDI control binding by ID and persist midi.toml.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.learn_start",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Learn a brand-new binding for this action (used when `binding_id` is `None`).",
+          "name": "action",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MidiAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "Re-learn the MIDI matcher of an existing binding ID.",
+          "name": "binding_id",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Start an interactive MIDI Learn session to bind an existing row or create a new binding.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.learn_cancel",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Cancel any active MIDI Learn session.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.set_config",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional idle ADC jitter deadband in 7-bit ticks (`0..=16`).",
+          "name": "idle_deadband",
+          "required": false,
+          "schema": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Update global MIDI settings such as ADC idle deadband.",
+      "tags": [
+        {
+          "name": "midi"
+        }
+      ]
+    },
+    {
+      "name": "midi.load_preset",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Built-in preset ID (e.g. `\"sz-minicontrol\"`).",
+          "name": "preset",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MidiState"
+        }
+      },
+      "summary": "Load a built-in hardware controller preset mapped onto current virtual channels.",
+      "tags": [
+        {
+          "name": "midi"
         }
       ]
     }

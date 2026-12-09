@@ -7,9 +7,10 @@ use anyhow::{Context as _, Result, bail};
 use klang_client::KlangClient;
 use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateVirtualParams, Decibels,
-    DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams, NodeId,
-    PluginIdParams, PluginInfo, PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision,
-    ScriptCheckParams, ScriptInfo, SetDefaultParams, SetGainParams, ToggleAction,
+    DeleteVirtualParams, EventNotification, LinkId, LinkParams, ListNodesParams,
+    LoadMidiPresetParams, MidiBindingIdParams, NodeId, PluginIdParams, PluginInfo,
+    PluginLogsParams, ProfileNameParams, RemoveRuleParams, Revision, ScriptCheckParams, ScriptInfo,
+    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, ToggleAction,
     ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
@@ -17,8 +18,8 @@ use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
 use crate::cli::{
-    Command, DspCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand,
-    VirtualCommand,
+    Command, DspCommand, MidiCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand,
+    ScriptCommand, VirtualCommand,
 };
 use crate::output;
 
@@ -140,6 +141,7 @@ pub(crate) async fn dispatch(
         Command::Plugin { action } => handle_plugin(client, action, mode).await?,
         Command::Script { action } => handle_script(client, action, mode).await?,
         Command::Dsp { action } => handle_dsp(client, action, mode).await?,
+        Command::Midi { action } => handle_midi(client, action, mode).await?,
         Command::Watch { topics } => handle_watch(client, topics, mode).await?,
         Command::Schema => {
             let schema = client.schema().await?;
@@ -714,6 +716,60 @@ async fn pump_watch_events(
             }
         }
     }
+}
+
+async fn handle_midi(client: &KlangClient, action: MidiCommand, mode: OutputMode) -> Result<()> {
+    match action {
+        MidiCommand::Status => {
+            let state = client.midi_state().await?;
+            mode.emit(&state, output::print_midi_state)?;
+        }
+        MidiCommand::Enable { port } => {
+            let state = client
+                .set_midi_port_enabled(&SetMidiPortParams {
+                    port_id: port,
+                    enabled: true,
+                })
+                .await?;
+            mode.emit(&state, output::print_midi_state)?;
+        }
+        MidiCommand::Disable { port } => {
+            let state = client
+                .set_midi_port_enabled(&SetMidiPortParams {
+                    port_id: port,
+                    enabled: false,
+                })
+                .await?;
+            mode.emit(&state, output::print_midi_state)?;
+        }
+        MidiCommand::Remove { id } => {
+            client
+                .remove_midi_binding(&MidiBindingIdParams { id: id.clone() })
+                .await?;
+            mode.emit(&serde_json::json!({ "removed": id }), |_| {
+                println!("Removed MIDI binding {}", output::sanitize_terminal(&id));
+            })?;
+        }
+        MidiCommand::Deadband { ticks } => {
+            let state = client
+                .set_midi_config(&SetMidiConfigParams {
+                    idle_deadband: Some(ticks),
+                })
+                .await?;
+            mode.emit(&state, output::print_midi_state)?;
+        }
+        MidiCommand::Preset { name } => {
+            let state = client
+                .load_midi_preset(&LoadMidiPresetParams { preset: name })
+                .await?;
+            mode.emit(&state, output::print_midi_state)?;
+        }
+        MidiCommand::CancelLearn => {
+            let state = client.cancel_midi_learn().await?;
+            mode.emit(&state, output::print_midi_state)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

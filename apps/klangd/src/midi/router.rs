@@ -1,0 +1,1151 @@
+//! Pure-logic MIDI message routing, ADC jitter deadband, soft-takeover pickup, MIDI Learn,
+//! and built-in hardware surface presets.
+
+use std::collections::HashMap;
+
+use klang_config::{
+    DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MidiActionConfig, MidiBindingConfig,
+    MidiButtonModeConfig, MidiConfig, MidiMatcherConfig, MidiTakeoverConfig, MidiTaperConfig,
+};
+use klang_protocol::{
+    MidiAction, MidiBinding, MidiButtonMode, MidiInputSummary, MidiLearnState, MidiMatcher,
+    MidiPresetInfo, MidiTakeover, MidiTaper, ToggleAction,
+};
+
+/// Normalized proximity threshold (`0.0..=1.0`) for soft-takeover pickup to engage.
+const PICKUP_TOLERANCE: f32 = 0.03;
+
+/// Minimum 7-bit CC movement required to capture a continuous control during MIDI Learn.
+const MIN_LEARN_THRESHOLD_U7: u8 = 3;
+
+/// Decoded MIDI 1.0 channel voice message relevant to control surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MidiMessage {
+    /// Control Change (`channel: 0..=15`, `controller: 0..=127`, `value: 0..=127`).
+    ControlChange {
+        channel: u8,
+        controller: u8,
+        value: u8,
+    },
+    /// Note On (`channel: 0..=15`, `note: 0..=127`, `velocity: 1..=127`).
+    NoteOn { channel: u8, note: u8, velocity: u8 },
+    /// Note Off (`channel: 0..=15`, `note: 0..=127`, `velocity: 0..=127`).
+    NoteOff { channel: u8, note: u8, velocity: u8 },
+    /// Program Change (`channel: 0..=15`, `program: 0..=127`).
+    ProgramChange { channel: u8, program: u8 },
+    /// 14-bit Pitch Bend (`channel: 0..=15`, `value: -8192..=8191`).
+    PitchBend { channel: u8, value: i16 },
+}
+
+impl MidiMessage {
+    pub(crate) const fn matcher(self) -> MidiMatcher {
+        match self {
+            Self::ControlChange {
+                channel,
+                controller,
+                ..
+            } => MidiMatcher::Cc {
+                channel,
+                controller,
+            },
+            Self::NoteOn { channel, note, .. } | Self::NoteOff { channel, note, .. } => {
+                MidiMatcher::Note { channel, note }
+            }
+            Self::ProgramChange { channel, .. } => MidiMatcher::ProgramChange { channel },
+            Self::PitchBend { channel, .. } => MidiMatcher::PitchBend { channel },
+        }
+    }
+
+    pub(crate) fn raw_value(self) -> i16 {
+        match self {
+            Self::ControlChange { value, .. } => i16::from(value),
+            Self::NoteOn { velocity, .. } => i16::from(velocity),
+            Self::NoteOff { .. } => 0,
+            Self::ProgramChange { program, .. } => i16::from(program),
+            Self::PitchBend { value, .. } => value,
+        }
+    }
+
+    pub(crate) fn describe(self) -> String {
+        let base = self.matcher().display_label();
+        match self {
+            Self::ControlChange { value, .. } => format!("{base} = {value}"),
+            Self::NoteOn { velocity, .. } => format!("{base} on ({velocity})"),
+            Self::NoteOff { .. } => format!("{base} off"),
+            Self::ProgramChange { program, .. } => format!("{base} = {program}"),
+            Self::PitchBend { value, .. } => format!("{base} = {value}"),
+        }
+    }
+}
+
+/// High-level action emitted by [`MidiRouter`] to be dispatched against `EngineHandle`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MidiDispatch {
+    SetGain {
+        target: String,
+        gain_db: f32,
+    },
+    SetPan {
+        target: String,
+        pan: f32,
+    },
+    SetMute {
+        target: String,
+        action: ToggleAction,
+    },
+    SetSolo {
+        target: String,
+        action: ToggleAction,
+    },
+    SetMono {
+        target: String,
+        action: ToggleAction,
+    },
+    SetDspBypass {
+        target: String,
+        slot_id: Option<String>,
+        action: ToggleAction,
+    },
+    LoadProfile {
+        name: String,
+    },
+    Undo,
+    Redo,
+}
+
+/// Result of routing one incoming [`MidiMessage`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MidiRouteResult {
+    pub summary: MidiInputSummary,
+    pub learned: bool,
+    pub dispatches: Vec<MidiDispatch>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContinuousState {
+    last_raw: u8,
+    active: bool,
+    last_norm: f32,
+}
+
+#[derive(Debug, Clone)]
+struct LearnSession {
+    binding_id: Option<String>,
+    action: Option<MidiAction>,
+    baseline_u7: HashMap<(String, MidiMatcher), u8>,
+}
+
+enum LearnOutcome {
+    NotCaptured,
+    Captured(Option<String>),
+}
+
+/// Stateful MIDI router with ADC jitter deadband, soft-takeover pickup, and MIDI Learn.
+#[derive(Debug)]
+pub(crate) struct MidiRouter {
+    idle_deadband: u8,
+    bindings: Vec<MidiBinding>,
+    continuous: HashMap<(String, MidiMatcher), ContinuousState>,
+    software_gains: HashMap<String, f32>,
+    software_pans: HashMap<String, f32>,
+    picked_up: HashMap<String, bool>,
+    button_down: HashMap<(String, MidiMatcher), bool>,
+    learn: Option<LearnSession>,
+    next_id_seq: u64,
+}
+
+impl MidiRouter {
+    pub(crate) fn from_config(config: &MidiConfig) -> Self {
+        let bindings: Vec<MidiBinding> = config.bindings.iter().map(binding_from_config).collect();
+        let next_id_seq = next_binding_sequence(&bindings);
+        Self {
+            idle_deadband: config.idle_deadband.min(MAX_MIDI_IDLE_DEADBAND),
+            bindings,
+            continuous: HashMap::new(),
+            software_gains: HashMap::new(),
+            software_pans: HashMap::new(),
+            picked_up: HashMap::new(),
+            button_down: HashMap::new(),
+            learn: None,
+            next_id_seq,
+        }
+    }
+
+    pub(crate) fn to_config(&self, enabled_ports: &[String]) -> MidiConfig {
+        MidiConfig {
+            enabled_ports: enabled_ports.to_vec(),
+            idle_deadband: self.idle_deadband,
+            bindings: self.bindings.iter().map(binding_to_config).collect(),
+        }
+    }
+
+    pub(crate) const fn idle_deadband(&self) -> u8 {
+        self.idle_deadband
+    }
+
+    pub(crate) fn set_idle_deadband(&mut self, deadband: u8) {
+        self.idle_deadband = deadband.min(MAX_MIDI_IDLE_DEADBAND);
+    }
+
+    pub(crate) fn bindings(&self) -> &[MidiBinding] {
+        &self.bindings
+    }
+
+    pub(crate) fn learning_state(&self) -> Option<MidiLearnState> {
+        self.learn.as_ref().map(|s| MidiLearnState {
+            binding_id: s.binding_id.clone(),
+            action: s.action.clone(),
+        })
+    }
+
+    pub(crate) fn next_binding_id(&mut self) -> String {
+        loop {
+            let candidate = format!("midi-{}", self.next_id_seq);
+            self.next_id_seq = self.next_id_seq.saturating_add(1);
+            if !self.bindings.iter().any(|b| b.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    pub(crate) fn add_binding(&mut self, binding: MidiBinding) -> MidiBinding {
+        self.bindings.push(binding.clone());
+        binding
+    }
+
+    pub(crate) fn update_binding(&mut self, updated: MidiBinding) -> Option<MidiBinding> {
+        let slot = self.bindings.iter_mut().find(|b| b.id == updated.id)?;
+        *slot = updated.clone();
+        self.picked_up.remove(&updated.id);
+        Some(updated)
+    }
+
+    pub(crate) fn remove_binding(&mut self, id: &str) -> bool {
+        let before = self.bindings.len();
+        self.bindings.retain(|b| b.id != id);
+        if self.bindings.len() == before {
+            false
+        } else {
+            self.picked_up.remove(id);
+            if self
+                .learn
+                .as_ref()
+                .is_some_and(|l| l.binding_id.as_deref() == Some(id))
+            {
+                self.learn = None;
+            }
+            true
+        }
+    }
+
+    pub(crate) fn replace_bindings(&mut self, bindings: Vec<MidiBinding>) {
+        self.bindings = bindings;
+        self.next_id_seq = next_binding_sequence(&self.bindings);
+        self.continuous.clear();
+        self.picked_up.clear();
+        self.button_down.clear();
+        self.learn = None;
+    }
+
+    pub(crate) fn start_learn(
+        &mut self,
+        binding_id: Option<String>,
+        action: Option<MidiAction>,
+    ) -> Result<(), String> {
+        if let Some(ref id) = binding_id {
+            if !self.bindings.iter().any(|b| b.id == *id) {
+                return Err(format!("unknown MIDI binding id {id:?}"));
+            }
+        } else if action.is_none() {
+            return Err("midi.learn_start requires either binding_id or action".to_owned());
+        }
+        self.learn = Some(LearnSession {
+            binding_id,
+            action,
+            baseline_u7: HashMap::new(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn cancel_learn(&mut self) {
+        self.learn = None;
+    }
+
+    pub(crate) fn sync_software_state(
+        &mut self,
+        gains: HashMap<String, f32>,
+        pans: HashMap<String, f32>,
+    ) {
+        self.software_gains = gains;
+        self.software_pans = pans;
+        self.picked_up.clear();
+    }
+
+    pub(crate) fn handle_message(
+        &mut self,
+        port_id: &str,
+        port_name: &str,
+        message: MidiMessage,
+    ) -> MidiRouteResult {
+        let matcher = message.matcher();
+
+        if let LearnOutcome::Captured(learned_id) = self.try_handle_learn(port_name, message) {
+            return MidiRouteResult {
+                summary: MidiInputSummary {
+                    port_id: port_id.to_owned(),
+                    port_name: port_name.to_owned(),
+                    matcher,
+                    value: message.raw_value(),
+                    summary: message.describe(),
+                    matched_binding_id: learned_id,
+                },
+                learned: true,
+                dispatches: Vec::new(),
+            };
+        }
+
+        // If learning is active but the message did not cross the threshold yet, do not fire
+        // bindings while the user is calibrating.
+        if self.learn.is_some() {
+            return MidiRouteResult {
+                summary: MidiInputSummary {
+                    port_id: port_id.to_owned(),
+                    port_name: port_name.to_owned(),
+                    matcher,
+                    value: message.raw_value(),
+                    summary: message.describe(),
+                    matched_binding_id: None,
+                },
+                learned: false,
+                dispatches: Vec::new(),
+            };
+        }
+
+        let matching_indices: Vec<usize> = self
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| {
+                let device_ok = b
+                    .device
+                    .as_deref()
+                    .is_none_or(|d| d.eq_ignore_ascii_case(port_name));
+                (b.enabled && device_ok && b.matcher == matcher).then_some(idx)
+            })
+            .collect();
+
+        let mut dispatches = Vec::new();
+        let mut first_matched_id = None;
+        for idx in matching_indices {
+            let Some(binding) = self.bindings.get(idx).cloned() else {
+                continue;
+            };
+            if first_matched_id.is_none() {
+                first_matched_id = Some(binding.id.clone());
+            }
+            if let Some(dispatch) = self.eval_binding(&binding, port_name, matcher, message) {
+                dispatches.push(dispatch);
+            }
+        }
+
+        MidiRouteResult {
+            summary: MidiInputSummary {
+                port_id: port_id.to_owned(),
+                port_name: port_name.to_owned(),
+                matcher,
+                value: message.raw_value(),
+                summary: message.describe(),
+                matched_binding_id: first_matched_id,
+            },
+            learned: false,
+            dispatches,
+        }
+    }
+
+    fn try_handle_learn(&mut self, port_name: &str, message: MidiMessage) -> LearnOutcome {
+        let Some(session) = self.learn.as_mut() else {
+            return LearnOutcome::NotCaptured;
+        };
+        let is_continuous = match (&session.binding_id, &session.action) {
+            (Some(id), _) => self
+                .bindings
+                .iter()
+                .find(|b| b.id == *id)
+                .is_some_and(|b| is_continuous_action(&b.action)),
+            (None, Some(action)) => is_continuous_action(action),
+            (None, None) => false,
+        };
+
+        let matcher = message.matcher();
+        let threshold = self.idle_deadband.max(MIN_LEARN_THRESHOLD_U7);
+        let triggered = if is_continuous {
+            match message {
+                MidiMessage::ControlChange { value, .. } => {
+                    let key = (port_name.to_owned(), matcher);
+                    let baseline = *session.baseline_u7.entry(key).or_insert(value);
+                    value.abs_diff(baseline) >= threshold
+                }
+                MidiMessage::PitchBend { .. } => true,
+                MidiMessage::NoteOn { .. }
+                | MidiMessage::NoteOff { .. }
+                | MidiMessage::ProgramChange { .. } => false,
+            }
+        } else {
+            match message {
+                MidiMessage::ControlChange { value, .. } => value >= 64,
+                MidiMessage::NoteOn { velocity, .. } => velocity > 0,
+                MidiMessage::ProgramChange { .. } => true,
+                MidiMessage::NoteOff { .. } | MidiMessage::PitchBend { .. } => false,
+            }
+        };
+
+        if !triggered {
+            return LearnOutcome::NotCaptured;
+        }
+
+        let Some(finished) = self.learn.take() else {
+            return LearnOutcome::NotCaptured;
+        };
+        if let Some(id) = finished.binding_id {
+            if let Some(binding) = self.bindings.iter_mut().find(|b| b.id == id) {
+                binding.matcher = matcher;
+                binding.device = Some(port_name.to_owned());
+            }
+            self.picked_up.remove(&id);
+            LearnOutcome::Captured(Some(id))
+        } else if let Some(action) = finished.action {
+            let id = self.next_binding_id();
+            let binding = MidiBinding {
+                id: id.clone(),
+                label: None,
+                enabled: true,
+                device: Some(port_name.to_owned()),
+                matcher,
+                action,
+            };
+            self.bindings.push(binding);
+            LearnOutcome::Captured(Some(id))
+        } else {
+            LearnOutcome::Captured(None)
+        }
+    }
+
+    fn eval_binding(
+        &mut self,
+        binding: &MidiBinding,
+        port_name: &str,
+        matcher: MidiMatcher,
+        message: MidiMessage,
+    ) -> Option<MidiDispatch> {
+        match &binding.action {
+            MidiAction::Gain {
+                target,
+                min_db,
+                max_db,
+                taper,
+                takeover,
+            } => {
+                let lo = min_db.min(*max_db);
+                let hi = min_db.max(*max_db);
+                let soft_norm = self
+                    .software_gains
+                    .get(target)
+                    .map(|&db| invert_gain_taper(*taper, lo, hi, db));
+                let norm = self.eval_continuous(
+                    &binding.id,
+                    port_name,
+                    matcher,
+                    message,
+                    *takeover,
+                    soft_norm,
+                )?;
+                let gain_db = evaluate_gain_taper(*taper, lo, hi, norm).clamp(-120.0, 18.0);
+                self.software_gains.insert(target.clone(), gain_db);
+                Some(MidiDispatch::SetGain {
+                    target: target.clone(),
+                    gain_db,
+                })
+            }
+            MidiAction::Pan { target, takeover } => {
+                let soft_norm = self
+                    .software_pans
+                    .get(target)
+                    .map(|&p| f32::midpoint(p, 1.0).clamp(0.0, 1.0));
+                let norm = self.eval_continuous(
+                    &binding.id,
+                    port_name,
+                    matcher,
+                    message,
+                    *takeover,
+                    soft_norm,
+                )?;
+                let pan = (norm * 2.0 - 1.0).clamp(-1.0, 1.0);
+                self.software_pans.insert(target.clone(), pan);
+                Some(MidiDispatch::SetPan {
+                    target: target.clone(),
+                    pan,
+                })
+            }
+            MidiAction::Mute { target, mode } => {
+                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                Some(MidiDispatch::SetMute {
+                    target: target.clone(),
+                    action,
+                })
+            }
+            MidiAction::Solo { target, mode } => {
+                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                Some(MidiDispatch::SetSolo {
+                    target: target.clone(),
+                    action,
+                })
+            }
+            MidiAction::Mono { target, mode } => {
+                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                Some(MidiDispatch::SetMono {
+                    target: target.clone(),
+                    action,
+                })
+            }
+            MidiAction::DspBypass {
+                target,
+                slot_id,
+                mode,
+            } => {
+                let action = self.eval_button_action(port_name, matcher, message, *mode)?;
+                Some(MidiDispatch::SetDspBypass {
+                    target: target.clone(),
+                    slot_id: slot_id.clone(),
+                    action,
+                })
+            }
+            MidiAction::LoadProfile { name } => {
+                let pressed = self.eval_button_edge(port_name, matcher, message)?;
+                pressed.then(|| MidiDispatch::LoadProfile { name: name.clone() })
+            }
+            MidiAction::Undo => {
+                let pressed = self.eval_button_edge(port_name, matcher, message)?;
+                pressed.then_some(MidiDispatch::Undo)
+            }
+            MidiAction::Redo => {
+                let pressed = self.eval_button_edge(port_name, matcher, message)?;
+                pressed.then_some(MidiDispatch::Redo)
+            }
+        }
+    }
+
+    fn eval_continuous(
+        &mut self,
+        binding_id: &str,
+        port_name: &str,
+        matcher: MidiMatcher,
+        message: MidiMessage,
+        takeover: MidiTakeover,
+        software_norm: Option<f32>,
+    ) -> Option<f32> {
+        let key = (port_name.to_owned(), matcher);
+        let (prev_norm, norm) = match message {
+            MidiMessage::ControlChange { value, .. } => {
+                let norm = f32::from(value) / 127.0;
+                if let Some(state) = self.continuous.get_mut(&key) {
+                    let diff = value.abs_diff(state.last_raw);
+                    if !state.active && diff < self.idle_deadband {
+                        return None;
+                    }
+                    let prev = state.last_norm;
+                    state.last_raw = value;
+                    state.active = true;
+                    state.last_norm = norm;
+                    (Some(prev), norm)
+                } else {
+                    self.continuous.insert(
+                        key,
+                        ContinuousState {
+                            last_raw: value,
+                            active: true,
+                            last_norm: norm,
+                        },
+                    );
+                    (None, norm)
+                }
+            }
+            MidiMessage::PitchBend { value, .. } => {
+                let norm = ((f32::from(value) + 8192.0) / 16383.0).clamp(0.0, 1.0);
+                (None, norm)
+            }
+            MidiMessage::NoteOn { .. }
+            | MidiMessage::NoteOff { .. }
+            | MidiMessage::ProgramChange { .. } => return None,
+        };
+
+        if takeover == MidiTakeover::Pickup
+            && let Some(soft) = software_norm
+        {
+            let already_picked = self.picked_up.get(binding_id).copied().unwrap_or(false);
+            if !already_picked {
+                let close = (norm - soft).abs() <= PICKUP_TOLERANCE;
+                let crossed = prev_norm.is_some_and(|prev| {
+                    (prev <= soft && norm >= soft) || (prev >= soft && norm <= soft)
+                });
+                if !close && !crossed {
+                    return None;
+                }
+                self.picked_up.insert(binding_id.to_owned(), true);
+            }
+        }
+
+        Some(norm)
+    }
+
+    fn eval_button_action(
+        &mut self,
+        port_name: &str,
+        matcher: MidiMatcher,
+        message: MidiMessage,
+        mode: MidiButtonMode,
+    ) -> Option<ToggleAction> {
+        let pressed = self.eval_button_edge(port_name, matcher, message)?;
+        match mode {
+            MidiButtonMode::Toggle | MidiButtonMode::Trigger => {
+                pressed.then_some(ToggleAction::Toggle)
+            }
+            MidiButtonMode::Momentary => Some(if pressed {
+                ToggleAction::Enable
+            } else {
+                ToggleAction::Disable
+            }),
+        }
+    }
+
+    fn eval_button_edge(
+        &mut self,
+        port_name: &str,
+        matcher: MidiMatcher,
+        message: MidiMessage,
+    ) -> Option<bool> {
+        let pressed = match message {
+            MidiMessage::ControlChange { value, .. } => value >= 64,
+            MidiMessage::NoteOn { velocity, .. } => velocity > 0,
+            MidiMessage::NoteOff { .. } => false,
+            MidiMessage::ProgramChange { .. } => return Some(true),
+            MidiMessage::PitchBend { .. } => return None,
+        };
+        let key = (port_name.to_owned(), matcher);
+        let was_down = self.button_down.get(&key).copied().unwrap_or(false);
+        if pressed == was_down {
+            return None;
+        }
+        self.button_down.insert(key, pressed);
+        Some(pressed)
+    }
+}
+
+const fn is_continuous_action(action: &MidiAction) -> bool {
+    matches!(action, MidiAction::Gain { .. } | MidiAction::Pan { .. })
+}
+
+/// Evaluates a gain taper curve for normalized `t` in `0.0..=1.0`.
+pub(crate) fn evaluate_gain_taper(taper: MidiTaper, min_db: f32, max_db: f32, t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    match taper {
+        MidiTaper::AudioDb => {
+            let shaped = 1.0 - (1.0 - clamped).powi(2);
+            min_db + (max_db - min_db) * shaped
+        }
+        MidiTaper::Linear => min_db + (max_db - min_db) * clamped,
+    }
+}
+
+/// Inverts a gain taper curve to normalized `0.0..=1.0` for soft-takeover pickup comparison.
+pub(crate) fn invert_gain_taper(taper: MidiTaper, min_db: f32, max_db: f32, gain_db: f32) -> f32 {
+    let span = max_db - min_db;
+    if span.abs() <= 1e-4 {
+        return 0.0;
+    }
+    let frac = ((gain_db - min_db) / span).clamp(0.0, 1.0);
+    match taper {
+        MidiTaper::AudioDb => 1.0 - (1.0 - frac).sqrt(),
+        MidiTaper::Linear => frac,
+    }
+}
+
+/// Built-in hardware controller presets advertised in `MidiState::presets`.
+pub(crate) fn available_presets() -> Vec<MidiPresetInfo> {
+    vec![MidiPresetInfo {
+        id: "sz-minicontrol".to_owned(),
+        name: "SubZero MiniControl".to_owned(),
+        description: "Maps faders (CC 3..11), knobs (CC 14..22), and mute buttons (CC 23..31) to your channels.".to_owned(),
+    }]
+}
+
+/// Builds bindings for a named built-in controller preset mapped onto `virtual_channels`
+/// `(id, label)` pairs.
+pub(crate) fn build_preset(
+    preset_id: &str,
+    virtual_channels: &[(String, String)],
+) -> Option<Vec<MidiBinding>> {
+    match preset_id {
+        "sz-minicontrol" => {
+            let fallback = [
+                ("mic", "Mic"),
+                ("desktop", "Desktop"),
+                ("comms", "Comms"),
+                ("media", "Media"),
+            ];
+            let targets: Vec<(String, String)> = if virtual_channels.is_empty() {
+                fallback
+                    .iter()
+                    .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+                    .collect()
+            } else {
+                virtual_channels.iter().take(9).cloned().collect()
+            };
+
+            let mut out = Vec::with_capacity(targets.len() * 3);
+            let mut seq = 1_u64;
+            for (idx, (id, label)) in targets.into_iter().enumerate() {
+                let Ok(offset) = u8::try_from(idx) else {
+                    break;
+                };
+                out.push(MidiBinding {
+                    id: format!("midi-{seq}"),
+                    label: Some(format!("{label} Fader")),
+                    enabled: true,
+                    device: None,
+                    matcher: MidiMatcher::Cc {
+                        channel: 0,
+                        controller: 3 + offset,
+                    },
+                    action: MidiAction::Gain {
+                        target: id.clone(),
+                        min_db: -60.0,
+                        max_db: 6.0,
+                        taper: MidiTaper::AudioDb,
+                        takeover: MidiTakeover::Pickup,
+                    },
+                });
+                seq += 1;
+                out.push(MidiBinding {
+                    id: format!("midi-{seq}"),
+                    label: Some(format!("{label} Pan")),
+                    enabled: true,
+                    device: None,
+                    matcher: MidiMatcher::Cc {
+                        channel: 0,
+                        controller: 14 + offset,
+                    },
+                    action: MidiAction::Pan {
+                        target: id.clone(),
+                        takeover: MidiTakeover::Pickup,
+                    },
+                });
+                seq += 1;
+                out.push(MidiBinding {
+                    id: format!("midi-{seq}"),
+                    label: Some(format!("{label} Mute")),
+                    enabled: true,
+                    device: None,
+                    matcher: MidiMatcher::Cc {
+                        channel: 0,
+                        controller: 23 + offset,
+                    },
+                    action: MidiAction::Mute {
+                        target: id,
+                        mode: MidiButtonMode::Toggle,
+                    },
+                });
+                seq += 1;
+            }
+            // Transport Rew (CC 47) -> Undo, FF (CC 48) -> Redo (verified on SZ-MINICONTROL).
+            out.push(MidiBinding {
+                id: format!("midi-{seq}"),
+                label: Some("Undo (Rew)".to_owned()),
+                enabled: true,
+                device: None,
+                matcher: MidiMatcher::Cc {
+                    channel: 0,
+                    controller: 47,
+                },
+                action: MidiAction::Undo,
+            });
+            seq += 1;
+            out.push(MidiBinding {
+                id: format!("midi-{seq}"),
+                label: Some("Redo (FF)".to_owned()),
+                enabled: true,
+                device: None,
+                matcher: MidiMatcher::Cc {
+                    channel: 0,
+                    controller: 48,
+                },
+                action: MidiAction::Redo,
+            });
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn next_binding_sequence(bindings: &[MidiBinding]) -> u64 {
+    let max_existing = bindings
+        .iter()
+        .filter_map(|b| b.id.strip_prefix("midi-"))
+        .filter_map(|n| n.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    max_existing.saturating_add(1)
+}
+
+pub(crate) fn binding_from_config(cfg: &MidiBindingConfig) -> MidiBinding {
+    MidiBinding {
+        id: cfg.id.clone(),
+        label: cfg.label.clone(),
+        enabled: cfg.enabled,
+        device: cfg.device.clone(),
+        matcher: match cfg.matcher {
+            MidiMatcherConfig::Cc {
+                channel,
+                controller,
+            } => MidiMatcher::Cc {
+                channel,
+                controller,
+            },
+            MidiMatcherConfig::Note { channel, note } => MidiMatcher::Note { channel, note },
+            MidiMatcherConfig::ProgramChange { channel } => MidiMatcher::ProgramChange { channel },
+            MidiMatcherConfig::PitchBend { channel } => MidiMatcher::PitchBend { channel },
+        },
+        action: match &cfg.action {
+            MidiActionConfig::Gain {
+                target,
+                min_db,
+                max_db,
+                taper,
+                takeover,
+            } => MidiAction::Gain {
+                target: target.clone(),
+                min_db: *min_db,
+                max_db: *max_db,
+                taper: match taper {
+                    MidiTaperConfig::AudioDb => MidiTaper::AudioDb,
+                    MidiTaperConfig::Linear => MidiTaper::Linear,
+                },
+                takeover: match takeover {
+                    MidiTakeoverConfig::Pickup => MidiTakeover::Pickup,
+                    MidiTakeoverConfig::Immediate => MidiTakeover::Immediate,
+                },
+            },
+            MidiActionConfig::Pan { target, takeover } => MidiAction::Pan {
+                target: target.clone(),
+                takeover: match takeover {
+                    MidiTakeoverConfig::Pickup => MidiTakeover::Pickup,
+                    MidiTakeoverConfig::Immediate => MidiTakeover::Immediate,
+                },
+            },
+            MidiActionConfig::Mute { target, mode } => MidiAction::Mute {
+                target: target.clone(),
+                mode: button_mode_from_config(*mode),
+            },
+            MidiActionConfig::Solo { target, mode } => MidiAction::Solo {
+                target: target.clone(),
+                mode: button_mode_from_config(*mode),
+            },
+            MidiActionConfig::Mono { target, mode } => MidiAction::Mono {
+                target: target.clone(),
+                mode: button_mode_from_config(*mode),
+            },
+            MidiActionConfig::DspBypass {
+                target,
+                slot_id,
+                mode,
+            } => MidiAction::DspBypass {
+                target: target.clone(),
+                slot_id: slot_id.clone(),
+                mode: button_mode_from_config(*mode),
+            },
+            MidiActionConfig::LoadProfile { name } => {
+                MidiAction::LoadProfile { name: name.clone() }
+            }
+            MidiActionConfig::Undo => MidiAction::Undo,
+            MidiActionConfig::Redo => MidiAction::Redo,
+        },
+    }
+}
+
+pub(crate) fn binding_to_config(binding: &MidiBinding) -> MidiBindingConfig {
+    MidiBindingConfig {
+        id: binding.id.clone(),
+        label: binding.label.clone(),
+        enabled: binding.enabled,
+        device: binding.device.clone(),
+        matcher: match binding.matcher {
+            MidiMatcher::Cc {
+                channel,
+                controller,
+            } => MidiMatcherConfig::Cc {
+                channel,
+                controller,
+            },
+            MidiMatcher::Note { channel, note } => MidiMatcherConfig::Note { channel, note },
+            MidiMatcher::ProgramChange { channel } => MidiMatcherConfig::ProgramChange { channel },
+            MidiMatcher::PitchBend { channel } => MidiMatcherConfig::PitchBend { channel },
+        },
+        action: match &binding.action {
+            MidiAction::Gain {
+                target,
+                min_db,
+                max_db,
+                taper,
+                takeover,
+            } => MidiActionConfig::Gain {
+                target: target.clone(),
+                min_db: *min_db,
+                max_db: *max_db,
+                taper: match taper {
+                    MidiTaper::AudioDb => MidiTaperConfig::AudioDb,
+                    MidiTaper::Linear => MidiTaperConfig::Linear,
+                },
+                takeover: match takeover {
+                    MidiTakeover::Pickup => MidiTakeoverConfig::Pickup,
+                    MidiTakeover::Immediate => MidiTakeoverConfig::Immediate,
+                },
+            },
+            MidiAction::Pan { target, takeover } => MidiActionConfig::Pan {
+                target: target.clone(),
+                takeover: match takeover {
+                    MidiTakeover::Pickup => MidiTakeoverConfig::Pickup,
+                    MidiTakeover::Immediate => MidiTakeoverConfig::Immediate,
+                },
+            },
+            MidiAction::Mute { target, mode } => MidiActionConfig::Mute {
+                target: target.clone(),
+                mode: button_mode_to_config(*mode),
+            },
+            MidiAction::Solo { target, mode } => MidiActionConfig::Solo {
+                target: target.clone(),
+                mode: button_mode_to_config(*mode),
+            },
+            MidiAction::Mono { target, mode } => MidiActionConfig::Mono {
+                target: target.clone(),
+                mode: button_mode_to_config(*mode),
+            },
+            MidiAction::DspBypass {
+                target,
+                slot_id,
+                mode,
+            } => MidiActionConfig::DspBypass {
+                target: target.clone(),
+                slot_id: slot_id.clone(),
+                mode: button_mode_to_config(*mode),
+            },
+            MidiAction::LoadProfile { name } => {
+                MidiActionConfig::LoadProfile { name: name.clone() }
+            }
+            MidiAction::Undo => MidiActionConfig::Undo,
+            MidiAction::Redo => MidiActionConfig::Redo,
+        },
+    }
+}
+
+const fn button_mode_from_config(mode: MidiButtonModeConfig) -> MidiButtonMode {
+    match mode {
+        MidiButtonModeConfig::Toggle => MidiButtonMode::Toggle,
+        MidiButtonModeConfig::Momentary => MidiButtonMode::Momentary,
+        MidiButtonModeConfig::Trigger => MidiButtonMode::Trigger,
+    }
+}
+
+const fn button_mode_to_config(mode: MidiButtonMode) -> MidiButtonModeConfig {
+    match mode {
+        MidiButtonMode::Toggle => MidiButtonModeConfig::Toggle,
+        MidiButtonMode::Momentary => MidiButtonModeConfig::Momentary,
+        MidiButtonMode::Trigger => MidiButtonModeConfig::Trigger,
+    }
+}
+
+pub(crate) fn validate_binding(binding: &MidiBinding) -> Result<(), String> {
+    let cfg = MidiConfig {
+        enabled_ports: Vec::new(),
+        idle_deadband: DEFAULT_MIDI_IDLE_DEADBAND,
+        bindings: vec![binding_to_config(binding)],
+    };
+    cfg.validate().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pickup_mode_waits_until_physical_crosses_software_gain() {
+        let mut router = MidiRouter::from_config(&MidiConfig::default());
+        router.add_binding(MidiBinding {
+            id: "midi-1".to_owned(),
+            label: Some("Mic".to_owned()),
+            enabled: true,
+            device: None,
+            matcher: MidiMatcher::Cc {
+                channel: 0,
+                controller: 3,
+            },
+            action: MidiAction::Gain {
+                target: "mic".to_owned(),
+                min_db: -60.0,
+                max_db: 0.0,
+                taper: MidiTaper::Linear,
+                takeover: MidiTakeover::Pickup,
+            },
+        });
+        let mut gains = HashMap::new();
+        gains.insert("mic".to_owned(), -12.0); // 80% of -60..0
+        router.sync_software_state(gains, HashMap::new());
+
+        // Far below software value -> ignored by pickup.
+        let r1 = router.handle_message(
+            "20:0",
+            "Controller",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 3,
+                value: 20,
+            },
+        );
+        assert_eq!(r1.dispatches, []);
+
+        // Crosses above 80% (~102) -> picks up and dispatches.
+        let r2 = router.handle_message(
+            "20:0",
+            "Controller",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 3,
+                value: 110,
+            },
+        );
+        assert_eq!(r2.dispatches.len(), 1);
+    }
+
+    #[test]
+    fn learn_ignores_adc_jitter_and_binds_intentional_move() {
+        let mut router = MidiRouter::from_config(&MidiConfig::default());
+        router
+            .start_learn(
+                None,
+                Some(MidiAction::Gain {
+                    target: "mic".to_owned(),
+                    min_db: -60.0,
+                    max_db: 6.0,
+                    taper: MidiTaper::AudioDb,
+                    takeover: MidiTakeover::Pickup,
+                }),
+            )
+            .unwrap();
+
+        // Jitter of 1 tick must not bind.
+        let r1 = router.handle_message(
+            "20:0",
+            "SZ-MINICONTROL",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 50,
+            },
+        );
+        assert!(!r1.learned);
+        let r2 = router.handle_message(
+            "20:0",
+            "SZ-MINICONTROL",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 51,
+            },
+        );
+        assert!(!r2.learned);
+
+        // Move by >= 3 ticks binds and records device name.
+        let r3 = router.handle_message(
+            "20:0",
+            "SZ-MINICONTROL",
+            MidiMessage::ControlChange {
+                channel: 0,
+                controller: 7,
+                value: 56,
+            },
+        );
+        assert!(r3.learned);
+        assert_eq!(router.bindings().len(), 1);
+        assert_eq!(
+            router.bindings()[0].device.as_deref(),
+            Some("SZ-MINICONTROL")
+        );
+        assert_eq!(
+            router.bindings()[0].matcher,
+            MidiMatcher::Cc {
+                channel: 0,
+                controller: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn momentary_mute_emits_enable_on_press_and_disable_on_release() {
+        let mut router = MidiRouter::from_config(&MidiConfig::default());
+        router.add_binding(MidiBinding {
+            id: "midi-1".to_owned(),
+            label: None,
+            enabled: true,
+            device: None,
+            matcher: MidiMatcher::Note {
+                channel: 0,
+                note: 36,
+            },
+            action: MidiAction::Mute {
+                target: "mic".to_owned(),
+                mode: MidiButtonMode::Momentary,
+            },
+        });
+
+        let press = router.handle_message(
+            "20:0",
+            "Pad",
+            MidiMessage::NoteOn {
+                channel: 0,
+                note: 36,
+                velocity: 100,
+            },
+        );
+        assert_eq!(
+            press.dispatches,
+            vec![MidiDispatch::SetMute {
+                target: "mic".to_owned(),
+                action: ToggleAction::Enable,
+            }]
+        );
+
+        let release = router.handle_message(
+            "20:0",
+            "Pad",
+            MidiMessage::NoteOff {
+                channel: 0,
+                note: 36,
+                velocity: 0,
+            },
+        );
+        assert_eq!(
+            release.dispatches,
+            vec![MidiDispatch::SetMute {
+                target: "mic".to_owned(),
+                action: ToggleAction::Disable,
+            }]
+        );
+    }
+
+    #[test]
+    fn audio_db_taper_roundtrips_with_inverse() {
+        for norm in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let db = evaluate_gain_taper(MidiTaper::AudioDb, -60.0, 6.0, norm);
+            let inv = invert_gain_taper(MidiTaper::AudioDb, -60.0, 6.0, db);
+            assert!((inv - norm).abs() < 1e-4, "norm={norm}, db={db}, inv={inv}");
+        }
+    }
+}

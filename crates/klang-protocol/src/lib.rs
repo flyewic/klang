@@ -19,18 +19,21 @@ pub use jsonrpc::{
     RpcResponse, WireMessage, decode_line, encode_line, read_line, write_line,
 };
 pub use methods::{
-    AddEffectParams, AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchOperation,
-    BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DspEffectParams,
-    DspPluginFormat, DspPluginInfo, DspSlot, EqBand, EqFilterKind, EventNotification, HelloParams,
-    HelloResult, HistoryEntry, ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams,
-    ListPortsParams, ListPresetsParams, LoadPresetParams, NodeInfo, PluginIdParams, PluginInfo,
-    PluginLogsParams, PluginLogsResult, PluginRestartPolicy, PluginRuntimeState, PortInfo,
-    PortPair, ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
-    ScriptInfo, ScriptTypesResult, SetBypassParams, SetDefaultParams, SetGainParams,
-    SetNodeVolumeParams, SetPanParams, SetSendParams, SubscribeParams, TargetNodeParams,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
-    VirtualNodeInfo,
+    AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
+    AudioStatus, BatchOperation, BatchParams, CreateVirtualParams, DaemonSnapshot,
+    DeleteVirtualParams, DspEffectParams, DspPluginFormat, DspPluginInfo, DspSlot, EqBand,
+    EqFilterKind, EventNotification, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
+    LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadMidiPresetParams, LoadPresetParams, MidiAction, MidiBinding, MidiBindingIdParams,
+    MidiButtonMode, MidiInputSummary, MidiLearnState, MidiMatcher, MidiPortInfo, MidiPresetInfo,
+    MidiState, MidiTakeover, MidiTaper, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
+    PluginLogsResult, PluginRestartPolicy, PluginRuntimeState, PortInfo, PortPair,
+    ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
+    ScriptTypesResult, SetBypassParams, SetDefaultParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{
