@@ -23,6 +23,8 @@ use tracing::{debug, warn};
 
 const TELEMETRY_FPS: u8 = 60;
 const RECONNECT_DELAY: Duration = Duration::from_millis(750);
+/// Settle time before refreshing `midi.state` after `midi` events (caps it near 30 Hz).
+const MIDI_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Coalesced latest-only mailbox shared between the background Tokio thread and the UI thread.
 ///
@@ -253,8 +255,10 @@ async fn handle_event(
 ) -> bool {
     let result = match ev {
         Ok(first) if first.topic == EventTopic::Midi => {
-            // MIDI activity is frequent: refresh only MIDI state unless the burst also touched
-            // the graph.
+            // MIDI activity is frequent (one event per fader tick): let a burst settle so the
+            // refresh rate stays near the display rate, then refresh only MIDI state unless the
+            // burst also touched the graph.
+            tokio::time::sleep(MIDI_REFRESH_INTERVAL).await;
             let mut graph_changed = false;
             while let Ok(next) = events.try_recv() {
                 graph_changed |= next.topic != EventTopic::Midi;
@@ -446,6 +450,9 @@ fn push_midi(mailbox: &Arc<Mutex<BridgeMailbox>>, midi: MidiState) {
 
 fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
+        // The bridge fetches and dispatches on one task, so this bundle's MIDI state is newer
+        // than any MIDI state pushed before it.
+        guard.latest_midi = None;
         guard.latest_snapshot = Some(bundle);
         guard.disconnected = false;
         guard.wake();
@@ -659,6 +666,55 @@ async fn dispatch_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_supersedes_older_pushed_midi_state() {
+        let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
+        push_midi(
+            &mailbox,
+            MidiState {
+                idle_deadband: 1,
+                ..MidiState::default()
+            },
+        );
+        push_snapshot(
+            &mailbox,
+            SnapshotBundle {
+                version: "test".to_owned(),
+                snapshot: Box::new(DaemonSnapshot {
+                    revision: klang_protocol::Revision(1),
+                    status: klang_protocol::AudioStatus {
+                        pipewire_connected: true,
+                        sample_rate: 48_000,
+                        quantum: 256,
+                        latency_ms: 5.3,
+                        xruns: 0,
+                        dsp_cpu_percent: 0.0,
+                        active_profile: None,
+                        revision: klang_protocol::Revision(1),
+                    },
+                    nodes: Vec::new(),
+                    links: Vec::new(),
+                    virtual_nodes: Vec::new(),
+                    apps: Vec::new(),
+                    rules: Vec::new(),
+                    profiles: Vec::new(),
+                }),
+                history: Vec::new(),
+                ports: Vec::new(),
+                midi: Some(MidiState {
+                    idle_deadband: 2,
+                    ..MidiState::default()
+                }),
+            },
+        );
+        let mut state = UiState::default();
+        let mut guard = mailbox.lock().unwrap();
+        assert!(guard.latest_midi.is_none());
+        let bundle = guard.latest_snapshot.take().unwrap();
+        state.apply_midi(bundle.midi.unwrap_or_default());
+        assert_eq!(state.midi.idle_deadband, 2);
+    }
 
     #[test]
     fn push_disconnected_clears_stale_snapshot_and_telemetry() {

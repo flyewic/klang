@@ -28,6 +28,9 @@ const COL_GAP: f32 = 10.0;
 const ROW_PX: f32 = 12.0;
 /// Narrowest the mappings table gets before it scrolls horizontally.
 const TABLE_MIN_W: f32 = 900.0;
+/// Gain range bounds `klangd` accepts for MIDI gain bindings (`MidiConfig::validate`).
+const GAIN_RANGE_MIN_DB: f32 = -120.0;
+const GAIN_RANGE_MAX_DB: f32 = 18.0;
 /// Largest idle deadband `klangd` accepts, in 7-bit ticks.
 const MAX_DEADBAND: u8 = 16;
 
@@ -217,13 +220,19 @@ fn describe_action(state: &UiState, action: &MidiAction) -> String {
 }
 
 /// `action` converted to `kind`, keeping the target and button mode where they still apply.
-fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> MidiAction {
+/// `None` when `kind` needs a target and nothing exists to point it at (no channels, or no
+/// saved profiles), since `klangd` rejects an empty target.
+fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> Option<MidiAction> {
     let options = target_options(state, kind.targets());
     let current = action_target(action).map(str::to_owned);
     let target = current
         .filter(|t| options.iter().any(|(id, _)| id == t))
-        .or_else(|| options.first().map(|(id, _)| id.clone()))
-        .unwrap_or_default();
+        .or_else(|| options.first().map(|(id, _)| id.clone()));
+    let target = match (kind.targets(), target) {
+        (TargetSet::None, _) => String::new(),
+        (_, Some(target)) => target,
+        (_, None) => return None,
+    };
     let mode = action_mode(action).unwrap_or_default();
     let takeover = match action {
         MidiAction::Gain { takeover, .. } | MidiAction::Pan { takeover, .. } => *takeover,
@@ -235,7 +244,7 @@ fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> Mid
         | MidiAction::Undo
         | MidiAction::Redo => MidiTakeover::default(),
     };
-    match kind {
+    Some(match kind {
         ActionKind::Gain => MidiAction::Gain {
             target,
             min_db: -60.0,
@@ -255,7 +264,7 @@ fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> Mid
         ActionKind::LoadProfile => MidiAction::LoadProfile { name: target },
         ActionKind::Undo => MidiAction::Undo,
         ActionKind::Redo => MidiAction::Redo,
-    }
+    })
 }
 
 /// Default action for a freshly added mapping: the first channel's fader.
@@ -657,13 +666,39 @@ fn render_presets(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &
                                     .truncate()
                                     .text_color(theme.muted_foreground);
                             });
+                            let replaces = !state.midi.bindings.is_empty();
+                            let dialog = ("midi-preset-replace", &preset.id);
                             if ui
                                 .button("Load")
                                 .small()
                                 .outline()
-                                .tooltip("Add this controller's mappings")
+                                .tooltip(if replaces {
+                                    "Replace all mappings with this controller's layout"
+                                } else {
+                                    "Map this controller's faders, knobs, and buttons"
+                                })
                                 .aria_label(format!("Load {} preset", preset.name))
                                 .clicked()
+                            {
+                                if replaces {
+                                    ui.open_dialog(dialog);
+                                } else {
+                                    acts.push(MidiAct::Command(UiCommand::LoadMidiPreset {
+                                        preset: preset.id.clone(),
+                                    }));
+                                }
+                            }
+                            // `midi.load_preset` replaces every binding and is saved at once.
+                            let count = state.midi.bindings.len();
+                            if ui
+                                .alert_dialog(dialog, format!("Replace mappings with {}?", preset.name))
+                                .description(format!(
+                                    "Your {count} current mapping{} will be removed. This cannot be undone.",
+                                    if count == 1 { "" } else { "s" }
+                                ))
+                                .confirm("Replace mappings")
+                                .danger()
+                                .confirmed()
                             {
                                 acts.push(MidiAct::Command(UiCommand::LoadMidiPreset {
                                     preset: preset.id.clone(),
@@ -816,8 +851,9 @@ fn learn_new_button(state: &UiState, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
                     ActionKind::Mono,
                     ActionKind::DspBypass,
                 ] {
-                    if ui.menu_item(kind.label()).clicked() {
-                        let mut a = convert_action(state, &MidiAction::Undo, kind);
+                    if ui.menu_item(kind.label()).clicked()
+                        && let Some(mut a) = convert_action(state, &MidiAction::Undo, kind)
+                    {
                         set_action_target(&mut a, v.id.clone());
                         chosen = Some(a);
                     }
@@ -835,8 +871,9 @@ fn learn_new_button(state: &UiState, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
                 ui.submenu(format!("{} · {}", d.short, d.node.label))
                     .children(|ui| {
                         for kind in [ActionKind::Gain, ActionKind::Mute, ActionKind::DspBypass] {
-                            if ui.menu_item(kind.label()).clicked() {
-                                let mut a = convert_action(state, &MidiAction::Undo, kind);
+                            if ui.menu_item(kind.label()).clicked()
+                                && let Some(mut a) = convert_action(state, &MidiAction::Undo, kind)
+                            {
                                 set_action_target(&mut a, d.node.name.clone());
                                 chosen = Some(a);
                             }
@@ -1150,8 +1187,16 @@ fn render_binding_row(
                     });
 
                     ui.row().w(COL_ACTION).children(|ui| {
-                        let options: Vec<(ActionKind, &str)> =
-                            ActionKind::ALL.iter().map(|k| (*k, k.label())).collect();
+                        // Only kinds that have something to target (plus the current one).
+                        let options: Vec<(ActionKind, &str)> = ActionKind::ALL
+                            .iter()
+                            .filter(|k| {
+                                **k == kind
+                                    || k.targets() == TargetSet::None
+                                    || !target_options(state, k.targets()).is_empty()
+                            })
+                            .map(|k| (*k, k.label()))
+                            .collect();
                         let mut next_kind = kind;
                         if ui
                             .select(&mut next_kind, &options)
@@ -1160,9 +1205,10 @@ fn render_binding_row(
                             .aria_label("Action")
                             .changed()
                             && next_kind != kind
+                            && let Some(action) = convert_action(state, &binding.action, next_kind)
                         {
                             let mut next = binding.clone();
-                            next.action = convert_action(state, &binding.action, next_kind);
+                            next.action = action;
                             update(acts, next);
                         }
                     });
@@ -1312,7 +1358,7 @@ fn render_params(
                     param_label(theme, ui, "Range");
                     let mut lo = *min_db;
                     if ui
-                        .number_input(&mut lo, -96.0..=(*max_db - 1.0))
+                        .number_input(&mut lo, GAIN_RANGE_MIN_DB..=(*max_db - 1.0))
                         .decimals(1)
                         .small()
                         .w(92)
@@ -1325,7 +1371,7 @@ fn render_params(
                     param_label(theme, ui, "to");
                     let mut hi = *max_db;
                     if ui
-                        .number_input(&mut hi, (*min_db + 1.0)..=24.0)
+                        .number_input(&mut hi, (*min_db + 1.0)..=GAIN_RANGE_MAX_DB)
                         .decimals(1)
                         .small()
                         .w(92)
@@ -1464,29 +1510,46 @@ mod tests {
         };
         assert_eq!(
             convert_action(&state, &mute, ActionKind::Solo),
-            MidiAction::Solo {
+            Some(MidiAction::Solo {
                 target: "mic".to_owned(),
                 mode: MidiButtonMode::Momentary,
-            }
+            })
         );
         // Devices cannot be soloed: the target falls back to the first channel.
         let device_mute = MidiAction::Mute {
             target: "alsa_output.usb-sennheiser".to_owned(),
             mode: MidiButtonMode::Toggle,
         };
-        assert_eq!(
-            action_target(&convert_action(&state, &device_mute, ActionKind::Solo)),
-            Some("desktop")
-        );
+        let solo = convert_action(&state, &device_mute, ActionKind::Solo);
+        assert_eq!(solo.as_ref().and_then(action_target), Some("desktop"));
         assert_eq!(
             convert_action(&state, &mute, ActionKind::LoadProfile),
-            MidiAction::LoadProfile {
+            Some(MidiAction::LoadProfile {
                 name: "default".to_owned(),
-            }
+            })
         );
         assert_eq!(
             convert_action(&state, &mute, ActionKind::Undo),
-            MidiAction::Undo
+            Some(MidiAction::Undo)
+        );
+    }
+
+    #[test]
+    fn converting_to_a_kind_without_targets_is_refused() {
+        let mut state = UiState::demo_console();
+        let mute = MidiAction::Mute {
+            target: "mic".to_owned(),
+            mode: MidiButtonMode::Toggle,
+        };
+        state.profiles.clear();
+        assert_eq!(convert_action(&state, &mute, ActionKind::LoadProfile), None);
+        state.virtual_nodes.clear();
+        assert_eq!(convert_action(&state, &mute, ActionKind::Solo), None);
+        // Devices remain valid gain targets without any channels.
+        assert!(convert_action(&state, &mute, ActionKind::Gain).is_some());
+        assert_eq!(
+            convert_action(&state, &mute, ActionKind::Redo),
+            Some(MidiAction::Redo)
         );
     }
 
