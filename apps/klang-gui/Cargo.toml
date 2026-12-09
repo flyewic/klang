@@ -13,7 +13,7 @@ cpui.workspace = true
 klang-client.workspace = true
 klang-protocol.workspace = true
 klang-ui.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

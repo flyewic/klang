@@ -3,7 +3,10 @@
 //! and per-effect editors with static transfer curves for the dynamics processors.
 
 use cpui::accesskit::Role;
-use cpui::{Color, FillRule, Font, IconName, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui};
+use cpui::{
+    Color, FileDialog, FillRule, Font, IconName, Painter, Path, Rect, Sizing, StrokeStyle, Theme,
+    Ui,
+};
 use klang_dsp::{BiquadCoeffs, BiquadKind};
 use std::collections::BTreeMap;
 
@@ -14,6 +17,7 @@ use klang_protocol::{
 use crate::mixer::MixerAction;
 use crate::plugins::{format_chip, format_param_value};
 use crate::state::{Fetch, FxTarget, PluginKey, UiCommand, UiState, format_label};
+use crate::transfer::{ChainEdit, TransferCommand, autoeq_file_name};
 use crate::widgets::{PillTone, idx_f32, pill, round_tenth};
 
 /// Lowest and highest frequency on the EQ canvas.
@@ -178,6 +182,7 @@ fn render_toolbar(
             render_chain_tabs(state, node, theme, actions, ui);
             render_add_effect(state, node.id, actions, ui);
             ui.spacer();
+            render_transfer_menu(state, node, actions, ui);
             if let Some(slot) = current {
                 render_slot_reorder(state, node, actions, ui);
                 if ui
@@ -272,6 +277,173 @@ fn render_chain_tabs(
                     }
                 });
         });
+    }
+}
+
+/// File menu for the chain: AutoEQ import/export and EasyEffects presets. Files dropped on the
+/// window while the drawer is open are imported the same way, by extension.
+fn render_transfer_menu(
+    state: &UiState,
+    node: &FxTarget<'_>,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let busy = state.transfer.busy();
+    let has_eq = node
+        .dsp_chain
+        .iter()
+        .any(|s| matches!(s.effect, DspEffectParams::ParametricEq { .. }));
+    let key = |what: &'static str| (what, node.id.to_owned());
+    if busy {
+        ui.spinner().size(12);
+    } else if ui.files_hovering() {
+        let muted = ui.theme().muted_foreground;
+        ui.text("Drop an AutoEQ .txt or EasyEffects .json")
+            .text_size(11)
+            .text_color(muted);
+    }
+    let trigger = ui
+        .button("Import or export")
+        .icon(IconName::FileAudio)
+        .ghost()
+        .small()
+        .icon_only()
+        .tooltip("Import or export (AutoEQ, EasyEffects)")
+        .response();
+    ui.dropdown_menu(&trigger).children(|ui| {
+        ui.menu_label("AutoEQ / EqualizerAPO");
+        if ui
+            .menu_item(if has_eq {
+                "Import AutoEQ… (replaces the EQ)"
+            } else {
+                "Import AutoEQ…"
+            })
+            .icon(IconName::Download)
+            .disabled(busy)
+            .clicked()
+        {
+            ui.show_file_dialog(
+                key("autoeq-import"),
+                FileDialog::open_file()
+                    .title(format!("Import AutoEQ into {}", node.label))
+                    .filter("AutoEQ / EqualizerAPO", &["txt"]),
+            );
+        }
+        if ui
+            .menu_item("Export EQ as AutoEQ…")
+            .icon(IconName::Upload)
+            .disabled(busy || !has_eq)
+            .clicked()
+        {
+            ui.show_file_dialog(
+                key("autoeq-export"),
+                FileDialog::save_file()
+                    .title(format!("Export {}'s EQ", node.label))
+                    .file_name(autoeq_file_name(node.label))
+                    .filter("AutoEQ / EqualizerAPO", &["txt"]),
+            );
+        }
+        ui.menu_separator();
+        ui.menu_label("EasyEffects");
+        let preset_dialog = || {
+            FileDialog::open_file()
+                .title(format!("Import EasyEffects preset into {}", node.label))
+                .filter("EasyEffects preset", &["json"])
+        };
+        if ui
+            .menu_item("Add EasyEffects preset…")
+            .icon(IconName::Plus)
+            .disabled(busy)
+            .clicked()
+        {
+            ui.show_file_dialog(key("ee-append"), preset_dialog());
+        }
+        if ui
+            .menu_item("Replace chain with EasyEffects preset…")
+            .icon(IconName::Replace)
+            .disabled(busy)
+            .clicked()
+        {
+            ui.show_file_dialog(key("ee-replace"), preset_dialog());
+        }
+    });
+
+    collect_transfer_results(state, node.id, actions, ui);
+}
+
+/// Turns closed file dialogs and dropped files into transfer commands for `target`.
+fn collect_transfer_results(
+    state: &UiState,
+    target: &str,
+    actions: &mut Vec<MixerAction>,
+    ui: &Ui<'_>,
+) {
+    let key = |what: &'static str| (what, target.to_owned());
+    let mut start = |cmd: TransferCommand| {
+        actions.push(MixerAction::Command(UiCommand::Transfer(cmd)));
+    };
+    if let Some([path]) = ui.file_dialog_result(key("autoeq-import")) {
+        start(TransferCommand::ImportAutoEq {
+            target: target.to_owned(),
+            path: path.clone(),
+        });
+    }
+    if let Some([path]) = ui.file_dialog_result(key("autoeq-export")) {
+        start(TransferCommand::ExportAutoEq {
+            target: target.to_owned(),
+            path: path.clone(),
+        });
+    }
+    for (what, edit) in [
+        ("ee-append", ChainEdit::Append),
+        ("ee-replace", ChainEdit::Replace),
+    ] {
+        if let Some([path]) = ui.file_dialog_result(key(what)) {
+            start(TransferCommand::ImportEasyEffectsPreset {
+                target: target.to_owned(),
+                path: path.clone(),
+                edit,
+            });
+        }
+    }
+    if state.transfer.busy() {
+        return;
+    }
+    for path in ui.dropped_files() {
+        match dropped_kind(path) {
+            Some(Dropped::AutoEq) => {
+                start(TransferCommand::ImportAutoEq {
+                    target: target.to_owned(),
+                    path: path.clone(),
+                });
+                break;
+            }
+            Some(Dropped::EasyEffects) => {
+                start(TransferCommand::ImportEasyEffectsPreset {
+                    target: target.to_owned(),
+                    path: path.clone(),
+                    edit: ChainEdit::Append,
+                });
+                break;
+            }
+            None => {}
+        }
+    }
+}
+
+/// What a file dropped on the effects drawer imports as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    AutoEq,
+    EasyEffects,
+}
+
+fn dropped_kind(path: &std::path::Path) -> Option<Dropped> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "txt" => Some(Dropped::AutoEq),
+        "json" => Some(Dropped::EasyEffects),
+        _ => None,
     }
 }
 

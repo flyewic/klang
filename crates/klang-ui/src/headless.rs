@@ -14,6 +14,8 @@ use crate::{Result, UiError};
 
 const MIN_SURFACE_DIM: f32 = 64.0;
 const MAX_SURFACE_DIM: f32 = 8192.0;
+/// Longest time spent letting animations settle before a snapshot.
+const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Registered deterministic scene function.
 pub type SceneFn = fn(&mut UiState);
@@ -121,6 +123,16 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;
     }),
+    ("settings-migrate", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Settings;
+        s.demo_easyeffects();
+    }),
+    ("import-report", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Settings;
+        s.demo_transfer_report();
+    }),
 ];
 
 /// Options for rendering a deterministic headless scene.
@@ -211,7 +223,13 @@ fn render_app(
         Offscreen::new(width, height, 2.0).map_err(|err| UiError::Cpui(err.to_string()))?;
     let mut ctx = Context::new(*theme);
     ctx.frame(&mut target, app);
-    ctx.frame(&mut target, app);
+    let mut out = ctx.frame(&mut target, app);
+    // Let short entrance animations (dialogs, popovers) settle so snapshots show them whole.
+    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
+    while out.repaint && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        out = ctx.frame(&mut target, app);
+    }
 
     if let Some(path) = snap_path {
         write_png(&target, path)?;

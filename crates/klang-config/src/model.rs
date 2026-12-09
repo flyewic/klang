@@ -24,6 +24,9 @@ pub struct GlobalConfig {
     /// Whether dragging/routing an app automatically creates a persistent auto-routing rule.
     #[serde(default = "default_true")]
     pub remember_app_routes: bool,
+    /// Whether `klangd` automatically saves changes to the active profile and `config.toml`.
+    #[serde(default = "default_true")]
+    pub auto_save: bool,
 }
 
 impl Default for GlobalConfig {
@@ -34,6 +37,7 @@ impl Default for GlobalConfig {
             undo_limit: default_undo_limit(),
             telemetry_fps: default_telemetry_fps(),
             remember_app_routes: true,
+            auto_save: true,
         }
     }
 }

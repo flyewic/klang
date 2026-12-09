@@ -2,19 +2,23 @@
 
 use klang_protocol::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
-    AudioStatus, BatchParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
-    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EventTopic, HistoryEntry,
-    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
-    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, NodeInfo,
-    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
-    ProfileSummary, ProtocolSchema, PublishServiceEventParams, RegisterServiceParams,
-    RegisteredServiceResult, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
-    RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult, ScriptInfo,
-    ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams, SetBypassParams,
-    SetDefaultParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams,
-    SetPanParams, SetSendParams, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
-    VirtualNodeInfo, methods::method,
+    AudioStatus, BatchParams, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
+    DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
+    DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic, GlobalSettings,
+    HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
+    ImportProfileParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState,
+    MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo,
+    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
+    ProtocolSchema, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams,
+    ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult,
+    ServiceInfo, ServiceLeaseParams, SetBypassParams, SetDefaultParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo,
+    methods::method,
 };
 
 use crate::control::KlangClient;
@@ -113,6 +117,10 @@ impl KlangClient {
         pub async fn cancel_midi_learn(&self) -> Result<MidiState> => method::MIDI_LEARN_CANCEL;
         /// Queries `services.list`.
         pub async fn list_services(&self) -> Result<Vec<ServiceInfo>> => method::SERVICES_LIST;
+        /// Queries `config.get`.
+        pub async fn get_config(&self) -> Result<GlobalSettings> => method::CONFIG_GET;
+        /// Queries `config.export`.
+        pub async fn export_settings(&self) -> Result<SettingsExportResult> => method::CONFIG_EXPORT;
     }
 
     rpc_param_methods! {
@@ -176,6 +184,22 @@ impl KlangClient {
         pub async fn register_service_raw(&self, params: &RegisterServiceParams) -> Result<RegisteredServiceResult> => method::SERVICES_REGISTER;
         /// Invokes `services.heartbeat`.
         pub async fn heartbeat_service(&self, params: &ServiceLeaseParams) -> Result<ServiceHeartbeatResult> => method::SERVICES_HEARTBEAT;
+        /// Invokes `profile.create`.
+        pub async fn create_profile(&self, params: &CreateProfileParams) -> Result<ProfileSummary> => method::PROFILE_CREATE;
+        /// Invokes `config.update`.
+        pub async fn update_config(&self, params: &UpdateGlobalSettingsParams) -> Result<GlobalSettings> => method::CONFIG_UPDATE;
+        /// Invokes `config.import`.
+        pub async fn import_settings(&self, params: &SettingsImportParams) -> Result<SettingsImportResult> => method::CONFIG_IMPORT;
+        /// Queries `config.export_profile`.
+        pub async fn export_profile(&self, params: &ProfileNameParams) -> Result<String> => method::CONFIG_EXPORT_PROFILE;
+        /// Invokes `config.import_profile`.
+        pub async fn import_profile(&self, params: &ImportProfileParams) -> Result<ProfileSummary> => method::CONFIG_IMPORT_PROFILE;
+        /// Queries `config.easyeffects.discover`.
+        pub async fn discover_easyeffects(&self, params: &DiscoverEasyEffectsParams) -> Result<EasyEffectsDiscoveryResult> => method::CONFIG_EASYEFFECTS_DISCOVER;
+        /// Invokes `config.easyeffects.import_preset`.
+        pub async fn import_easyeffects_preset(&self, params: &ImportEasyEffectsPresetParams) -> Result<ImportEasyEffectsPresetResult> => method::CONFIG_EASYEFFECTS_IMPORT_PRESET;
+        /// Invokes `config.easyeffects.migrate`.
+        pub async fn migrate_easyeffects(&self, params: &MigrateEasyEffectsParams) -> Result<MigrateEasyEffectsResult> => method::CONFIG_EASYEFFECTS_MIGRATE;
     }
 
     rpc_void_methods! {

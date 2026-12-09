@@ -1,5 +1,6 @@
 //! Typed RPC request parameters, response payloads, and snapshot models for all protocol namespaces.
 
+mod config;
 mod dsp;
 mod graph;
 mod midi;
@@ -11,6 +12,15 @@ mod scripts;
 mod services;
 mod system;
 mod virtual_node;
+
+pub use config::{
+    DiscoverEasyEffectsParams, EasyEffectsAutoloadInfo, EasyEffectsDirection,
+    EasyEffectsDiscoveryResult, EasyEffectsPresetInfo, GlobalSettings,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams,
+    MigrateEasyEffectsParams, MigrateEasyEffectsResult, SettingsExportResult, SettingsImportMode,
+    SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo,
+    UpdateGlobalSettingsParams,
+};
 
 pub use dsp::{
     AddEffectParams, DspEffectParams, DspPluginFormat, DspPluginInfo, DspPluginParamInfo,
@@ -34,8 +44,8 @@ pub use plugins::{
     PluginRuntimeState,
 };
 pub use profile_history::{
-    BatchOperation, BatchParams, EventNotification, HistoryEntry, ProfileNameParams,
-    ProfileSummary, SubscribeParams, UndoRedoParams,
+    BatchOperation, BatchParams, CreateProfileParams, EventNotification, HistoryEntry,
+    ProfileNameParams, ProfileSummary, SubscribeParams, UndoRedoParams,
 };
 pub use routing::{AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule};
 pub use scripts::{ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult};
@@ -138,6 +148,8 @@ pub mod method {
 
     /// `profile.list`
     pub const PROFILE_LIST: &str = "profile.list";
+    /// `profile.create`
+    pub const PROFILE_CREATE: &str = "profile.create";
     /// `profile.load`
     pub const PROFILE_LOAD: &str = "profile.load";
     /// `profile.save`
@@ -212,6 +224,25 @@ pub mod method {
     pub const SERVICES_LIST: &str = "services.list";
     /// `services.publish_event`
     pub const SERVICES_PUBLISH_EVENT: &str = "services.publish_event";
+
+    /// `config.get`
+    pub const CONFIG_GET: &str = "config.get";
+    /// `config.update`
+    pub const CONFIG_UPDATE: &str = "config.update";
+    /// `config.export`
+    pub const CONFIG_EXPORT: &str = "config.export";
+    /// `config.import`
+    pub const CONFIG_IMPORT: &str = "config.import";
+    /// `config.export_profile`
+    pub const CONFIG_EXPORT_PROFILE: &str = "config.export_profile";
+    /// `config.import_profile`
+    pub const CONFIG_IMPORT_PROFILE: &str = "config.import_profile";
+    /// `config.easyeffects.discover`
+    pub const CONFIG_EASYEFFECTS_DISCOVER: &str = "config.easyeffects.discover";
+    /// `config.easyeffects.import_preset`
+    pub const CONFIG_EASYEFFECTS_IMPORT_PRESET: &str = "config.easyeffects.import_preset";
+    /// `config.easyeffects.migrate`
+    pub const CONFIG_EASYEFFECTS_MIGRATE: &str = "config.easyeffects.migrate";
 }
 
 #[cfg(test)]

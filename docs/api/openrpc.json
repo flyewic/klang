@@ -657,6 +657,121 @@
         ],
         "type": "object"
       },
+      "EasyEffectsAutoloadInfo": {
+        "description": "Discovered EasyEffects device autoload mapping.",
+        "properties": {
+          "device": {
+            "description": "PipeWire `node.name` (e.g. `\"alsa_output.usb-headphones\"`).",
+            "type": "string"
+          },
+          "device_description": {
+            "description": "Optional human-readable device description.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_profile": {
+            "description": "Optional ALSA/PipeWire device profile name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "$ref": "#/components/schemas/EasyEffectsDirection",
+            "description": "Output (sink) or input (source) direction."
+          },
+          "preset_name": {
+            "description": "Name of the EasyEffects preset bound to this device.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device",
+          "preset_name",
+          "direction"
+        ],
+        "type": "object"
+      },
+      "EasyEffectsDirection": {
+        "description": "EasyEffects signal direction (`output` for playback sinks, `input` for capture sources).",
+        "oneOf": [
+          {
+            "const": "output",
+            "description": "Playback / sink pipeline (`output/*.json`).",
+            "type": "string"
+          },
+          {
+            "const": "input",
+            "description": "Capture / source pipeline (`input/*.json`).",
+            "type": "string"
+          }
+        ]
+      },
+      "EasyEffectsDiscoveryResult": {
+        "description": "Result returned by `config.easyeffects.discover`.",
+        "properties": {
+          "autoloads": {
+            "description": "Discovered device autoload rules.",
+            "items": {
+              "$ref": "#/components/schemas/EasyEffectsAutoloadInfo"
+            },
+            "type": "array"
+          },
+          "config_dirs": {
+            "description": "Existing EasyEffects config directories found on disk.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "presets": {
+            "description": "Discovered output and input presets.",
+            "items": {
+              "$ref": "#/components/schemas/EasyEffectsPresetInfo"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "default": [],
+            "description": "Non-fatal discovery warnings.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "config_dirs",
+          "presets",
+          "autoloads"
+        ],
+        "type": "object"
+      },
+      "EasyEffectsPresetInfo": {
+        "description": "Discovered EasyEffects preset file metadata.",
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/EasyEffectsDirection",
+            "description": "Output (sink) or input (source) direction."
+          },
+          "name": {
+            "description": "Preset name (file stem without `.json`).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Full filesystem path on the daemon host.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "direction",
+          "path"
+        ],
+        "type": "object"
+      },
       "EqBand": {
         "description": "Single band in a Parametric EQ chain.",
         "properties": {
@@ -787,6 +902,50 @@
           }
         ]
       },
+      "GlobalSettings": {
+        "description": "Global daemon settings stored in `config.toml` (returned by `config.get` and `config.update`).",
+        "properties": {
+          "auto_save": {
+            "description": "Whether `klangd` automatically persists changes to the active profile and `config.toml`.",
+            "type": "boolean"
+          },
+          "default_profile": {
+            "description": "Name of the profile loaded automatically on `klangd` startup.",
+            "type": "string"
+          },
+          "max_gain_db": {
+            "description": "Maximum allowed gain in dB enforced by `klangd` (`0.0..=18.0`).",
+            "format": "float",
+            "type": "number"
+          },
+          "remember_app_routes": {
+            "description": "Whether routing an app automatically remembers a persistent auto-routing rule.",
+            "type": "boolean"
+          },
+          "telemetry_fps": {
+            "description": "Preferred telemetry frame rate in Hz (`1..=120`).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undo_limit": {
+            "description": "Maximum undo/redo history depth kept in memory by `klangd`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_profile",
+          "max_gain_db",
+          "undo_limit",
+          "telemetry_fps",
+          "remember_app_routes",
+          "auto_save"
+        ],
+        "type": "object"
+      },
       "HelloResult": {
         "description": "Result returned by `system.hello`.",
         "properties": {
@@ -845,6 +1004,51 @@
           "source",
           "label",
           "timestamp_ms"
+        ],
+        "type": "object"
+      },
+      "ImportEasyEffectsPresetResult": {
+        "description": "Result returned by `config.easyeffects.import_preset`.",
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/EasyEffectsDirection",
+            "description": "Direction parsed from the preset (`output` or `input`)."
+          },
+          "saved_presets": {
+            "default": [],
+            "description": "Saved preset identifiers (`\"<effect>/<name>\"`), if `save_presets_prefix` was set.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skipped_plugins": {
+            "default": [],
+            "description": "Unsupported EasyEffects plugins skipped during conversion.",
+            "items": {
+              "$ref": "#/components/schemas/SkippedEasyEffectsPluginInfo"
+            },
+            "type": "array"
+          },
+          "slots": {
+            "description": "Converted Klang DSP slots (applied to `target` if one was provided).",
+            "items": {
+              "$ref": "#/components/schemas/DspSlot"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "default": [],
+            "description": "Non-fatal conversion notes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "direction",
+          "slots"
         ],
         "type": "object"
       },
@@ -1498,6 +1702,69 @@
           }
         ]
       },
+      "MigrateEasyEffectsResult": {
+        "description": "Result returned by `config.easyeffects.migrate`.",
+        "properties": {
+          "mapped_devices": {
+            "description": "PipeWire `node.name`s mapped into `device_fx` from EasyEffects autoload rules.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "migrated_presets": {
+            "description": "EasyEffects presets converted (`\"output/<name>\"` or `\"input/<name>\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profile_loaded": {
+            "description": "Whether the profile was activated on the live engine.",
+            "type": "boolean"
+          },
+          "profile_name": {
+            "description": "Profile name where migrated `device_fx` mappings were saved.",
+            "type": "string"
+          },
+          "profile_saved": {
+            "description": "Whether the profile was written to disk.",
+            "type": "boolean"
+          },
+          "saved_presets": {
+            "description": "Saved Klang per-effect preset identifiers (`\"<effect>/<name>\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skipped_plugins": {
+            "description": "Unsupported EasyEffects plugins skipped across all presets.",
+            "items": {
+              "$ref": "#/components/schemas/SkippedEasyEffectsPluginInfo"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "default": [],
+            "description": "Non-fatal migration warnings.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile_name",
+          "profile_saved",
+          "profile_loaded",
+          "migrated_presets",
+          "mapped_devices",
+          "saved_presets",
+          "skipped_plugins"
+        ],
+        "type": "object"
+      },
       "NodeId": {
         "description": "PipeWire node identifier.",
         "format": "uint32",
@@ -2107,6 +2374,99 @@
           "namespace",
           "connected_at_ms",
           "expires_at_ms"
+        ],
+        "type": "object"
+      },
+      "SettingsExportResult": {
+        "description": "Result returned by `config.export`.",
+        "properties": {
+          "toml": {
+            "description": "Versioned TOML settings bundle containing global config, profiles, presets, and MIDI config.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "toml"
+        ],
+        "type": "object"
+      },
+      "SettingsImportMode": {
+        "description": "Conflict-resolution strategy for `config.import`.",
+        "oneOf": [
+          {
+            "const": "merge",
+            "description": "Merge imported items into the existing config store, preserving unrelated profiles/presets.",
+            "type": "string"
+          },
+          {
+            "const": "replace",
+            "description": "Replace existing profiles and presets in the primary store with those in the bundle.",
+            "type": "string"
+          }
+        ]
+      },
+      "SettingsImportResult": {
+        "description": "Result returned by `config.import`.",
+        "properties": {
+          "global_updated": {
+            "description": "Whether `config.toml` was updated.",
+            "type": "boolean"
+          },
+          "midi_updated": {
+            "description": "Whether `midi.toml` was updated.",
+            "type": "boolean"
+          },
+          "presets_imported": {
+            "description": "Preset identifiers written to the config store (`\"<effect>/<name>\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profiles_imported": {
+            "description": "Profile names written to the config store.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "default": [],
+            "description": "Non-fatal warnings encountered during import.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "global_updated",
+          "midi_updated",
+          "profiles_imported",
+          "presets_imported"
+        ],
+        "type": "object"
+      },
+      "SkippedEasyEffectsPluginInfo": {
+        "description": "Unsupported EasyEffects plugin skipped during conversion.",
+        "properties": {
+          "plugin_key": {
+            "description": "Instance key from `plugins_order` (e.g. `\"convolver#0\"`).",
+            "type": "string"
+          },
+          "plugin_type": {
+            "description": "Normalized plugin type without `#<n>` suffix (e.g. `\"convolver\"`).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Human-readable reason the plugin was skipped.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin_key",
+          "plugin_type",
+          "reason"
         ],
         "type": "object"
       },
@@ -3702,6 +4062,50 @@
       ]
     },
     {
+      "name": "profile.create",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "When `true` (default), copies the current live topology into the new profile; when `false`,\nstarts with an empty topology.",
+          "name": "copy_current",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "When `true` (default), immediately switches to and activates the newly created profile.",
+          "name": "load",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "New profile name (slug, stem of `<name>.toml`). Fails if a profile with this name exists.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProfileSummary"
+        }
+      },
+      "summary": "Create a new named topology profile (copying current state or empty), optionally activating it.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
       "name": "profile.load",
       "paramStructure": "by-name",
       "params": [
@@ -4781,6 +5185,403 @@
       "tags": [
         {
           "name": "services"
+        }
+      ]
+    },
+    {
+      "name": "config.get",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GlobalSettings"
+        }
+      },
+      "summary": "Return current global daemon settings from config.toml (including auto_save and default_profile).",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.update",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional replacement `auto_save` flag.",
+          "name": "auto_save",
+          "required": false,
+          "schema": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `default_profile` name.",
+          "name": "default_profile",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `max_gain_db` ceiling (`0.0..=18.0`).",
+          "name": "max_gain_db",
+          "required": false,
+          "schema": {
+            "format": "float",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `remember_app_routes` flag.",
+          "name": "remember_app_routes",
+          "required": false,
+          "schema": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `telemetry_fps` (`1..=120`).",
+          "name": "telemetry_fps",
+          "required": false,
+          "schema": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional replacement `undo_limit`.",
+          "name": "undo_limit",
+          "required": false,
+          "schema": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/GlobalSettings"
+        }
+      },
+      "summary": "Update one or more global daemon settings and persist config.toml.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.export",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SettingsExportResult"
+        }
+      },
+      "summary": "Export global settings, saved profiles, per-effect presets, and MIDI config as a versioned TOML bundle.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.import",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Whether to merge into or replace existing profiles and presets (defaults to `merge`).",
+          "name": "mode",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/SettingsImportMode",
+            "default": "merge"
+          }
+        },
+        {
+          "description": "When `true` (default), reloads the active profile if it was updated by the import.",
+          "name": "reload_active_profile",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Raw TOML settings bundle text (as produced by `config.export`).",
+          "name": "toml",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SettingsImportResult"
+        }
+      },
+      "summary": "Validate and import a versioned TOML settings bundle into klangd's config store.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.export_profile",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Profile name.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "title": "string",
+          "type": "string"
+        }
+      },
+      "summary": "Export a single saved topology profile as pretty-printed TOML.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.import_profile",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "When `true`, immediately activates and reconciles the imported profile.",
+          "name": "load",
+          "required": false,
+          "schema": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Target profile name (slug, stem of `<name>.toml`).",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Raw Klang profile TOML text.",
+          "name": "toml",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProfileSummary"
+        }
+      },
+      "summary": "Import a standalone topology profile TOML under a name, optionally activating it.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.easyeffects.discover",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional explicit EasyEffects config directory path; when omitted, scans default XDG and\nFlatpak locations on the daemon host.",
+          "name": "path",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/EasyEffectsDiscoveryResult"
+        }
+      },
+      "summary": "Discover local EasyEffects config directories, presets, and device autoload rules.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.easyeffects.import_preset",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Raw EasyEffects preset `.json` contents.",
+          "name": "contents",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional direction override (`output` or `input`); auto-detected from JSON root when omitted.",
+          "name": "direction",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EasyEffectsDirection"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        {
+          "description": "When `true` and `target` is set, replaces the target's existing DSP chain instead of\nappending converted effects.",
+          "name": "replace_chain",
+          "required": false,
+          "schema": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Optional preset name prefix; when set, each converted effect is also saved as a reusable\nper-effect preset (`<effect>/<prefix>`).",
+          "name": "save_presets_prefix",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional Klang target node (virtual node ID, hardware `node.name`, or numeric node ID) to\napply the converted DSP chain onto (undoable).",
+          "name": "target",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ImportEasyEffectsPresetResult"
+        }
+      },
+      "summary": "Convert an EasyEffects preset JSON into Klang DSP effects, optionally applying to a target node or saving as presets.",
+      "tags": [
+        {
+          "name": "config"
+        }
+      ]
+    },
+    {
+      "name": "config.easyeffects.migrate",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "When `true`, immediately loads and activates the migrated profile after saving.",
+          "name": "load_profile",
+          "required": false,
+          "schema": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Optional explicit EasyEffects config directory path; scans default XDG/Flatpak dirs when omitted.",
+          "name": "path",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Klang profile name to save migrated `device_fx` mappings into (defaults to `\"easyeffects\"`).",
+          "name": "profile_name",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "When `true` (default), saves converted per-effect presets into `presets/<effect>/`.",
+          "name": "save_presets",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MigrateEasyEffectsResult"
+        }
+      },
+      "summary": "Migrate an EasyEffects config directory (presets and autoload device FX) into Klang profiles and presets.",
+      "tags": [
+        {
+          "name": "config"
         }
       ]
     }

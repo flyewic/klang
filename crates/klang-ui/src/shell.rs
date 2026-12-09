@@ -194,6 +194,7 @@ impl App for KlangApp {
             hline(&theme, body);
             render_status_bar(&self.state, &theme, body);
         });
+        crate::settings_transfer::render_transfer_report(&mut self.state, &theme, ui);
 
         if let Some(hook) = &mut self.on_after_frame {
             hook(&mut self.state, ui);

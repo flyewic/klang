@@ -1,7 +1,7 @@
 //! Async background bridge connecting `klang-gui` to `klangd`'s `control.sock` and
 //! `telemetry.sock` over `klang-client` without blocking the CPUI render thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -10,15 +10,16 @@ use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
     AddEffectParams, AssignAppParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
-    DeleteVirtualParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest,
-    EventNotification, EventTopic, HistoryEntry, LinkParams, ListPortsParams, LoadMidiPresetParams,
-    MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo, ProfileNameParams, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams, SetMidiConfigParams,
-    SetMidiPortParams, SetPanParams, StartMidiLearnParams, TelemetryFrame, TelemetrySubscribe,
-    ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateVirtualParams,
+    DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
+    DspPluginParamsRequest, EventNotification, EventTopic, HistoryEntry, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams, ListPortsParams,
+    LoadMidiPresetParams, MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo, ProfileNameParams,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
+    StartMidiLearnParams, TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
 };
-use klang_ui::{PluginKey, UiCommand, UiState};
+use klang_ui::{PluginKey, TransferCommand, TransferResult, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
 use tracing::{debug, warn};
 
@@ -51,6 +52,8 @@ struct BridgeMailbox {
     plugin_scan: Option<Result<Vec<DspPluginInfo>, String>>,
     /// `dsp.plugins.params` answers not yet applied, one per requested plugin.
     plugin_params: Vec<(PluginKey, Result<Vec<DspPluginParamInfo>, String>)>,
+    /// Finished file imports and exports, in completion order.
+    transfers: Vec<TransferResult>,
     /// Incremented on every disconnect so fast reconnects still reset the UI's plugin cache
     /// and stale detached tasks from the old connection are dropped.
     connection_gen: u64,
@@ -150,8 +153,17 @@ impl GuiBridge {
         for (key, params) in guard.plugin_params.drain(..) {
             state.apply_plugin_params(key, params);
         }
+        for result in guard.transfers.drain(..) {
+            state.apply_transfer(result);
+        }
         if guard.disconnected {
             guard.disconnected = false;
+            if let Some(op) = state.transfer.pending {
+                state.apply_transfer(TransferResult::Failed {
+                    op,
+                    error: "Lost the connection to klangd.".to_owned(),
+                });
+            }
             state.connected = false;
             state.meters.clear();
             state.fft_bins.clear();
@@ -509,6 +521,7 @@ fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
         guard.latest_midi = None;
         guard.plugin_scan = None;
         guard.plugin_params.clear();
+        guard.transfers.clear();
         guard.connection_gen = guard.connection_gen.wrapping_add(1);
         guard.scan_gen = guard.scan_gen.wrapping_add(1);
         guard.disconnected = true;
@@ -756,8 +769,152 @@ async fn dispatch_command(
             });
             Ok(())
         }
+        // File transfers read or write disk and may reload a profile: run them beside the
+        // command loop so fader drags stay live.
+        UiCommand::Transfer(cmd) => {
+            let client = client.clone();
+            let mailbox = Arc::clone(mailbox);
+            let conn_gen = mailbox.lock().map_or(0, |guard| guard.connection_gen);
+            tokio::spawn(async move {
+                let op = cmd.op();
+                let result = run_transfer(&client, cmd)
+                    .await
+                    .unwrap_or_else(|error| TransferResult::Failed { op, error });
+                if let Ok(mut guard) = mailbox.lock()
+                    && guard.connection_gen == conn_gen
+                {
+                    guard.transfers.push(result);
+                    guard.wake();
+                }
+            });
+            Ok(())
+        }
         UiCommand::InspectFft(_) | UiCommand::Refresh => Ok(()),
     }
+}
+
+/// Reads or writes the file behind `cmd` and calls `klangd`; errors are user-facing text.
+async fn run_transfer(
+    client: &KlangClient,
+    cmd: TransferCommand,
+) -> Result<TransferResult, String> {
+    let rpc = |err: ClientError| err.to_string();
+    match cmd {
+        TransferCommand::ExportSettings { path } => {
+            let bundle = client.export_settings().await.map_err(rpc)?;
+            write_file(&path, &bundle.toml).await?;
+            Ok(TransferResult::SettingsExported { path })
+        }
+        TransferCommand::ImportSettings { path, mode } => {
+            let toml = read_file(&path).await?;
+            let result = client
+                .import_settings(&SettingsImportParams {
+                    toml,
+                    mode,
+                    reload_active_profile: true,
+                })
+                .await
+                .map_err(rpc)?;
+            Ok(TransferResult::SettingsImported(result))
+        }
+        TransferCommand::ExportProfile { name, path } => {
+            let toml = client
+                .export_profile(&ProfileNameParams { name: name.clone() })
+                .await
+                .map_err(rpc)?;
+            write_file(&path, &toml).await?;
+            Ok(TransferResult::ProfileExported { name, path })
+        }
+        TransferCommand::ImportProfile { path, name, load } => {
+            let toml = read_file(&path).await?;
+            let profile = client
+                .import_profile(&ImportProfileParams { name, toml, load })
+                .await
+                .map_err(rpc)?;
+            let loaded = load && profile.active;
+            Ok(TransferResult::ProfileImported { profile, loaded })
+        }
+        TransferCommand::ImportAutoEq { target, path } => {
+            let contents = read_file(&path).await?;
+            let slot = client
+                .import_autoeq(&ImportAutoEqParams {
+                    target: target.clone(),
+                    contents,
+                })
+                .await
+                .map_err(rpc)?;
+            Ok(TransferResult::AutoEqImported { target, slot })
+        }
+        TransferCommand::ExportAutoEq { target, path } => {
+            let text = client
+                .export_autoeq(&TargetNodeParams {
+                    target: target.clone(),
+                })
+                .await
+                .map_err(rpc)?;
+            write_file(&path, &text).await?;
+            Ok(TransferResult::AutoEqExported { target, path })
+        }
+        TransferCommand::ImportEasyEffectsPreset { target, path, edit } => {
+            let contents = read_file(&path).await?;
+            let result = client
+                .import_easyeffects_preset(&ImportEasyEffectsPresetParams {
+                    contents,
+                    direction: None,
+                    target: Some(target.clone()),
+                    save_presets_prefix: None,
+                    replace_chain: edit.replaces(),
+                })
+                .await
+                .map_err(rpc)?;
+            let file = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            Ok(TransferResult::EasyEffectsPresetImported {
+                target,
+                file,
+                edit,
+                result,
+            })
+        }
+        TransferCommand::DiscoverEasyEffects { path } => client
+            .discover_easyeffects(&DiscoverEasyEffectsParams { path })
+            .await
+            .map(TransferResult::EasyEffectsDiscovered)
+            .map_err(rpc),
+        TransferCommand::MigrateEasyEffects(params) => client
+            .migrate_easyeffects(&params)
+            .await
+            .map(TransferResult::EasyEffectsMigrated)
+            .map_err(rpc),
+    }
+}
+
+/// Largest file the GUI reads for an import (safely below `klang-protocol`'s 4 MiB line limit).
+const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
+
+async fn read_file(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|err| format!("Could not read {shown}: {err}"))?;
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "{shown} is too large to import ({} bytes).",
+            meta.len()
+        ));
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|err| format!("Could not read {shown}: {err}"))?;
+    String::from_utf8(bytes).map_err(|err| format!("{shown} is not a UTF-8 text file: {err}"))
+}
+
+async fn write_file(path: &Path, contents: &str) -> Result<(), String> {
+    tokio::fs::write(path, contents)
+        .await
+        .map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
 #[cfg(test)]

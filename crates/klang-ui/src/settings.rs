@@ -1,7 +1,7 @@
-//! Settings view: appearance, profiles, auto-routing rules, undo history, and daemon info,
-//! as a centred column of quiet setting cards.
+//! Settings view: appearance, profiles, backup and EasyEffects migration, auto-routing rules,
+//! undo history, and daemon info, as a centred column of quiet setting cards.
 
-use cpui::{IconName, Theme, Ui};
+use cpui::{FileDialog, IconName, Theme, Ui};
 use klang_protocol::RuleMatchField;
 
 use crate::state::{StripDensity, UiCommand, UiState};
@@ -27,6 +27,8 @@ pub(crate) fn view_settings(state: &mut UiState, ui: &mut Ui<'_>) {
                         .text_color(theme.foreground);
                     render_appearance(state, &theme, ui);
                     render_profiles(state, &theme, &mut commands, ui);
+                    crate::settings_transfer::render_backup(state, &theme, ui);
+                    crate::settings_transfer::render_easyeffects(state, &theme, ui);
                     render_rules(state, &theme, &mut commands, ui);
                     render_history(state, &theme, &mut commands, ui);
                     render_about(state, &theme, ui);
@@ -39,7 +41,7 @@ pub(crate) fn view_settings(state: &mut UiState, ui: &mut Ui<'_>) {
     }
 }
 
-fn card(theme: &Theme, ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
+pub(crate) fn card(theme: &Theme, ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
     ui.column().w_fill().gap(8).children(|ui| {
         caption(theme, ui, title);
         ui.column()
@@ -50,7 +52,7 @@ fn card(theme: &Theme, ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'
     });
 }
 
-fn setting_row(
+pub(crate) fn setting_row(
     theme: &Theme,
     ui: &mut Ui<'_>,
     label: &str,
@@ -132,14 +134,21 @@ fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
     });
 }
 
-fn render_profiles(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
+fn render_profiles(
+    state: &mut UiState,
+    theme: &Theme,
+    commands: &mut Vec<UiCommand>,
+    ui: &mut Ui<'_>,
+) {
+    let busy = state.transfer.busy();
+    let mut export: Option<(String, std::path::PathBuf)> = None;
     card(theme, ui, "PROFILES", |ui| {
         if state.profiles.is_empty() {
             setting_row(
                 theme,
                 ui,
                 "No saved profiles",
-                "Save the current setup with `klang profile save <name>`.",
+                "Save the current setup with `klang profile save <name>`, or import one below.",
                 |_| {},
             );
         }
@@ -165,10 +174,37 @@ fn render_profiles(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>
                     {
                         commands.push(UiCommand::SaveProfile { name: name.clone() });
                     }
+                    let key = ("profile-export", name.as_str());
+                    if ui
+                        .button(format!("Export {name}"))
+                        .icon(IconName::Upload)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .disabled(busy)
+                        .tooltip("Export to a file")
+                        .clicked()
+                    {
+                        ui.show_file_dialog(
+                            key,
+                            FileDialog::save_file()
+                                .title(format!("Export profile “{name}”"))
+                                .file_name(format!("{name}.toml"))
+                                .filter("Klang profile", &["toml"]),
+                        );
+                    }
+                    if let Some([path]) = ui.file_dialog_result(key) {
+                        export = Some((name.clone(), path.clone()));
+                    }
                 });
             });
         }
+        hline(theme, ui);
+        crate::settings_transfer::render_profile_import(state, theme, ui);
     });
+    if let Some((name, path)) = export {
+        state.start_transfer(crate::transfer::TransferCommand::ExportProfile { name, path });
+    }
 }
 
 fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {

@@ -133,6 +133,7 @@ Built cleanly on top of virtual/hardware nodes:
 | Method | Description |
 |---|---|
 | `profile.list` | List saved profiles under `$XDG_CONFIG_HOME/klang/profiles/`. |
+| `profile.create` | Create a new named profile (copying the current topology or starting empty), optionally activating it (`CreateProfileParams` -> `ProfileSummary`). |
 | `profile.load` | Switch active profile and reconcile PipeWire nodes, links, and DSP chains. |
 | `profile.save` | Save current live topology to a named profile (atomic TOML write). |
 | `profile.delete` | Delete a saved profile. |
@@ -202,6 +203,20 @@ External services (such as `klang-control` or Tier 1 integration plugins) can cl
 | `services.unregister` | Release a service lease early and fail any in-flight proxied calls (`{ lease_id }` -> `null`). |
 | `services.list` | List all live registered services, their namespaces, capabilities, methods, topics, and lease expiry (`ServiceInfo[]`). |
 | `services.publish_event` | Broadcast an `events.notify` delta on one of the service's authorized topics (`PublishServiceEventParams` -> `null`). |
+
+### 14. `config.*`: Global Settings, Export/Import & EasyEffects Migration
+
+| Method | Description |
+|---|---|
+| `config.get` | Return current global daemon settings from `config.toml` including `auto_save` and `default_profile` (`GlobalSettings`). |
+| `config.update` | Update one or more global daemon settings and persist `config.toml` (`UpdateGlobalSettingsParams` -> `GlobalSettings`). |
+| `config.export` | Export `config.toml`, saved profiles, per-effect presets, and `midi.toml` as a versioned TOML bundle (`SettingsExportResult`). |
+| `config.import` | Validate and import a versioned TOML settings bundle (`merge` or `replace`), optionally reloading the active profile (`SettingsImportParams` -> `SettingsImportResult`). |
+| `config.export_profile` | Export a single saved profile as pretty-printed TOML (`ProfileNameParams` -> `string`). |
+| `config.import_profile` | Import a standalone profile TOML under a name, optionally activating it (`ImportProfileParams` -> `ProfileSummary`). |
+| `config.easyeffects.discover` | Discover local EasyEffects config directories (XDG + Flatpak or explicit `path`), presets, and device autoload rules (`DiscoverEasyEffectsParams` -> `EasyEffectsDiscoveryResult`). |
+| `config.easyeffects.import_preset` | Convert an EasyEffects preset JSON into Klang DSP slots, optionally applying to a target node (undoable) and/or saving per-effect presets (`ImportEasyEffectsPresetParams` -> `ImportEasyEffectsPresetResult`). |
+| `config.easyeffects.migrate` | Migrate an EasyEffects config directory (presets and autoload device FX mappings) into a Klang profile and per-effect presets (`MigrateEasyEffectsParams` -> `MigrateEasyEffectsResult`). |
 
 ---
 

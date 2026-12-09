@@ -51,6 +51,7 @@ impl KlangEngine {
         let entry = self
             .history
             .record(rev, source, label, before, after, coalesce_key, None);
+        self.mark_profile_dirty();
         let events = vec![
             make_event(rev, topic, source, value.clone()),
             make_event(
@@ -101,6 +102,7 @@ impl KlangEngine {
         let entry = self
             .history
             .record(rev, source, batch.label, before, after, None, None);
+        self.mark_profile_dirty();
         let val = to_json_value(&entry)?;
         let mut events: Vec<EventNotification> = affected_topics
             .into_iter()
@@ -206,6 +208,7 @@ impl KlangEngine {
             undone.push(record.entry.clone());
             self.history.push_redo(record);
         }
+        self.mark_profile_dirty();
         self.finalize_history_events(source, &before_all, &extra, "undo", &undone)
     }
 
@@ -265,6 +268,7 @@ impl KlangEngine {
             redone.push(record.entry.clone());
             self.history.push_undo(record);
         }
+        self.mark_profile_dirty();
         self.finalize_history_events(source, &before_all, &extra, "redo", &redone)
     }
 

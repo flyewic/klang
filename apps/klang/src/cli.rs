@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::args::{NodeKindArg, RuleFieldArg, SourceArg, ToggleArg, TopicArg, VirtualKindArg};
+use crate::args::{
+    EasyEffectsDirectionArg, ImportModeArg, NodeKindArg, RuleFieldArg, SourceArg, ToggleArg,
+    TopicArg, VirtualKindArg,
+};
 
 /// Klang CLI client for `klangd`.
 #[derive(Debug, Parser)]
@@ -148,6 +151,20 @@ pub(crate) enum Command {
         /// Profile action.
         #[command(subcommand)]
         action: ProfileCommand,
+    },
+
+    /// Export or import full Klang settings bundles (`config.toml`, profiles, presets, MIDI).
+    Config {
+        /// Settings bundle action.
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+
+    /// Migrate presets and device FX from external audio tools (e.g. EasyEffects).
+    Migrate {
+        /// Migration target tool.
+        #[command(subcommand)]
+        action: MigrateCommand,
     },
 
     /// Undo the last transaction(s) on `klangd`.
@@ -320,6 +337,17 @@ pub(crate) enum RouteCommand {
 pub(crate) enum ProfileCommand {
     /// List saved topology profiles.
     List,
+    /// Create a new named profile (copies current topology by default, or pass `--empty`).
+    Create {
+        /// New profile name (must not already exist).
+        name: String,
+        /// Start with an empty topology instead of copying the current live setup.
+        #[arg(long)]
+        empty: bool,
+        /// Create the profile without immediately activating it.
+        #[arg(long)]
+        no_load: bool,
+    },
     /// Load a saved profile.
     Load {
         /// Profile name.
@@ -334,6 +362,114 @@ pub(crate) enum ProfileCommand {
     Delete {
         /// Profile name.
         name: String,
+    },
+    /// Export a saved profile as TOML (to stdout or `--out <file>`).
+    Export {
+        /// Profile name.
+        name: String,
+        /// Optional output `.toml` file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import a standalone Klang profile `.toml` file under `name`.
+    Import {
+        /// Target profile name.
+        name: String,
+        /// Path to the profile `.toml` file to import.
+        file: PathBuf,
+        /// Immediately load and activate the imported profile.
+        #[arg(long)]
+        load: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Show current global daemon settings (`config.toml`).
+    Show,
+    /// Update one or more global daemon settings (`--auto-save`, `--default-profile`, etc.).
+    Set {
+        /// Enable or disable automatic saving of active profile and `config.toml`.
+        #[arg(long)]
+        auto_save: Option<bool>,
+        /// Default profile loaded on `klangd` startup.
+        #[arg(long)]
+        default_profile: Option<String>,
+        /// Maximum allowed gain ceiling in dB (`0.0..=18.0`).
+        #[arg(long)]
+        max_gain_db: Option<f32>,
+        /// Enable or disable remembering app routes as persistent rules.
+        #[arg(long)]
+        remember_app_routes: Option<bool>,
+    },
+    /// Export global settings, profiles, presets, and MIDI config as a versioned TOML bundle.
+    Export {
+        /// Optional output `.toml` file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import a versioned Klang settings bundle `.toml` file.
+    Import {
+        /// Path to the settings bundle `.toml` file.
+        file: PathBuf,
+        /// Conflict-resolution strategy (`merge` keeps unrelated entries; `replace` overwrites store).
+        #[arg(long, value_enum, default_value = "merge")]
+        mode: ImportModeArg,
+        /// Do not reload the active profile even if it was updated by the import.
+        #[arg(long)]
+        no_reload: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum MigrateCommand {
+    /// Discover and migrate EasyEffects presets and autoload device FX to Klang.
+    Easyeffects {
+        /// EasyEffects migration action.
+        #[command(subcommand)]
+        action: EasyEffectsMigrateCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum EasyEffectsMigrateCommand {
+    /// Discover local EasyEffects config directories, presets, and autoload rules.
+    Discover {
+        /// Optional explicit EasyEffects config directory (defaults to XDG + Flatpak paths).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Convert a single EasyEffects `.json` preset file and optionally apply it or save presets.
+    Preset {
+        /// Path to the EasyEffects `.json` preset file.
+        file: PathBuf,
+        /// Optional Klang target node (virtual node ID or hardware `node.name`) to apply onto.
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional direction override (`output` or `input`; auto-detected when omitted).
+        #[arg(long, value_enum)]
+        direction: Option<EasyEffectsDirectionArg>,
+        /// Optional preset name prefix to save converted per-effect presets under `presets/<effect>/`.
+        #[arg(long)]
+        save_presets: Option<String>,
+        /// Replace the target node's existing DSP chain instead of appending.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Migrate an entire EasyEffects config directory (presets + autoload device FX).
+    All {
+        /// Optional explicit EasyEffects config directory (defaults to XDG + Flatpak paths).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Target Klang profile name for migrated `device_fx` entries (defaults to `"easyeffects"`).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Skip saving individual per-effect presets into `presets/<effect>/`.
+        #[arg(long)]
+        no_presets: bool,
+        /// Immediately load and activate the migrated profile.
+        #[arg(long)]
+        load: bool,
     },
 }
 
@@ -402,6 +538,24 @@ pub(crate) enum DspCommand {
         /// Stable plugin identifier (CLAP ID or LV2 URI).
         #[arg(long)]
         plugin: String,
+    },
+    /// Import an AutoEQ / EqualizerAPO `.txt` profile onto a node's Parametric EQ.
+    ImportAutoeq {
+        /// Target virtual node ID, hardware `node.name` (device FX), or numeric node ID.
+        target: String,
+        /// Path to the AutoEQ / EqualizerAPO `.txt` file.
+        file: PathBuf,
+        /// Also save the imported Parametric EQ as a reusable preset (`presets/parametric_eq/<name>.toml`).
+        #[arg(long)]
+        save_preset: Option<String>,
+    },
+    /// Export a node's Parametric EQ to AutoEQ / EqualizerAPO `.txt` format.
+    ExportAutoeq {
+        /// Target virtual node ID, hardware `node.name` (device FX), or numeric node ID.
+        target: String,
+        /// Optional output `.txt` file path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -557,5 +711,77 @@ mod tests {
 
         assert_eq!(parse_source_env("agent").unwrap(), ClientSource::Agent);
         assert!(parse_source_env("bogus").is_err());
+    }
+
+    #[test]
+    fn parses_config_autoeq_and_easyeffects_migration_commands() {
+        let cfg_export =
+            Cli::try_parse_from(["klang", "config", "export", "--out", "backup.toml"]).unwrap();
+        assert!(matches!(
+            cfg_export.command,
+            Some(Command::Config {
+                action: ConfigCommand::Export { out: Some(_) }
+            })
+        ));
+
+        let cfg_import = Cli::try_parse_from([
+            "klang",
+            "config",
+            "import",
+            "backup.toml",
+            "--mode",
+            "replace",
+            "--no-reload",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cfg_import.command,
+            Some(Command::Config {
+                action: ConfigCommand::Import {
+                    mode: ImportModeArg::Replace,
+                    no_reload: true,
+                    ..
+                }
+            })
+        ));
+
+        let autoeq_in = Cli::try_parse_from([
+            "klang",
+            "dsp",
+            "import-autoeq",
+            "phones",
+            "hd650.txt",
+            "--save-preset",
+            "hd650",
+        ])
+        .unwrap();
+        assert!(matches!(
+            autoeq_in.command,
+            Some(Command::Dsp {
+                action: DspCommand::ImportAutoeq {
+                    save_preset: Some(_),
+                    ..
+                }
+            })
+        ));
+
+        let ee_all = Cli::try_parse_from([
+            "klang",
+            "migrate",
+            "easyeffects",
+            "all",
+            "--profile",
+            "ee-migrated",
+            "--load",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ee_all.command,
+            Some(Command::Migrate {
+                action: MigrateCommand::Easyeffects {
+                    action: EasyEffectsMigrateCommand::All { load: true, .. }
+                }
+            })
+        ));
     }
 }

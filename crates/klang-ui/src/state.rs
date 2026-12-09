@@ -11,6 +11,7 @@ use klang_protocol::{
 };
 
 use crate::theme::ThemeMode;
+use crate::transfer::{TransferCommand, TransferState};
 
 /// Primary navigation view in the Klang desktop window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -258,6 +259,8 @@ pub enum UiCommand {
     FetchPluginParams(PluginKey),
     /// Request live FFT telemetry for the selected node (or `None` to stop FFT).
     InspectFft(Option<NodeId>),
+    /// Import or export a file (settings, profile, AutoEQ, EasyEffects).
+    Transfer(TransferCommand),
     /// Force a full state refresh from `klangd`.
     Refresh,
 }
@@ -508,6 +511,8 @@ pub struct UiState {
     pub plugins: PluginLibrary,
     /// MIDI binding whose label is being edited inline (`id` is the binding ID), if any.
     pub midi_renaming: Option<RenameDraft>,
+    /// Settings, profile, AutoEQ, and EasyEffects import/export state.
+    pub transfer: TransferState,
     next_virtual_seq: u32,
 }
 
@@ -557,6 +562,7 @@ impl Default for UiState {
             midi: MidiState::default(),
             plugins: PluginLibrary::default(),
             midi_renaming: None,
+            transfer: TransferState::default(),
             next_virtual_seq: 1,
         }
     }
@@ -684,6 +690,12 @@ impl UiState {
             | UiCommand::Redo
             | UiCommand::InspectFft(_)
             | UiCommand::Refresh => {}
+            UiCommand::Transfer(t) => {
+                self.transfer.pending = Some(t.op());
+                if matches!(t, TransferCommand::DiscoverEasyEffects { .. }) {
+                    self.transfer.easyeffects = Fetch::Loading;
+                }
+            }
         }
     }
 
@@ -989,7 +1001,11 @@ impl UiState {
 
     /// Whether a text field (channel, MIDI mapping name, or plugin search) currently owns the keyboard.
     pub fn editing_text(&self) -> bool {
-        self.renaming.is_some() || self.midi_renaming.is_some() || self.plugins.search_focused
+        self.renaming.is_some()
+            || self.midi_renaming.is_some()
+            || self.plugins.search_focused
+            || self.transfer.name_focused
+            || self.transfer.profile_draft.is_some()
     }
 
     /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
