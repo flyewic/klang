@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cpui::accesskit::Role;
-use cpui::{Color, Font, FontWeight, Key, Path, Rect, Sizing, StrokeStyle, Theme, Ui};
+use cpui::{Color, Font, FontWeight, Key, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui};
 use klang_protocol::{LinkId, NodeId, NodeKind, PortDirection, PortId, VirtualNodeKind};
 
 use crate::state::{PortGrouping, UiCommand, UiState};
@@ -51,6 +51,8 @@ struct GraphNode {
     id: NodeId,
     title: String,
     kind_label: &'static str,
+    /// Number of effects on the node's chain (channel or device FX).
+    fx: usize,
     color: Color,
     column: Column,
     order: u8,
@@ -220,10 +222,21 @@ impl Graph {
                 ins = bundle(ins, "in");
                 outs = bundle(outs, "out");
             }
+            let fx = virtual_by_node.get(&id).map_or_else(
+                || {
+                    state
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == id)
+                        .map_or(0, |n| n.dsp_chain.len())
+                },
+                |v| v.dsp_chain.len(),
+            );
             nodes.push(GraphNode {
                 id,
                 title: title.to_owned(),
                 kind_label,
+                fx,
                 color,
                 column,
                 order,
@@ -795,6 +808,21 @@ fn render_wires(
         });
 }
 
+/// Paints the `FX n` badge (effects run on this node; edited in the mixer's effects drawer)
+/// ending at `right`, returning the width it takes including its gap (0 without effects).
+fn paint_fx_badge(p: &mut Painter<'_>, fx: usize, right: f32, accent: Color) -> f32 {
+    if fx == 0 {
+        return 0.0;
+    }
+    let font = Font::ui(9.5).weight(FontWeight::SEMIBOLD);
+    let label = format!("FX {fx}");
+    let w = p.measure(font, &label) + 10.0;
+    let x = right - w;
+    p.rounded(Rect::new(x, 6.0, w, 15.0), 4.0, accent.alpha(0.18));
+    p.text(font, (x + 5.0, 7.5), &label, accent);
+    w + 6.0
+}
+
 fn render_node(
     state: &UiState,
     graph: &Graph,
@@ -826,10 +854,8 @@ fn render_node(
             && pointer.is_some_and(|p| node.contains(p) || hovered_port.is_some())
             && graph.connect_node(a, idx).is_some()
     });
-    let selected = state
-        .selected_virtual()
-        .and_then(|v| v.node_id)
-        .is_some_and(|id| id == node.id);
+    // Highlight the channel, or the device with FX open, that the effects drawer edits.
+    let selected = state.fx_target().and_then(|t| t.node_id) == Some(node.id);
     let moving = it.moving.is_some_and(|(id, _, _)| id == node.id);
     let h = node.height();
     let card = theme.surface;
@@ -845,6 +871,7 @@ fn render_node(
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let sep = theme.border;
+    let accent = theme.accent;
 
     ui.row().offset(node.x - OVERHANG, node.y).children(|ui| {
         ui.canvas(NODE_W + 2.0 * OVERHANG, h)
@@ -869,9 +896,9 @@ fn render_node(
                 let title_font = Font::ui(12.0).weight(FontWeight::SEMIBOLD);
                 let kind_font = Font::ui(10.0);
                 let kind_w = p.measure(kind_font, node.kind_label);
-                let title = fit_text(&node.title, NODE_W - kind_w - 30.0, |t| {
-                    p.measure(title_font, t)
-                });
+                let badge_w = paint_fx_badge(p, node.fx, x0 + NODE_W - kind_w - 16.0, accent);
+                let title_room = NODE_W - kind_w - 30.0 - badge_w;
+                let title = fit_text(&node.title, title_room, |t| p.measure(title_font, t));
                 p.text(title_font, (x0 + 12.0, 7.0), title, fg);
                 p.text(
                     kind_font,

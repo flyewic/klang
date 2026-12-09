@@ -217,6 +217,19 @@ pub enum UiCommand {
     Refresh,
 }
 
+/// What the effects drawer edits: a channel's chain or a hardware device's (device FX).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FxTarget<'s> {
+    /// `dsp.*` target: a virtual node ID or a device `node.name`.
+    pub id: &'s str,
+    /// Display label.
+    pub label: &'s str,
+    /// PipeWire node whose meters and FFT belong to the chain.
+    pub node_id: Option<NodeId>,
+    /// Ordered effect chain.
+    pub dsp_chain: &'s [DspSlot],
+}
+
 /// A hardware device with its console short label (`A1`, `A2` for outputs, `I1` for inputs).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Device<'s> {
@@ -276,6 +289,9 @@ pub struct UiState {
     pub selected_virtual_id: Option<String>,
     /// Whether the docked effects drawer is open.
     pub dsp_drawer_open: bool,
+    /// Hardware device (`node.name`) whose device FX the drawer edits; `None` means the
+    /// selected channel's effects.
+    pub fx_device: Option<String>,
     /// Index of the effect shown in the drawer.
     pub selected_dsp_slot: usize,
     /// Index of the selected Parametric EQ band.
@@ -327,6 +343,7 @@ impl Default for UiState {
             theme_mode: ThemeMode::DarkDiscord,
             selected_virtual_id: None,
             dsp_drawer_open: false,
+            fx_device: None,
             selected_dsp_slot: 0,
             selected_eq_band: 0,
             patchbay: PatchbayState::default(),
@@ -377,11 +394,15 @@ impl UiState {
                 slot_id,
                 effect,
             } => {
-                if let Some(slot) = self
-                    .virtual_nodes
-                    .iter_mut()
-                    .find(|n| n.id == *target)
-                    .and_then(|n| n.dsp_chain.iter_mut().find(|s| s.slot_id == *slot_id))
+                let chain = match self.virtual_nodes.iter_mut().find(|n| n.id == *target) {
+                    Some(v) => Some(&mut v.dsp_chain),
+                    None => self
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.name == *target)
+                        .map(|n| &mut n.dsp_chain),
+                };
+                if let Some(slot) = chain.and_then(|c| c.iter_mut().find(|s| s.slot_id == *slot_id))
                 {
                     slot.effect = effect.clone();
                 }
@@ -461,8 +482,23 @@ impl UiState {
             .positions
             .retain(|id, _| valid_ids.contains(id));
 
-        // Reconcile drawer selection and FFT subscription against the updated virtual nodes.
-        if let Some(selected_id) = self.selected_virtual_id.clone() {
+        // Reconcile drawer selection and FFT subscription against the updated graph.
+        if let Some(device) = self.fx_device.clone() {
+            if let Some(node) = self.nodes.iter().find(|n| n.name == device) {
+                let (node_id, chain_len) = (node.id, node.dsp_chain.len());
+                if self.dsp_drawer_open && self.fft_node_id != Some(node_id) {
+                    self.fft_node_id = Some(node_id);
+                    self.fft_bins.clear();
+                    self.push_command(UiCommand::InspectFft(Some(node_id)));
+                }
+                if self.selected_dsp_slot >= chain_len {
+                    self.selected_dsp_slot = chain_len.saturating_sub(1);
+                }
+            } else {
+                self.fx_device = None;
+                self.close_dsp_drawer();
+            }
+        } else if let Some(selected_id) = self.selected_virtual_id.clone() {
             if let Some(node) = self.virtual_nodes.iter().find(|n| n.id == selected_id) {
                 let chain_len = node.dsp_chain.len();
                 if self.dsp_drawer_open && self.fft_node_id != node.node_id {
@@ -535,8 +571,48 @@ impl UiState {
         self.virtual_nodes.iter().find(|n| n.id == id)
     }
 
+    /// What the effects drawer edits: the device whose FX are open, else the selected channel.
+    pub(crate) fn fx_target(&self) -> Option<FxTarget<'_>> {
+        if let Some(name) = self.fx_device.as_deref() {
+            let node = self.nodes.iter().find(|n| n.name == name)?;
+            return Some(FxTarget {
+                id: &node.name,
+                label: &node.label,
+                node_id: Some(node.id),
+                dsp_chain: &node.dsp_chain,
+            });
+        }
+        self.selected_virtual().map(|v| FxTarget {
+            id: &v.id,
+            label: &v.label,
+            node_id: v.node_id,
+            dsp_chain: &v.dsp_chain,
+        })
+    }
+
+    /// Opens the effects drawer on a hardware device's FX (by `node.name`).
+    pub fn open_device_fx(&mut self, device: &str) {
+        if self.fx_device.as_deref() != Some(device) {
+            self.selected_dsp_slot = 0;
+            self.selected_eq_band = 0;
+        }
+        self.fx_device = Some(device.to_owned());
+        self.dsp_drawer_open = true;
+        let node_id = self.nodes.iter().find(|n| n.name == device).map(|n| n.id);
+        if self.fft_node_id != node_id {
+            self.fft_node_id = node_id;
+            self.fft_bins.clear();
+            self.push_command(UiCommand::InspectFft(node_id));
+        }
+    }
+
     /// Selects a strip without opening the effects drawer.
     pub fn select_virtual(&mut self, virtual_id: &str) {
+        if self.fx_device.is_some() && self.dsp_drawer_open {
+            // Selecting a channel moves an open drawer from the device to that channel.
+            self.fx_device = None;
+            self.selected_virtual_id = None;
+        }
         if self.selected_virtual_id.as_deref() != Some(virtual_id) {
             self.selected_virtual_id = Some(virtual_id.to_owned());
             self.selected_dsp_slot = 0;
@@ -549,7 +625,9 @@ impl UiState {
 
     /// Opens the effects drawer for `virtual_id` and requests live FFT telemetry for its node.
     pub fn select_virtual_for_dsp(&mut self, virtual_id: &str) {
-        if self.selected_virtual_id.as_deref() != Some(virtual_id) {
+        if self.fx_device.take().is_some()
+            || self.selected_virtual_id.as_deref() != Some(virtual_id)
+        {
             self.selected_dsp_slot = 0;
             self.selected_eq_band = 0;
         }
@@ -798,8 +876,21 @@ mod demo {
         use NodeKind::{Sink, Source, StreamIn, StreamOut};
         let mut speakers = node(3, "alsa_output.pci-analog", "Speakers", Sink, 2, -4.0);
         speakers.muted = true;
+        // Device FX: a headphone correction EQ on the hardware itself.
+        let mut headphones = node(1, "alsa_output.usb-sennheiser", "Headphones", Sink, 2, 0.0);
+        headphones.dsp_chain = vec![slot(
+            "hp-eq",
+            DspEffectParams::ParametricEq {
+                preamp_db: db(-4.0),
+                bands: vec![
+                    band(EqFilterKind::LowShelf, 105.0, 4.0, 0.71),
+                    band(EqFilterKind::Peaking, 3_500.0, -2.5, 2.0),
+                    band(EqFilterKind::HighShelf, 9_000.0, -1.5, 0.71),
+                ],
+            },
+        )];
         vec![
-            node(1, "alsa_output.usb-sennheiser", "Headphones", Sink, 2, 0.0),
+            headphones,
             speakers,
             node(2, "alsa_input.usb-shure-mv7", "Shure MV7", Source, 1, 0.0),
             node(4, "alsa_input.pci-line-in", "Line In", Source, 2, -6.0),
@@ -1101,6 +1192,67 @@ mod tests {
             DspEffectParams::Limiter { .. }
         ));
         assert_eq!(state.drain_commands().len(), 3);
+    }
+
+    #[test]
+    fn device_fx_drawer_targets_the_device_and_returns_to_channels() {
+        let mut state = UiState::demo_console();
+        state.open_device_fx("alsa_output.usb-sennheiser");
+        let target = state
+            .fx_target()
+            .map(|t| (t.id.to_owned(), t.dsp_chain.len()));
+        assert_eq!(target, Some(("alsa_output.usb-sennheiser".to_owned(), 1)));
+        assert_eq!(state.fft_node_id, Some(NodeId(1)));
+
+        state.push_command(UiCommand::UpdateEffect {
+            target: "alsa_output.usb-sennheiser".to_owned(),
+            slot_id: "hp-eq".to_owned(),
+            effect: DspEffectParams::Limiter {
+                ceiling_db: Decibels::ZERO,
+                release_ms: 50.0,
+            },
+        });
+        let device = state.nodes.iter().find(|n| n.id == NodeId(1));
+        assert!(device.is_some_and(|n| matches!(
+            n.dsp_chain.first().map(|s| &s.effect),
+            Some(DspEffectParams::Limiter { .. })
+        )));
+
+        // Selecting a channel moves the open drawer to that channel.
+        state.select_virtual("desktop");
+        assert_eq!(state.fx_device, None);
+        assert_eq!(state.fx_target().map(|t| t.id), Some("desktop"));
+        assert!(state.dsp_drawer_open);
+
+        // A device that disappears closes its drawer.
+        state.open_device_fx("alsa_output.usb-sennheiser");
+        let snap = DaemonSnapshot {
+            revision: state.revision,
+            status: klang_protocol::AudioStatus {
+                pipewire_connected: true,
+                sample_rate: 48_000,
+                quantum: 256,
+                latency_ms: 5.3,
+                xruns: 0,
+                dsp_cpu_percent: 0.0,
+                active_profile: None,
+                revision: state.revision,
+            },
+            nodes: state
+                .nodes
+                .iter()
+                .filter(|n| n.id != NodeId(1))
+                .cloned()
+                .collect(),
+            links: Vec::new(),
+            virtual_nodes: state.virtual_nodes.clone(),
+            apps: Vec::new(),
+            rules: Vec::new(),
+            profiles: Vec::new(),
+        };
+        state.apply_snapshot(snap);
+        assert_eq!(state.fx_device, None);
+        assert!(!state.dsp_drawer_open);
     }
 
     #[test]
