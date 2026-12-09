@@ -8,8 +8,7 @@
 use cpui::{Align, IconName, Rect, Sizing, Theme, Ui};
 use klang_protocol::{AppStreamInfo, NodeId, VirtualNodeInfo, VirtualNodeKind};
 
-use crate::dsp_drawer::render_dsp_drawer;
-use crate::state::{Device, StripDensity, UiCommand, UiState};
+use crate::state::{ActiveView, Device, StripDensity, UiCommand, UiState};
 use crate::theme::strip_accent;
 use crate::widgets::{
     Axis, GainReduction, PillTone, caption, db_scale, fit_text, format_gain, gain_fader, h_meter,
@@ -57,11 +56,6 @@ pub(crate) fn view_mixer(state: &mut UiState, ui: &mut Ui<'_>) {
                 .min_h(300)
                 .px(6)
                 .children(|ui| render_virtual_group(state, &theme, &mut actions, ui));
-            if state.dsp_drawer_open
-                && let Some(target) = state.fx_target()
-            {
-                render_dsp_drawer(state, &target, &theme, &mut actions, ui);
-            }
         });
         vline(&theme, ui);
         render_device_rack(state, &theme, &mut actions, ui);
@@ -91,8 +85,17 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
         match action {
             MixerAction::Command(cmd) => state.push_command(cmd),
             MixerAction::Select(id) => state.select_virtual(&id),
-            MixerAction::OpenEffects(id) => state.select_virtual_for_dsp(&id),
-            MixerAction::OpenDeviceFx(name) => state.open_device_fx(&name),
+            // Effects are edited in the patchbay; mixer FX pills jump there.
+            MixerAction::OpenEffects(id) => {
+                state.select_virtual_for_dsp(&id);
+                state.view = ActiveView::Patchbay;
+                state.patchbay.reveal = Some(id);
+            }
+            MixerAction::OpenDeviceFx(name) => {
+                state.open_device_fx(&name);
+                state.view = ActiveView::Patchbay;
+                state.patchbay.reveal = Some(name);
+            }
             MixerAction::CloseEffects => state.close_dsp_drawer(),
             MixerAction::SelectSlot(idx) => {
                 state.selected_dsp_slot = idx;
@@ -356,15 +359,11 @@ fn strip_header(
         if pill(
             ui,
             &fx,
-            &format!("Effects for {}", v.label),
+            &format!("Edit effects for {} in the patchbay", v.label),
             PillTone::from(open),
             34,
         ) {
-            actions.push(if open {
-                MixerAction::CloseEffects
-            } else {
-                MixerAction::OpenEffects(v.id.clone())
-            });
+            actions.push(MixerAction::OpenEffects(v.id.clone()));
         }
     });
     let sub = match v.kind {
@@ -833,7 +832,7 @@ fn device_row(
                 if pill(
                     ui,
                     &fx_label,
-                    &format!("Effects on {}", node.label),
+                    &format!("Edit effects on {} in the patchbay", node.label),
                     fx_tone,
                     if fx_count == 0 { 26 } else { 38 },
                 ) {

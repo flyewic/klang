@@ -212,9 +212,6 @@ fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
             state.view = view;
         }
     }
-    if state.view == ActiveView::Mixer && state.dsp_drawer_open && ui.key_pressed(Key::Escape) {
-        state.close_dsp_drawer();
-    }
 }
 
 fn format_rate(hz: u32) -> String {

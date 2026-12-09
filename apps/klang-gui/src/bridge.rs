@@ -496,11 +496,15 @@ async fn dispatch_command(client: &KlangClient, cmd: UiCommand) -> Result<(), Cl
             .await
             .map(|_| ()),
         UiCommand::DeleteVirtual { id } => client.delete_virtual(&DeleteVirtualParams { id }).await,
-        UiCommand::AddEffect { target, effect } => client
+        UiCommand::AddEffect {
+            target,
+            effect,
+            index,
+        } => client
             .add_effect(&AddEffectParams {
                 target,
                 effect,
-                index: None,
+                index,
             })
             .await
             .map(|_| ()),

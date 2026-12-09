@@ -77,6 +77,8 @@ pub struct PatchbayState {
     pub positions: HashMap<NodeId, (f32, f32)>,
     /// Port display mode.
     pub grouping: PortGrouping,
+    /// Chain (`dsp.*` target) to scroll into view on the next patchbay frame.
+    pub reveal: Option<String>,
 }
 
 /// Outbound user intent emitted by UI widgets and dispatched over `klang-client` by `klang-gui`.
@@ -134,10 +136,12 @@ pub enum UiCommand {
     },
     /// Append a DSP effect to a virtual node.
     AddEffect {
-        /// Target virtual ID.
+        /// Target virtual ID or device `node.name`.
         target: String,
         /// Effect parameters.
         effect: DspEffectParams,
+        /// Zero-based insertion index; `None` appends.
+        index: Option<usize>,
     },
     /// Replace the parameters of an existing DSP slot.
     UpdateEffect {
@@ -394,17 +398,19 @@ impl UiState {
                 slot_id,
                 effect,
             } => {
-                let chain = match self.virtual_nodes.iter_mut().find(|n| n.id == *target) {
-                    Some(v) => Some(&mut v.dsp_chain),
-                    None => self
-                        .nodes
-                        .iter_mut()
-                        .find(|n| n.name == *target)
-                        .map(|n| &mut n.dsp_chain),
-                };
-                if let Some(slot) = chain.and_then(|c| c.iter_mut().find(|s| s.slot_id == *slot_id))
+                if let Some(slot) = self
+                    .chain_mut(target)
+                    .and_then(|c| c.iter_mut().find(|s| s.slot_id == *slot_id))
                 {
                     slot.effect = effect.clone();
+                }
+            }
+            UiCommand::ReorderEffects { target, slot_ids } => {
+                // Reorder now so a dragged effect node does not jump back until klangd confirms.
+                if let Some(chain) = self.chain_mut(target)
+                    && chain.len() == slot_ids.len()
+                {
+                    chain.sort_by_key(|s| slot_ids.iter().position(|id| *id == s.slot_id));
                 }
             }
             UiCommand::RenameVirtual { id, label } => {
@@ -418,7 +424,6 @@ impl UiState {
             | UiCommand::CreateVirtual { .. }
             | UiCommand::DeleteVirtual { .. }
             | UiCommand::AddEffect { .. }
-            | UiCommand::ReorderEffects { .. }
             | UiCommand::ToggleEffectBypass { .. }
             | UiCommand::RemoveEffect { .. }
             | UiCommand::AssignApp { .. }
@@ -569,6 +574,35 @@ impl UiState {
     pub fn selected_virtual(&self) -> Option<&VirtualNodeInfo> {
         let id = self.selected_virtual_id.as_deref()?;
         self.virtual_nodes.iter().find(|n| n.id == id)
+    }
+
+    /// The effect chain behind a `dsp.*` target: a virtual node ID or a device `node.name`.
+    fn chain_mut(&mut self, target: &str) -> Option<&mut Vec<DspSlot>> {
+        if let Some(v) = self.virtual_nodes.iter_mut().find(|n| n.id == target) {
+            return Some(&mut v.dsp_chain);
+        }
+        self.nodes
+            .iter_mut()
+            .find(|n| n.name == target)
+            .map(|n| &mut n.dsp_chain)
+    }
+
+    /// Opens the effects panel on any chain (`dsp.*` target: virtual ID or device `node.name`).
+    pub fn open_chain(&mut self, target: &str) {
+        if self.virtual_nodes.iter().any(|v| v.id == target) {
+            self.select_virtual_for_dsp(target);
+        } else {
+            self.open_device_fx(target);
+        }
+    }
+
+    /// Opens the effects panel on any chain with `slot` selected.
+    pub fn open_fx(&mut self, target: &str, slot: usize) {
+        self.open_chain(target);
+        if self.selected_dsp_slot != slot {
+            self.selected_dsp_slot = slot;
+            self.selected_eq_band = 0;
+        }
     }
 
     /// What the effects drawer edits: the device whose FX are open, else the selected channel.
