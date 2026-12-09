@@ -1,11 +1,12 @@
 //! Pure protocol-backed UI state and outbound command queue for `klang-ui`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use klang_protocol::{
-    DaemonSnapshot, Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind, HistoryEntry, LinkId,
-    LinkInfo, MeterRecord, NodeId, NodeInfo, NodeKind, Pan, PortId, ProfileSummary, Revision,
-    RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
+    AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind,
+    HistoryEntry, LinkId, LinkInfo, MeterRecord, NodeId, NodeInfo, NodeKind, Pan, PortDirection,
+    PortId, PortInfo, ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo,
+    VirtualNodeKind,
 };
 
 use crate::theme::ThemeMode;
@@ -13,24 +14,24 @@ use crate::theme::ThemeMode;
 /// Primary navigation view in the Klang desktop window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ActiveView {
-    /// Channel strip mixer console + optional docked DSP drawer.
+    /// Channel strip mixer console, device rack, and docked effects drawer.
     #[default]
     Mixer,
-    /// PipeWire node and link patchbay.
+    /// Free-form PipeWire node graph with port-level wiring.
     Patchbay,
-    /// Profiles, appearance, daemon info, and undo history.
+    /// Appearance, profiles, routing rules, history, and daemon info.
     Settings,
 }
 
 /// Channel strip layout density preset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum StripDensity {
-    /// Narrow strips for high channel counts.
+    /// Narrow strips for high channel counts (no dB scale, pan, or app list).
     Compact,
     /// Balanced default strip width.
     #[default]
     Standard,
-    /// Wide broadcast-style strips with larger meters.
+    /// Wide broadcast-style strips with gain-reduction meters.
     Broadcast,
 }
 
@@ -38,10 +39,15 @@ impl StripDensity {
     /// Pixel width of a single mixer channel strip.
     pub const fn strip_width(self) -> f32 {
         match self {
-            Self::Compact => 104.0,
-            Self::Standard => 128.0,
-            Self::Broadcast => 156.0,
+            Self::Compact => 108.0,
+            Self::Standard => 124.0,
+            Self::Broadcast => 152.0,
         }
+    }
+
+    /// Whether strips show the dB scale, pan slider, and assigned apps.
+    pub const fn roomy(self) -> bool {
+        !matches!(self, Self::Compact)
     }
 
     /// Display label.
@@ -54,6 +60,25 @@ impl StripDensity {
     }
 }
 
+/// How the patchbay draws a node's audio ports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PortGrouping {
+    /// One port per channel (`FL`, `FR`, ...) with one wire per PipeWire link.
+    #[default]
+    Channels,
+    /// One port per direction; parallel channel links collapse into a single wire.
+    Bundled,
+}
+
+/// Presentation-only patchbay state: node positions and port grouping.
+#[derive(Debug, Clone, Default)]
+pub struct PatchbayState {
+    /// Top-left canvas position per node, assigned by auto-layout and moved by dragging.
+    pub positions: HashMap<NodeId, (f32, f32)>,
+    /// Port display mode.
+    pub grouping: PortGrouping,
+}
+
 /// Outbound user intent emitted by UI widgets and dispatched over `klang-client` by `klang-gui`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
@@ -63,6 +88,13 @@ pub enum UiCommand {
         target: String,
         /// Target gain in dB.
         gain_db: f32,
+    },
+    /// Set stereo balance on a virtual strip.
+    SetPan {
+        /// Target virtual ID.
+        target: String,
+        /// Balance in `[-1.0, 1.0]`.
+        pan: f32,
     },
     /// Toggle mute on a target.
     ToggleMute {
@@ -100,6 +132,22 @@ pub enum UiCommand {
         /// Effect parameters.
         effect: DspEffectParams,
     },
+    /// Replace the parameters of an existing DSP slot.
+    UpdateEffect {
+        /// Target virtual ID.
+        target: String,
+        /// Slot ID.
+        slot_id: String,
+        /// Replacement parameters.
+        effect: DspEffectParams,
+    },
+    /// Reorder a virtual node's DSP chain.
+    ReorderEffects {
+        /// Target virtual ID.
+        target: String,
+        /// Complete desired slot order.
+        slot_ids: Vec<String>,
+    },
     /// Toggle bypass on a single DSP slot.
     ToggleEffectBypass {
         /// Target virtual ID.
@@ -114,7 +162,14 @@ pub enum UiCommand {
         /// Slot ID.
         slot_id: String,
     },
-    /// Create a PipeWire link between two nodes.
+    /// Move an application stream onto a virtual or hardware node.
+    AssignApp {
+        /// Application stream node ID.
+        app_node: NodeId,
+        /// Target virtual ID or numeric node ID.
+        target: String,
+    },
+    /// Link two nodes, letting `klangd` match channels automatically.
     LinkNodes {
         /// Output node ID.
         output_node: NodeId,
@@ -127,6 +182,13 @@ pub enum UiCommand {
         output_node: NodeId,
         /// Input node ID.
         input_node: NodeId,
+    },
+    /// Remove a single link by ID.
+    UnlinkLink(LinkId),
+    /// Remove a persistent auto-routing rule.
+    RemoveRule {
+        /// Rule ID.
+        id: String,
     },
     /// Load a saved profile by name.
     LoadProfile {
@@ -147,6 +209,18 @@ pub enum UiCommand {
     /// Force a full state refresh from `klangd`.
     Refresh,
 }
+
+/// A hardware device with its console short label (`A1`, `A2` for outputs, `I1` for inputs).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Device<'s> {
+    /// PipeWire node.
+    pub node: &'s NodeInfo,
+    /// Short console label.
+    pub short: &'static str,
+}
+
+const OUTPUT_LABELS: [&str; 8] = ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"];
+const INPUT_LABELS: [&str; 8] = ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"];
 
 /// Complete client-side UI state rendered by [`crate::KlangApp`].
 #[derive(Debug, Clone)]
@@ -169,8 +243,12 @@ pub struct UiState {
     pub virtual_nodes: Vec<VirtualNodeInfo>,
     /// All known PipeWire graph nodes.
     pub nodes: Vec<NodeInfo>,
+    /// All known PipeWire audio ports.
+    pub ports: Vec<PortInfo>,
     /// Active PipeWire links.
     pub links: Vec<LinkInfo>,
+    /// Application playback streams and their routing targets.
+    pub apps: Vec<AppStreamInfo>,
     /// Stored auto-routing rules.
     pub rules: Vec<RoutingRule>,
     /// Latest stereo Peak/RMS/GR meter reading per PipeWire node ID.
@@ -187,10 +265,16 @@ pub struct UiState {
     pub density: StripDensity,
     /// Active theme mode.
     pub theme_mode: ThemeMode,
-    /// Currently selected virtual node ID for the docked DSP drawer.
+    /// Currently selected virtual node ID (strip highlight and effects drawer target).
     pub selected_virtual_id: Option<String>,
-    /// Whether the docked DSP drawer is open.
+    /// Whether the docked effects drawer is open.
     pub dsp_drawer_open: bool,
+    /// Index of the effect shown in the drawer.
+    pub selected_dsp_slot: usize,
+    /// Index of the selected Parametric EQ band.
+    pub selected_eq_band: usize,
+    /// Patchbay node positions and port grouping.
+    pub patchbay: PatchbayState,
     /// Optional status/error toast banner.
     pub toast: Option<String>,
     /// Queued outbound commands awaiting dispatch to `klangd`.
@@ -210,7 +294,9 @@ impl Default for UiState {
             profiles: Vec::new(),
             virtual_nodes: Vec::new(),
             nodes: Vec::new(),
+            ports: Vec::new(),
             links: Vec::new(),
+            apps: Vec::new(),
             rules: Vec::new(),
             meters: HashMap::new(),
             fft_node_id: None,
@@ -221,6 +307,9 @@ impl Default for UiState {
             theme_mode: ThemeMode::DarkDiscord,
             selected_virtual_id: None,
             dsp_drawer_open: false,
+            selected_dsp_slot: 0,
+            selected_eq_band: 0,
+            patchbay: PatchbayState::default(),
             toast: None,
             pending_commands: Vec::new(),
             next_virtual_seq: 1,
@@ -229,14 +318,74 @@ impl Default for UiState {
 }
 
 impl UiState {
-    /// Queues an outbound [`UiCommand`] to be dispatched to `klangd`.
+    /// Queues an outbound [`UiCommand`] and applies continuous edits (gain, pan, effect
+    /// parameters) optimistically so drags track the pointer before `klangd` confirms.
     pub fn push_command(&mut self, cmd: UiCommand) {
+        self.apply_optimistic(&cmd);
         self.pending_commands.push(cmd);
     }
 
     /// Drains all queued outbound [`UiCommand`]s.
     pub fn drain_commands(&mut self) -> Vec<UiCommand> {
         std::mem::take(&mut self.pending_commands)
+    }
+
+    fn apply_optimistic(&mut self, cmd: &UiCommand) {
+        match cmd {
+            UiCommand::SetGain { target, gain_db } => {
+                let Ok(db) = Decibels::new(*gain_db) else {
+                    return;
+                };
+                if let Some(v) = self.virtual_nodes.iter_mut().find(|n| n.id == *target) {
+                    v.gain_db = db;
+                } else if let Ok(raw) = target.parse::<u32>()
+                    && let Some(n) = self.nodes.iter_mut().find(|n| n.id.0 == raw)
+                {
+                    n.gain_db = db;
+                }
+            }
+            UiCommand::SetPan { target, pan } => {
+                if let Ok(p) = Pan::new(*pan)
+                    && let Some(v) = self.virtual_nodes.iter_mut().find(|n| n.id == *target)
+                {
+                    v.pan = p;
+                }
+            }
+            UiCommand::UpdateEffect {
+                target,
+                slot_id,
+                effect,
+            } => {
+                if let Some(slot) = self
+                    .virtual_nodes
+                    .iter_mut()
+                    .find(|n| n.id == *target)
+                    .and_then(|n| n.dsp_chain.iter_mut().find(|s| s.slot_id == *slot_id))
+                {
+                    slot.effect = effect.clone();
+                }
+            }
+            UiCommand::ToggleMute { .. }
+            | UiCommand::ToggleSolo { .. }
+            | UiCommand::ToggleMono { .. }
+            | UiCommand::CreateVirtual { .. }
+            | UiCommand::DeleteVirtual { .. }
+            | UiCommand::AddEffect { .. }
+            | UiCommand::ReorderEffects { .. }
+            | UiCommand::ToggleEffectBypass { .. }
+            | UiCommand::RemoveEffect { .. }
+            | UiCommand::AssignApp { .. }
+            | UiCommand::LinkNodes { .. }
+            | UiCommand::UnlinkNodes { .. }
+            | UiCommand::UnlinkLink(_)
+            | UiCommand::RemoveRule { .. }
+            | UiCommand::LoadProfile { .. }
+            | UiCommand::SaveProfile { .. }
+            | UiCommand::Undo
+            | UiCommand::Redo
+            | UiCommand::InspectFft(_)
+            | UiCommand::Refresh => {}
+        }
     }
 
     /// Applies an incoming binary [`TelemetryFrame`] to meter bars and FFT bins.
@@ -271,24 +420,32 @@ impl UiState {
         self.nodes = snap.nodes;
         self.links = snap.links;
         self.virtual_nodes = snap.virtual_nodes;
+        self.apps = snap.apps;
         self.rules = snap.rules;
         self.profiles = snap.profiles;
 
-        let valid_ids: std::collections::HashSet<NodeId> = self
+        let valid_ids: HashSet<NodeId> = self
             .nodes
             .iter()
             .map(|n| n.id)
             .chain(self.virtual_nodes.iter().filter_map(|v| v.node_id))
             .collect();
         self.meters.retain(|id, _| valid_ids.contains(id));
+        self.patchbay
+            .positions
+            .retain(|id, _| valid_ids.contains(id));
 
-        // Reconcile DSP drawer selection and FFT subscription against updated virtual nodes.
+        // Reconcile drawer selection and FFT subscription against the updated virtual nodes.
         if let Some(selected_id) = self.selected_virtual_id.clone() {
             if let Some(node) = self.virtual_nodes.iter().find(|n| n.id == selected_id) {
+                let chain_len = node.dsp_chain.len();
                 if self.dsp_drawer_open && self.fft_node_id != node.node_id {
                     self.fft_node_id = node.node_id;
                     self.fft_bins.clear();
                     self.push_command(UiCommand::InspectFft(node.node_id));
+                }
+                if self.selected_dsp_slot >= chain_len {
+                    self.selected_dsp_slot = chain_len.saturating_sub(1);
                 }
             } else {
                 self.close_dsp_drawer();
@@ -296,10 +453,14 @@ impl UiState {
         }
     }
 
-    /// Closes the DSP drawer, clears selection, and stops any active FFT subscription.
+    /// Replaces the known PipeWire port list (fetched alongside each snapshot).
+    pub fn apply_ports(&mut self, ports: Vec<PortInfo>) {
+        self.ports = ports;
+    }
+
+    /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
     pub fn close_dsp_drawer(&mut self) {
         self.dsp_drawer_open = false;
-        self.selected_virtual_id = None;
         self.fft_bins.clear();
         if self.fft_node_id.is_some() {
             self.fft_node_id = None;
@@ -313,8 +474,24 @@ impl UiState {
         self.virtual_nodes.iter().find(|n| n.id == id)
     }
 
-    /// Opens the DSP drawer for `virtual_id` and requests live FFT telemetry for its PipeWire node.
+    /// Selects a strip without opening the effects drawer.
+    pub fn select_virtual(&mut self, virtual_id: &str) {
+        if self.selected_virtual_id.as_deref() != Some(virtual_id) {
+            self.selected_virtual_id = Some(virtual_id.to_owned());
+            self.selected_dsp_slot = 0;
+            self.selected_eq_band = 0;
+            if self.dsp_drawer_open {
+                self.select_virtual_for_dsp(virtual_id);
+            }
+        }
+    }
+
+    /// Opens the effects drawer for `virtual_id` and requests live FFT telemetry for its node.
     pub fn select_virtual_for_dsp(&mut self, virtual_id: &str) {
+        if self.selected_virtual_id.as_deref() != Some(virtual_id) {
+            self.selected_dsp_slot = 0;
+            self.selected_eq_band = 0;
+        }
         self.selected_virtual_id = Some(virtual_id.to_owned());
         self.dsp_drawer_open = true;
         let node_id = self
@@ -329,273 +506,507 @@ impl UiState {
         }
     }
 
+    /// Hardware playback devices (not Klang-managed) with `A1`, `A2`, ... labels.
+    pub(crate) fn hardware_outputs(&self) -> Vec<Device<'_>> {
+        self.hardware(NodeKind::Sink, &OUTPUT_LABELS)
+    }
+
+    /// Hardware capture devices (not Klang-managed) with `I1`, `I2`, ... labels.
+    pub(crate) fn hardware_inputs(&self) -> Vec<Device<'_>> {
+        self.hardware(NodeKind::Source, &INPUT_LABELS)
+    }
+
+    fn hardware(&self, kind: NodeKind, labels: &[&'static str]) -> Vec<Device<'_>> {
+        self.nodes
+            .iter()
+            .filter(|n| !n.klang_managed && n.kind == kind)
+            .enumerate()
+            .map(|(i, node)| Device {
+                node,
+                short: labels.get(i).copied().unwrap_or("·"),
+            })
+            .collect()
+    }
+
+    /// Whether any PipeWire link connects `output` to `input`.
+    pub(crate) fn is_linked(&self, output: NodeId, input: NodeId) -> bool {
+        self.links
+            .iter()
+            .any(|l| l.output_node == output && l.input_node == input)
+    }
+
     /// Builds a deterministic, realistic demo console for headless visual tests and offline preview.
-    #[expect(clippy::too_many_lines, reason = "declarative demo fixture data")]
     pub fn demo_console() -> Self {
         let mut state = Self {
             connected: true,
             daemon_version: "0.2.0".to_owned(),
-            sample_rate_hz: 48_000,
-            quantum: 256,
             revision: Revision(14),
             active_profile: Some("streaming".to_owned()),
-            profiles: vec![
-                ProfileSummary {
-                    name: "default".to_owned(),
-                    active: false,
-                },
-                ProfileSummary {
-                    name: "streaming".to_owned(),
-                    active: true,
-                },
-                ProfileSummary {
-                    name: "gaming".to_owned(),
-                    active: false,
-                },
-            ],
+            profiles: ["default", "streaming", "gaming"]
+                .into_iter()
+                .map(|name| ProfileSummary {
+                    name: name.to_owned(),
+                    active: name == "streaming",
+                })
+                .collect(),
             ..Self::default()
         };
-
-        let zero = Decibels::ZERO;
-        let minus_3 = Decibels::new(-3.0).unwrap_or(zero);
-        let minus_6 = Decibels::new(-6.0).unwrap_or(zero);
-        let plus_3 = Decibels::new(3.0).unwrap_or(zero);
-
-        state.virtual_nodes = vec![
-            VirtualNodeInfo {
-                id: "desktop".to_owned(),
-                node_id: Some(NodeId(101)),
-                label: "Desktop".to_owned(),
-                kind: VirtualNodeKind::Sink,
-                channels: 2,
-                color: Some("blue".to_owned()),
-                gain_db: zero,
-                pan: Pan::CENTER,
-                muted: false,
-                solo: false,
-                mono: false,
-                sends: BTreeMap::new(),
-                dsp_chain: vec![DspSlot {
-                    slot_id: "eq-1".to_owned(),
-                    bypassed: false,
-                    effect: DspEffectParams::ParametricEq {
-                        preamp_db: minus_3,
-                        bands: vec![
-                            EqBand {
-                                enabled: true,
-                                kind: EqFilterKind::LowShelf,
-                                freq_hz: 90.0,
-                                gain_db: plus_3,
-                                q: 0.71,
-                            },
-                            EqBand {
-                                enabled: true,
-                                kind: EqFilterKind::Peaking,
-                                freq_hz: 2_800.0,
-                                gain_db: minus_3,
-                                q: 1.4,
-                            },
-                        ],
-                    },
-                }],
-            },
-            VirtualNodeInfo {
-                id: "comms".to_owned(),
-                node_id: Some(NodeId(102)),
-                label: "Comms".to_owned(),
-                kind: VirtualNodeKind::Sink,
-                channels: 2,
-                color: Some("violet".to_owned()),
-                gain_db: minus_3,
-                pan: Pan::CENTER,
-                muted: false,
-                solo: false,
-                mono: false,
-                sends: BTreeMap::new(),
-                dsp_chain: vec![DspSlot {
-                    slot_id: "comp-1".to_owned(),
-                    bypassed: false,
-                    effect: DspEffectParams::Compressor {
-                        threshold_db: Decibels::new(-20.0).unwrap_or(zero),
-                        ratio: 4.0,
-                        knee_db: 6.0,
-                        attack_ms: 8.0,
-                        release_ms: 90.0,
-                        makeup_db: plus_3,
-                    },
-                }],
-            },
-            VirtualNodeInfo {
-                id: "music".to_owned(),
-                node_id: Some(NodeId(103)),
-                label: "Music".to_owned(),
-                kind: VirtualNodeKind::Sink,
-                channels: 2,
-                color: Some("emerald".to_owned()),
-                gain_db: minus_6,
-                pan: Pan::CENTER,
-                muted: false,
-                solo: false,
-                mono: false,
-                sends: BTreeMap::new(),
-                dsp_chain: Vec::new(),
-            },
-            VirtualNodeInfo {
-                id: "mic".to_owned(),
-                node_id: Some(NodeId(104)),
-                label: "Mic".to_owned(),
-                kind: VirtualNodeKind::Source,
-                channels: 2,
-                color: Some("rose".to_owned()),
-                gain_db: zero,
-                pan: Pan::CENTER,
-                muted: false,
-                solo: false,
-                mono: true,
-                sends: BTreeMap::new(),
-                dsp_chain: vec![
-                    DspSlot {
-                        slot_id: "ns-1".to_owned(),
-                        bypassed: false,
-                        effect: DspEffectParams::NoiseSuppression {
-                            vad_threshold: 0.5,
-                            mix: 1.0,
-                        },
-                    },
-                    DspSlot {
-                        slot_id: "gate-1".to_owned(),
-                        bypassed: false,
-                        effect: DspEffectParams::NoiseGate {
-                            threshold_db: Decibels::new(-42.0).unwrap_or(zero),
-                            ratio: 6.0,
-                            attack_ms: 2.0,
-                            hold_ms: 40.0,
-                            release_ms: 120.0,
-                        },
-                    },
-                    DspSlot {
-                        slot_id: "lim-1".to_owned(),
-                        bypassed: false,
-                        effect: DspEffectParams::Limiter {
-                            ceiling_db: Decibels::new(-1.0).unwrap_or(zero),
-                            release_ms: 50.0,
-                        },
-                    },
-                ],
-            },
-        ];
-
-        state.nodes = vec![
-            NodeInfo {
-                id: NodeId(1),
-                name: "alsa_output.usb-headphones".to_owned(),
-                label: "Headphones".to_owned(),
-                kind: NodeKind::Sink,
-                klang_managed: false,
-                gain_db: zero,
-                muted: false,
-                channels: 2,
-                dsp_chain: Vec::new(),
-            },
-            NodeInfo {
-                id: NodeId(2),
-                name: "alsa_input.usb-mic".to_owned(),
-                label: "USB Mic".to_owned(),
-                kind: NodeKind::Source,
-                klang_managed: false,
-                gain_db: zero,
-                muted: false,
-                channels: 1,
-                dsp_chain: Vec::new(),
-            },
-            NodeInfo {
-                id: NodeId(10),
-                name: "Firefox".to_owned(),
-                label: "Firefox".to_owned(),
-                kind: NodeKind::StreamOut,
-                klang_managed: false,
-                gain_db: zero,
-                muted: false,
-                channels: 2,
-                dsp_chain: Vec::new(),
-            },
-            NodeInfo {
-                id: NodeId(11),
-                name: "Discord".to_owned(),
-                label: "Discord".to_owned(),
-                kind: NodeKind::StreamOut,
-                klang_managed: false,
-                gain_db: zero,
-                muted: false,
-                channels: 2,
-                dsp_chain: Vec::new(),
-            },
-        ];
-
-        state.links = vec![
-            LinkInfo {
-                id: LinkId(1000),
-                output_node: NodeId(101),
-                output_port: PortId(1),
-                input_node: NodeId(1),
-                input_port: PortId(2),
-            },
-            LinkInfo {
-                id: LinkId(1001),
-                output_node: NodeId(102),
-                output_port: PortId(3),
-                input_node: NodeId(1),
-                input_port: PortId(2),
-            },
-        ];
-
-        state.meters.insert(
-            NodeId(101),
-            MeterRecord {
-                node_id: NodeId(101),
-                peak_l_db: -8.2,
-                peak_r_db: -9.4,
-                rms_l_db: -18.0,
-                rms_r_db: -19.2,
-                gr_db: 0.0,
-            },
-        );
-        state.meters.insert(
-            NodeId(102),
-            MeterRecord {
-                node_id: NodeId(102),
-                peak_l_db: -14.0,
-                peak_r_db: -14.5,
-                rms_l_db: -22.0,
-                rms_r_db: -22.5,
-                gr_db: -3.2,
-            },
-        );
-        state.meters.insert(
-            NodeId(104),
-            MeterRecord {
-                node_id: NodeId(104),
-                peak_l_db: -11.5,
-                peak_r_db: -11.5,
-                rms_l_db: -21.0,
-                rms_r_db: -21.0,
-                gr_db: -1.5,
-            },
-        );
-
+        state.virtual_nodes = demo::virtual_nodes();
+        state.nodes = demo::nodes();
+        state.ports = demo::ports(&state);
+        state.links = demo::links(&state.ports);
+        state.apps = demo::apps();
+        state.rules = demo::rules();
+        state.meters = demo::meters();
         state.fft_node_id = Some(NodeId(101));
-        state.fft_bins = (0..64)
-            .map(|i| {
-                #[expect(
-                    clippy::as_conversions,
-                    clippy::cast_precision_loss,
-                    reason = "demo spectrum index <= 64"
-                )]
-                let x = (i as f32) / 64.0;
-                -22.0 - 38.0 * (x - 0.35).abs()
-            })
-            .collect();
-
+        state.fft_bins = demo::fft_bins();
         state
+    }
+}
+
+/// Deterministic fixture data for [`UiState::demo_console`].
+mod demo {
+    use super::{
+        AppStreamInfo, BTreeMap, Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind, HashMap,
+        LinkId, LinkInfo, MeterRecord, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId,
+        PortInfo, RoutingRule, UiState, VirtualNodeInfo, VirtualNodeKind,
+    };
+
+    fn db(v: f32) -> Decibels {
+        Decibels::new(v).unwrap_or(Decibels::ZERO)
+    }
+
+    fn strip(
+        id: &str,
+        node: u32,
+        label: &str,
+        kind: VirtualNodeKind,
+        color: &str,
+        gain: f32,
+        dsp_chain: Vec<DspSlot>,
+    ) -> VirtualNodeInfo {
+        VirtualNodeInfo {
+            id: id.to_owned(),
+            node_id: Some(NodeId(node)),
+            label: label.to_owned(),
+            kind,
+            channels: 2,
+            color: Some(color.to_owned()),
+            gain_db: db(gain),
+            pan: Pan::CENTER,
+            muted: false,
+            solo: false,
+            mono: false,
+            sends: BTreeMap::new(),
+            dsp_chain,
+        }
+    }
+
+    fn band(kind: EqFilterKind, freq_hz: f32, gain: f32, q: f32) -> EqBand {
+        EqBand {
+            enabled: true,
+            kind,
+            freq_hz,
+            gain_db: db(gain),
+            q,
+        }
+    }
+
+    fn slot(id: &str, effect: DspEffectParams) -> DspSlot {
+        DspSlot {
+            slot_id: id.to_owned(),
+            bypassed: false,
+            effect,
+        }
+    }
+
+    pub(super) fn virtual_nodes() -> Vec<VirtualNodeInfo> {
+        use VirtualNodeKind::{Sink, Source};
+        let eq = DspEffectParams::ParametricEq {
+            preamp_db: db(-3.0),
+            bands: vec![
+                band(EqFilterKind::LowShelf, 90.0, 3.0, 0.71),
+                band(EqFilterKind::Peaking, 2_800.0, -3.0, 1.4),
+                band(EqFilterKind::HighShelf, 10_000.0, 1.5, 0.71),
+            ],
+        };
+        let comp = DspEffectParams::Compressor {
+            threshold_db: db(-20.0),
+            ratio: 4.0,
+            knee_db: 6.0,
+            attack_ms: 8.0,
+            release_ms: 90.0,
+            makeup_db: db(3.0),
+        };
+        let mic_eq = DspEffectParams::ParametricEq {
+            preamp_db: db(-1.5),
+            bands: vec![
+                band(EqFilterKind::HighPass, 80.0, 0.0, 0.71),
+                band(EqFilterKind::Peaking, 220.0, -2.0, 1.0),
+                band(EqFilterKind::Peaking, 3_200.0, 2.8, 1.4),
+                band(EqFilterKind::Notch, 6_800.0, 0.0, 4.0),
+                band(EqFilterKind::HighShelf, 12_000.0, 1.0, 0.71),
+            ],
+        };
+        let mut mic = strip(
+            "mic",
+            104,
+            "Mic",
+            Source,
+            "rose",
+            0.0,
+            vec![
+                slot(
+                    "ns-1",
+                    DspEffectParams::NoiseSuppression {
+                        vad_threshold: 0.5,
+                        mix: 1.0,
+                    },
+                ),
+                slot(
+                    "gate-1",
+                    DspEffectParams::NoiseGate {
+                        threshold_db: db(-42.0),
+                        ratio: 6.0,
+                        attack_ms: 2.0,
+                        hold_ms: 40.0,
+                        release_ms: 120.0,
+                    },
+                ),
+                slot("eq-2", mic_eq),
+                slot(
+                    "comp-2",
+                    DspEffectParams::Compressor {
+                        threshold_db: db(-18.0),
+                        ratio: 3.0,
+                        knee_db: 6.0,
+                        attack_ms: 10.0,
+                        release_ms: 120.0,
+                        makeup_db: db(2.0),
+                    },
+                ),
+            ],
+        );
+        mic.mono = true;
+        vec![
+            strip(
+                "desktop",
+                101,
+                "Desktop",
+                Sink,
+                "blue",
+                0.0,
+                vec![slot("eq-1", eq)],
+            ),
+            strip(
+                "comms",
+                102,
+                "Comms",
+                Sink,
+                "violet",
+                -1.5,
+                vec![slot("comp-1", comp)],
+            ),
+            strip("music", 103, "Music", Sink, "emerald", -6.0, Vec::new()),
+            mic,
+        ]
+    }
+
+    fn node(
+        id: u32,
+        name: &str,
+        label: &str,
+        kind: NodeKind,
+        channels: u16,
+        gain: f32,
+    ) -> NodeInfo {
+        NodeInfo {
+            id: NodeId(id),
+            name: name.to_owned(),
+            label: label.to_owned(),
+            kind,
+            klang_managed: false,
+            gain_db: db(gain),
+            muted: false,
+            channels,
+            dsp_chain: Vec::new(),
+        }
+    }
+
+    pub(super) fn nodes() -> Vec<NodeInfo> {
+        use NodeKind::{Sink, Source, StreamIn, StreamOut};
+        let mut speakers = node(3, "alsa_output.pci-analog", "Speakers", Sink, 2, -4.0);
+        speakers.muted = true;
+        vec![
+            node(1, "alsa_output.usb-sennheiser", "Headphones", Sink, 2, 0.0),
+            speakers,
+            node(2, "alsa_input.usb-shure-mv7", "Shure MV7", Source, 1, 0.0),
+            node(4, "alsa_input.pci-line-in", "Line In", Source, 2, -6.0),
+            node(10, "Firefox", "Firefox", StreamOut, 2, 0.0),
+            node(12, "Steam", "Steam", StreamOut, 2, 0.0),
+            node(11, "Discord", "Discord", StreamOut, 2, 0.0),
+            node(13, "Spotify", "Spotify", StreamOut, 2, 0.0),
+            node(16, "Chromium", "Chromium", StreamOut, 2, 0.0),
+            node(14, "Discord.capture", "Discord (voice)", StreamIn, 1, 0.0),
+            node(15, "OBS.capture", "OBS Studio", StreamIn, 2, 0.0),
+        ]
+    }
+
+    /// Ports for every demo node: `id * 10 + n`, inputs first, then outputs.
+    pub(super) fn ports(state: &UiState) -> Vec<PortInfo> {
+        let mut out = Vec::new();
+        let mut add = |node: NodeId, prefix: &str, direction: PortDirection, channels: u16| {
+            let names: &[&str] = if channels == 1 {
+                &["MONO"]
+            } else {
+                &["FL", "FR"]
+            };
+            let base = if direction == PortDirection::Input {
+                0
+            } else {
+                4
+            };
+            for (offset, ch) in (0_u32..).zip(names) {
+                out.push(PortInfo {
+                    id: PortId(node.0 * 10 + base + offset),
+                    node_id: node,
+                    name: format!("{prefix}_{ch}"),
+                    direction,
+                    channel: Some((*ch).to_owned()),
+                });
+            }
+        };
+        for v in &state.virtual_nodes {
+            let Some(id) = v.node_id else { continue };
+            match v.kind {
+                VirtualNodeKind::Sink => {
+                    add(id, "playback", PortDirection::Input, v.channels);
+                    add(id, "monitor", PortDirection::Output, v.channels);
+                }
+                VirtualNodeKind::Source => {
+                    add(id, "input", PortDirection::Input, v.channels);
+                    add(id, "capture", PortDirection::Output, v.channels);
+                }
+            }
+        }
+        for n in &state.nodes {
+            match n.kind {
+                NodeKind::Sink | NodeKind::VirtualSink => {
+                    add(n.id, "playback", PortDirection::Input, n.channels);
+                }
+                NodeKind::Source | NodeKind::VirtualSource => {
+                    add(n.id, "capture", PortDirection::Output, n.channels);
+                }
+                NodeKind::StreamOut => add(n.id, "output", PortDirection::Output, n.channels),
+                NodeKind::StreamIn => add(n.id, "input", PortDirection::Input, n.channels),
+            }
+        }
+        out
+    }
+
+    /// Channel-matched links between demo nodes (mono outputs fan out to every input).
+    pub(super) fn links(ports: &[PortInfo]) -> Vec<LinkInfo> {
+        let pairs: [(u32, u32); 13] = [
+            (10, 101),
+            (12, 101),
+            (11, 102),
+            (13, 103),
+            (101, 1),
+            (102, 1),
+            (103, 1),
+            (103, 3),
+            (2, 104),
+            (104, 14),
+            (104, 15),
+            (102, 15),
+            (101, 15),
+        ];
+        let side = |node: u32, dir: PortDirection| -> Vec<&PortInfo> {
+            ports
+                .iter()
+                .filter(|p| p.node_id.0 == node && p.direction == dir)
+                .collect()
+        };
+        let mut links = Vec::new();
+        let mut next_id = 1_000_u32;
+        for (from, to) in pairs {
+            let outs = side(from, PortDirection::Output);
+            let ins = side(to, PortDirection::Input);
+            for (i, input) in ins.iter().enumerate() {
+                let output = if outs.len() == 1 {
+                    outs.first()
+                } else {
+                    outs.get(i)
+                };
+                if let Some(output) = output {
+                    links.push(LinkInfo {
+                        id: LinkId(next_id),
+                        output_node: output.node_id,
+                        output_port: output.id,
+                        input_node: input.node_id,
+                        input_port: input.id,
+                    });
+                    next_id += 1;
+                }
+            }
+        }
+        links
+    }
+
+    pub(super) fn apps() -> Vec<AppStreamInfo> {
+        let app = |id: u32, name: &str, bin: &str, target: Option<(u32, &str)>| AppStreamInfo {
+            node_id: NodeId(id),
+            app_name: name.to_owned(),
+            binary: Some(bin.to_owned()),
+            media_role: None,
+            target_node_id: target.map(|t| NodeId(t.0)),
+            target_virtual_id: target.map(|t| t.1.to_owned()),
+        };
+        vec![
+            app(10, "Firefox", "firefox", Some((101, "desktop"))),
+            app(12, "Steam", "steam", Some((101, "desktop"))),
+            app(11, "Discord", "discord", Some((102, "comms"))),
+            app(13, "Spotify", "spotify", Some((103, "music"))),
+            app(16, "Chromium", "chromium", None),
+        ]
+    }
+
+    pub(super) fn rules() -> Vec<RoutingRule> {
+        use klang_protocol::RuleMatchField;
+        vec![
+            RoutingRule {
+                id: "r1".to_owned(),
+                match_field: RuleMatchField::AppName,
+                pattern: "Discord".to_owned(),
+                target: "comms".to_owned(),
+            },
+            RoutingRule {
+                id: "r2".to_owned(),
+                match_field: RuleMatchField::AppName,
+                pattern: "Spotify".to_owned(),
+                target: "music".to_owned(),
+            },
+        ]
+    }
+
+    pub(super) fn meters() -> HashMap<NodeId, MeterRecord> {
+        let m = |id: u32, pl: f32, pr: f32, gr: f32| {
+            (
+                NodeId(id),
+                MeterRecord {
+                    node_id: NodeId(id),
+                    peak_l_db: pl,
+                    peak_r_db: pr,
+                    rms_l_db: pl - 9.0,
+                    rms_r_db: pr - 9.0,
+                    gr_db: gr,
+                },
+            )
+        };
+        [
+            m(101, -8.2, -9.4, 0.0),
+            m(102, -14.0, -14.5, -3.2),
+            m(103, -11.0, -11.6, 0.0),
+            m(104, -10.5, -10.5, -1.5),
+            m(1, -7.5, -8.0, 0.0),
+            m(2, -12.0, -12.0, 0.0),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    pub(super) fn fft_bins() -> Vec<f32> {
+        (0_u16..96)
+            .map(|i| {
+                let x = f32::from(i) / 96.0;
+                let tilt = -20.0 - 30.0 * x;
+                let bump = 10.0 * (-((x - 0.28) * 7.0).powi(2)).exp();
+                tilt + bump + 3.0 * (f32::from(i) * 1.7).sin()
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_links_are_channel_matched_and_reference_real_ports() {
+        let state = UiState::demo_console();
+        let port_ids: HashSet<PortId> = state.ports.iter().map(|p| p.id).collect();
+        assert_ne!(state.links.len(), 0);
+        for l in &state.links {
+            assert!(port_ids.contains(&l.output_port), "{l:?}");
+            assert!(port_ids.contains(&l.input_port), "{l:?}");
+        }
+        // Mono mic fans out to both channels of the virtual Mic source.
+        assert_eq!(
+            state
+                .links
+                .iter()
+                .filter(|l| l.output_node == NodeId(2) && l.input_node == NodeId(104))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn hardware_devices_get_short_labels_in_order() {
+        let state = UiState::demo_console();
+        let outs = state.hardware_outputs();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].short, "A1");
+        assert_eq!(outs[1].node.label, "Speakers");
+        assert_eq!(state.hardware_inputs()[0].short, "I1");
+    }
+
+    #[test]
+    fn optimistic_updates_apply_gain_pan_and_effect_edits() {
+        let mut state = UiState::demo_console();
+        state.push_command(UiCommand::SetGain {
+            target: "music".to_owned(),
+            gain_db: -12.0,
+        });
+        state.push_command(UiCommand::SetPan {
+            target: "music".to_owned(),
+            pan: 0.5,
+        });
+        state.push_command(UiCommand::UpdateEffect {
+            target: "comms".to_owned(),
+            slot_id: "comp-1".to_owned(),
+            effect: DspEffectParams::Limiter {
+                ceiling_db: Decibels::ZERO,
+                release_ms: 10.0,
+            },
+        });
+        let music = state
+            .virtual_nodes
+            .iter()
+            .find(|v| v.id == "music")
+            .unwrap();
+        assert!((music.gain_db.get() + 12.0).abs() < 1e-6);
+        assert!((music.pan.get() - 0.5).abs() < 1e-6);
+        let comms = state
+            .virtual_nodes
+            .iter()
+            .find(|v| v.id == "comms")
+            .unwrap();
+        assert!(matches!(
+            comms.dsp_chain[0].effect,
+            DspEffectParams::Limiter { .. }
+        ));
+        assert_eq!(state.drain_commands().len(), 3);
+    }
+
+    #[test]
+    fn selecting_another_strip_resets_drawer_slot() {
+        let mut state = UiState::demo_console();
+        state.select_virtual_for_dsp("mic");
+        state.selected_dsp_slot = 3;
+        state.select_virtual("desktop");
+        assert_eq!(state.selected_dsp_slot, 0);
+        assert!(state.dsp_drawer_open);
+        assert_eq!(state.fft_node_id, Some(NodeId(101)));
     }
 }

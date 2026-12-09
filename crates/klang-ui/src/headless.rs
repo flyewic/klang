@@ -8,7 +8,7 @@ use cpui::{Context, Offscreen, Theme};
 use serde::Serialize;
 
 use crate::shell::KlangApp;
-use crate::state::{ActiveView, StripDensity, UiState};
+use crate::state::{ActiveView, PortGrouping, StripDensity, UiState};
 use crate::theme::{ThemeMode, theme_for_mode};
 use crate::{Result, UiError};
 
@@ -22,10 +22,17 @@ pub type SceneFn = fn(&mut UiState);
 pub const SCENES: &[(&str, SceneFn)] = &[
     ("mixer", |s| {
         *s = UiState::demo_console();
+        s.select_virtual("desktop");
     }),
     ("mixer-dsp", |s| {
         *s = UiState::demo_console();
-        s.select_virtual_for_dsp("desktop");
+        s.select_virtual_for_dsp("mic");
+        s.selected_dsp_slot = 2;
+        s.selected_eq_band = 2;
+    }),
+    ("mixer-comp", |s| {
+        *s = UiState::demo_console();
+        s.select_virtual_for_dsp("comms");
     }),
     ("mixer-compact", |s| {
         *s = UiState::demo_console();
@@ -35,9 +42,18 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.density = StripDensity::Broadcast;
     }),
+    ("mixer-empty", |s| {
+        *s = UiState::demo_console();
+        s.virtual_nodes.clear();
+    }),
     ("patchbay", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Patchbay;
+    }),
+    ("patchbay-bundled", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.patchbay.grouping = PortGrouping::Bundled;
     }),
     ("settings", |s| {
         *s = UiState::demo_console();
