@@ -1563,7 +1563,7 @@
         "description": "Discovered ALSA MIDI input port.",
         "properties": {
           "enabled": {
-            "description": "Whether `klangd` is currently listening to this port.",
+            "description": "Whether the MIDI service (`klang-control`) is currently listening to this port.",
             "type": "boolean"
           },
           "id": {
@@ -1609,7 +1609,7 @@
         "description": "Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs.",
         "properties": {
           "available": {
-            "description": "Whether the ALSA MIDI sequencer is available in this `klangd` instance.",
+            "description": "Whether the ALSA MIDI sequencer is available in the MIDI service (`klang-control`).",
             "type": "boolean"
           },
           "bindings": {
@@ -3591,7 +3591,7 @@
           "type": "array"
         }
       },
-      "summary": "Inspect the ordered inline DSP chain on a Klang-managed node.",
+      "summary": "Inspect the ordered inline DSP chain on a virtual node or hardware device (device FX).",
       "tags": [
         {
           "name": "dsp"

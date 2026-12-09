@@ -1,17 +1,18 @@
-//! Settings cards for moving configuration in and out of Klang: settings bundles, single
-//! profiles, and EasyEffects migration; plus the report dialog every import ends in.
+//! Settings cards for moving configuration in and out of Klang: new profiles, settings bundles,
+//! single profiles, and EasyEffects migration; plus the report dialog every import ends in.
 
 use cpui::{FileDialog, IconName, Theme, Ui};
 use klang_protocol::{
-    EasyEffectsDirection, EasyEffectsDiscoveryResult, MigrateEasyEffectsParams, SettingsImportMode,
-    VirtualNodeKind,
+    CreateProfileParams, EasyEffectsDirection, EasyEffectsDiscoveryResult,
+    MigrateEasyEffectsParams, SettingsImportMode, VirtualNodeKind,
 };
 
 use crate::settings::{card, setting_row};
 use crate::state::{Fetch, UiState};
 use crate::transfer::{
-    ChainEdit, DEFAULT_EASYEFFECTS_PROFILE, ProfileImportDraft, ReportTone, TransferCommand,
-    TransferOp, count, direction_label, display_path, profile_name_from_path, slug,
+    ChainEdit, DEFAULT_EASYEFFECTS_PROFILE, NewProfileName, ProfileCreateDraft, ProfileImportDraft,
+    ReportTone, TransferCommand, TransferOp, count, direction_label, display_path,
+    new_profile_name, profile_name_from_path, slug,
 };
 use crate::widgets::hline;
 
@@ -20,8 +21,135 @@ const SETTINGS_IMPORT: &str = "settings-import";
 const REPLACE_CONFIRM: &str = "settings-replace-confirm";
 const PROFILE_IMPORT_FILE: &str = "profile-import-file";
 const PROFILE_IMPORT_DIALOG: &str = "profile-import";
+const PROFILE_CREATE_DIALOG: &str = "profile-create";
 const EASYEFFECTS_FOLDER: &str = "easyeffects-folder";
 const REPORT_DIALOG: &str = "transfer-report";
+
+/// A row of the Profiles card: name a new profile, copied from the current setup or empty.
+pub(crate) fn render_profile_create(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let busy = state.transfer.busy();
+    setting_row(
+        theme,
+        ui,
+        "New profile",
+        "Save the current setup under a new name, or start from an empty one.",
+        |ui| {
+            if state.transfer.is_pending(TransferOp::CreateProfile) {
+                ui.spinner().size(12);
+            }
+            if ui
+                .button("New profile")
+                .icon(IconName::Plus)
+                .small()
+                .outline()
+                .disabled(busy || !state.connected)
+                .clicked()
+            {
+                state.transfer.create_draft = Some(ProfileCreateDraft::default());
+            }
+        },
+    );
+    render_profile_create_dialog(state, theme, ui);
+}
+
+fn render_profile_create_dialog(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    // Borrowed in place: the radio group is told apart by where `copy_current` lives.
+    let busy = state.transfer.busy();
+    let connected = state.connected;
+    let profiles = &state.profiles;
+    let Some(draft) = state.transfer.create_draft.as_mut() else {
+        return;
+    };
+    if !draft.opened {
+        draft.opened = true;
+        ui.open_dialog(PROFILE_CREATE_DIALOG);
+    }
+    let mut submit = false;
+    let mut cancel = false;
+    ui.dialog(PROFILE_CREATE_DIALOG)
+        .title("New profile")
+        .children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("Name").text_size(12).text_color(theme.foreground);
+                    let resp = ui
+                        .text_input(&mut draft.name)
+                        .w_fill()
+                        .autofocus()
+                        .max_length(64)
+                        .placeholder("late-night")
+                        .aria_label("Profile name")
+                        .response();
+                    submit |= resp.submitted();
+                    match new_profile_name(&draft.name, profiles) {
+                        NewProfileName::Taken(name) => {
+                            ui.alert(format!("A profile named “{name}” already exists."))
+                                .danger();
+                        }
+                        NewProfileName::Free(name) if name != draft.name.trim() => {
+                            ui.text(format!("Saved as “{name}”"))
+                                .text_size(11)
+                                .text_color(theme.muted_foreground);
+                        }
+                        NewProfileName::Free(_) | NewProfileName::Empty => {}
+                    }
+                });
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("Start from")
+                        .text_size(12)
+                        .text_color(theme.foreground);
+                    ui.radio(&mut draft.copy_current, true, "Copy current setup");
+                    ui.radio(&mut draft.copy_current, false, "Start empty");
+                    let hint = match (draft.copy_current, draft.load) {
+                        (true, _) => "Channels, routing, and effects as they are now.",
+                        (false, true) => {
+                            "No channels or effects. Activating it clears the live setup."
+                        }
+                        (false, false) => "No channels or effects.",
+                    };
+                    ui.text(hint)
+                        .text_size(11)
+                        .text_color(theme.muted_foreground);
+                });
+                ui.switch(&mut draft.load, "Activate after creating")
+                    .aria_label("Activate after creating");
+                let ready = connected
+                    && !busy
+                    && matches!(
+                        new_profile_name(&draft.name, profiles),
+                        NewProfileName::Free(_)
+                    );
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui.button("Cancel").ghost().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Create").primary().disabled(!ready).clicked() {
+                        submit = true;
+                    }
+                });
+            });
+        });
+    let name = new_profile_name(&draft.name, profiles);
+    if submit
+        && connected
+        && !busy
+        && let NewProfileName::Free(name) = name
+    {
+        let cmd = TransferCommand::CreateProfile(CreateProfileParams {
+            name,
+            copy_current: draft.copy_current,
+            load: draft.load,
+        });
+        state.transfer.create_draft = None;
+        ui.close_dialog(PROFILE_CREATE_DIALOG);
+        state.start_transfer(cmd);
+    } else if cancel || !ui.is_dialog_open(PROFILE_CREATE_DIALOG) {
+        // Cancelled, or closed with Escape or a click outside. (`children` also answers `None`
+        // on the frame the dialog opens, before it has faded in.)
+        state.transfer.create_draft = None;
+        ui.close_dialog(PROFILE_CREATE_DIALOG);
+    }
+}
 
 /// The last row of the Profiles card: import a profile file under a name of your choice.
 pub(crate) fn render_profile_import(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
@@ -40,7 +168,7 @@ pub(crate) fn render_profile_import(state: &mut UiState, theme: &Theme, ui: &mut
                 .icon(IconName::Download)
                 .small()
                 .outline()
-                .disabled(busy)
+                .disabled(busy || !state.connected)
                 .clicked()
             {
                 ui.show_file_dialog(
@@ -69,8 +197,7 @@ fn render_profile_import_dialog(state: &mut UiState, theme: &Theme, ui: &mut Ui<
     };
     let mut submit = false;
     let mut cancel = false;
-    let open = ui
-        .dialog(PROFILE_IMPORT_DIALOG)
+    ui.dialog(PROFILE_IMPORT_DIALOG)
         .title("Import profile")
         .children(|ui| {
             ui.column().w(380).gap(12).children(|ui| {
@@ -108,19 +235,15 @@ fn render_profile_import_dialog(state: &mut UiState, theme: &Theme, ui: &mut Ui<
                         cancel = true;
                     }
                     let label = if clash { "Replace" } else { "Import" };
-                    if ui
-                        .button(label)
-                        .primary()
-                        .disabled(name.is_empty())
-                        .clicked()
-                    {
+                    let ready = state.connected && !state.transfer.busy() && !name.is_empty();
+                    if ui.button(label).primary().disabled(!ready).clicked() {
                         submit = true;
                     }
                 });
             });
         });
     let name = slug(&draft.name);
-    if submit && !name.is_empty() {
+    if submit && state.connected && !state.transfer.busy() && !name.is_empty() {
         state.transfer.profile_draft = None;
         ui.close_dialog(PROFILE_IMPORT_DIALOG);
         state.start_transfer(TransferCommand::ImportProfile {
@@ -128,8 +251,9 @@ fn render_profile_import_dialog(state: &mut UiState, theme: &Theme, ui: &mut Ui<
             name,
             load: draft.load,
         });
-    } else if cancel || open.is_none() {
-        // Cancelled, or closed with Escape or a click outside.
+    } else if cancel || !ui.is_dialog_open(PROFILE_IMPORT_DIALOG) {
+        // Cancelled, or closed with Escape or a click outside. (`children` also answers `None`
+        // on the frame the dialog opens, before it has faded in.)
         state.transfer.profile_draft = None;
         ui.close_dialog(PROFILE_IMPORT_DIALOG);
     } else {
@@ -200,7 +324,7 @@ pub(crate) fn render_backup(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>)
                 .icon(IconName::Download)
                 .small()
                 .outline()
-                .disabled(busy)
+                .disabled(busy || !state.connected)
                 .clicked()
             {
                 ui.show_file_dialog(

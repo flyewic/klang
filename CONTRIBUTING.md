@@ -22,15 +22,15 @@ Install the Rust toolchain (via `rustup`, which automatically picks up `rust-too
 
 - **Arch Linux:**
   ```sh
-  sudo pacman -S pipewire clang pkgconf alsa-lib libxkbcommon wayland
+  sudo pacman -S pipewire clang pkgconf lilv alsa-lib libxkbcommon wayland
   ```
 - **Fedora:**
   ```sh
-  sudo dnf install pipewire-devel clang-devel pkg-config alsa-lib-devel libxkbcommon-devel wayland-devel
+  sudo dnf install pipewire-devel clang-devel pkg-config lilv-devel alsa-lib-devel libxkbcommon-devel wayland-devel
   ```
 - **Debian / Ubuntu:**
   ```sh
-  sudo apt install libpipewire-0.3-dev libclang-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev
+  sudo apt install libpipewire-0.3-dev libclang-dev pkg-config liblilv-dev libasound2-dev libxkbcommon-dev libwayland-dev
   ```
 
 Optional developer tools (`just`, `cargo-nextest`, `cargo-deny`, `cargo-shear`) can be installed via `cargo install` or `mise install`.
@@ -43,11 +43,12 @@ Before writing code, read [docs/architecture.md](docs/architecture.md) and [docs
 
 Klang enforces strict inward crate dependencies via `cargo xtask deps`:
 
-1. **Core** (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) — zero dependencies on each other or on upper layers.
-2. **Client** (`klang-client`) — depends only on `klang-protocol`.
-3. **Engine** (`klang-engine`) — depends only on `Core` crates. Must remain 100% headless and testable via `MockPipeWire` without a running PipeWire daemon.
-4. **Ui** (`klang-ui`) — depends only on `klang-protocol` and `cpui`.
-5. **Apps** (`apps/klangd`, `apps/klang`, `apps/klang-gui`, `apps/klang-control`) — thin binary entrypoints wiring crates together.
+1. **Core** (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`): zero dependencies on each other or on upper layers.
+2. **Client** (`klang-client`): depends only on `klang-protocol`.
+3. **Effects** (`klang-effects`, `klang-plugin-host`): depend only on `klang-dsp`.
+4. **Engine** (`klang-engine`): depends only on `Core` and `Effects` crates. Must remain 100% headless and testable via `MockPipeWire` without a running PipeWire daemon.
+5. **Ui** (`klang-ui`): depends only on `klang-protocol`, `klang-dsp`, and `cpui`.
+6. **Apps** (`apps/klangd`, `apps/klang`, `apps/klang-gui`, `apps/klang-control`): thin binary entrypoints wiring crates together.
 
 ### Real-Time Audio Rules (`klang-dsp` & `klang-pw`)
 
@@ -86,9 +87,11 @@ Run the full CI gate locally before opening a PR:
 just check
 ```
 
-This runs:
+This runs `cargo xtask check`:
 - `cargo fmt --all -- --check`
 - `cargo xtask deps` (crate layering verification)
+- `cargo xtask lint` (repo conventions and protocol/doc sync)
+- `cargo xtask schema --check` (OpenRPC and API reference parity)
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo nextest run --workspace` (all unit & mock PipeWire integration tests)
 - `cargo shear` (unused dependency check)
