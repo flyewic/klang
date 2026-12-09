@@ -38,7 +38,7 @@ struct SnapshotBundle {
     snapshot: Box<DaemonSnapshot>,
     history: Vec<HistoryEntry>,
     ports: Vec<PortInfo>,
-    /// `None` when `klangd` does not answer `midi.state` (older daemon or MIDI disabled).
+    /// `None` when `midi.state` is unavailable (e.g. `klang-control` is not running).
     midi: Option<MidiState>,
 }
 

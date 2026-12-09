@@ -372,7 +372,7 @@ Enable, disable, or set per-send gain from a strip to an output bus.
 
 ### `dsp.get_chain`
 
-Inspect the ordered inline DSP chain on a Klang-managed node.
+Inspect the ordered inline DSP chain on a virtual node or hardware device (device FX).
 
 **Parameters:**
 
@@ -1654,7 +1654,7 @@ Discovered ALSA MIDI input port.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `enabled` | `boolean` | yes | Whether `klangd` is currently listening to this port. |
+| `enabled` | `boolean` | yes | Whether the MIDI service (`klang-control`) is currently listening to this port. |
 | `id` | `string` | yes | Port address identifier (e.g. `"20:0"`). |
 | `name` | `string` | yes | Human-readable port display name (e.g. `"SZ-MINICONTROL MIDI 1"`). |
 
@@ -1674,7 +1674,7 @@ Complete live MIDI subsystem snapshot returned by `midi.state` and mutation RPCs
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `available` | `boolean` | yes | Whether the ALSA MIDI sequencer is available in this `klangd` instance. |
+| `available` | `boolean` | yes | Whether the ALSA MIDI sequencer is available in the MIDI service (`klang-control`). |
 | `bindings` | array&lt;[`MidiBinding`](#type-midibinding)&gt; | no | Configured MIDI bindings. |
 | `idle_deadband` | `uint8` (`0..=255`) | yes | Idle ADC jitter deadband in 7-bit MIDI ticks (`0..=16`). |
 | `last_input` | [`MidiInputSummary`](#type-midiinputsummary) \| `null` | no | Most recent incoming MIDI message observed on an enabled port. |

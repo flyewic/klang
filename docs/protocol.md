@@ -42,7 +42,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 ```
 
 - **Semantic protocol versioning:** `major.minor`. Breaking changes increment `major`; additive methods/fields increment `minor`.
-- **Capability flags:** Daemons advertise only the capabilities they support (`0.1.0` advertises `pipewire.live` and `history.undo`; `0.2.0` adds `dsp.inline` and `telemetry.v1`).
+- **Capability flags:** `klangd` advertises its built-in capabilities (`history.undo`, `telemetry.v1`, and `pipewire.live` when connected to a live PipeWire daemon) merged with capability flags from live external services registered via `services.register` (for example, `midi.v1` while `klang-control` is connected).
 - **`source` attribution:** Clients declare their `source` (`cli`, `agent`, `gui`, `control`, `script`) so undo history and audit logs record who made each change.
 
 ---
@@ -108,7 +108,7 @@ Built cleanly on top of virtual/hardware nodes:
 
 | Method | Description |
 |---|---|
-| `dsp.get_chain` | Inspect the ordered DSP chain on a Klang-managed node. |
+| `dsp.get_chain` | Inspect the ordered DSP chain on a virtual node or hardware device (device FX). |
 | `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `external`). |
 | `dsp.update_effect` | Update parameters of a specific effect slot (live lock-free RT update). |
 | `dsp.set_bypass` | Bypass/enable a single effect slot or the entire node chain. |
@@ -194,7 +194,7 @@ The `midi.*` namespace is served by `klang-control` via `services.register` (nam
 
 ### 13. `services.*`: Dynamic Service Broker & RPC Proxying
 
-External services (such as `klang-control` or Tier 1 integration plugins) can claim a non-reserved RPC namespace on `klangd`'s `control.sock`. `klangd` proxies incoming `<namespace>.*` requests over the registering service's bidirectional socket connection, advertises its capabilities in `system.hello`, and cleans up automatically on EOF or TTL lease expiry.
+External services (such as `klang-control` or Tier 1 integration plugins) can claim a non-reserved RPC namespace on `klangd`'s `control.sock`. `klangd` proxies incoming `<namespace>.*` requests over the registering service's bidirectional socket connection, merges its advertised capabilities into `system.hello`, emits `EventTopic::Services` deltas on register/unregister/expiry, and cleans up automatically on EOF or TTL lease expiry. Built-in namespaces (`system`, `graph`, `virtual`, `route`, `mixer`, `dsp`, `profile`, `history`, `events`, `plugins`, `scripts`, `services`, `config`) are reserved and cannot be claimed.
 
 | Method | Description |
 |---|---|
