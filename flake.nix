@@ -261,6 +261,7 @@
           runtimeLibs = with pkgs; [
             pipewire
             alsa-lib
+            stdenv.cc.cc.lib
             libxkbcommon
             wayland
             libx11
