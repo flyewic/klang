@@ -117,7 +117,7 @@ External DSP plugins integrate behind `klang_dsp::AudioEffect`:
 
 - **Embedded JS sandbox for integrations:** A sandboxed JS engine still lacks raw HID, MIDI, serial, OSC, and socket access unless `klangd` manually binds every OS API, while adding a heavy parser and C runtime build to the daemon. Out-of-process socket plugins solve external integrations cleanly in any language.
 - **WASM Component Model / WIT for integrations:** Strong sandboxing, but WASI does not expose Linux hardware interfaces (`hidraw`, ALSA rawmidi, serial, D-Bus) without custom host interfaces. The engineering and maintenance cost is disproportionate when Unix-domain socket processes already give full OS isolation and multi-language support.
-- **Rhai for in-daemon scripts:** Pure Rust and convenient for tiny expressions, but slower than Luau/LuaJIT, unfamiliar to Linux audio users, and lacking mature LSP/editor tooling.
+- **Rhai for in-daemon scripts:** Pure Rust and convenient for tiny expressions, but slower than Luau, unfamiliar to Linux audio users, and lacking mature LSP/editor tooling.
 - **Scripting inside the RT audio callback:** Any GC pause or allocator hit inside `pw_filter` produces audible XRUNs.
 
 ---

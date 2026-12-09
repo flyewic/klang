@@ -116,7 +116,7 @@ Built cleanly on top of virtual/hardware nodes:
 | `dsp.remove_effect` | Remove an effect slot. |
 | `dsp.import_autoeq` | Parse and apply an AutoEQ / EqualizerAPO `.txt` filter file to a node's Parametric EQ. |
 | `dsp.export_autoeq` | Export a node's Parametric EQ to AutoEQ `.txt` format. |
-| `dsp.presets.list` / `load` / `save` | Manage reusable per-effect TOML presets. |
+| `dsp.presets.list` / `dsp.presets.load` / `dsp.presets.save` | Manage reusable per-effect TOML presets. |
 | `dsp.plugins.list` | Discover installed native CLAP and LV2 DSP plugins (`DspPluginInfo[]`). |
 
 ### 7. `profile.*` — Topology Profiles

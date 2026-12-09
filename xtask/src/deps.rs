@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::{DependencyKind, MetadataCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
@@ -84,6 +84,17 @@ pub(crate) fn run() -> Result<()> {
             continue;
         };
         for dep in &package.dependencies {
+            if matches!(
+                from,
+                Layer::Core | Layer::Client | Layer::Effects | Layer::Engine | Layer::Ui
+            ) && dep.kind == DependencyKind::Normal
+                && dep.name == "anyhow"
+            {
+                problems.push(format!(
+                    "{} ({from:?}) is a library crate and must use `thiserror`, not `anyhow`",
+                    package.name
+                ));
+            }
             if let Some(&to) = layers.get(dep.name.as_str())
                 && !allowed(from, to)
             {
@@ -107,6 +118,15 @@ pub(crate) fn run() -> Result<()> {
             {
                 problems.push(format!(
                     "{} (Effects) may only depend on klang-dsp, not {}",
+                    package.name, dep.name
+                ));
+            }
+            if from == Layer::Ui
+                && !matches!(dep.name.as_str(), "klang-protocol" | "klang-dsp")
+                && layers.contains_key(dep.name.as_str())
+            {
+                problems.push(format!(
+                    "{} (Ui) may only depend on klang-protocol and klang-dsp, not {}",
                     package.name, dep.name
                 ));
             }
