@@ -62,7 +62,11 @@
         let
           lib = pkgs.lib;
           craneLib = (crane.mkLib pkgs).overrideToolchain mkBuildRustToolchain;
-          src = craneLib.cleanCargoSource ./.;
+          luauFilter = path: _type: lib.hasSuffix ".luau" path;
+          src = lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type: (luauFilter path type) || (craneLib.filterCargoSources path type);
+          };
 
           pipewireNativeBuildInputs = with pkgs; [
             pkg-config
@@ -73,9 +77,11 @@
           pipewireBuildInputs = with pkgs; [
             pipewire
             lilv
+            serd
           ];
 
           guiRuntimeLibs = with pkgs; [
+            fontconfig
             libxkbcommon
             wayland
             libx11
@@ -262,8 +268,10 @@
           runtimeLibs = with pkgs; [
             pipewire
             lilv
+            serd
             alsa-lib
             stdenv.cc.cc.lib
+            fontconfig
             libxkbcommon
             wayland
             libx11
@@ -281,6 +289,7 @@
               pkg-config
               clang
               llvmPackages.libclang
+              rustPlatform.bindgenHook
               just
               cargo-nextest
               cargo-deny
