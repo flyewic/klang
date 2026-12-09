@@ -568,3 +568,191 @@ fn dsp_presets_reject_mismatch_nan_and_work_in_batch() {
     );
     assert!(matches!(batch_res.response.outcome, RpcOutcome::Result(_)));
 }
+
+#[derive(Debug)]
+struct GainPluginProcessor {
+    gain: f32,
+}
+
+impl klang_dsp::ExternalAudioProcessor for GainPluginProcessor {
+    fn prepare(&mut self, _sample_rate_hz: f32, _max_block_size: usize) {}
+    fn reset(&mut self) {}
+    fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        for s in left.iter_mut().chain(right.iter_mut()) {
+            *s *= self.gain;
+        }
+        true
+    }
+    fn set_parameter(&mut self, id: &str, value: f32) -> bool {
+        if id == "gain" {
+            self.gain = value;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MockPluginHost {
+    instantiations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl klang_dsp::ExternalPluginHost for MockPluginHost {
+    fn discover(&self) -> Vec<klang_dsp::ExternalPluginDescriptor> {
+        vec![klang_dsp::ExternalPluginDescriptor {
+            id: "com.klang.test.gain".to_owned(),
+            name: "Test Gain".to_owned(),
+            format: klang_dsp::ExternalPluginFormat::Clap,
+            bundle_path: std::path::PathBuf::from("/usr/lib/clap/test-gain.clap"),
+            vendor: Some("Klang".to_owned()),
+            version: Some("1.0".to_owned()),
+        }]
+    }
+
+    fn inspect_params(
+        &self,
+        format: klang_dsp::ExternalPluginFormat,
+        plugin_id: &str,
+    ) -> Result<Vec<klang_dsp::ExternalParamDescriptor>, klang_dsp::ExternalPluginError> {
+        if format == klang_dsp::ExternalPluginFormat::Clap && plugin_id == "com.klang.test.gain" {
+            Ok(vec![klang_dsp::ExternalParamDescriptor {
+                id: "gain".to_owned(),
+                name: "Gain".to_owned(),
+                min: 0.0,
+                max: 2.0,
+                default: 1.0,
+                current: 1.0,
+                is_toggle: false,
+                is_stepped: false,
+                unit: None,
+            }])
+        } else {
+            Err(klang_dsp::ExternalPluginError::NotFound(format!(
+                "plugin not found: {plugin_id}"
+            )))
+        }
+    }
+
+    fn instantiate(
+        &self,
+        state: &klang_dsp::ExternalPluginState,
+        _sample_rate_hz: f32,
+        _max_block_size: usize,
+    ) -> Result<Box<dyn klang_dsp::ExternalAudioProcessor>, klang_dsp::ExternalPluginError> {
+        self.instantiations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gain = state.parameters.get("gain").copied().unwrap_or(1.0);
+        Ok(Box::new(GainPluginProcessor { gain }))
+    }
+}
+
+#[test]
+fn external_plugin_host_discovery_params_and_in_place_updates() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use klang_config::ConfigStore;
+    use klang_protocol::{
+        AddEffectParams, DspPluginFormat, DspPluginInfo, DspPluginParamInfo, UpdateEffectParams,
+        VirtualNodeInfo,
+    };
+    use klang_pw::MockPipeWire;
+
+    use crate::KlangEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let instantiations = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(MockPluginHost {
+        instantiations: Arc::clone(&instantiations),
+    });
+    let mut engine = KlangEngine::with_plugin_host(
+        Box::new(MockPipeWire::seeded_desktop()),
+        ConfigStore::new(dir.path()),
+        host,
+    );
+
+    let listed: Vec<DspPluginInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PLUGINS_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "com.klang.test.gain");
+
+    let params: Vec<DspPluginParamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PLUGINS_PARAMS,
+        serde_json::json!({ "format": "clap", "plugin_id": "com.klang.test.gain" }),
+    );
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].id, "gain");
+
+    let created: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::json!({ "id": "fx", "label": "FX", "kind": "sink", "channels": 2 }),
+    );
+    let node_id = created.node_id.unwrap();
+
+    let slot: DspSlot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "fx".to_owned(),
+            effect: DspEffectParams::External {
+                plugin_id: "com.klang.test.gain".to_owned(),
+                format: DspPluginFormat::Clap,
+                parameters: BTreeMap::from([("gain".to_owned(), 0.5)]),
+                state_blob_b64: None,
+            },
+            index: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(instantiations.load(Ordering::SeqCst), 1);
+
+    let (mut left, mut right) = ([1.0_f32; 64], [1.0_f32; 64]);
+    engine
+        .pump_mock_audio(node_id, &mut left, &mut right)
+        .unwrap();
+    assert!(
+        (left[63] - 0.5).abs() < 1e-4,
+        "expected 0.5, got {}",
+        left[63]
+    );
+
+    // Updating only the plugin parameter must happen in-place without re-instantiating.
+    drop(call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_UPDATE_EFFECT,
+        serde_json::to_value(UpdateEffectParams {
+            target: "fx".to_owned(),
+            slot_id: slot.slot_id,
+            effect: DspEffectParams::External {
+                plugin_id: "com.klang.test.gain".to_owned(),
+                format: DspPluginFormat::Clap,
+                parameters: BTreeMap::from([("gain".to_owned(), 0.25)]),
+                state_blob_b64: None,
+            },
+        })
+        .unwrap(),
+    ));
+    assert_eq!(instantiations.load(Ordering::SeqCst), 1);
+
+    let (mut left2, mut right2) = ([1.0_f32; 64], [1.0_f32; 64]);
+    engine
+        .pump_mock_audio(node_id, &mut left2, &mut right2)
+        .unwrap();
+    assert!(
+        (left2[63] - 0.25).abs() < 1e-4,
+        "expected 0.25, got {}",
+        left2[63]
+    );
+}

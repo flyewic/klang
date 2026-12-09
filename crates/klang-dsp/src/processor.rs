@@ -14,8 +14,48 @@ use crate::smoother::OnePoleSmoother;
 use crate::spectrum::{AudioTapConsumer, AudioTapProducer, DEFAULT_TAP_CAPACITY, audio_tap};
 use crate::{db_to_linear, sanitize_sample, sanitize_sample_rate};
 
-const COMMAND_QUEUE_CAPACITY: usize = 32;
+const COMMAND_QUEUE_CAPACITY: usize = 64;
 const TRASH_QUEUE_CAPACITY: usize = 32;
+const MAX_PARAM_KEY_BYTES: usize = 64;
+
+/// Fixed-capacity UTF-8 parameter identifier safe to send across the RT ring buffer without
+/// heap allocations or drops on the audio thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ParamKey {
+    bytes: [u8; MAX_PARAM_KEY_BYTES],
+    len: u8,
+}
+
+impl ParamKey {
+    /// Creates a [`ParamKey`] if `key` fits within [`MAX_PARAM_KEY_BYTES`] bytes.
+    pub fn new(key: &str) -> Option<Self> {
+        let src = key.as_bytes();
+        let len = u8::try_from(src.len()).ok()?;
+        if usize::from(len) > MAX_PARAM_KEY_BYTES {
+            return None;
+        }
+        let mut bytes = [0_u8; MAX_PARAM_KEY_BYTES];
+        if let Some(dst) = bytes.get_mut(..src.len()) {
+            dst.copy_from_slice(src);
+        }
+        Some(Self { bytes, len })
+    }
+
+    /// Returns the stored parameter identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        let len = usize::from(self.len).min(MAX_PARAM_KEY_BYTES);
+        self.bytes
+            .get(..len)
+            .and_then(|slice| std::str::from_utf8(slice).ok())
+            .unwrap_or("")
+    }
+}
+
+impl fmt::Debug for ParamKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ParamKey").field(&self.as_str()).finish()
+    }
+}
 
 /// Lock-free command sent from the off-RT engine thread to an RT [`DspNodeProcessor`].
 #[derive(Debug)]
@@ -29,6 +69,22 @@ pub enum DspCommand {
     SetMuted(bool),
     /// Updates the chain-wide bypass state.
     SetChainBypass(BypassState),
+    /// Updates a single slot's bypass state in-place without rebuilding the chain.
+    SetSlotBypass {
+        /// Positional index of the slot in the active [`DspChain`].
+        slot_index: usize,
+        /// Desired bypass state.
+        bypass: BypassState,
+    },
+    /// Updates a single slot's parameter in-place without rebuilding the chain.
+    SetSlotParameter {
+        /// Positional index of the slot in the active [`DspChain`].
+        slot_index: usize,
+        /// Parameter identifier.
+        key: ParamKey,
+        /// New finite parameter value.
+        value: f32,
+    },
 }
 
 /// Real-time stereo processor owned by a PipeWire filter callback or mock audio pump.
@@ -115,6 +171,19 @@ impl DspNodeProcessor {
                     self.chain_bypass = bypass;
                     self.chain.set_bypass(bypass);
                 }
+                DspCommand::SetSlotBypass { slot_index, bypass } => {
+                    self.chain.set_slot_bypass_by_index(slot_index, bypass);
+                }
+                DspCommand::SetSlotParameter {
+                    slot_index,
+                    key,
+                    value,
+                } => {
+                    if value.is_finite() {
+                        self.chain
+                            .set_slot_parameter_by_index(slot_index, key.as_str(), value);
+                    }
+                }
             }
         }
     }
@@ -156,6 +225,23 @@ impl DspNodeController {
     pub fn send(&mut self, cmd: DspCommand) -> bool {
         self.drain_trash();
         self.cmd_tx.push(cmd).is_ok()
+    }
+
+    /// Atomically queues every command in `cmds` if the RT ring has enough free slots.
+    ///
+    /// Returns `true` if all commands were queued, or `false` without pushing any if the ring
+    /// lacks capacity.
+    pub fn try_send_all(&mut self, cmds: Vec<DspCommand>) -> bool {
+        self.drain_trash();
+        if self.cmd_tx.slots() < cmds.len() {
+            return false;
+        }
+        for cmd in cmds {
+            if self.cmd_tx.push(cmd).is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns the shared wait-free atomic meter snapshot for this node.

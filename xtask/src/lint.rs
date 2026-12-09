@@ -87,12 +87,15 @@ fn find_em_dashes(label: &str, content: &str, violations: &mut Vec<String>) {
     }
 }
 
-/// `klang-pw` cannot inherit the workspace lints (`unsafe_code = "forbid"` blocks its FFI
-/// exception), so it carries a copy; this keeps the copy identical apart from that one lint.
+/// Crates with narrow FFI surfaces (`klang-pw`, `klang-plugin-host`) cannot inherit the
+/// workspace lints (`unsafe_code = "forbid"` blocks item-level `#[expect(unsafe_code)]`), so
+/// they carry a copy; this keeps every copy identical apart from that one lint.
 fn check_pw_lints_mirror_workspace(violations: &mut Vec<String>) -> Result<()> {
-    const PW_MANIFEST: &str = "crates/klang-pw/Cargo.toml";
+    const FFI_MANIFESTS: &[&str] = &[
+        "crates/klang-pw/Cargo.toml",
+        "crates/klang-plugin-host/Cargo.toml",
+    ];
     let root = fs::read_to_string("Cargo.toml").context("reading Cargo.toml")?;
-    let pw = fs::read_to_string(PW_MANIFEST).with_context(|| format!("reading {PW_MANIFEST}"))?;
     let expected: Vec<String> = lint_table_lines(&root, "[workspace.lints.")
         .into_iter()
         .map(|line| {
@@ -100,12 +103,16 @@ fn check_pw_lints_mirror_workspace(violations: &mut Vec<String>) -> Result<()> {
                 .replace(r#"unsafe_code = "forbid""#, r#"unsafe_code = "deny""#)
         })
         .collect();
-    let actual = lint_table_lines(&pw, "[lints.");
-    if expected.is_empty() || expected != actual {
-        violations.push(format!(
-            "{PW_MANIFEST} lint tables must match the root Cargo.toml's \
-             [workspace.lints.*] tables, with only unsafe_code lowered to \"deny\""
-        ));
+    for manifest in FFI_MANIFESTS {
+        let contents =
+            fs::read_to_string(manifest).with_context(|| format!("reading {manifest}"))?;
+        let actual = lint_table_lines(&contents, "[lints.");
+        if expected.is_empty() || expected != actual {
+            violations.push(format!(
+                "{manifest} lint tables must match the root Cargo.toml's \
+                 [workspace.lints.*] tables, with only unsafe_code lowered to \"deny\""
+            ));
+        }
     }
     Ok(())
 }

@@ -36,6 +36,39 @@ pub struct DspPluginInfo {
     pub version: Option<String>,
 }
 
+/// Parameters for `dsp.plugins.params`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DspPluginParamsRequest {
+    /// Native plugin format (`clap` or `lv2`).
+    pub format: DspPluginFormat,
+    /// Stable plugin identifier (CLAP ID or LV2 URI).
+    pub plugin_id: String,
+}
+
+/// Exposed parameter metadata for a Tier 3 CLAP or LV2 plugin (`dsp.plugins.params`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DspPluginParamInfo {
+    /// Stable parameter identifier (CLAP numeric ID string or LV2 control port symbol).
+    pub id: String,
+    /// Human-readable parameter label.
+    pub name: String,
+    /// Minimum allowed value.
+    pub min: f32,
+    /// Maximum allowed value.
+    pub max: f32,
+    /// Default value reported by the plugin.
+    pub default: f32,
+    /// Current value reported by the plugin.
+    pub current: f32,
+    /// Whether the parameter behaves as an on/off toggle.
+    pub is_toggle: bool,
+    /// Whether the parameter steps in integer increments.
+    pub is_stepped: bool,
+    /// Optional unit label (e.g. `"dB"`, `"Hz"`, `"ms"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
 /// Biquad filter shape for Parametric EQ bands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]

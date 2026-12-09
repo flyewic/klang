@@ -10,6 +10,7 @@ members = [
   "crates/klang-dsp",
   "crates/klang-effects",
   "crates/klang-engine",
+  "crates/klang-plugin-host",
   "crates/klang-protocol",
   "crates/klang-pw",
   "crates/klang-ui",
@@ -28,15 +29,20 @@ klang-config = { path = "crates/klang-config" }
 klang-dsp = { path = "crates/klang-dsp" }
 klang-effects = { path = "crates/klang-effects" }
 klang-engine = { path = "crates/klang-engine" }
+klang-plugin-host = { path = "crates/klang-plugin-host" }
 klang-protocol = { path = "crates/klang-protocol" }
 klang-pw = { path = "crates/klang-pw" }
 klang-ui = { path = "crates/klang-ui" }
 
 alsa = "0.12"
 anyhow = "1.0"
+base64 = "0.22"
 cargo_metadata = "0.23"
+clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "latency", "params", "state"] }
+clack-host = "0.2"
 clap = { version = "4.5", features = ["derive"] }
 cpui = { version = "0.1.4", features = ["jpeg", "webp"] }
+livi = "0.9"
 mlua = { version = "0.10", features = ["luau", "send", "serialize"] }
 nnnoiseless = { version = "0.5", default-features = false }
 pipewire = "0.10.1"

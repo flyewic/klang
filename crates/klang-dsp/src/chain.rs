@@ -129,6 +129,16 @@ impl DspChain {
         }
     }
 
+    /// Sets the bypass state of a slot by positional index (RT-safe, zero allocations).
+    pub fn set_slot_bypass_by_index(&mut self, slot_index: usize, bypass: BypassState) -> bool {
+        if let Some(slot) = self.slots.get_mut(slot_index) {
+            slot.bypass = bypass;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Updates a parameter on the slot identified by `slot_id` (RT-safe, zero allocations).
     ///
     /// Returns `true` if the slot was found and the effect accepted the parameter update.
@@ -136,6 +146,18 @@ impl DspChain {
         self.slots
             .iter_mut()
             .find(|s| s.id == slot_id)
+            .is_some_and(|slot| slot.effect.set_parameter(param_id, value))
+    }
+
+    /// Updates a parameter on the slot at `slot_index` (RT-safe, zero allocations).
+    pub fn set_slot_parameter_by_index(
+        &mut self,
+        slot_index: usize,
+        param_id: &str,
+        value: f32,
+    ) -> bool {
+        self.slots
+            .get_mut(slot_index)
             .is_some_and(|slot| slot.effect.set_parameter(param_id, value))
     }
 

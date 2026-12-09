@@ -575,6 +575,65 @@
         ],
         "type": "object"
       },
+      "DspPluginParamInfo": {
+        "description": "Exposed parameter metadata for a Tier 3 CLAP or LV2 plugin (`dsp.plugins.params`).",
+        "properties": {
+          "current": {
+            "description": "Current value reported by the plugin.",
+            "format": "float",
+            "type": "number"
+          },
+          "default": {
+            "description": "Default value reported by the plugin.",
+            "format": "float",
+            "type": "number"
+          },
+          "id": {
+            "description": "Stable parameter identifier (CLAP numeric ID string or LV2 control port symbol).",
+            "type": "string"
+          },
+          "is_stepped": {
+            "description": "Whether the parameter steps in integer increments.",
+            "type": "boolean"
+          },
+          "is_toggle": {
+            "description": "Whether the parameter behaves as an on/off toggle.",
+            "type": "boolean"
+          },
+          "max": {
+            "description": "Maximum allowed value.",
+            "format": "float",
+            "type": "number"
+          },
+          "min": {
+            "description": "Minimum allowed value.",
+            "format": "float",
+            "type": "number"
+          },
+          "name": {
+            "description": "Human-readable parameter label.",
+            "type": "string"
+          },
+          "unit": {
+            "description": "Optional unit label (e.g. `\"dB\"`, `\"Hz\"`, `\"ms\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "min",
+          "max",
+          "default",
+          "current",
+          "is_toggle",
+          "is_stepped"
+        ],
+        "type": "object"
+      },
       "DspSlot": {
         "description": "One effect slot in a node's ordered inline DSP chain.",
         "properties": {
@@ -3462,6 +3521,44 @@
         }
       },
       "summary": "List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.plugins.params",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Native plugin format (`clap` or `lv2`).",
+          "name": "format",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/DspPluginFormat"
+          }
+        },
+        {
+          "description": "Stable plugin identifier (CLAP ID or LV2 URI).",
+          "name": "plugin_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/DspPluginParamInfo"
+          },
+          "title": "Array_of_DspPluginParamInfo",
+          "type": "array"
+        }
+      },
+      "summary": "Inspect exposed parameter metadata for a Tier 3 native CLAP or LV2 DSP plugin.",
       "tags": [
         {
           "name": "dsp"

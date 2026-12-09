@@ -8,6 +8,7 @@ mod server;
 mod telemetry_server;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -94,13 +95,14 @@ async fn main() -> Result<()> {
 
     let config_root = store.root().to_path_buf();
     let midi_store = store.clone();
-    let engine = match KlangEngine::with_startup_profile(backend, store, args.profile.as_deref()) {
-        Ok(engine) => engine,
-        Err(err) => {
-            let name = args.profile.as_deref().unwrap_or("default");
-            bail!("failed to load startup profile {name:?}: {}", err.message);
-        }
-    };
+    let dsp_host: Arc<dyn klang_dsp::ExternalPluginHost> =
+        Arc::new(klang_plugin_host::NativePluginHost::new());
+    let engine = build_engine(
+        backend,
+        store,
+        args.profile.as_deref(),
+        Arc::clone(&dsp_host),
+    )?;
 
     let is_live = engine.is_live();
     let active_profile = engine.active_profile().map(str::to_owned);
@@ -153,11 +155,14 @@ async fn main() -> Result<()> {
 
     let result = server::serve_control_socket(
         &socket_path,
-        engine.clone(),
-        plugins,
-        scripts,
-        midi_host,
-        events_tx,
+        server::ConnectionCtx {
+            engine: engine.clone(),
+            plugins,
+            scripts,
+            midi: midi_host,
+            dsp_host,
+            events_tx,
+        },
         shutdown_rx,
     )
     .await;
@@ -177,6 +182,18 @@ async fn main() -> Result<()> {
         warn!(?err, "klang-engine thread panicked on shutdown");
     }
     result
+}
+
+fn build_engine(
+    backend: Box<dyn PipeWireBackend>,
+    store: ConfigStore,
+    profile: Option<&str>,
+    dsp_host: Arc<dyn klang_dsp::ExternalPluginHost>,
+) -> Result<KlangEngine> {
+    KlangEngine::with_startup_profile_and_host(backend, store, profile, dsp_host).map_err(|err| {
+        let name = profile.unwrap_or("default");
+        anyhow::anyhow!("failed to load startup profile {name:?}: {}", err.message)
+    })
 }
 
 fn resolve_config_store(cli_override: Option<PathBuf>) -> ConfigStore {

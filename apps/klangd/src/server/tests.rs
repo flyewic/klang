@@ -75,11 +75,14 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
-            engine_clone,
-            plugins,
-            scripts,
-            midi,
-            events_tx,
+            ConnectionCtx {
+                engine: engine_clone,
+                plugins,
+                scripts,
+                midi,
+                dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+                events_tx,
+            },
             shutdown_rx,
         )
         .await
@@ -175,11 +178,14 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
-            engine_one,
-            plugins_one,
-            scripts_one,
-            midi_one,
-            events_tx_one,
+            ConnectionCtx {
+                engine: engine_one,
+                plugins: plugins_one,
+                scripts: scripts_one,
+                midi: midi_one,
+                dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+                events_tx: events_tx_one,
+            },
             shutdown_rx,
         )
         .await
@@ -193,11 +199,14 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let midi_two = test_midi(dir.path(), engine_two.clone(), events_tx_two.clone());
     let second_err = serve_control_socket(
         &sock,
-        engine_two,
-        test_plugins(dir.path()),
-        test_scripts(dir.path()),
-        midi_two,
-        events_tx_two,
+        ConnectionCtx {
+            engine: engine_two,
+            plugins: test_plugins(dir.path()),
+            scripts: test_scripts(dir.path()),
+            midi: midi_two,
+            dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+            events_tx: events_tx_two,
+        },
         rx2,
     )
     .await
@@ -221,30 +230,30 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     server_task.await.unwrap();
 }
 
+fn test_ctx(dir: &Path, events_tx: broadcast::Sender<EventNotification>) -> ConnectionCtx {
+    let engine = test_engine(dir);
+    let midi = test_midi(dir, engine.clone(), events_tx.clone());
+    ConnectionCtx {
+        engine,
+        plugins: test_plugins(dir),
+        scripts: test_scripts(dir),
+        midi,
+        dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+        events_tx,
+    }
+}
+
 #[tokio::test]
 async fn subscription_rejects_invalid_jsonrpc_version() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = test_engine(dir.path());
-    let plugins = test_plugins(dir.path());
-    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
-    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+    let ctx = test_ctx(dir.path(), events_tx);
     let mut client_source = ClientSource::Script;
     let mut subscribed = HashSet::new();
 
     let bad_sub =
         br#"{"jsonrpc":"1.0","id":1,"method":"events.subscribe","params":{"topics":["virtual"]}}"#;
-    let sub_resp = process_line(
-        bad_sub,
-        &engine,
-        &plugins,
-        &scripts,
-        &midi,
-        &events_tx,
-        &mut client_source,
-        &mut subscribed,
-    )
-    .await;
+    let sub_resp = process_line(bad_sub, &ctx, &mut client_source, &mut subscribed).await;
     assert!(matches!(
         sub_resp.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
@@ -254,17 +263,7 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
     subscribed.insert(EventTopic::Virtual);
     let bad_unsub =
         br#"{"jsonrpc":"1.0","id":2,"method":"events.unsubscribe","params":{"topics":["virtual"]}}"#;
-    let unsub_resp = process_line(
-        bad_unsub,
-        &engine,
-        &plugins,
-        &scripts,
-        &midi,
-        &events_tx,
-        &mut client_source,
-        &mut subscribed,
-    )
-    .await;
+    let unsub_resp = process_line(bad_unsub, &ctx, &mut client_source, &mut subscribed).await;
     assert!(matches!(
         unsub_resp.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
@@ -275,21 +274,11 @@ async fn subscription_rejects_invalid_jsonrpc_version() {
 #[tokio::test]
 async fn lagged_event_subscriber_is_disconnected() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = test_engine(dir.path());
-    let plugins = test_plugins(dir.path());
-    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
-    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+    let ctx = test_ctx(dir.path(), events_tx.clone());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
-    let conn_task = tokio::spawn(handle_connection(
-        server_stream,
-        engine,
-        plugins,
-        scripts,
-        midi,
-        events_tx.clone(),
-    ));
+    let conn_task = tokio::spawn(handle_connection(server_stream, ctx));
     let (client_read, mut client_write) = client_stream.into_split();
     let mut client_reader = BufReader::new(client_read);
 
@@ -340,21 +329,11 @@ async fn lagged_event_subscriber_is_disconnected() {
 #[tokio::test]
 async fn partial_request_bytes_survive_interleaved_event_notification() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = test_engine(dir.path());
-    let plugins = test_plugins(dir.path());
-    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(16);
-    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+    let ctx = test_ctx(dir.path(), events_tx.clone());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
-    let conn_task = tokio::spawn(handle_connection(
-        server_stream,
-        engine,
-        plugins,
-        scripts,
-        midi,
-        events_tx.clone(),
-    ));
+    let conn_task = tokio::spawn(handle_connection(server_stream, ctx));
     let (client_read, mut client_write) = client_stream.into_split();
     let mut client_reader = BufReader::new(client_read);
 
@@ -421,41 +400,19 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
 #[tokio::test]
 async fn valid_json_with_missing_fields_returns_invalid_request_not_parse_error() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = test_engine(dir.path());
-    let plugins = test_plugins(dir.path());
-    let scripts = test_scripts(dir.path());
     let (events_tx, _) = broadcast::channel::<EventNotification>(4);
-    let midi = test_midi(dir.path(), engine.clone(), events_tx.clone());
+    let ctx = test_ctx(dir.path(), events_tx);
     let mut client_source = ClientSource::Script;
     let mut subscribed = HashSet::new();
 
-    let malformed_req = process_line(
-        b"{\"foo\":1}\n",
-        &engine,
-        &plugins,
-        &scripts,
-        &midi,
-        &events_tx,
-        &mut client_source,
-        &mut subscribed,
-    )
-    .await;
+    let malformed_req =
+        process_line(b"{\"foo\":1}\n", &ctx, &mut client_source, &mut subscribed).await;
     assert!(matches!(
         malformed_req.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_REQUEST
     ));
 
-    let syntax_err = process_line(
-        b"{not json\n",
-        &engine,
-        &plugins,
-        &scripts,
-        &midi,
-        &events_tx,
-        &mut client_source,
-        &mut subscribed,
-    )
-    .await;
+    let syntax_err = process_line(b"{not json\n", &ctx, &mut client_source, &mut subscribed).await;
     assert!(matches!(
         syntax_err.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::PARSE_ERROR
@@ -526,11 +483,14 @@ async fn midi_rpcs_learn_and_dispatch_drive_engine_and_persist() {
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
-            engine,
-            plugins,
-            scripts,
-            midi,
-            events_tx,
+            ConnectionCtx {
+                engine,
+                plugins,
+                scripts,
+                midi,
+                dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+                events_tx,
+            },
             shutdown_rx,
         )
         .await
@@ -700,11 +660,14 @@ async fn midi_learn_rejects_invalid_action_and_broken_toml_is_not_overwritten() 
     let server_task = tokio::spawn(async move {
         serve_control_socket(
             &sock_clone,
-            engine,
-            plugins,
-            scripts,
-            midi,
-            events_tx,
+            ConnectionCtx {
+                engine,
+                plugins,
+                scripts,
+                midi,
+                dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
+                events_tx,
+            },
             shutdown_rx,
         )
         .await

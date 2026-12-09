@@ -548,10 +548,11 @@ impl KlangEngine {
                 };
                 to_ok(&format_autoeq(preamp_db, bands), Vec::new())
             }
-            method::DSP_PLUGINS_LIST => to_ok(&list_external_dsp_plugins(), Vec::new()),
-            method::DSP_PRESETS_LIST | method::DSP_PRESETS_LOAD | method::DSP_PRESETS_SAVE => {
-                self.dispatch_dsp_presets(source, method_name, params)
-            }
+            method::DSP_PLUGINS_LIST
+            | method::DSP_PLUGINS_PARAMS
+            | method::DSP_PRESETS_LIST
+            | method::DSP_PRESETS_LOAD
+            | method::DSP_PRESETS_SAVE => self.dispatch_dsp_presets(source, method_name, params),
             _ => unknown_method(method_name),
         }
     }
@@ -563,6 +564,15 @@ impl KlangEngine {
         params: Value,
     ) -> RpcResult {
         match method_name {
+            method::DSP_PLUGINS_LIST => to_ok(
+                &list_external_dsp_plugins(self.plugin_host.as_ref()),
+                Vec::new(),
+            ),
+            method::DSP_PLUGINS_PARAMS => {
+                let req: klang_protocol::DspPluginParamsRequest = parse_params(params)?;
+                let list = inspect_external_dsp_plugin_params(self.plugin_host.as_ref(), &req)?;
+                to_ok(&list, Vec::new())
+            }
             method::DSP_PRESETS_LIST => {
                 let p: ListPresetsParams = parse_optional_params(params)?;
                 let presets = if let Some(effect) = p.effect {
@@ -764,8 +774,11 @@ impl KlangEngine {
     }
 }
 
-fn list_external_dsp_plugins() -> Vec<klang_protocol::DspPluginInfo> {
-    klang_dsp::discover_external_dsp_plugins()
+fn list_external_dsp_plugins(
+    plugin_host: &dyn klang_dsp::ExternalPluginHost,
+) -> Vec<klang_protocol::DspPluginInfo> {
+    plugin_host
+        .discover()
         .into_iter()
         .map(|d| klang_protocol::DspPluginInfo {
             id: d.id,
@@ -779,6 +792,43 @@ fn list_external_dsp_plugins() -> Vec<klang_protocol::DspPluginInfo> {
             version: d.version,
         })
         .collect()
+}
+
+fn inspect_external_dsp_plugin_params(
+    plugin_host: &dyn klang_dsp::ExternalPluginHost,
+    req: &klang_protocol::DspPluginParamsRequest,
+) -> Result<Vec<klang_protocol::DspPluginParamInfo>, RpcError> {
+    let fmt = match req.format {
+        klang_protocol::DspPluginFormat::Clap => klang_dsp::ExternalPluginFormat::Clap,
+        klang_protocol::DspPluginFormat::Lv2 => klang_dsp::ExternalPluginFormat::Lv2,
+    };
+    let discovered = plugin_host
+        .inspect_params(fmt, &req.plugin_id)
+        .map_err(|err| {
+            let code = match err {
+                klang_dsp::ExternalPluginError::NotFound(_) => RpcErrorCode::NOT_FOUND,
+                klang_dsp::ExternalPluginError::InvalidId(_) => RpcErrorCode::INVALID_PARAMS,
+                klang_dsp::ExternalPluginError::LoadFailed(_)
+                | klang_dsp::ExternalPluginError::HostUnavailable(_) => {
+                    RpcErrorCode::INTERNAL_ERROR
+                }
+            };
+            RpcError::new(code, err.to_string())
+        })?;
+    Ok(discovered
+        .into_iter()
+        .map(|d| klang_protocol::DspPluginParamInfo {
+            id: d.id,
+            name: d.name,
+            min: d.min,
+            max: d.max,
+            default: d.default,
+            current: d.current,
+            is_toggle: d.is_toggle,
+            is_stepped: d.is_stepped,
+            unit: d.unit,
+        })
+        .collect())
 }
 
 fn unknown_method(method_name: &str) -> RpcResult {

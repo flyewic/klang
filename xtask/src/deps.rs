@@ -31,7 +31,7 @@ fn classify(relative: &Path) -> Option<Layer> {
             "klang-protocol" | "klang-dsp" | "klang-pw" | "klang-config",
         ] => Some(Layer::Core),
         ["crates", "klang-client"] => Some(Layer::Client),
-        ["crates", "klang-effects"] => Some(Layer::Effects),
+        ["crates", "klang-effects" | "klang-plugin-host"] => Some(Layer::Effects),
         ["crates", "klang-engine"] => Some(Layer::Engine),
         ["crates", "klang-ui"] => Some(Layer::Ui),
         ["apps", "klangd" | "klang" | "klang-gui" | "klang-control"] => Some(Layer::App),

@@ -2,7 +2,8 @@
 
 use clap::ValueEnum;
 use klang_protocol::{
-    ClientSource, EventTopic, NodeKind, RuleMatchField, ToggleAction, VirtualNodeKind,
+    ClientSource, DspPluginFormat, EventTopic, NodeKind, RuleMatchField, ToggleAction,
+    VirtualNodeKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -59,6 +60,21 @@ impl From<NodeKindArg> for NodeKind {
             NodeKindArg::StreamIn => Self::StreamIn,
             NodeKindArg::VirtualSink => Self::VirtualSink,
             NodeKindArg::VirtualSource => Self::VirtualSource,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DspPluginFormatArg {
+    Clap,
+    Lv2,
+}
+
+impl From<DspPluginFormatArg> for DspPluginFormat {
+    fn from(value: DspPluginFormatArg) -> Self {
+        match value {
+            DspPluginFormatArg::Clap => Self::Clap,
+            DspPluginFormatArg::Lv2 => Self::Lv2,
         }
     }
 }

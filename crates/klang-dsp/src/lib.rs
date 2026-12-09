@@ -29,15 +29,16 @@ pub use chain::{BypassState, ChainError, DspChain, EffectSlot};
 pub use descriptor::{EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit};
 pub use effect::AudioEffect;
 pub use external::{
-    ExternalAudioProcessor, ExternalPluginBridge, ExternalPluginDescriptor, ExternalPluginFormat,
-    ExternalPluginState, PassthroughExternalProcessor, default_clap_paths, default_lv2_paths,
-    discover_clap_plugins, discover_external_dsp_plugins, discover_lv2_plugins,
+    ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginBridge,
+    ExternalPluginDescriptor, ExternalPluginError, ExternalPluginFormat, ExternalPluginHost,
+    ExternalPluginState, PassthroughExternalProcessor, PassthroughPluginHost, default_clap_paths,
+    default_lv2_paths, discover_clap_plugins, discover_external_dsp_plugins, discover_lv2_plugins,
 };
 pub use meter::{
     AtomicMeterSnapshot, LinearMeterReading, METER_FLOOR_DB, MeterReading, StereoMeter,
 };
 pub use processor::{
-    DspCommand, DspNodeController, DspNodeProcessor, InitialNodeGain, dsp_node_channel,
+    DspCommand, DspNodeController, DspNodeProcessor, InitialNodeGain, ParamKey, dsp_node_channel,
 };
 pub use smoother::OnePoleSmoother;
 pub use spectrum::{

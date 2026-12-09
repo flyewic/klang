@@ -391,6 +391,15 @@ pub(crate) enum ScriptCommand {
 pub(crate) enum DspCommand {
     /// List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.
     Plugins,
+    /// Inspect exposed parameter metadata for a discovered CLAP or LV2 plugin.
+    PluginParams {
+        /// Plugin format (`clap` or `lv2`).
+        #[arg(long, value_enum)]
+        format: crate::args::DspPluginFormatArg,
+        /// Stable plugin identifier (CLAP ID or LV2 URI).
+        #[arg(long)]
+        plugin: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

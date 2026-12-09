@@ -30,6 +30,7 @@ crates/
   klang-client/      (Client) Typed async/sync Unix socket client SDK used by CLI, GUI, and third-party Rust tools
   klang-dsp/         (Core)    RT-safe DSP interface (`AudioEffect`, `AudioBuffer`, `EffectDescriptor`, `DspChain`, metering/FFT)
   klang-effects/     (Effects) Built-in feature-gated effects implementing `klang_dsp::AudioEffect` + `EffectRegistry` (Gain, Parametric EQ + AutoEQ, Noise Suppression, Gate, Compressor, Limiter, De-Esser)
+  klang-plugin-host/ (Effects) Native Tier 3 CLAP (`clack-host`) and LV2 (`livi`) real-time DSP plugin host implementing `klang_dsp::ExternalPluginHost`
   klang-pw/          (Core)   PipeWire backend (`pipewire-rs`): graph watcher, metadata routing, `pw_filter` inline nodes, deterministic mock backend
   klang-config/      (Core)   Human-editable TOML config/profiles/presets under `$XDG_CONFIG_HOME/klang/`, atomic writes
   klang-engine/      (Engine) Headless daemon core composing `pw`, `dsp`, `config`, `protocol`, authoritative state & undo/redo log
@@ -44,7 +45,7 @@ Enforced automatically by `cargo xtask deps`:
 
 - **Core** (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other or on any upper layer.
 - **Client** (`klang-client`) depends only on `klang-protocol`.
-- **Effects** (`klang-effects`) depends only on `klang-dsp` (enforces a clean, portable `AudioEffect` contract).
+- **Effects** (`klang-effects`, `klang-plugin-host`) depend only on `klang-dsp` (enforces a clean, portable `AudioEffect` / `ExternalPluginHost` contract).
 - **Engine** (`klang-engine`) depends only on `Core` and `Effects` crates (100% headless, testable without PipeWire via `MockPipeWire`).
 - **Ui** (`klang-ui`) depends only on `Core` crates (`klang-protocol`, `klang-dsp`) + `cpui`.
 - **App** crates wire one concrete binary together (`klangd` → `klang-engine`; `klang` → `klang-client`; `klang-gui` → `klang-client` + `klang-ui`; `klang-control` → `klang-client`).
