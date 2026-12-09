@@ -8,6 +8,7 @@ mod plugins;
 mod profile_history;
 mod routing;
 mod scripts;
+mod services;
 mod system;
 mod virtual_node;
 
@@ -38,6 +39,12 @@ pub use profile_history::{
 };
 pub use routing::{AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule};
 pub use scripts::{ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult};
+pub use services::{
+    DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS, MAX_SERVICE_REQUEST_TIMEOUT_MS,
+    MAX_SERVICE_TTL_SECS, MIN_SERVICE_REQUEST_TIMEOUT_MS, MIN_SERVICE_TTL_SECS,
+    PublishServiceEventParams, RESERVED_SERVICE_NAMESPACES, RegisterServiceParams,
+    RegisteredServiceResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
+};
 pub use system::{AudioStatus, DaemonSnapshot, HelloParams, HelloResult};
 pub use virtual_node::{
     CreateVirtualParams, DeleteVirtualParams, UpdateVirtualParams, VirtualNodeInfo,
@@ -194,6 +201,17 @@ pub mod method {
     pub const MIDI_SET_CONFIG: &str = "midi.set_config";
     /// `midi.load_preset`
     pub const MIDI_LOAD_PRESET: &str = "midi.load_preset";
+
+    /// `services.register`
+    pub const SERVICES_REGISTER: &str = "services.register";
+    /// `services.heartbeat`
+    pub const SERVICES_HEARTBEAT: &str = "services.heartbeat";
+    /// `services.unregister`
+    pub const SERVICES_UNREGISTER: &str = "services.unregister";
+    /// `services.list`
+    pub const SERVICES_LIST: &str = "services.list";
+    /// `services.publish_event`
+    pub const SERVICES_PUBLISH_EVENT: &str = "services.publish_event";
 }
 
 #[cfg(test)]

@@ -61,7 +61,8 @@ When a plugin is enabled, `klangd` (or an optional standalone `systemd --user` u
 
 - Plugins identify themselves during `system.hello` with a `ClientSource` (`"control"` for control-surface bridges or `"script"` for automation bridges) and their plugin name in `client`.
 - Every state mutation a plugin makes enters the unified `klang-engine` undo/redo timeline with proper attribution, coalescing, and `history.batch` support.
-- RPC namespace (`plugins.*`): `plugins.list`, `plugins.status`, `plugins.enable`, `plugins.disable`, `plugins.reload`, `plugins.logs`.
+- Plugins can also expose their own RPC namespace and event topics to CLI/GUI clients via `services.register` (the same mechanism `klang-control` uses to host `midi.*` outside `klangd`), backed by a TTL lease (`services.heartbeat`), per-call timeouts, and automatic EOF cleanup.
+- RPC namespaces: `plugins.*` (`plugins.list`, `plugins.status`, `plugins.enable`, `plugins.disable`, `plugins.reload`, `plugins.logs`) and `services.*` (`services.register`, `services.heartbeat`, `services.unregister`, `services.list`, `services.publish_event`).
 
 ---
 

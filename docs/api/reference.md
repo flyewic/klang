@@ -20,6 +20,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`plugins.*`](#plugins) (6 methods)
 - [`scripts.*`](#scripts) (4 methods)
 - [`midi.*`](#midi) (9 methods)
+- [`services.*`](#services) (5 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -891,6 +892,74 @@ Load a built-in hardware controller preset mapped onto current virtual channels.
 
 ---
 
+## `services.*` <a id="services"></a>
+
+### `services.register`
+
+Register an external service namespace and capability set on the current control.sock connection.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `capabilities` | array&lt;`string`&gt; | no | Capability flags advertised in `services.list` and `system.hello` (e.g. `["midi.v1"]`). |
+| `id` | `string` | yes | Service identifier slug (e.g. `"klang-control"`, `"obs-bridge"`). |
+| `methods` | array&lt;`string`&gt; | no | Allowed method names under `<namespace>.*` (or `["*"]` to accept any method in the namespace). |
+| `namespace` | `string` | yes | RPC namespace owned by this service (lowercase slug, no dots, e.g. `"midi"`). |
+| `request_timeout_ms` | `uint32` (`>= 0`) \| `null` | no | Optional per-call proxy timeout in milliseconds (`500..=30000`, default `5000`). |
+| `topics` | array&lt;[`EventTopic`](#type-eventtopic)&gt; | no | Event topics this service is allowed to publish via `services.publish_event`. |
+| `ttl_secs` | `uint32` (`>= 0`) \| `null` | no | Optional lease TTL in seconds (`5..=300`, default `30`). |
+
+**Result:** [`RegisteredServiceResult`](#type-registeredserviceresult)
+
+### `services.heartbeat`
+
+Renew the lease TTL for an active registered service.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `lease_id` | `string` | yes | Lease identifier returned by `services.register`. |
+
+**Result:** [`ServiceHeartbeatResult`](#type-serviceheartbeatresult)
+
+### `services.unregister`
+
+Release a registered service namespace cleanly before disconnecting.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `lease_id` | `string` | yes | Lease identifier returned by `services.register`. |
+
+**Result:** `null`
+
+### `services.list`
+
+List currently registered external services and their advertised capabilities.
+
+**Parameters:** None
+
+**Result:** array&lt;[`ServiceInfo`](#type-serviceinfo)&gt;
+
+### `services.publish_event`
+
+Publish an event notification on a topic owned by a registered service.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `lease_id` | `string` | yes | Active lease identifier proving ownership of the topic. |
+| `payload` | `any` | no | Arbitrary JSON event payload. |
+| `topic` | [`EventTopic`](#type-eventtopic) | yes | Event topic to broadcast to subscribers. |
+
+**Result:** `null`
+
+---
+
 ## Shared Types
 
 ### `AppStreamInfo` <a id="type-appstreaminfo"></a>
@@ -1140,6 +1209,7 @@ Subscription topics for `events.subscribe` / `events.unsubscribe`.
 - `"history"`: Undo/redo history changed.
 - `"status"`: Audio engine status (rate, quantum, xruns) changed.
 - `"midi"`: MIDI devices, bindings, learn state, or live input changed.
+- `"services"`: Registered external services or capabilities changed.
 
 ### `HelloResult` <a id="type-helloresult"></a>
 
@@ -1571,6 +1641,17 @@ Top-level payload returned by `system.schema`.
 | `methods` | array&lt;[`MethodSchema`](#type-methodschema)&gt; | yes | Complete catalog of RPC methods and their JSON Schemas. |
 | `protocol` | `string` | yes | Wire protocol version string (e.g. `"1.0"`). |
 
+### `RegisteredServiceResult` <a id="type-registeredserviceresult"></a>
+
+Result returned by `services.register`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `expires_at_ms` | `uint64` (`>= 0`) | yes | Unix epoch timestamp in milliseconds when this lease expires unless renewed. |
+| `lease_id` | `string` | yes | Opaque lease identifier bound to the registering socket connection. |
+| `request_timeout_ms` | `uint32` (`>= 0`) | yes | Effective per-call proxy timeout in milliseconds. |
+| `ttl_secs` | `uint32` (`>= 0`) | yes | Effective lease TTL in seconds. |
+
 ### `Revision` <a id="type-revision"></a>
 
 Monotonically increasing authoritative state revision owned by `klangd`.
@@ -1629,6 +1710,29 @@ Canonical `.d.luau` type definition file returned by `scripts.types`.
 |---|---|---|---|
 | `content` | `string` | yes | Full Luau type definition contents for `luau-lsp` and `--!strict` checking. |
 | `filename` | `string` | yes | Recommended filename (`"klang.d.luau"`). |
+
+### `ServiceHeartbeatResult` <a id="type-serviceheartbeatresult"></a>
+
+Result returned by `services.heartbeat`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `expires_at_ms` | `uint64` (`>= 0`) | yes | Updated Unix epoch timestamp in milliseconds when the lease expires. |
+| `lease_id` | `string` | yes | Lease identifier that was renewed. |
+
+### `ServiceInfo` <a id="type-serviceinfo"></a>
+
+Public summary of a live registered service returned by `services.list`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `capabilities` | array&lt;`string`&gt; | no | Advertised capability flags. |
+| `connected_at_ms` | `uint64` (`>= 0`) | yes | Unix epoch timestamp in milliseconds when the service registered. |
+| `expires_at_ms` | `uint64` (`>= 0`) | yes | Unix epoch timestamp in milliseconds when the current lease expires. |
+| `id` | `string` | yes | Service identifier slug. |
+| `methods` | array&lt;`string`&gt; | no | Allowed methods in this namespace (or `["*"]`). |
+| `namespace` | `string` | yes | Claimed RPC namespace. |
+| `topics` | array&lt;[`EventTopic`](#type-eventtopic)&gt; | no | Event topics this service may publish. |
 
 ### `ToggleAction` <a id="type-toggleaction"></a>
 
