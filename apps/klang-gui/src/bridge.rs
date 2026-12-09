@@ -11,13 +11,14 @@ use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
     AddEffectParams, AssignAppParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
     DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
-    DspPluginParamsRequest, EventNotification, EventTopic, HistoryEntry, ImportAutoEqParams,
-    ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams, ListPortsParams,
-    LoadMidiPresetParams, MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo, ProfileNameParams,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
-    SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
+    DspPluginParamsRequest, EventNotification, EventTopic, GlobalSettings, HistoryEntry,
+    ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams,
+    ListPortsParams, LoadMidiPresetParams, MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo,
+    ProfileNameParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams,
+    SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
     StartMidiLearnParams, TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateGlobalSettingsParams, UpdateVirtualParams,
 };
 use klang_ui::{PluginKey, TransferCommand, TransferResult, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
@@ -40,6 +41,8 @@ struct SnapshotBundle {
     ports: Vec<PortInfo>,
     /// `None` when `midi.state` is unavailable (e.g. `klang-control` is not running).
     midi: Option<MidiState>,
+    /// `None` when `klangd` does not answer `config.get` (older daemon).
+    settings: Option<GlobalSettings>,
 }
 
 #[derive(Default)]
@@ -48,6 +51,8 @@ struct BridgeMailbox {
     latest_snapshot: Option<SnapshotBundle>,
     latest_telemetry: Option<TelemetryFrame>,
     latest_midi: Option<MidiState>,
+    /// Latest `config.update` answer, newer than the last snapshot's settings.
+    latest_settings: Option<GlobalSettings>,
     /// Latest `dsp.plugins.list` answer.
     plugin_scan: Option<Result<Vec<DspPluginInfo>, String>>,
     /// `dsp.plugins.params` answers not yet applied, one per requested plugin.
@@ -140,9 +145,13 @@ impl GuiBridge {
             state.apply_snapshot(*bundle.snapshot);
             state.apply_ports(bundle.ports);
             state.apply_midi(bundle.midi.unwrap_or_default());
+            state.settings = bundle.settings;
         }
         if let Some(midi) = guard.latest_midi.take() {
             state.apply_midi(midi);
+        }
+        if let Some(settings) = guard.latest_settings.take() {
+            state.settings = Some(settings);
         }
         if let Some(frame) = guard.latest_telemetry.take() {
             state.apply_telemetry(frame);
@@ -458,6 +467,7 @@ async fn fetch_and_push_snapshot(
         .await
         .unwrap_or_default();
     let midi = client.midi_state().await.ok();
+    let settings = client.get_config().await.ok();
     push_snapshot(
         mailbox,
         SnapshotBundle {
@@ -466,6 +476,7 @@ async fn fetch_and_push_snapshot(
             history,
             ports,
             midi,
+            settings,
         },
     );
     Ok(())
@@ -503,11 +514,19 @@ fn push_midi(mailbox: &Arc<Mutex<BridgeMailbox>>, midi: MidiState) {
     }
 }
 
+fn push_settings(mailbox: &Arc<Mutex<BridgeMailbox>>, settings: GlobalSettings) {
+    if let Ok(mut guard) = mailbox.lock() {
+        guard.latest_settings = Some(settings);
+        guard.wake();
+    }
+}
+
 fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
-        // The bridge fetches and dispatches on one task, so this bundle's MIDI state is newer
-        // than any MIDI state pushed before it.
+        // The bridge fetches and dispatches on one task, so this bundle's MIDI state and
+        // settings are newer than any pushed before it.
         guard.latest_midi = None;
+        guard.latest_settings = None;
         guard.latest_snapshot = Some(bundle);
         guard.disconnected = false;
         guard.wake();
@@ -519,6 +538,7 @@ fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
         guard.latest_snapshot = None;
         guard.latest_telemetry = None;
         guard.latest_midi = None;
+        guard.latest_settings = None;
         guard.plugin_scan = None;
         guard.plugin_params.clear();
         guard.transfers.clear();
@@ -682,6 +702,25 @@ async fn dispatch_command(
         }
         UiCommand::LoadProfile { name } => client.load_profile(&ProfileNameParams { name }).await,
         UiCommand::SaveProfile { name } => client.save_profile(&ProfileNameParams { name }).await,
+        UiCommand::SetAutoSave(auto_save) => {
+            let params = UpdateGlobalSettingsParams {
+                auto_save: Some(auto_save),
+                ..UpdateGlobalSettingsParams::default()
+            };
+            match client.update_config(&params).await {
+                Ok(settings) => {
+                    push_settings(mailbox, settings);
+                    Ok(())
+                }
+                Err(err) => {
+                    // Undo the optimistic switch flip with what `klangd` actually has.
+                    if let Ok(settings) = client.get_config().await {
+                        push_settings(mailbox, settings);
+                    }
+                    Err(err)
+                }
+            }
+        }
         UiCommand::Undo => client.undo(&UndoRedoParams { count: 1 }).await.map(|_| ()),
         UiCommand::Redo => client.redo(&UndoRedoParams { count: 1 }).await.map(|_| ()),
         UiCommand::SetMidiPortEnabled { port_id, enabled } => midi(
@@ -834,6 +873,12 @@ async fn run_transfer(
             let loaded = load && profile.active;
             Ok(TransferResult::ProfileImported { profile, loaded })
         }
+        TransferCommand::CreateProfile(params) => {
+            let load = params.load;
+            let profile = client.create_profile(&params).await.map_err(rpc)?;
+            let loaded = load && profile.active;
+            Ok(TransferResult::ProfileCreated { profile, loaded })
+        }
         TransferCommand::ImportAutoEq { target, path } => {
             let contents = read_file(&path).await?;
             let slot = client
@@ -921,6 +966,28 @@ async fn write_file(path: &Path, contents: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn empty_snapshot() -> DaemonSnapshot {
+        DaemonSnapshot {
+            revision: klang_protocol::Revision(1),
+            status: klang_protocol::AudioStatus {
+                pipewire_connected: true,
+                sample_rate: 48_000,
+                quantum: 256,
+                latency_ms: 5.3,
+                xruns: 0,
+                dsp_cpu_percent: 0.0,
+                active_profile: None,
+                revision: klang_protocol::Revision(1),
+            },
+            nodes: Vec::new(),
+            links: Vec::new(),
+            virtual_nodes: Vec::new(),
+            apps: Vec::new(),
+            rules: Vec::new(),
+            profiles: Vec::new(),
+        }
+    }
+
     #[test]
     fn snapshot_supersedes_older_pushed_midi_state() {
         let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
@@ -935,31 +1002,14 @@ mod tests {
             &mailbox,
             SnapshotBundle {
                 version: "test".to_owned(),
-                snapshot: Box::new(DaemonSnapshot {
-                    revision: klang_protocol::Revision(1),
-                    status: klang_protocol::AudioStatus {
-                        pipewire_connected: true,
-                        sample_rate: 48_000,
-                        quantum: 256,
-                        latency_ms: 5.3,
-                        xruns: 0,
-                        dsp_cpu_percent: 0.0,
-                        active_profile: None,
-                        revision: klang_protocol::Revision(1),
-                    },
-                    nodes: Vec::new(),
-                    links: Vec::new(),
-                    virtual_nodes: Vec::new(),
-                    apps: Vec::new(),
-                    rules: Vec::new(),
-                    profiles: Vec::new(),
-                }),
+                snapshot: Box::new(empty_snapshot()),
                 history: Vec::new(),
                 ports: Vec::new(),
                 midi: Some(MidiState {
                     idle_deadband: 2,
                     ..MidiState::default()
                 }),
+                settings: None,
             },
         );
         let mut state = UiState::default();
@@ -968,6 +1018,42 @@ mod tests {
         let bundle = guard.latest_snapshot.take().unwrap();
         state.apply_midi(bundle.midi.unwrap_or_default());
         assert_eq!(state.midi.idle_deadband, 2);
+    }
+
+    #[test]
+    fn snapshot_supersedes_older_config_update_answer() {
+        let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
+        let settings = GlobalSettings {
+            default_profile: "default".to_owned(),
+            max_gain_db: 12.0,
+            undo_limit: 100,
+            telemetry_fps: 60,
+            remember_app_routes: true,
+            auto_save: true,
+        };
+        push_settings(&mailbox, settings.clone());
+        assert_eq!(
+            mailbox.lock().unwrap().latest_settings.as_ref(),
+            Some(&settings)
+        );
+        push_snapshot(
+            &mailbox,
+            SnapshotBundle {
+                version: "test".to_owned(),
+                snapshot: Box::new(empty_snapshot()),
+                history: Vec::new(),
+                ports: Vec::new(),
+                midi: None,
+                settings: Some(GlobalSettings {
+                    auto_save: false,
+                    ..settings
+                }),
+            },
+        );
+        let mut guard = mailbox.lock().unwrap();
+        assert!(guard.latest_settings.is_none());
+        let bundle = guard.latest_snapshot.take().unwrap();
+        assert_eq!(bundle.settings.map(|s| s.auto_save), Some(false));
     }
 
     #[test]

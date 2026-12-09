@@ -28,8 +28,9 @@ pub use theme::{
     theme_by_name, theme_for_mode,
 };
 pub use transfer::{
-    ChainEdit, DEFAULT_EASYEFFECTS_PROFILE, MigrateOptions, ProfileImportDraft, ReportSection,
-    ReportTone, TransferCommand, TransferOp, TransferReport, TransferResult, TransferState,
+    ChainEdit, DEFAULT_EASYEFFECTS_PROFILE, MigrateOptions, ProfileCreateDraft, ProfileImportDraft,
+    ReportSection, ReportTone, TransferCommand, TransferOp, TransferReport, TransferResult,
+    TransferState,
 };
 
 /// Typed error returned by `klang-ui` window and headless rendering operations.

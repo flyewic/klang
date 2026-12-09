@@ -143,12 +143,14 @@ fn render_profiles(
     let busy = state.transfer.busy();
     let mut export: Option<(String, std::path::PathBuf)> = None;
     card(theme, ui, "PROFILES", |ui| {
+        render_auto_save(state, theme, commands, ui);
+        hline(theme, ui);
         if state.profiles.is_empty() {
             setting_row(
                 theme,
                 ui,
                 "No saved profiles",
-                "Save the current setup with `klang profile save <name>`, or import one below.",
+                "Create one from the current setup with New profile, or import one below.",
                 |_| {},
             );
         }
@@ -200,11 +202,41 @@ fn render_profiles(
             });
         }
         hline(theme, ui);
+        crate::settings_transfer::render_profile_create(state, theme, ui);
+        hline(theme, ui);
         crate::settings_transfer::render_profile_import(state, theme, ui);
     });
     if let Some((name, path)) = export {
         state.start_transfer(crate::transfer::TransferCommand::ExportProfile { name, path });
     }
+}
+
+/// First row of the Profiles card: `klangd`'s auto-save switch (`config.update`).
+fn render_auto_save(
+    state: &UiState,
+    theme: &Theme,
+    commands: &mut Vec<UiCommand>,
+    ui: &mut Ui<'_>,
+) {
+    let settings = state.settings.as_ref();
+    let description = match settings {
+        Some(s) if s.auto_save => {
+            "Changes are saved to the active profile and settings as you make them."
+        }
+        Some(_) => "Changes stay unsaved until you press Save on a profile.",
+        None => "Waiting for klangd to report its settings.",
+    };
+    setting_row(theme, ui, "Auto-save", description, |ui| {
+        let mut on = settings.is_some_and(|s| s.auto_save);
+        if ui
+            .switch(&mut on, "")
+            .aria_label("Auto-save")
+            .disabled(settings.is_none() || !state.connected)
+            .changed()
+        {
+            commands.push(UiCommand::SetAutoSave(on));
+        }
+    });
 }
 
 fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
