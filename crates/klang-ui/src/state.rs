@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use klang_protocol::{
-    AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind,
-    HistoryEntry, LinkId, LinkInfo, MeterRecord, NodeId, NodeInfo, NodeKind, Pan, PortDirection,
-    PortId, PortInfo, ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo,
-    VirtualNodeKind,
+    AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams, DspSlot,
+    EqBand, EqFilterKind, HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding,
+    MidiLearnState, MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo,
+    ProfileSummary, Revision, RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
 use crate::theme::ThemeMode;
@@ -19,6 +19,8 @@ pub enum ActiveView {
     Mixer,
     /// Free-form PipeWire node graph with port-level wiring.
     Patchbay,
+    /// MIDI controller devices, mappings table, and MIDI Learn.
+    Midi,
     /// Appearance, profiles, routing rules, history, and daemon info.
     Settings,
 }
@@ -215,6 +217,38 @@ pub enum UiCommand {
     Undo,
     /// Redo the most recently undone transaction.
     Redo,
+    /// Start or stop listening to a MIDI input port.
+    SetMidiPortEnabled {
+        /// Port ID (e.g. `"20:0"`).
+        port_id: String,
+        /// Whether `klangd` should listen to the port.
+        enabled: bool,
+    },
+    /// Create a new MIDI binding.
+    AddMidiBinding(AddMidiBindingParams),
+    /// Replace an existing MIDI binding (matched by `id`).
+    UpdateMidiBinding(MidiBinding),
+    /// Delete a MIDI binding.
+    RemoveMidiBinding {
+        /// Binding ID.
+        id: String,
+    },
+    /// Start MIDI Learn: re-learn `binding_id`, or learn a new binding for `action`.
+    StartMidiLearn {
+        /// Existing binding to re-learn.
+        binding_id: Option<String>,
+        /// Action for a brand-new binding when `binding_id` is `None`.
+        action: Option<MidiAction>,
+    },
+    /// Cancel the active MIDI Learn session.
+    CancelMidiLearn,
+    /// Set the idle ADC jitter deadband in 7-bit ticks (`0..=16`).
+    SetMidiDeadband(u8),
+    /// Load a built-in controller preset by ID.
+    LoadMidiPreset {
+        /// Preset ID (e.g. `"sz-minicontrol"`).
+        preset: String,
+    },
     /// Request live FFT telemetry for the selected node (or `None` to stop FFT).
     InspectFft(Option<NodeId>),
     /// Force a full state refresh from `klangd`.
@@ -308,6 +342,10 @@ pub struct UiState {
     pub pending_commands: Vec<UiCommand>,
     /// Channel whose name is being edited inline, if any.
     pub renaming: Option<RenameDraft>,
+    /// Live MIDI subsystem state (devices, bindings, learn session, last input).
+    pub midi: MidiState,
+    /// MIDI binding whose label is being edited inline (`id` is the binding ID), if any.
+    pub midi_renaming: Option<RenameDraft>,
     next_virtual_seq: u32,
 }
 
@@ -354,6 +392,8 @@ impl Default for UiState {
             toast: None,
             pending_commands: Vec::new(),
             renaming: None,
+            midi: MidiState::default(),
+            midi_renaming: None,
             next_virtual_seq: 1,
         }
     }
@@ -418,7 +458,38 @@ impl UiState {
                     v.label.clone_from(label);
                 }
             }
+            UiCommand::SetMidiPortEnabled { port_id, enabled } => {
+                if let Some(p) = self.midi.ports.iter_mut().find(|p| p.id == *port_id) {
+                    p.enabled = *enabled;
+                }
+            }
+            UiCommand::UpdateMidiBinding(binding) => {
+                if let Some(b) = self.midi.bindings.iter_mut().find(|b| b.id == binding.id) {
+                    b.clone_from(binding);
+                }
+            }
+            UiCommand::RemoveMidiBinding { id } => {
+                self.midi.bindings.retain(|b| b.id != *id);
+                if self
+                    .midi
+                    .learning
+                    .as_ref()
+                    .is_some_and(|l| l.binding_id.as_deref() == Some(id.as_str()))
+                {
+                    self.midi.learning = None;
+                }
+            }
+            UiCommand::StartMidiLearn { binding_id, action } => {
+                self.midi.learning = Some(MidiLearnState {
+                    binding_id: binding_id.clone(),
+                    action: action.clone(),
+                });
+            }
+            UiCommand::CancelMidiLearn => self.midi.learning = None,
+            UiCommand::SetMidiDeadband(ticks) => self.midi.idle_deadband = (*ticks).min(16),
             UiCommand::ToggleMute { .. }
+            | UiCommand::AddMidiBinding(_)
+            | UiCommand::LoadMidiPreset { .. }
             | UiCommand::ToggleSolo { .. }
             | UiCommand::ToggleMono { .. }
             | UiCommand::CreateVirtual { .. }
@@ -558,6 +629,54 @@ impl UiState {
     /// Ends the inline rename without changing anything.
     pub fn cancel_rename(&mut self) {
         self.renaming = None;
+    }
+
+    /// Replaces the live MIDI state (fetched alongside snapshots and on `midi` events).
+    pub fn apply_midi(&mut self, midi: MidiState) {
+        if let Some(r) = &self.midi_renaming
+            && !midi.bindings.iter().any(|b| b.id == r.id)
+        {
+            self.midi_renaming = None;
+        }
+        self.midi = midi;
+    }
+
+    /// Starts editing a MIDI binding's label inline, seeded with its current label.
+    pub fn begin_midi_rename(&mut self, binding_id: &str) {
+        let draft = self
+            .midi
+            .bindings
+            .iter()
+            .find(|b| b.id == binding_id)
+            .and_then(|b| b.label.clone())
+            .unwrap_or_default();
+        self.midi_renaming = Some(RenameDraft {
+            id: binding_id.to_owned(),
+            draft,
+            had_focus: false,
+        });
+    }
+
+    /// Ends the inline MIDI label edit, queueing [`UiCommand::UpdateMidiBinding`] when the
+    /// trimmed label changed (an empty label clears it).
+    pub fn commit_midi_rename(&mut self) {
+        let Some(r) = self.midi_renaming.take() else {
+            return;
+        };
+        let label = r.draft.trim();
+        let label = (!label.is_empty()).then(|| label.to_owned());
+        if let Some(b) = self.midi.bindings.iter().find(|b| b.id == r.id)
+            && b.label != label
+        {
+            let mut next = b.clone();
+            next.label = label;
+            self.push_command(UiCommand::UpdateMidiBinding(next));
+        }
+    }
+
+    /// Whether a text field (channel or MIDI mapping name) currently owns the keyboard.
+    pub fn editing_text(&self) -> bool {
+        self.renaming.is_some() || self.midi_renaming.is_some()
     }
 
     /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
@@ -733,6 +852,7 @@ impl UiState {
         state.meters = demo::meters();
         state.fft_node_id = Some(NodeId(101));
         state.fft_bins = demo::fft_bins();
+        state.midi = demo::midi();
         state
     }
 }
@@ -741,8 +861,8 @@ impl UiState {
 mod demo {
     use super::{
         AppStreamInfo, BTreeMap, Decibels, DspEffectParams, DspSlot, EqBand, EqFilterKind, HashMap,
-        LinkId, LinkInfo, MeterRecord, NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId,
-        PortInfo, RoutingRule, UiState, VirtualNodeInfo, VirtualNodeKind,
+        LinkId, LinkInfo, MeterRecord, MidiState, NodeId, NodeInfo, NodeKind, Pan, PortDirection,
+        PortId, PortInfo, RoutingRule, UiState, VirtualNodeInfo, VirtualNodeKind,
     };
 
     fn db(v: f32) -> Decibels {
@@ -1101,6 +1221,133 @@ mod demo {
         .collect()
     }
 
+    #[expect(clippy::too_many_lines, reason = "one flat fixture of six bindings")]
+    pub(super) fn midi() -> MidiState {
+        use klang_protocol::{
+            MidiAction, MidiBinding, MidiButtonMode, MidiInputSummary, MidiMatcher, MidiPortInfo,
+            MidiPresetInfo, MidiTakeover, MidiTaper,
+        };
+        let cc = |controller: u8| MidiMatcher::Cc {
+            channel: 0,
+            controller,
+        };
+        let binding =
+            |id: &str, label: Option<&str>, device: Option<&str>, matcher, action| MidiBinding {
+                id: id.to_owned(),
+                label: label.map(str::to_owned),
+                enabled: true,
+                device: device.map(str::to_owned),
+                matcher,
+                action,
+            };
+        let sz = Some("SZ-MINICONTROL MIDI 1");
+        let mut bindings = vec![
+            binding(
+                "midi-1",
+                Some("Mic fader"),
+                sz,
+                cc(3),
+                MidiAction::Gain {
+                    target: "mic".to_owned(),
+                    min_db: -60.0,
+                    max_db: 6.0,
+                    taper: MidiTaper::AudioDb,
+                    takeover: MidiTakeover::Pickup,
+                },
+            ),
+            binding(
+                "midi-2",
+                Some("Desktop fader"),
+                sz,
+                cc(4),
+                MidiAction::Gain {
+                    target: "desktop".to_owned(),
+                    min_db: -60.0,
+                    max_db: 0.0,
+                    taper: MidiTaper::AudioDb,
+                    takeover: MidiTakeover::Pickup,
+                },
+            ),
+            binding(
+                "midi-3",
+                Some("Music balance"),
+                sz,
+                cc(14),
+                MidiAction::Pan {
+                    target: "music".to_owned(),
+                    takeover: MidiTakeover::Immediate,
+                },
+            ),
+            binding(
+                "midi-4",
+                Some("Push to talk"),
+                None,
+                MidiMatcher::Note {
+                    channel: 9,
+                    note: 36,
+                },
+                MidiAction::Mute {
+                    target: "mic".to_owned(),
+                    mode: MidiButtonMode::Momentary,
+                },
+            ),
+            binding(
+                "midi-5",
+                None,
+                sz,
+                cc(23),
+                MidiAction::DspBypass {
+                    target: "alsa_output.usb-sennheiser".to_owned(),
+                    slot_id: None,
+                    mode: MidiButtonMode::Toggle,
+                },
+            ),
+            binding(
+                "midi-6",
+                Some("Gaming scene"),
+                None,
+                MidiMatcher::ProgramChange { channel: 0 },
+                MidiAction::LoadProfile {
+                    name: "gaming".to_owned(),
+                },
+            ),
+        ];
+        if let Some(b) = bindings.last_mut() {
+            b.enabled = false;
+        }
+        MidiState {
+            available: true,
+            idle_deadband: 2,
+            ports: vec![
+                MidiPortInfo {
+                    id: "20:0".to_owned(),
+                    name: "SZ-MINICONTROL MIDI 1".to_owned(),
+                    enabled: true,
+                },
+                MidiPortInfo {
+                    id: "24:0".to_owned(),
+                    name: "Launchpad Mini MK3 MIDI 1".to_owned(),
+                    enabled: false,
+                },
+            ],
+            bindings,
+            learning: None,
+            last_input: Some(MidiInputSummary {
+                port_id: "20:0".to_owned(),
+                port_name: "SZ-MINICONTROL MIDI 1".to_owned(),
+                matcher: cc(4),
+                value: 96,
+                summary: "CC 4 · ch 1 = 96".to_owned(),
+                matched_binding_id: Some("midi-2".to_owned()),
+            }),
+            presets: vec![MidiPresetInfo {
+                id: "sz-minicontrol".to_owned(),
+                name: "SubZero MiniControl".to_owned(),
+                description: "9 faders, 9 knobs, and 9 buttons".to_owned(),
+            }],
+        }
+    }
+
     pub(super) fn fft_bins() -> Vec<f32> {
         (0_u16..96)
             .map(|i| {
@@ -1287,6 +1534,61 @@ mod tests {
         state.apply_snapshot(snap);
         assert_eq!(state.fx_device, None);
         assert!(!state.dsp_drawer_open);
+    }
+
+    #[test]
+    fn midi_commands_update_state_optimistically() {
+        let mut state = UiState::demo_console();
+        state.push_command(UiCommand::SetMidiPortEnabled {
+            port_id: "24:0".to_owned(),
+            enabled: true,
+        });
+        assert!(state.midi.ports.iter().all(|p| p.enabled));
+
+        let mut b = state.midi.bindings[0].clone();
+        b.enabled = false;
+        state.push_command(UiCommand::UpdateMidiBinding(b));
+        assert!(!state.midi.bindings[0].enabled);
+
+        state.push_command(UiCommand::StartMidiLearn {
+            binding_id: Some("midi-2".to_owned()),
+            action: None,
+        });
+        state.push_command(UiCommand::RemoveMidiBinding {
+            id: "midi-2".to_owned(),
+        });
+        assert!(state.midi.learning.is_none());
+        assert!(
+            state
+                .midi
+                .bindings
+                .iter()
+                .all(|binding| binding.id != "midi-2")
+        );
+
+        state.push_command(UiCommand::SetMidiDeadband(40));
+        assert_eq!(state.midi.idle_deadband, 16);
+        assert_eq!(state.drain_commands().len(), 5);
+    }
+
+    #[test]
+    fn midi_rename_commits_label_and_clears_empty_names() {
+        let mut state = UiState::demo_console();
+        state.begin_midi_rename("midi-1");
+        assert!(state.editing_text());
+        if let Some(r) = &mut state.midi_renaming {
+            "  Mic ".clone_into(&mut r.draft);
+        }
+        state.commit_midi_rename();
+        assert_eq!(state.midi.bindings[0].label.as_deref(), Some("Mic"));
+
+        state.begin_midi_rename("midi-1");
+        if let Some(r) = &mut state.midi_renaming {
+            r.draft.clear();
+        }
+        state.commit_midi_rename();
+        assert_eq!(state.midi.bindings[0].label, None);
+        assert_eq!(state.drain_commands().len(), 2);
     }
 
     #[test]

@@ -10,13 +10,15 @@ use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
     AddEffectParams, AssignAppParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
-    DeleteVirtualParams, EventTopic, HistoryEntry, LinkParams, ListPortsParams, NodeId, Pan,
-    PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
-    SetBypassParams, SetGainParams, SetPanParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
+    DeleteVirtualParams, EventNotification, EventTopic, HistoryEntry, LinkParams, ListPortsParams,
+    LoadMidiPresetParams, MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo, ProfileNameParams,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetPanParams, StartMidiLearnParams, TelemetryFrame,
+    TelemetrySubscribe, ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateVirtualParams,
 };
 use klang_ui::{UiCommand, UiState};
-use tokio::sync::{mpsc as async_mpsc, watch};
+use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
 use tracing::{debug, warn};
 
 const TELEMETRY_FPS: u8 = 60;
@@ -32,6 +34,8 @@ struct SnapshotBundle {
     snapshot: Box<DaemonSnapshot>,
     history: Vec<HistoryEntry>,
     ports: Vec<PortInfo>,
+    /// `None` when `klangd` does not answer `midi.state` (older daemon or MIDI disabled).
+    midi: Option<MidiState>,
 }
 
 #[derive(Default)]
@@ -39,6 +43,7 @@ struct BridgeMailbox {
     waker: Option<Waker>,
     latest_snapshot: Option<SnapshotBundle>,
     latest_telemetry: Option<TelemetryFrame>,
+    latest_midi: Option<MidiState>,
     disconnected: bool,
     last_error: Option<String>,
 }
@@ -112,6 +117,10 @@ impl GuiBridge {
             state.history = bundle.history;
             state.apply_snapshot(*bundle.snapshot);
             state.apply_ports(bundle.ports);
+            state.apply_midi(bundle.midi.unwrap_or_default());
+        }
+        if let Some(midi) = guard.latest_midi.take() {
+            state.apply_midi(midi);
         }
         if let Some(frame) = guard.latest_telemetry.take() {
             state.apply_telemetry(frame);
@@ -194,6 +203,7 @@ async fn run_bridge(
                 EventTopic::Profile,
                 EventTopic::History,
                 EventTopic::Status,
+                EventTopic::Midi,
             ])
             .await
         {
@@ -222,20 +232,8 @@ async fn run_bridge(
                     }
                 }
                 ev = events.recv() => {
-                    match ev {
-                        Ok(_)
-                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            while events.try_recv().is_ok() {}
-                            if let Err(err) = fetch_and_push_snapshot(&client, &daemon_version, &mailbox).await {
-                                warn!(error = %err, "snapshot after event failed; reconnecting");
-                                push_disconnected(&mailbox);
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            push_disconnected(&mailbox);
-                            break;
-                        }
+                    if !handle_event(&client, &daemon_version, ev, &mut events, &mailbox).await {
+                        break;
                     }
                 }
             }
@@ -243,6 +241,45 @@ async fn run_bridge(
 
         tokio::time::sleep(RECONNECT_DELAY).await;
     }
+}
+
+/// Refreshes state after a daemon event; returns `false` when the connection must be rebuilt.
+async fn handle_event(
+    client: &KlangClient,
+    daemon_version: &str,
+    ev: Result<EventNotification, broadcast::error::RecvError>,
+    events: &mut broadcast::Receiver<EventNotification>,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> bool {
+    let result = match ev {
+        Ok(first) if first.topic == EventTopic::Midi => {
+            // MIDI activity is frequent: refresh only MIDI state unless the burst also touched
+            // the graph.
+            let mut graph_changed = false;
+            while let Ok(next) = events.try_recv() {
+                graph_changed |= next.topic != EventTopic::Midi;
+            }
+            if graph_changed {
+                fetch_and_push_snapshot(client, daemon_version, mailbox).await
+            } else {
+                refresh_midi(client, mailbox).await
+            }
+        }
+        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+            while events.try_recv().is_ok() {}
+            fetch_and_push_snapshot(client, daemon_version, mailbox).await
+        }
+        Err(broadcast::error::RecvError::Closed) => {
+            push_disconnected(mailbox);
+            return false;
+        }
+    };
+    if let Err(err) = result {
+        warn!(error = %err, "state refresh after event failed; reconnecting");
+        push_disconnected(mailbox);
+        return false;
+    }
+    true
 }
 
 async fn handle_client_command(
@@ -260,7 +297,7 @@ async fn handle_client_command(
             } else if let UiCommand::InspectFft(node_id) = next {
                 fft_tx.send_replace(node_id);
             } else {
-                if let Err(err) = dispatch_command(client, cmd).await {
+                if let Err(err) = dispatch_command(client, cmd, mailbox).await {
                     if !matches!(err, ClientError::Rpc(_) | ClientError::Protocol(_)) {
                         warn!(error = %err, "GUI bridge transport lost; reconnecting");
                         push_disconnected(mailbox);
@@ -278,7 +315,7 @@ async fn handle_client_command(
         return true;
     }
     let force_refresh = matches!(cmd, UiCommand::Refresh);
-    if let Err(err) = dispatch_command(client, cmd).await {
+    if let Err(err) = dispatch_command(client, cmd, mailbox).await {
         if !matches!(err, ClientError::Rpc(_) | ClientError::Protocol(_)) {
             warn!(error = %err, "GUI bridge transport lost; reconnecting");
             push_disconnected(mailbox);
@@ -303,6 +340,8 @@ enum CoalesceKey {
     Gain(String),
     Pan(String),
     Effect(String, String),
+    MidiBinding(String),
+    MidiDeadband,
 }
 
 fn coalesce_key(cmd: &UiCommand) -> Option<CoalesceKey> {
@@ -315,6 +354,10 @@ fn coalesce_key(cmd: &UiCommand) -> Option<CoalesceKey> {
     } = cmd
     {
         Some(CoalesceKey::Effect(target.clone(), slot_id.clone()))
+    } else if let UiCommand::UpdateMidiBinding(binding) = cmd {
+        Some(CoalesceKey::MidiBinding(binding.id.clone()))
+    } else if let UiCommand::SetMidiDeadband(_) = cmd {
+        Some(CoalesceKey::MidiDeadband)
     } else {
         None
     }
@@ -371,6 +414,7 @@ async fn fetch_and_push_snapshot(
         .list_ports(&ListPortsParams::default())
         .await
         .unwrap_or_default();
+    let midi = client.midi_state().await.ok();
     push_snapshot(
         mailbox,
         SnapshotBundle {
@@ -378,9 +422,26 @@ async fn fetch_and_push_snapshot(
             snapshot: Box::new(snap),
             history,
             ports,
+            midi,
         },
     );
     Ok(())
+}
+
+/// Applies a `midi` event by fetching the current `midi.state`.
+async fn refresh_midi(
+    client: &KlangClient,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> Result<(), ClientError> {
+    push_midi(mailbox, client.midi_state().await?);
+    Ok(())
+}
+
+fn push_midi(mailbox: &Arc<Mutex<BridgeMailbox>>, midi: MidiState) {
+    if let Ok(mut guard) = mailbox.lock() {
+        guard.latest_midi = Some(midi);
+        guard.wake();
+    }
 }
 
 fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, bundle: SnapshotBundle) {
@@ -395,6 +456,7 @@ fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
     if let Ok(mut guard) = mailbox.lock() {
         guard.latest_snapshot = None;
         guard.latest_telemetry = None;
+        guard.latest_midi = None;
         guard.disconnected = true;
         guard.wake();
     }
@@ -408,7 +470,14 @@ fn push_error(mailbox: &Arc<Mutex<BridgeMailbox>>, err: String) {
 }
 
 #[expect(clippy::too_many_lines, reason = "one flat arm per UI command")]
-async fn dispatch_command(client: &KlangClient, cmd: UiCommand) -> Result<(), ClientError> {
+async fn dispatch_command(
+    client: &KlangClient,
+    cmd: UiCommand,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> Result<(), ClientError> {
+    // MIDI mutations answer with the complete new MIDI state; show it right away.
+    let midi =
+        |result: Result<MidiState, ClientError>| result.map(|state| push_midi(mailbox, state));
     match cmd {
         UiCommand::SetGain { target, gain_db } => {
             let db = Decibels::new(gain_db)?;
@@ -548,6 +617,41 @@ async fn dispatch_command(client: &KlangClient, cmd: UiCommand) -> Result<(), Cl
         UiCommand::SaveProfile { name } => client.save_profile(&ProfileNameParams { name }).await,
         UiCommand::Undo => client.undo(&UndoRedoParams { count: 1 }).await.map(|_| ()),
         UiCommand::Redo => client.redo(&UndoRedoParams { count: 1 }).await.map(|_| ()),
+        UiCommand::SetMidiPortEnabled { port_id, enabled } => midi(
+            client
+                .set_midi_port_enabled(&SetMidiPortParams { port_id, enabled })
+                .await,
+        ),
+        UiCommand::AddMidiBinding(params) => {
+            client.add_midi_binding(&params).await?;
+            midi(client.midi_state().await)
+        }
+        UiCommand::UpdateMidiBinding(binding) => {
+            client.update_midi_binding(&binding).await.map(|_| ())
+        }
+        UiCommand::RemoveMidiBinding { id } => {
+            client
+                .remove_midi_binding(&MidiBindingIdParams { id })
+                .await
+        }
+        UiCommand::StartMidiLearn { binding_id, action } => midi(
+            client
+                .start_midi_learn(&StartMidiLearnParams { binding_id, action })
+                .await,
+        ),
+        UiCommand::CancelMidiLearn => midi(client.cancel_midi_learn().await),
+        UiCommand::SetMidiDeadband(ticks) => midi(
+            client
+                .set_midi_config(&SetMidiConfigParams {
+                    idle_deadband: Some(ticks),
+                })
+                .await,
+        ),
+        UiCommand::LoadMidiPreset { preset } => midi(
+            client
+                .load_midi_preset(&LoadMidiPresetParams { preset })
+                .await,
+        ),
         UiCommand::InspectFft(_) | UiCommand::Refresh => Ok(()),
     }
 }
