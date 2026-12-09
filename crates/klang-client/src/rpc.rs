@@ -2,14 +2,15 @@
 
 use klang_protocol::{
     AcquireProfileLeaseParams, AddEffectParams, AddMidiBindingParams, AddPatchbayRuleParams,
-    AddRuleParams, AppStreamInfo, AssignAppParams, AudioDeviceProfilesInfo, AudioStatus,
-    BatchParams, ChainPresetNameParams, ChainPresetSummary, CreateProfileParams,
-    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DeviceBindingInfo,
-    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
-    EasyEffectsDiscoveryResult, EventTopic, GlobalSettings, HistoryEntry, ImportAutoEqParams,
-    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
-    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadChainPresetParams,
-    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState,
+    AddRuleParams, AppStreamInfo, AssignAppParams, AssignMidiControlsParams,
+    AudioDeviceProfilesInfo, AudioStatus, BatchParams, ChainPresetNameParams, ChainPresetSummary,
+    CreateProfileParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
+    DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
+    DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic, GlobalSettings,
+    HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
+    ImportProfileParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadChainPresetParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
+    MidiBindingIdParams, MidiState, MidiSurface, MidiSurfaceFile, MidiSurfaceIdParams,
     MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo, PatchbayRule, PluginIdParams,
     PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileLeaseInfo,
     ProfileLeaseTokenParams, ProfileNameParams, ProfileSummary, ProtocolSchema,
@@ -20,8 +21,8 @@ use klang_protocol::{
     SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
     SetDeviceProfileParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
-    SettingsImportResult, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    SettingsImportResult, StartMidiCaptureParams, StartMidiLearnParams, SubscribeParams,
+    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
     UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
@@ -121,6 +122,8 @@ impl KlangClient {
         pub async fn midi_state(&self) -> Result<MidiState> => method::MIDI_STATE;
         /// Invokes `midi.learn_cancel`.
         pub async fn cancel_midi_learn(&self) -> Result<MidiState> => method::MIDI_LEARN_CANCEL;
+        /// Invokes `midi.capture_cancel`.
+        pub async fn cancel_midi_capture(&self) -> Result<MidiState> => method::MIDI_CAPTURE_CANCEL;
         /// Queries `services.list`.
         pub async fn list_services(&self) -> Result<Vec<ServiceInfo>> => method::SERVICES_LIST;
         /// Queries `config.get`.
@@ -206,6 +209,18 @@ impl KlangClient {
         pub async fn set_midi_config(&self, params: &SetMidiConfigParams) -> Result<MidiState> => method::MIDI_SET_CONFIG;
         /// Invokes `midi.load_preset`.
         pub async fn load_midi_preset(&self, params: &LoadMidiPresetParams) -> Result<MidiState> => method::MIDI_LOAD_PRESET;
+        /// Invokes `midi.save_surface`.
+        pub async fn save_midi_surface(&self, params: &MidiSurface) -> Result<MidiState> => method::MIDI_SAVE_SURFACE;
+        /// Invokes `midi.remove_surface`.
+        pub async fn remove_midi_surface(&self, params: &MidiSurfaceIdParams) -> Result<MidiState> => method::MIDI_REMOVE_SURFACE;
+        /// Invokes `midi.capture_start`.
+        pub async fn start_midi_capture(&self, params: &StartMidiCaptureParams) -> Result<MidiState> => method::MIDI_CAPTURE_START;
+        /// Invokes `midi.assign_controls`.
+        pub async fn assign_midi_controls(&self, params: &AssignMidiControlsParams) -> Result<MidiState> => method::MIDI_ASSIGN_CONTROLS;
+        /// Invokes `midi.export_surface`.
+        pub async fn export_midi_surface(&self, params: &MidiSurfaceIdParams) -> Result<MidiSurfaceFile> => method::MIDI_EXPORT_SURFACE;
+        /// Invokes `midi.import_surface`.
+        pub async fn import_midi_surface(&self, params: &MidiSurfaceFile) -> Result<MidiState> => method::MIDI_IMPORT_SURFACE;
         /// Invokes `services.register`.
         pub async fn register_service_raw(&self, params: &RegisterServiceParams) -> Result<RegisteredServiceResult> => method::SERVICES_REGISTER;
         /// Invokes `services.heartbeat`.

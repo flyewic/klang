@@ -85,6 +85,65 @@ pub const SCENES: &[(&str, SceneFn)] = &[
             action: None,
         });
     }),
+    ("midi-mappings", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi_ui.tab = crate::state::MidiTab::Mappings;
+    }),
+    ("midi-surface-assign", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi_ui.surface = Some("sz-minicontrol".to_owned());
+        s.midi_ui.control = Some("fader-2".to_owned());
+    }),
+    ("midi-surface-walk", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi_ui.surface = Some("sz-minicontrol".to_owned());
+        s.midi_ui.walking = true;
+        s.push_command(crate::state::UiCommand::StartMidiCapture {
+            surface_id: "sz-minicontrol".to_owned(),
+            control_id: Some("knob-6".to_owned()),
+        });
+    }),
+    ("midi-surface-shift", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi_ui.surface = Some("sz-minicontrol".to_owned());
+        s.midi_ui.layer = 1;
+        s.midi.layer = 1;
+        s.midi_ui.control = Some("fader-1".to_owned());
+    }),
+    ("midi-surface-setup", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        s.midi.surfaces.clear();
+        s.midi.surface_templates = vec![klang_protocol::MidiSurfaceTemplate {
+            id: "sz-minicontrol".to_owned(),
+            name: "SubZero MiniControl".to_owned(),
+            description: "9 strips: knob, button, fader".to_owned(),
+            surface: klang_protocol::MidiSurface {
+                port_match: Some("SZ-MINICONTROL*".to_owned()),
+                ..crate::midi_surface::build_surface(
+                    "sz-minicontrol".to_owned(),
+                    "SubZero MiniControl".to_owned(),
+                    &crate::state::SurfaceBuilder::default(),
+                )
+            },
+        }];
+    }),
+    ("midi-surface-discover", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        if let Some(surface) = s.midi.surfaces.first_mut() {
+            surface.controls.retain(|c| c.col < 4 && c.row != 0);
+        }
+        s.midi_ui.surface = Some("sz-minicontrol".to_owned());
+        s.push_command(crate::state::UiCommand::StartMidiCapture {
+            surface_id: "sz-minicontrol".to_owned(),
+            control_id: None,
+        });
+    }),
     ("midi-empty", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Midi;
@@ -183,23 +242,28 @@ pub struct TreeNode {
     pub children: Vec<u64>,
 }
 
+/// Rejects surface sizes outside `MIN_SURFACE_DIM..=MAX_SURFACE_DIM`.
+pub(crate) fn check_surface_dims(width: f32, height: f32) -> Result<()> {
+    if !width.is_finite()
+        || !height.is_finite()
+        || width < MIN_SURFACE_DIM
+        || height < MIN_SURFACE_DIM
+        || width > MAX_SURFACE_DIM
+        || height > MAX_SURFACE_DIM
+    {
+        return Err(UiError::InvalidDimensions(format!(
+            "{width}x{height} out of supported range ({MIN_SURFACE_DIM}..={MAX_SURFACE_DIM})"
+        )));
+    }
+    Ok(())
+}
+
 /// Renders a named scene headlessly on the CPU (zero GPU/display) and writes PNG / JSON outputs.
 ///
 /// # Errors
 /// Returns an error if the scene is unknown, offscreen rendering fails, or writing fails.
 pub fn render_scene(opts: &SnapOptions<'_>) -> Result<()> {
-    if !opts.width.is_finite()
-        || !opts.height.is_finite()
-        || opts.width < MIN_SURFACE_DIM
-        || opts.height < MIN_SURFACE_DIM
-        || opts.width > MAX_SURFACE_DIM
-        || opts.height > MAX_SURFACE_DIM
-    {
-        return Err(UiError::InvalidDimensions(format!(
-            "{}x{} out of supported range ({MIN_SURFACE_DIM}..={MAX_SURFACE_DIM})",
-            opts.width, opts.height
-        )));
-    }
+    check_surface_dims(opts.width, opts.height)?;
     let (_, apply) = SCENES
         .iter()
         .find(|(name, _)| *name == opts.scene)

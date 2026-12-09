@@ -6,12 +6,21 @@ use std::time::{Duration, Instant};
 
 use klang_config::{
     DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MidiActionConfig, MidiBindingConfig,
-    MidiButtonModeConfig, MidiConfig, MidiMatcherConfig, MidiTakeoverConfig, MidiTaperConfig,
+    MidiButtonModeConfig, MidiConfig, MidiTakeoverConfig, MidiTaperConfig,
 };
 use klang_protocol::{
-    MidiAction, MidiBinding, MidiButtonMode, MidiInputSummary, MidiLearnState, MidiMatcher,
-    MidiPresetInfo, MidiTakeover, MidiTaper, ToggleAction,
+    MidiAction, MidiBinding, MidiButtonMode, MidiControlRef, MidiInputMode, MidiInputSummary,
+    MidiLearnState, MidiMatcher, MidiPresetInfo, MidiSurface, MidiTakeover, MidiTaper,
+    ToggleAction,
 };
+
+use super::convert::{
+    control_ref_from_config, control_ref_to_config, input_from_config, input_to_config,
+    matcher_from_config, matcher_to_config, surface_from_config, surface_to_config,
+};
+
+/// Normalized change per relative encoder tick (100 ticks sweep the full range).
+const RELATIVE_STEP: f32 = 0.01;
 
 /// Normalized proximity threshold (`0.0..=1.0`) for soft-takeover pickup to engage.
 const PICKUP_TOLERANCE: f32 = 0.03;
@@ -177,6 +186,17 @@ fn same_continuous_target(a: &MidiDispatch, b: &MidiDispatch) -> bool {
     }
 }
 
+impl MidiDispatch {
+    /// Whether the dispatch flips a mute/solo/mono state whose result is only known after the
+    /// engine applies it.
+    pub(crate) const fn is_toggle(&self) -> bool {
+        matches!(
+            self,
+            Self::SetMute { .. } | Self::SetSolo { .. } | Self::SetMono { .. }
+        )
+    }
+}
+
 /// Result of routing one incoming [`MidiMessage`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MidiRouteResult {
@@ -184,6 +204,8 @@ pub(crate) struct MidiRouteResult {
     pub learned: bool,
     pub suppressed_jitter: bool,
     pub dispatches: Vec<MidiDispatch>,
+    /// The message was a shift button that changed the active layer.
+    pub layer_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,6 +261,8 @@ pub(crate) struct MidiRouter {
     button_down: HashMap<(String, MidiMatcher), bool>,
     learn: Option<LearnSession>,
     next_id_seq: u64,
+    surfaces: Vec<MidiSurface>,
+    layer: u8,
 }
 
 impl MidiRouter {
@@ -257,6 +281,8 @@ impl MidiRouter {
             button_down: HashMap::new(),
             learn: None,
             next_id_seq,
+            surfaces: config.surfaces.iter().map(surface_from_config).collect(),
+            layer: 0,
         }
     }
 
@@ -265,7 +291,140 @@ impl MidiRouter {
             enabled_ports: enabled_ports.to_vec(),
             idle_deadband: self.idle_deadband,
             bindings: self.bindings.iter().map(binding_to_config).collect(),
+            surfaces: self.surfaces.iter().map(surface_to_config).collect(),
         }
+    }
+
+    /// Live-monitor summary of a message, without routing it.
+    pub(crate) fn summarize(
+        port_id: &str,
+        port_name: &str,
+        message: MidiMessage,
+    ) -> MidiInputSummary {
+        MidiInputSummary {
+            port_id: port_id.to_owned(),
+            port_name: port_name.to_owned(),
+            matcher: message.matcher(),
+            value: message.raw_value(),
+            summary: message.describe(),
+            matched_binding_id: None,
+        }
+    }
+
+    pub(crate) fn surfaces(&self) -> &[MidiSurface] {
+        &self.surfaces
+    }
+
+    pub(crate) const fn layer(&self) -> u8 {
+        self.layer
+    }
+
+    /// Replaces the surface list wholesale (used for rollback after a failed save).
+    pub(crate) fn replace_surfaces(&mut self, surfaces: Vec<MidiSurface>) {
+        self.surfaces = surfaces;
+        self.layer = 0;
+    }
+
+    /// Inserts or replaces a surface, then re-syncs every binding attached to it: bindings keep
+    /// their action but take the control's current matcher, device, and input mode. Bindings on
+    /// controls that no longer exist (or are not learned yet) are detached from the surface and
+    /// keep their last matcher.
+    pub(crate) fn upsert_surface(&mut self, surface: &MidiSurface) {
+        match self.surfaces.iter_mut().find(|s| s.id == surface.id) {
+            Some(slot) => *slot = surface.clone(),
+            None => self.surfaces.push(surface.clone()),
+        }
+        for binding in &mut self.bindings {
+            let Some(r) = &binding.control else {
+                continue;
+            };
+            if r.surface != surface.id {
+                continue;
+            }
+            match surface
+                .control(&r.control)
+                .and_then(|c| c.matcher.map(|m| (c, m)))
+            {
+                Some((control, matcher)) => {
+                    binding.matcher = matcher;
+                    binding.device.clone_from(&surface.device);
+                    binding.input = control.input;
+                }
+                None => binding.control = None,
+            }
+        }
+        self.picked_up.clear();
+        if surface.shift.is_none() {
+            self.layer = 0;
+        }
+    }
+
+    /// Replaces the bindings of one surface control on one layer with a single binding for
+    /// `action` (or none when `action` is `None`). The control must exist and be learned for a
+    /// binding to be created; otherwise the control is only cleared.
+    pub(crate) fn assign_control(
+        &mut self,
+        control_ref: &MidiControlRef,
+        layer: u8,
+        action: Option<MidiAction>,
+    ) {
+        let removed: Vec<String> = self
+            .bindings
+            .iter()
+            .filter(|b| b.layer == layer && b.control.as_ref() == Some(control_ref))
+            .map(|b| b.id.clone())
+            .collect();
+        // Keep a label the user gave the control's previous binding on this layer.
+        let label = self
+            .bindings
+            .iter()
+            .find(|b| removed.contains(&b.id))
+            .and_then(|b| b.label.clone());
+        self.bindings.retain(|b| !removed.contains(&b.id));
+        for id in &removed {
+            self.picked_up.remove(id);
+        }
+        let Some(action) = action else {
+            return;
+        };
+        let Some(surface) = self.surfaces.iter().find(|s| s.id == control_ref.surface) else {
+            return;
+        };
+        let Some((control, matcher)) = surface
+            .control(&control_ref.control)
+            .and_then(|c| c.matcher.map(|m| (c, m)))
+        else {
+            return;
+        };
+        let binding = MidiBinding {
+            id: String::new(),
+            label,
+            enabled: true,
+            device: surface.device.clone(),
+            matcher,
+            action,
+            control: Some(control_ref.clone()),
+            layer,
+            input: control.input,
+        };
+        let id = self.next_binding_id();
+        self.bindings.push(MidiBinding { id, ..binding });
+    }
+
+    /// Removes a surface and detaches its bindings. Returns `false` if it did not exist.
+    pub(crate) fn remove_surface(&mut self, id: &str) -> bool {
+        let before = self.surfaces.len();
+        self.surfaces.retain(|s| s.id != id);
+        if self.surfaces.len() == before {
+            return false;
+        }
+        for binding in &mut self.bindings {
+            if binding.control.as_ref().is_some_and(|r| r.surface == id) {
+                binding.control = None;
+            }
+        }
+        self.layer = 0;
+        true
     }
 
     pub(crate) const fn idle_deadband(&self) -> u8 {
@@ -480,6 +639,10 @@ impl MidiRouter {
         self.software_dsp_params = dsp_params;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "learn, shift, and routing stages of one message"
+    )]
     pub(crate) fn handle_message(
         &mut self,
         port_id: &str,
@@ -501,6 +664,7 @@ impl MidiRouter {
                 learned: true,
                 suppressed_jitter: false,
                 dispatches: Vec::new(),
+                layer_changed: false,
             };
         }
 
@@ -519,9 +683,29 @@ impl MidiRouter {
                 learned: false,
                 suppressed_jitter: false,
                 dispatches: Vec::new(),
+                layer_changed: false,
             };
         }
 
+        // A surface's shift button switches layers and never fires bindings itself.
+        if let Some(layer_changed) = self.try_handle_shift(port_name, message) {
+            return MidiRouteResult {
+                summary: MidiInputSummary {
+                    port_id: port_id.to_owned(),
+                    port_name: port_name.to_owned(),
+                    matcher,
+                    value: message.raw_value(),
+                    summary: message.describe(),
+                    matched_binding_id: None,
+                },
+                learned: false,
+                suppressed_jitter: false,
+                dispatches: Vec::new(),
+                layer_changed,
+            };
+        }
+
+        let layer = self.layer;
         let matching_indices: Vec<usize> = self
             .bindings
             .iter()
@@ -531,17 +715,19 @@ impl MidiRouter {
                     .device
                     .as_deref()
                     .is_none_or(|d| d.eq_ignore_ascii_case(port_name));
-                (b.enabled && device_ok && b.matcher == matcher).then_some(idx)
+                (b.enabled && device_ok && b.layer == layer && b.matcher == matcher).then_some(idx)
             })
             .collect();
 
         // Compute continuous sample (including idle ADC deadband) and button edge once per
         // incoming message so multiple bindings on the same physical control see identical
-        // `prev_norm`/`norm` and press/release transitions.
+        // `prev_norm`/`norm` and press/release transitions. Relative encoders bypass the
+        // absolute sampler: their messages are increments, not positions.
         let has_continuous = matching_indices.iter().any(|&idx| {
-            self.bindings
-                .get(idx)
-                .is_some_and(|b| is_continuous_action(&b.action))
+            self.bindings.get(idx).is_some_and(|b| {
+                is_continuous_action(&b.action)
+                    && !matches!(b.input, MidiInputMode::Relative { .. })
+            })
         });
         let continuous_outcome = if has_continuous {
             self.sample_continuous(port_name, matcher, message)
@@ -579,7 +765,9 @@ impl MidiRouter {
             if first_matched_id.is_none() {
                 first_matched_id = Some(binding.id.clone());
             }
-            if let Some(dispatch) = self.eval_binding(&binding, continuous_sample, button_edge) {
+            if let Some(dispatch) =
+                self.eval_binding(&binding, continuous_sample, button_edge, message)
+            {
                 dispatches.push(dispatch);
             }
         }
@@ -596,7 +784,41 @@ impl MidiRouter {
             learned: false,
             suppressed_jitter,
             dispatches,
+            layer_changed: false,
         }
+    }
+
+    /// Updates the active layer if `message` comes from a surface's shift button. Returns
+    /// `Some(changed)` when the message was a shift button (consumed), `None` otherwise.
+    fn try_handle_shift(&mut self, port_name: &str, message: MidiMessage) -> Option<bool> {
+        let matcher = message.matcher();
+        let input = self.surfaces.iter().find_map(|s| {
+            let device_ok = s
+                .device
+                .as_deref()
+                .is_none_or(|d| d.eq_ignore_ascii_case(port_name));
+            let shift = s.control(s.shift.as_deref()?)?;
+            (device_ok && shift.matcher == Some(matcher)).then_some(shift.input)
+        })?;
+        let pressed = match message {
+            MidiMessage::ControlChange { value, .. } => value >= 64,
+            MidiMessage::NoteOn { velocity, .. } => velocity > 0,
+            MidiMessage::NoteOff { .. } => false,
+            MidiMessage::ProgramChange { .. } | MidiMessage::PitchBend { .. } => return None,
+        };
+        let next = if input == MidiInputMode::Latching {
+            // A latching shift flips on every message (each physical press).
+            u8::from(self.layer == 0)
+        } else {
+            u8::from(pressed)
+        };
+        if next == self.layer {
+            return Some(false);
+        }
+        self.layer = next;
+        // Faders must be picked up again: the new layer's targets sit elsewhere.
+        self.picked_up.clear();
+        Some(true)
     }
 
     fn try_handle_learn(&mut self, port_name: &str, message: MidiMessage) -> LearnOutcome {
@@ -659,6 +881,9 @@ impl MidiRouter {
                 device: Some(port_name.to_owned()),
                 matcher,
                 action,
+                control: None,
+                layer: self.layer,
+                input: MidiInputMode::Absolute,
             };
             self.bindings.push(binding);
             LearnOutcome::Captured(Some(id))
@@ -667,12 +892,33 @@ impl MidiRouter {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per action and input mode")]
     fn eval_binding(
         &mut self,
         binding: &MidiBinding,
         continuous_sample: Option<ContinuousSample>,
         button_edge: Option<ButtonEdge>,
+        message: MidiMessage,
     ) -> Option<MidiDispatch> {
+        let relative_ticks = match (binding.input, message) {
+            (MidiInputMode::Relative { encoding }, MidiMessage::ControlChange { value, .. }) => {
+                Some(encoding.decode(value))
+            }
+            _ => None,
+        };
+        // A hardware-latching button sends "on" and "off" on alternate presses, so for
+        // toggle/trigger actions every message is a press.
+        let button_edge = match (binding.input, message) {
+            (
+                MidiInputMode::Latching,
+                MidiMessage::ControlChange { .. }
+                | MidiMessage::NoteOn { .. }
+                | MidiMessage::NoteOff { .. },
+            ) if action_mode(&binding.action) != Some(MidiButtonMode::Momentary) => {
+                Some(ButtonEdge::Pressed)
+            }
+            _ => button_edge,
+        };
         match &binding.action {
             MidiAction::Gain {
                 target,
@@ -681,28 +927,52 @@ impl MidiRouter {
                 taper,
                 takeover,
             } => {
-                let sample = continuous_sample?;
                 let lo = min_db.min(*max_db);
                 let hi = min_db.max(*max_db);
                 let soft_norm = self
                     .software_gains
                     .get(target)
                     .map(|&db| invert_gain_taper(*taper, lo, hi, db));
-                let norm = self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?;
+                let norm = if let Some(ticks) = relative_ticks {
+                    if ticks == 0 {
+                        return None;
+                    }
+                    let current = soft_norm.unwrap_or(0.75);
+                    (current + f32::from(ticks) * RELATIVE_STEP).clamp(0.0, 1.0)
+                } else {
+                    let sample = continuous_sample?;
+                    self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?
+                };
                 let gain_db = evaluate_gain_taper(*taper, lo, hi, norm).clamp(-120.0, 18.0);
+                if relative_ticks.is_some() {
+                    // Encoders step from the last value they produced, without waiting for
+                    // the engine round-trip.
+                    self.software_gains.insert(target.clone(), gain_db);
+                }
                 Some(MidiDispatch::SetGain {
                     target: target.clone(),
                     gain_db,
                 })
             }
             MidiAction::Pan { target, takeover } => {
-                let sample = continuous_sample?;
                 let soft_norm = self
                     .software_pans
                     .get(target)
                     .map(|&p| f32::midpoint(p, 1.0).clamp(0.0, 1.0));
-                let norm = self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?;
+                let norm = if let Some(ticks) = relative_ticks {
+                    if ticks == 0 {
+                        return None;
+                    }
+                    let current = soft_norm.unwrap_or(0.5);
+                    (current + f32::from(ticks) * RELATIVE_STEP).clamp(0.0, 1.0)
+                } else {
+                    let sample = continuous_sample?;
+                    self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?
+                };
                 let pan = (norm * 2.0 - 1.0).clamp(-1.0, 1.0);
+                if relative_ticks.is_some() {
+                    self.software_pans.insert(target.clone(), pan);
+                }
                 Some(MidiDispatch::SetPan {
                     target: target.clone(),
                     pan,
@@ -749,16 +1019,25 @@ impl MidiRouter {
                 max,
                 takeover,
             } => {
-                let sample = continuous_sample?;
                 let span = *max - *min;
-                let soft_norm = self
-                    .software_dsp_params
-                    .get(&(target.clone(), slot_id.clone(), param.clone()))
-                    .and_then(|&v| {
-                        (span.abs() > 1e-6).then(|| ((v - *min) / span).clamp(0.0, 1.0))
-                    });
-                let norm = self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?;
+                let key = (target.clone(), slot_id.clone(), param.clone());
+                let soft_norm = self.software_dsp_params.get(&key).and_then(|&v| {
+                    (span.abs() > 1e-6).then(|| ((v - *min) / span).clamp(0.0, 1.0))
+                });
+                let norm = if let Some(ticks) = relative_ticks {
+                    if ticks == 0 {
+                        return None;
+                    }
+                    let current = soft_norm.unwrap_or(0.5);
+                    (current + f32::from(ticks) * RELATIVE_STEP).clamp(0.0, 1.0)
+                } else {
+                    let sample = continuous_sample?;
+                    self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?
+                };
                 let value = *min + norm * span;
+                if relative_ticks.is_some() {
+                    self.software_dsp_params.insert(key, value);
+                }
                 Some(MidiDispatch::SetDspParam {
                     target: target.clone(),
                     slot_id: slot_id.clone(),
@@ -901,7 +1180,23 @@ fn value_diverged(prev: Option<&f32>, next: Option<&f32>, eps: f32) -> bool {
     }
 }
 
-const fn is_continuous_action(action: &MidiAction) -> bool {
+/// Button behaviour of a discrete action, if it has one.
+const fn action_mode(action: &MidiAction) -> Option<MidiButtonMode> {
+    match action {
+        MidiAction::Mute { mode, .. }
+        | MidiAction::Solo { mode, .. }
+        | MidiAction::Mono { mode, .. }
+        | MidiAction::DspBypass { mode, .. } => Some(*mode),
+        MidiAction::Gain { .. }
+        | MidiAction::Pan { .. }
+        | MidiAction::DspParam { .. }
+        | MidiAction::LoadProfile { .. }
+        | MidiAction::Undo
+        | MidiAction::Redo => None,
+    }
+}
+
+pub(crate) const fn is_continuous_action(action: &MidiAction) -> bool {
     matches!(
         action,
         MidiAction::Gain { .. } | MidiAction::Pan { .. } | MidiAction::DspParam { .. }
@@ -944,6 +1239,7 @@ pub(crate) fn available_presets() -> Vec<MidiPresetInfo> {
 
 /// Builds bindings for a named built-in controller preset mapped onto `virtual_channels`
 /// `(id, label)` pairs.
+#[expect(clippy::too_many_lines, reason = "one literal table per preset")]
 pub(crate) fn build_preset(
     preset_id: &str,
     virtual_channels: &[(String, String)],
@@ -983,10 +1279,13 @@ pub(crate) fn build_preset(
                     action: MidiAction::Gain {
                         target: id.clone(),
                         min_db: -60.0,
-                        max_db: 6.0,
+                        max_db: 12.0,
                         taper: MidiTaper::AudioDb,
                         takeover: MidiTakeover::Pickup,
                     },
+                    control: None,
+                    layer: 0,
+                    input: MidiInputMode::Absolute,
                 });
                 seq += 1;
                 out.push(MidiBinding {
@@ -1002,6 +1301,9 @@ pub(crate) fn build_preset(
                         target: id.clone(),
                         takeover: MidiTakeover::Pickup,
                     },
+                    control: None,
+                    layer: 0,
+                    input: MidiInputMode::Absolute,
                 });
                 seq += 1;
                 out.push(MidiBinding {
@@ -1017,6 +1319,9 @@ pub(crate) fn build_preset(
                         target: id,
                         mode: MidiButtonMode::Toggle,
                     },
+                    control: None,
+                    layer: 0,
+                    input: MidiInputMode::Absolute,
                 });
                 seq += 1;
             }
@@ -1031,6 +1336,9 @@ pub(crate) fn build_preset(
                     controller: 47,
                 },
                 action: MidiAction::Undo,
+                control: None,
+                layer: 0,
+                input: MidiInputMode::Absolute,
             });
             seq += 1;
             out.push(MidiBinding {
@@ -1043,6 +1351,9 @@ pub(crate) fn build_preset(
                     controller: 48,
                 },
                 action: MidiAction::Redo,
+                control: None,
+                layer: 0,
+                input: MidiInputMode::Absolute,
             });
             Some(out)
         }
@@ -1066,18 +1377,10 @@ pub(crate) fn binding_from_config(cfg: &MidiBindingConfig) -> MidiBinding {
         label: cfg.label.clone(),
         enabled: cfg.enabled,
         device: cfg.device.clone(),
-        matcher: match cfg.matcher {
-            MidiMatcherConfig::Cc {
-                channel,
-                controller,
-            } => MidiMatcher::Cc {
-                channel,
-                controller,
-            },
-            MidiMatcherConfig::Note { channel, note } => MidiMatcher::Note { channel, note },
-            MidiMatcherConfig::ProgramChange { channel } => MidiMatcher::ProgramChange { channel },
-            MidiMatcherConfig::PitchBend { channel } => MidiMatcher::PitchBend { channel },
-        },
+        matcher: matcher_from_config(cfg.matcher),
+        control: cfg.control.as_ref().map(control_ref_from_config),
+        layer: cfg.layer,
+        input: input_from_config(cfg.input),
         action: match &cfg.action {
             MidiActionConfig::Gain {
                 target,
@@ -1159,18 +1462,10 @@ pub(crate) fn binding_to_config(binding: &MidiBinding) -> MidiBindingConfig {
         label: binding.label.clone(),
         enabled: binding.enabled,
         device: binding.device.clone(),
-        matcher: match binding.matcher {
-            MidiMatcher::Cc {
-                channel,
-                controller,
-            } => MidiMatcherConfig::Cc {
-                channel,
-                controller,
-            },
-            MidiMatcher::Note { channel, note } => MidiMatcherConfig::Note { channel, note },
-            MidiMatcher::ProgramChange { channel } => MidiMatcherConfig::ProgramChange { channel },
-            MidiMatcher::PitchBend { channel } => MidiMatcherConfig::PitchBend { channel },
-        },
+        matcher: matcher_to_config(binding.matcher),
+        control: binding.control.as_ref().map(control_ref_to_config),
+        layer: binding.layer,
+        input: input_to_config(binding.input),
         action: match &binding.action {
             MidiAction::Gain {
                 target,
@@ -1267,6 +1562,7 @@ pub(crate) fn validate_binding(binding: &MidiBinding) -> Result<(), String> {
         enabled_ports: Vec::new(),
         idle_deadband: DEFAULT_MIDI_IDLE_DEADBAND,
         bindings: vec![binding_to_config(binding)],
+        surfaces: Vec::new(),
     };
     cfg.validate().map_err(|e| e.to_string())
 }
@@ -1282,6 +1578,9 @@ pub(crate) fn validate_action(action: &MidiAction) -> Result<(), String> {
             controller: 0,
         },
         action: action.clone(),
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
     };
     validate_binding(&probe)
 }

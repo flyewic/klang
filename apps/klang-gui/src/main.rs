@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use klang_protocol::{resolve_control_socket_path, resolve_telemetry_socket_path};
 use klang_ui::{
-    KlangApp, SCENES, SnapOptions, UiState, builtin_theme_toml, render_scene, run_window,
+    KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, UiState, builtin_theme_toml,
+    record_story, render_scene, run_window,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -66,6 +67,19 @@ struct Args {
     #[arg(long, requires = "scene")]
     tree: Option<PathBuf>,
 
+    /// Record a scripted story (e.g. `midi-onboarding`) given by `--scene` as raw RGBA frames
+    /// to this path (a file, FIFO, or `/dev/stdout`) for `ffmpeg -f rawvideo -pix_fmt rgba`.
+    #[arg(long, requires = "scene")]
+    record: Option<PathBuf>,
+
+    /// Frames per second for `--record`.
+    #[arg(long, default_value_t = 30)]
+    fps: u32,
+
+    /// Pixel density for `--record` (the frame size is width × height × scale).
+    #[arg(long, default_value_t = 1.5)]
+    scale: f32,
+
     /// Logical width for headless `--scene` rendering.
     #[arg(long, default_value_t = 1280.0)]
     width: f32,
@@ -89,6 +103,9 @@ fn main() -> Result<()> {
         for &(name, _) in SCENES {
             writeln!(out, "{name}")?;
         }
+        for name in STORIES {
+            writeln!(out, "{name} (story: use with --record)")?;
+        }
         return Ok(());
     }
 
@@ -104,6 +121,27 @@ fn main() -> Result<()> {
     let themes = local.load_themes();
 
     if let Some(scene) = args.scene.as_deref() {
+        if let Some(out) = args.record.as_deref() {
+            if !args.scale.is_finite() || !(0.5..=4.0).contains(&args.scale) {
+                bail!("--scale must be in 0.5..=4");
+            }
+            let (w, h) = record_story(&RecordOptions {
+                story: scene,
+                theme: args.theme.as_deref().unwrap_or("dark"),
+                themes: Some(&themes),
+                width: args.width,
+                height: args.height,
+                scale: args.scale,
+                fps: args.fps,
+                out,
+            })?;
+            writeln!(
+                std::io::stderr().lock(),
+                "recorded {w}x{h} rgba at {} fps",
+                args.fps
+            )?;
+            return Ok(());
+        }
         render_scene(&SnapOptions {
             scene,
             theme: args.theme.as_deref().unwrap_or("dark"),
