@@ -6,6 +6,7 @@ mod commit_msg;
 mod deps;
 mod lint;
 mod schema;
+mod stress;
 
 use std::path::Path;
 
@@ -20,6 +21,10 @@ commands:
   deps              enforce crate layering and library error-crate rules (docs/architecture.md)
   lint              enforce repo conventions, protocol/doc sync, Luau parity, and CLI hygiene
   schema [--check]  generate (or verify) docs/api/openrpc.json and docs/api/reference.md
+  stress [OPTIONS] [FILTER...]
+                    rerun tests to expose flakes (nextest --stress-count, else repeated cargo test)
+                    -n, --count N     iterations (default 20)
+                    -p, --package P   limit to one crate (default: whole workspace)
   commit-msg FILE   validate a commit message (git commit-msg hook)";
 
 fn main() -> Result<()> {
@@ -36,6 +41,7 @@ fn main() -> Result<()> {
         ["deps"] => deps::run(),
         ["lint"] => lint::run(),
         ["schema", rest @ ..] => schema::run(rest),
+        ["stress", rest @ ..] => stress::run(rest),
         ["commit-msg", file] => commit_msg::run(&invoked_from.join(file)),
         _ => bail!("{USAGE}"),
     }

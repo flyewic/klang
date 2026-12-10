@@ -361,3 +361,29 @@ mod tests {
         assert_eq!(decoded, res);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Any line a peer sends is rejected or accepted, never a panic.
+        #[test]
+        fn decode_line_never_panics(line in "\\PC{0,256}") {
+            drop(decode_line::<RpcRequest>(&line));
+            drop(decode_line::<RpcResponse>(&line));
+        }
+
+        /// Requests survive the wire unchanged, whatever the method name and id.
+        #[test]
+        fn requests_roundtrip_through_a_line(method in "[a-z]{1,12}(\\.[a-z_]{1,12}){0,2}", id in any::<i64>()) {
+            let req = RpcRequest::new(RequestId::Number(id), method, &serde_json::json!({ "gain_db": -3.5 })).unwrap();
+            let line = encode_line(&req).unwrap();
+            prop_assert!(!line.trim_end().contains('\n'), "one request per line");
+            let back: RpcRequest = decode_line(&line).unwrap();
+            prop_assert_eq!(back, req);
+        }
+    }
+}

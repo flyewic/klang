@@ -178,3 +178,32 @@ pub(crate) fn list_toml_stems(dir: &Path) -> Result<Vec<String>> {
     names.sort();
     Ok(names)
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use std::path::{Component, Path};
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Whatever a client sends, an accepted name stays one plain file name under the root.
+        #[test]
+        fn accepted_slugs_never_escape_the_root(name in "\\PC{0,40}") {
+            if validate_slug("profile", &name).is_ok() {
+                let root = Path::new("/klang/profiles");
+                let path = root.join(format!("{name}.toml"));
+                prop_assert_eq!(path.parent(), Some(root));
+                prop_assert!(path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))));
+            }
+        }
+
+        /// Traversal and separators are always refused.
+        #[test]
+        fn traversal_is_always_refused(prefix in "[a-z]{0,6}", suffix in "[a-z]{0,6}", bad in prop::sample::select(vec!["..", "/", "\\", "\0"])) {
+            let name = format!("{prefix}{bad}{suffix}");
+            prop_assert!(validate_slug("profile", &name).is_err());
+        }
+    }
+}

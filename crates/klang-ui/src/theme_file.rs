@@ -507,3 +507,32 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Every colour prints in a form that parses back to itself.
+        #[test]
+        fn colours_roundtrip(rgba in any::<[u8; 4]>()) {
+            let colour = ThemeColor { rgba };
+            prop_assert_eq!(colour.to_string().parse::<ThemeColor>(), Ok(colour));
+        }
+
+        /// User theme files are untrusted: any text yields a theme or a message, never a panic.
+        #[test]
+        fn theme_files_never_panic(raw in "\\PC{0,200}") {
+            drop(ThemeFile::from_toml(&raw));
+        }
+
+        /// Structured garbage inside a valid shape is still handled.
+        #[test]
+        fn colour_values_never_panic(value in "\\PC{0,12}") {
+            let raw = format!("inherits = \"klang-dark\"\n[colors]\naccent = {value:?}\n");
+            drop(ThemeFile::from_toml(&raw));
+        }
+    }
+}

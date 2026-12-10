@@ -66,7 +66,7 @@ pub(crate) fn run(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn has_tool(binary: &str) -> bool {
+pub(crate) fn has_tool(binary: &str) -> bool {
     Command::new("sh")
         .args(["-c", &format!("command -v {binary} >/dev/null 2>&1")])
         .status()

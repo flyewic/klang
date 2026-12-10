@@ -485,7 +485,8 @@ async fn reader_task(
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    // Paused time: the 50 ms timeout and the 1 s guard elapse on the virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn send_request_times_out_when_outbound_queue_is_full() {
         let (outbound_tx, _outbound_rx) = mpsc::channel::<String>(1);
         outbound_tx.try_send("occupied\n".to_owned()).unwrap();
