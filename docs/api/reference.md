@@ -8,7 +8,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 
 ## Namespaces
 
-- [`system.*`](#system) (4 methods)
+- [`system.*`](#system) (5 methods)
 - [`graph.*`](#graph) (7 methods)
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (5 methods)
@@ -67,6 +67,19 @@ Return a full authoritative state snapshot at the current revision.
 **Parameters:** None
 
 **Result:** [`DaemonSnapshot`](#type-daemonsnapshot)
+
+### `system.set_clock`
+
+Override or reset PipeWire clock sample rate and/or quantum via settings metadata.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `quantum` | `uint32` (`>= 0`) \| `null` | no | Desired forced quantum in frames (`16..=8192`), or `0` to reset to auto. |
+| `sample_rate` | `uint32` (`>= 0`) \| `null` | no | Desired forced sample rate in Hz (`8_000..=384_000`), or `0` to reset to auto. |
+
+**Result:** [`AudioStatus`](#type-audiostatus)
 
 ---
 
@@ -1149,8 +1162,14 @@ Active application audio stream discovered in PipeWire.
 |---|---|---|---|
 | `app_name` | `string` | yes | Application display name (`application.name`). |
 | `binary` | `string` \| `null` | no | Executable binary name (`application.process.binary`), if available. |
+| `direction` | [`StreamDirection`](#type-streamdirection) | no | Stream direction (`stream_out` playback or `stream_in` capture). |
+| `gain_db` | `float` | no | Current stream gain in dB. |
+| `icon_name` | `string` \| `null` | no | Desktop icon name (`application.icon-name`), if available. |
+| `media_name` | `string` \| `null` | no | Per-stream media title (`media.name`, e.g. browser tab or game stream name), if available. |
 | `media_role` | `string` \| `null` | no | PipeWire `media.role`, if available. |
+| `muted` | `boolean` | no | Current stream mute flag. |
 | `node_id` | [`NodeId`](#type-nodeid) | yes | Live PipeWire stream node ID. |
+| `pid` | `uint32` (`>= 0`) \| `null` | no | OS process ID (`application.process.id`), if available. |
 | `target_node_id` | [`NodeId`](#type-nodeid) \| `null` | no | Current target sink/source node ID, if linked. |
 | `target_virtual_id` | `string` \| `null` | no | Current target Klang virtual node logical ID, if routed to one. |
 
@@ -2056,6 +2075,15 @@ Unsupported EasyEffects plugin skipped during conversion.
 | `plugin_key` | `string` | yes | Instance key from `plugins_order` (e.g. `"convolver#0"`). |
 | `plugin_type` | `string` | yes | Normalized plugin type without `#<n>` suffix (e.g. `"convolver"`). |
 | `reason` | `string` | yes | Human-readable reason the plugin was skipped. |
+
+### `StreamDirection` <a id="type-streamdirection"></a>
+
+Signal direction of an application audio stream.
+
+**Variants:**
+
+- `"stream_out"`: Application playback stream (`Stream/Output/Audio`).
+- `"stream_in"`: Application capture stream (`Stream/Input/Audio`).
 
 ### `ToggleAction` <a id="type-toggleaction"></a>
 

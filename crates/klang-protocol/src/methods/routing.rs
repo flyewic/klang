@@ -5,19 +5,48 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{NodeId, RuleMatchField};
 
+/// Signal direction of an application audio stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDirection {
+    /// Application playback stream (`Stream/Output/Audio`).
+    #[default]
+    StreamOut,
+    /// Application capture stream (`Stream/Input/Audio`).
+    StreamIn,
+}
+
 /// Active application audio stream discovered in PipeWire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AppStreamInfo {
     /// Live PipeWire stream node ID.
     pub node_id: NodeId,
     /// Application display name (`application.name`).
     pub app_name: String,
+    /// Stream direction (`stream_out` playback or `stream_in` capture).
+    #[serde(default)]
+    pub direction: StreamDirection,
+    /// Per-stream media title (`media.name`, e.g. browser tab or game stream name), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_name: Option<String>,
     /// Executable binary name (`application.process.binary`), if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
     /// PipeWire `media.role`, if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_role: Option<String>,
+    /// Current stream gain in dB.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// Current stream mute flag.
+    #[serde(default)]
+    pub muted: bool,
+    /// OS process ID (`application.process.id`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Desktop icon name (`application.icon-name`), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_name: Option<String>,
     /// Current target sink/source node ID, if linked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node_id: Option<NodeId>,

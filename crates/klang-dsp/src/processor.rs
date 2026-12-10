@@ -6,6 +6,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
 
 use crate::buffer::AudioBuffer;
 use crate::chain::{BypassState, DspChain};
@@ -115,6 +117,7 @@ enum DspTrash {
 pub struct DspNodeProcessor {
     chain: DspChain,
     chain_bypass: BypassState,
+    sample_rate_hz: f32,
     gain_db: f32,
     pan: f32,
     mono: bool,
@@ -124,6 +127,8 @@ pub struct DspNodeProcessor {
     pan_right_smoother: OnePoleSmoother,
     meter: StereoMeter,
     atomic_meter: Arc<AtomicMeterSnapshot>,
+    cpu_percent_ema: f32,
+    atomic_cpu_percent: Arc<AtomicU32>,
     tap: AudioTapProducer,
     cmd_rx: rtrb::Consumer<DspCommand>,
     trash_tx: rtrb::Producer<DspTrash>,
@@ -171,6 +176,7 @@ impl DspNodeProcessor {
         if buf.is_empty() {
             return;
         }
+        let started = Instant::now();
 
         self.chain.process(&mut buf);
 
@@ -211,6 +217,20 @@ impl DspNodeProcessor {
         self.meter.analyze(&buf, gr_db);
         self.atomic_meter.store_linear(self.meter.linear_reading());
         self.tap.push_if_enabled(&buf);
+
+        let elapsed_secs = started.elapsed().as_secs_f32();
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::as_conversions,
+            reason = "audio block frame counts (<= 8192) are exact in f32"
+        )]
+        let budget_secs = (frames as f32) / self.sample_rate_hz.max(1.0);
+        if budget_secs > 0.0 && elapsed_secs.is_finite() {
+            let pct = ((elapsed_secs / budget_secs) * 100.0).clamp(0.0, 100.0);
+            self.cpu_percent_ema = 0.85 * self.cpu_percent_ema + 0.15 * pct;
+            self.atomic_cpu_percent
+                .store(self.cpu_percent_ema.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn drain_commands(&mut self) {
@@ -243,6 +263,7 @@ impl DspNodeProcessor {
                 }
                 DspCommand::SetSampleRate(sr) => {
                     let safe_sr = sanitize_sample_rate(sr);
+                    self.sample_rate_hz = safe_sr;
                     self.gain_smoother.prepare(safe_sr);
                     self.pan_left_smoother.prepare(safe_sr);
                     self.pan_right_smoother.prepare(safe_sr);
@@ -305,6 +326,7 @@ pub struct DspNodeController {
     cmd_tx: rtrb::Producer<DspCommand>,
     trash_rx: rtrb::Consumer<DspTrash>,
     atomic_meter: Arc<AtomicMeterSnapshot>,
+    atomic_cpu_percent: Arc<AtomicU32>,
 }
 
 impl fmt::Debug for DspNodeController {
@@ -350,6 +372,16 @@ impl DspNodeController {
     pub fn meter_snapshot(&self) -> Arc<AtomicMeterSnapshot> {
         Arc::clone(&self.atomic_meter)
     }
+
+    /// Returns the smoothed RT DSP CPU utilization percentage (`0.0..=100.0`) for this node.
+    pub fn dsp_cpu_percent(&self) -> f32 {
+        let val = f32::from_bits(self.atomic_cpu_percent.load(Ordering::Relaxed));
+        if val.is_finite() {
+            val.clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Initial gain and mute configuration for a newly constructed [`DspNodeProcessor`].
@@ -382,6 +414,7 @@ pub fn dsp_node_channel(
     let (trash_tx, trash_rx) = rtrb::RingBuffer::new(TRASH_QUEUE_CAPACITY);
     let (tap_tx, tap_rx) = audio_tap(DEFAULT_TAP_CAPACITY);
     let atomic_meter = Arc::new(AtomicMeterSnapshot::new());
+    let atomic_cpu_percent = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
 
     let gain_db = crate::sanitize_param(initial.gain_db, 0.0, -96.0, 24.0);
     let initial_linear = if initial.muted {
@@ -402,6 +435,7 @@ pub fn dsp_node_channel(
     let processor = DspNodeProcessor {
         chain: DspChain::new(sr, max_block_size),
         chain_bypass: BypassState::Active,
+        sample_rate_hz: sr,
         gain_db,
         pan: 0.0,
         mono: false,
@@ -411,6 +445,8 @@ pub fn dsp_node_channel(
         pan_right_smoother,
         meter,
         atomic_meter: Arc::clone(&atomic_meter),
+        cpu_percent_ema: 0.0,
+        atomic_cpu_percent: Arc::clone(&atomic_cpu_percent),
         tap: tap_tx,
         cmd_rx,
         trash_tx,
@@ -420,6 +456,7 @@ pub fn dsp_node_channel(
         cmd_tx,
         trash_rx,
         atomic_meter,
+        atomic_cpu_percent,
     };
 
     (processor, controller, tap_rx)

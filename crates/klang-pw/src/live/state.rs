@@ -11,7 +11,7 @@ use pw::node::{Node, NodeListener};
 use pw::proxy::ProxyListener;
 use pw::spa::utils::result::AsyncSeq;
 
-use super::filter::LiveFilter;
+use super::filter::{LiveFilter, XrunTracker};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind};
 
@@ -128,13 +128,22 @@ pub(super) struct LiveProxies {
     pub(super) ready_tx: Option<mpsc::Sender<Result<()>>>,
     pub(super) ready_seq: Option<AsyncSeq>,
     pub(super) pending_syncs: Vec<(AsyncSeq, mpsc::Sender<Result<()>>)>,
+    /// Optional wake callback fired whenever PipeWire mutates the live graph.
+    pub(super) graph_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Shared cumulative xrun tracker deduplicated across live `pw_filter` RT callbacks.
+    pub(super) xruns: Arc<XrunTracker>,
     /// Latest graph clock sample rate observed from `spa_io_position.clock.rate` in RT callbacks
     /// (0 until first cycle; captures `allowed-rates` switches that settings metadata misses).
     pub(super) observed_rate: Arc<AtomicU32>,
 }
 
 impl LiveProxies {
-    pub(super) fn new(ready_tx: mpsc::Sender<Result<()>>, observed_rate: Arc<AtomicU32>) -> Self {
+    pub(super) fn new(
+        ready_tx: mpsc::Sender<Result<()>>,
+        graph_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        xruns: Arc<XrunTracker>,
+        observed_rate: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             managed_nodes: HashMap::new(),
             pending_nodes: HashMap::new(),
@@ -155,7 +164,17 @@ impl LiveProxies {
             ready_tx: Some(ready_tx),
             ready_seq: None,
             pending_syncs: Vec::new(),
+            graph_wake,
+            xruns,
             observed_rate,
+        }
+    }
+
+    pub(super) fn notify_graph_changed(&self) {
+        if self.ready_tx.is_none()
+            && let Some(ref wake) = self.graph_wake
+        {
+            wake();
         }
     }
 

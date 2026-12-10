@@ -241,8 +241,14 @@ mod tests {
         AppStreamInfo {
             node_id: NodeId(101),
             app_name: "Firefox".to_owned(),
+            direction: klang_protocol::StreamDirection::StreamOut,
+            media_name: None,
             binary: Some("firefox".to_owned()),
             media_role: None,
+            gain_db: 0.0,
+            muted: false,
+            pid: None,
+            icon_name: None,
             target_node_id,
             target_virtual_id: target_virtual_id.map(ToOwned::to_owned),
         }
@@ -276,8 +282,14 @@ mod tests {
         let app = AppStreamInfo {
             node_id: NodeId(7),
             app_name: "Evil\x1b[2JApp".to_owned(),
+            direction: klang_protocol::StreamDirection::StreamOut,
+            media_name: None,
             binary: Some("evil\rbin".to_owned()),
             media_role: None,
+            gain_db: 0.0,
+            muted: false,
+            pid: None,
+            icon_name: None,
             target_node_id: None,
             target_virtual_id: Some("sink\nfake".to_owned()),
         };

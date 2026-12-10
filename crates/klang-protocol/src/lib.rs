@@ -39,12 +39,12 @@ pub use methods::{
     RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams,
     ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
     ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
-    SetBypassParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams, SetMidiConfigParams,
-    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult,
-    SettingsImportMode, SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo,
-    StartMidiLearnParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
-    VirtualNodeInfo,
+    SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SettingsExportResult, SettingsImportMode, SettingsImportParams, SettingsImportResult,
+    SkippedEasyEffectsPluginInfo, StartMidiLearnParams, StreamDirection, SubscribeParams,
+    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{

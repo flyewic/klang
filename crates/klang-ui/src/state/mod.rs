@@ -1845,8 +1845,14 @@ mod demo {
         let app = |id: u32, name: &str, bin: &str, target: Option<(u32, &str)>| AppStreamInfo {
             node_id: NodeId(id),
             app_name: name.to_owned(),
+            direction: klang_protocol::StreamDirection::StreamOut,
+            media_name: None,
             binary: Some(bin.to_owned()),
             media_role: None,
+            gain_db: 0.0,
+            muted: false,
+            pid: None,
+            icon_name: None,
             target_node_id: target.map(|t| NodeId(t.0)),
             target_virtual_id: target.map(|t| t.1.to_owned()),
         };

@@ -74,6 +74,7 @@ pub(super) fn bind_default_metadata(
                     if let Ok(mut guard) = graph_meta.write() {
                         state.metadata_state.resolve_defaults(&mut guard);
                     }
+                    state.notify_graph_changed();
                 }
                 _ => {}
             }
@@ -101,6 +102,7 @@ pub(super) fn bind_settings_metadata(
     };
     debug!(id = global.id, "bound PipeWire settings metadata");
     let graph_meta = Arc::clone(graph);
+    let proxies_meta = Rc::clone(proxies);
     let base_rate = std::cell::Cell::new(None);
     let force_rate = std::cell::Cell::new(None);
     let base_quantum = std::cell::Cell::new(None);
@@ -112,13 +114,15 @@ pub(super) fn bind_settings_metadata(
                 return 0;
             }
             let parsed = value.and_then(parse_nonzero_u32);
+            let mut changed = false;
             if let Ok(mut guard) = graph_meta.write() {
                 match key {
                     Some("clock.rate") => {
                         if let Some(rate) = parsed {
                             base_rate.set(Some(rate));
-                            if force_rate.get().is_none() {
+                            if force_rate.get().is_none() && guard.sample_rate != rate {
                                 guard.sample_rate = rate;
+                                changed = true;
                             }
                         }
                     }
@@ -127,15 +131,19 @@ pub(super) fn bind_settings_metadata(
                             base_rate.set(Some(guard.sample_rate));
                         }
                         force_rate.set(parsed);
-                        if let Some(effective) = force_rate.get().or_else(|| base_rate.get()) {
+                        if let Some(effective) = force_rate.get().or_else(|| base_rate.get())
+                            && guard.sample_rate != effective
+                        {
                             guard.sample_rate = effective;
+                            changed = true;
                         }
                     }
                     Some("clock.quantum") => {
                         if let Some(quantum) = parsed {
                             base_quantum.set(Some(quantum));
-                            if force_quantum.get().is_none() {
+                            if force_quantum.get().is_none() && guard.quantum != quantum {
                                 guard.quantum = quantum;
+                                changed = true;
                             }
                         }
                     }
@@ -145,12 +153,17 @@ pub(super) fn bind_settings_metadata(
                         }
                         force_quantum.set(parsed);
                         if let Some(effective) = force_quantum.get().or_else(|| base_quantum.get())
+                            && guard.quantum != effective
                         {
                             guard.quantum = effective;
+                            changed = true;
                         }
                     }
                     _ => {}
                 }
+            }
+            if changed {
+                proxies_meta.borrow().notify_graph_changed();
             }
             0
         })
@@ -227,6 +240,7 @@ pub(super) fn bind_audio_node(
                     n.muted = m;
                 }
             }
+            proxies_param.borrow().notify_graph_changed();
             let peer_id = proxies_param.borrow().volume_mirrors.get(&node_id).copied();
             if let Some(peer_id) = peer_id {
                 // Ignore late echoes of values Klang itself just forwarded to `node_id`.

@@ -20,7 +20,7 @@ use klang_protocol::{
     ClientSource, EventNotification, EventTopic, Revision, resolve_control_socket_path,
     resolve_telemetry_socket_path,
 };
-use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock};
+use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock_with_wake};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
@@ -121,10 +121,16 @@ async fn main() -> Result<()> {
     }
     let store = ConfigStore::from_env_or_default(args.config_dir);
 
+    let (graph_wake_tx, graph_wake_rx) = tokio::sync::mpsc::channel::<()>(1);
     let backend: Box<dyn PipeWireBackend> = if args.mock {
+        drop(graph_wake_tx);
         Box::new(MockPipeWire::seeded_desktop())
     } else {
-        connect_or_mock()
+        connect_or_mock_with_wake(Some(Arc::new(move || {
+            if graph_wake_tx.try_send(()).is_err() {
+                // Already queued or daemon shutting down.
+            }
+        })))
     };
 
     let config_root = store.root().to_path_buf();
@@ -184,6 +190,7 @@ async fn main() -> Result<()> {
     let (events_tx, _) = broadcast::channel::<EventNotification>(server::EVENT_BROADCAST_CAPACITY);
     let broker = broker::ServiceBroker::new(events_tx.clone());
     let reconcile_task = is_live.then(|| spawn_reconcile_task(engine.clone(), events_tx.clone()));
+    let graph_wake_task = is_live.then(|| spawn_graph_wake_task(graph_wake_rx, events_tx.clone()));
 
     let result = server::serve_control_socket(
         &socket_path,
@@ -199,6 +206,9 @@ async fn main() -> Result<()> {
     )
     .await;
     if let Some(handle) = reconcile_task {
+        handle.abort();
+    }
+    if let Some(handle) = graph_wake_task {
         handle.abort();
     }
     telemetry_shutdown_tx.send_replace(true);
@@ -244,6 +254,25 @@ fn spawn_shutdown_channels() -> (
         signal_telemetry_tx.send_replace(true);
     });
     (shutdown_rx, telemetry_shutdown_tx, telemetry_shutdown_rx)
+}
+
+fn spawn_graph_wake_task(
+    mut wake_rx: tokio::sync::mpsc::Receiver<()>,
+    events_tx: broadcast::Sender<EventNotification>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while wake_rx.recv().await.is_some() {
+            // Coalesce bursts of PipeWire registry/props events into one graph notification.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            while wake_rx.try_recv().is_ok() {}
+            drop(events_tx.send(EventNotification {
+                revision: Revision(0),
+                topic: EventTopic::Graph,
+                source: ClientSource::Internal,
+                payload: serde_json::json!({ "external": true }),
+            }));
+        }
+    })
 }
 
 fn spawn_reconcile_task(

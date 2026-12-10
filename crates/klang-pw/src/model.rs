@@ -166,10 +166,16 @@ pub struct PwNode {
     pub passive: bool,
     /// Application display name (`application.name`) for stream nodes.
     pub application_name: Option<String>,
+    /// Per-stream media name (`media.name`) for stream nodes.
+    pub media_name: Option<String>,
     /// Application binary (`application.process.binary`) for stream nodes.
     pub binary: Option<String>,
     /// Media role (`media.role`) for stream nodes.
     pub media_role: Option<String>,
+    /// OS process ID (`application.process.id`) for stream nodes.
+    pub pid: Option<u32>,
+    /// Desktop icon name (`application.icon-name`) for stream nodes.
+    pub icon_name: Option<String>,
     /// WirePlumber-compatible `target.object` metadata assigned to this stream, if any.
     pub target_object: Option<String>,
     /// Stable hardware serial (`device.serial`) when reported by PipeWire.
@@ -256,6 +262,46 @@ impl GraphSnapshot {
         if self.default_source == Some(id) {
             self.default_source = None;
         }
+    }
+
+    /// Validates explicit `(output_port, input_port)` pairs between `output_node` and `input_node`.
+    pub(crate) fn validate_explicit_port_pairs(
+        &self,
+        output_node: NodeId,
+        input_node: NodeId,
+        pairs: &[(PortId, PortId)],
+    ) -> Result<Vec<(PortId, PortId)>> {
+        if self.node(output_node).is_none() {
+            return Err(PwError::UnknownNode(output_node));
+        }
+        if self.node(input_node).is_none() {
+            return Err(PwError::UnknownNode(input_node));
+        }
+        if pairs.is_empty() {
+            return Err(PwError::IncompatiblePorts {
+                output: output_node,
+                input: input_node,
+            });
+        }
+        let mut validated = Vec::with_capacity(pairs.len());
+        for &(out_port, in_port) in pairs {
+            let valid_out = self.ports.iter().any(|p| {
+                p.id == out_port && p.node_id == output_node && p.direction == PortDirection::Output
+            });
+            let valid_in = self.ports.iter().any(|p| {
+                p.id == in_port && p.node_id == input_node && p.direction == PortDirection::Input
+            });
+            if !valid_out || !valid_in {
+                return Err(PwError::IncompatiblePorts {
+                    output: output_node,
+                    input: input_node,
+                });
+            }
+            if !validated.contains(&(out_port, in_port)) {
+                validated.push((out_port, in_port));
+            }
+        }
+        Ok(validated)
     }
 
     /// Validates both endpoints exist and returns their matched `(output_port, input_port)` pairs.

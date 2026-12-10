@@ -58,10 +58,21 @@ pub(super) fn parse_node(id: u32, props: &DictRef) -> Option<PwNode> {
         klang_managed,
         passive: props.get("node.passive") == Some("true"),
         application_name: props.get("application.name").map(ToOwned::to_owned),
+        media_name: props
+            .get("media.name")
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned),
         binary: props
             .get("application.process.binary")
             .map(ToOwned::to_owned),
         media_role: props.get("media.role").map(ToOwned::to_owned),
+        pid: props
+            .get("application.process.id")
+            .and_then(parse_nonzero_u32),
+        icon_name: props
+            .get("application.icon-name")
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned),
         target_object: props.get(TARGET_OBJECT_METADATA_KEY).map(ToOwned::to_owned),
         device_serial: props.get("device.serial").map(ToOwned::to_owned),
         bluetooth_address: props.get("api.bluez5.address").map(ToOwned::to_owned),

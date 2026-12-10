@@ -520,6 +520,21 @@ fn instantiate_effect(
 }
 
 impl KlangEngine {
+    /// Sum of smoothed RT DSP CPU utilization across all active virtual nodes and device FX.
+    pub(super) fn total_dsp_cpu_percent(&self) -> f32 {
+        let virtual_sum: f32 = self
+            .dsp_nodes
+            .values()
+            .map(|e| e.controller.dsp_cpu_percent())
+            .sum();
+        let device_sum: f32 = self
+            .device_dsp
+            .values()
+            .map(|e| e.controller.dsp_cpu_percent())
+            .sum();
+        (virtual_sum + device_sum).clamp(0.0, 100.0)
+    }
+
     /// Current sample rate and the block size to prepare DSP chains for (never shrinks).
     fn dsp_frame_config(&mut self) -> (f32, usize) {
         let (sample_rate_hz, quantum_frames) = self.backend.snapshot().map_or(

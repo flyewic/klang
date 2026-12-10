@@ -6,8 +6,8 @@ use klang_protocol::{
     AddRuleParams, AppStreamInfo, AssignAppParams, BatchOperation, BatchParams, ClientSource,
     CreateVirtualParams, DaemonSnapshot, Decibels, EventTopic, LinkInfo, LinkParams, NodeId,
     NodeInfo, PortId, PortPair, RoutingRule, RpcErrorCode, RpcOutcome, RuleMatchField,
-    SetDefaultParams, SetGainParams, SetNodeVolumeParams, ToggleAction, UndoRedoParams,
-    VirtualNodeInfo, VirtualNodeKind, methods::method,
+    SetClockParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams, StreamDirection,
+    ToggleAction, UndoRedoParams, VirtualNodeInfo, VirtualNodeKind, methods::method,
 };
 use klang_pw::{MediaClass, MockPipeWire, PipeWireBackend as _};
 
@@ -206,7 +206,7 @@ fn routing_rules_auto_route_matching_streams_and_undo_restores_them() {
 }
 
 #[test]
-fn capture_stream_reports_linked_source_and_explicit_port_pairs_are_rejected() {
+fn capture_stream_reports_linked_source_and_explicit_port_pairs_work() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigStore::new(dir.path());
     let mut pw = MockPipeWire::seeded_desktop();
@@ -231,23 +231,129 @@ fn capture_stream_reports_linked_source_and_explicit_port_pairs_are_rejected() {
         .find(|a| a.node_id == NodeId(obs_capture.0))
         .unwrap();
     assert_eq!(obs.target_node_id, Some(NodeId(mic_id.0)));
+    assert_eq!(obs.direction, StreamDirection::StreamIn);
 
-    let link_res = call(
+    // Explicit port-to-port linking succeeds for valid ports (e.g. mono mic -> stereo virtual sink FR).
+    let vnode: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "tap".to_owned(),
+            label: "Tap".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let tap_id = vnode.node_id.unwrap();
+    let mic_ports: Vec<klang_protocol::PortInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_PORTS,
+        serde_json::json!({ "node_id": NodeId(mic_id.0) }),
+    );
+    let tap_ports: Vec<klang_protocol::PortInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_PORTS,
+        serde_json::json!({ "node_id": tap_id }),
+    );
+    let mic_out = mic_ports
+        .iter()
+        .find(|p| p.direction == klang_protocol::PortDirection::Output)
+        .unwrap()
+        .id;
+    let tap_in_fr = tap_ports
+        .iter()
+        .find(|p| {
+            p.direction == klang_protocol::PortDirection::Input
+                && p.channel.as_deref() == Some("FR")
+        })
+        .unwrap()
+        .id;
+
+    let created: Vec<LinkInfo> = call_ok(
         &mut engine,
         ClientSource::Cli,
         method::GRAPH_LINK,
         serde_json::to_value(LinkParams {
             output_node: NodeId(mic_id.0),
-            input_node: NodeId(obs_capture.0),
+            input_node: tap_id,
             port_pairs: vec![PortPair {
-                output_port: PortId(1),
-                input_port: PortId(2),
+                output_port: mic_out,
+                input_port: tap_in_fr,
             }],
         })
         .unwrap(),
     );
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].output_port, mic_out);
+    assert_eq!(created[0].input_port, tap_in_fr);
+
+    // Invalid port IDs are still rejected.
+    let bad_res = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LINK,
+        serde_json::to_value(LinkParams {
+            output_node: NodeId(mic_id.0),
+            input_node: tap_id,
+            port_pairs: vec![PortPair {
+                output_port: PortId(99_999),
+                input_port: tap_in_fr,
+            }],
+        })
+        .unwrap(),
+    );
+    assert!(matches!(bad_res.response.outcome, RpcOutcome::Error(_)));
+}
+
+#[test]
+fn system_set_clock_updates_status_and_validates_bounds() {
+    let (_dir, mut engine) = test_engine();
+    let updated: klang_protocol::AudioStatus = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SET_CLOCK,
+        serde_json::to_value(SetClockParams {
+            sample_rate: Some(96_000),
+            quantum: Some(128),
+        })
+        .unwrap(),
+    );
+    assert_eq!(updated.sample_rate, 96_000);
+    assert_eq!(updated.quantum, 128);
+
+    // Passing 0 resets to auto defaults (48 kHz / 256 in mock).
+    let reset: klang_protocol::AudioStatus = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SET_CLOCK,
+        serde_json::to_value(SetClockParams {
+            sample_rate: Some(0),
+            quantum: Some(0),
+        })
+        .unwrap(),
+    );
+    assert_eq!(reset.sample_rate, 48_000);
+    assert_eq!(reset.quantum, 256);
+
+    // Out-of-range sample rate is rejected.
+    let bad = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SET_CLOCK,
+        serde_json::to_value(SetClockParams {
+            sample_rate: Some(100),
+            quantum: None,
+        })
+        .unwrap(),
+    );
     assert!(matches!(
-        link_res.response.outcome,
+        bad.response.outcome,
         RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
     ));
 }

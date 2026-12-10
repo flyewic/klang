@@ -57,6 +57,31 @@
               "null"
             ]
           },
+          "direction": {
+            "$ref": "#/components/schemas/StreamDirection",
+            "default": "stream_out",
+            "description": "Stream direction (`stream_out` playback or `stream_in` capture)."
+          },
+          "gain_db": {
+            "default": 0.0,
+            "description": "Current stream gain in dB.",
+            "format": "float",
+            "type": "number"
+          },
+          "icon_name": {
+            "description": "Desktop icon name (`application.icon-name`), if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "media_name": {
+            "description": "Per-stream media title (`media.name`, e.g. browser tab or game stream name), if available.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "media_role": {
             "description": "PipeWire `media.role`, if available.",
             "type": [
@@ -64,9 +89,23 @@
               "null"
             ]
           },
+          "muted": {
+            "default": false,
+            "description": "Current stream mute flag.",
+            "type": "boolean"
+          },
           "node_id": {
             "$ref": "#/components/schemas/NodeId",
             "description": "Live PipeWire stream node ID."
+          },
+          "pid": {
+            "description": "OS process ID (`application.process.id`), if available.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "target_node_id": {
             "anyOf": [
@@ -2606,6 +2645,21 @@
         ],
         "type": "object"
       },
+      "StreamDirection": {
+        "description": "Signal direction of an application audio stream.",
+        "oneOf": [
+          {
+            "const": "stream_out",
+            "description": "Application playback stream (`Stream/Output/Audio`).",
+            "type": "string"
+          },
+          {
+            "const": "stream_in",
+            "description": "Application capture stream (`Stream/Input/Audio`).",
+            "type": "string"
+          }
+        ]
+      },
       "ToggleAction": {
         "description": "Explicit state action for mute/solo/mono/bypass controls (avoids bare `bool` params).",
         "oneOf": [
@@ -2830,6 +2884,50 @@
         }
       },
       "summary": "Return a full authoritative state snapshot at the current revision.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.set_clock",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Desired forced quantum in frames (`16..=8192`), or `0` to reset to auto.",
+          "name": "quantum",
+          "required": false,
+          "schema": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Desired forced sample rate in Hz (`8_000..=384_000`), or `0` to reset to auto.",
+          "name": "sample_rate",
+          "required": false,
+          "schema": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AudioStatus"
+        }
+      },
+      "summary": "Override or reset PipeWire clock sample rate and/or quantum via settings metadata.",
       "tags": [
         {
           "name": "system"

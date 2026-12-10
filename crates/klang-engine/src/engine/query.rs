@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use klang_protocol::{
-    AppStreamInfo, AudioStatus, DaemonSnapshot, DspSlot, NodeId, NodeInfo, ProfileSummary, RpcError,
+    AppStreamInfo, AudioStatus, DaemonSnapshot, DspSlot, NodeId, NodeInfo, ProfileSummary,
+    RpcError, StreamDirection,
 };
 use klang_pw::{GraphSnapshot, MediaClass};
 
@@ -18,8 +19,8 @@ impl KlangEngine {
             sample_rate: snap.sample_rate,
             quantum: snap.quantum,
             latency_ms: snap.latency_ms(),
-            xruns: 0,
-            dsp_cpu_percent: 0.0,
+            xruns: self.backend.xrun_count(),
+            dsp_cpu_percent: self.total_dsp_cpu_percent(),
             active_profile: self.state.active_profile.clone(),
             revision: self.revision,
         })
@@ -103,11 +104,22 @@ impl KlangEngine {
                         .find(|v| v.node_id == Some(tid))
                         .map(|v| v.id.clone())
                 });
+                let direction = if n.media_class == MediaClass::StreamInputAudio {
+                    StreamDirection::StreamIn
+                } else {
+                    StreamDirection::StreamOut
+                };
                 AppStreamInfo {
                     node_id: NodeId(n.id.0),
                     app_name: n.application_name.clone().unwrap_or_else(|| n.name.clone()),
+                    direction,
+                    media_name: n.media_name.clone(),
                     binary: n.binary.clone(),
                     media_role: n.media_role.clone(),
+                    gain_db: n.gain_db,
+                    muted: n.muted,
+                    pid: n.pid,
+                    icon_name: n.icon_name.clone(),
                     target_node_id,
                     target_virtual_id,
                 }

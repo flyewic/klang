@@ -14,11 +14,12 @@ use klang_protocol::{
     RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams,
     ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
     ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
-    SetBypassParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams, SetMidiConfigParams,
-    SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult,
-    SettingsImportParams, SettingsImportResult, StartMidiLearnParams, SubscribeParams,
-    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo,
+    methods::method,
 };
 
 use crate::control::KlangClient;
@@ -126,6 +127,8 @@ impl KlangClient {
     }
 
     rpc_param_methods! {
+        /// Invokes `system.set_clock`.
+        pub async fn set_clock(&self, params: &SetClockParams) -> Result<AudioStatus> => method::SYSTEM_SET_CLOCK;
         /// Queries `dsp.plugins.params`.
         pub async fn dsp_plugin_params(&self, params: &DspPluginParamsRequest) -> Result<Vec<DspPluginParamInfo>> => method::DSP_PLUGINS_PARAMS;
         /// Invokes `scripts.check`.
