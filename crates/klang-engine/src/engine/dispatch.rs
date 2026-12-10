@@ -1,17 +1,17 @@
 //! JSON-RPC method routing split by protocol namespace.
 
-use klang_config::{EffectPresetConfig, ProfileConfig, validate_slug};
+use klang_config::{ChainPresetConfig, EffectPresetConfig, ProfileConfig, validate_slug};
 use klang_protocol::{
-    AddEffectParams, AddRuleParams, AssignAppParams, BatchParams, ClientSource,
-    CreateProfileParams, CreateVirtualParams, Decibels, DeleteVirtualParams, DspEffectParams,
-    EventNotification, EventTopic, HelloParams, HelloResult, ImportAutoEqParams, LinkInfo,
-    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadPresetParams, NodeId,
-    NodeInfo, PROTOCOL_VERSION, PortDirection, PortInfo, ProfileNameParams, ProfileSummary,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RpcError, RpcErrorCode,
-    SavePresetParams, SetBypassParams, SetClockParams, SetDefaultParams, SetGainParams,
-    SetNodeVolumeParams, SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams,
-    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams, methods::method,
-    protocol_schema,
+    AddEffectParams, AddRuleParams, AssignAppParams, BatchParams, ChainPresetNameParams,
+    ChainPresetSummary, ClientSource, CreateProfileParams, CreateVirtualParams, Decibels,
+    DeleteVirtualParams, DspEffectParams, EventNotification, EventTopic, HelloParams, HelloResult,
+    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadChainPresetParams, LoadPresetParams, NodeId, NodeInfo, PROTOCOL_VERSION, PortDirection,
+    PortInfo, ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams,
+    ReorderEffectsParams, RpcError, RpcErrorCode, SaveChainPresetParams, SavePresetParams,
+    SetBypassParams, SetClockParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams,
+    SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, methods::method, protocol_schema,
 };
 use klang_pw::{
     LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection, PortId as PwPortId,
@@ -21,8 +21,8 @@ use serde_json::Value;
 use super::autoeq::format_autoeq;
 use super::convert::{
     apply_toggle, build_port_counts, convert_link, convert_virtual_kind, dsp_effect_to_table,
-    make_event, map_cfg_err, map_pw_err, parse_optional_params, parse_params, to_ok,
-    validate_dsp_effect,
+    dsp_slot_from_config, dsp_slot_to_config, make_event, map_cfg_err, map_pw_err,
+    parse_optional_params, parse_params, to_ok, validate_dsp_effect,
 };
 use super::{GainCeilingPolicy, KlangEngine};
 use crate::state::ProfileDiskOp;
@@ -608,7 +608,11 @@ impl KlangEngine {
             | method::DSP_PLUGINS_PARAMS
             | method::DSP_PRESETS_LIST
             | method::DSP_PRESETS_LOAD
-            | method::DSP_PRESETS_SAVE => self.dispatch_dsp_presets(source, method_name, params),
+            | method::DSP_PRESETS_SAVE
+            | method::DSP_CHAINS_LIST
+            | method::DSP_CHAINS_SAVE
+            | method::DSP_CHAINS_LOAD
+            | method::DSP_CHAINS_DELETE => self.dispatch_dsp_presets(source, method_name, params),
             _ => unknown_method(method_name),
         }
     }
@@ -686,8 +690,90 @@ impl KlangEngine {
                     )],
                 ))
             }
+            method::DSP_CHAINS_LIST => self.handle_dsp_chains_list(),
+            method::DSP_CHAINS_SAVE => {
+                let p: SaveChainPresetParams = parse_params(params)?;
+                self.handle_dsp_chains_save(&p)
+            }
+            method::DSP_CHAINS_LOAD => {
+                let p: LoadChainPresetParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Load DSP chain preset {} on {}", p.name, p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_load_chain_preset(&p),
+                )
+            }
+            method::DSP_CHAINS_DELETE => {
+                let p: ChainPresetNameParams = parse_params(params)?;
+                self.store
+                    .delete_chain_preset(&p.name)
+                    .map_err(map_cfg_err)?;
+                to_ok(&Value::Null, Vec::new())
+            }
             _ => unknown_method(method_name),
         }
+    }
+
+    fn handle_dsp_chains_list(&self) -> RpcResult {
+        let names = self.store.list_chain_presets().map_err(map_cfg_err)?;
+        let mut summaries = Vec::with_capacity(names.len());
+        for name in names {
+            if let Ok(preset) = self.store.load_chain_preset(&name) {
+                summaries.push(ChainPresetSummary {
+                    name,
+                    description: preset.description,
+                    slot_count: preset.slots.len(),
+                });
+            }
+        }
+        to_ok(&summaries, Vec::new())
+    }
+
+    fn handle_dsp_chains_save(&self, p: &SaveChainPresetParams) -> RpcResult {
+        validate_slug("chain", &p.name).map_err(map_cfg_err)?;
+        let chain = self.dsp_chain(&p.target)?;
+        let mut slots = Vec::with_capacity(chain.len());
+        for slot in &chain {
+            slots.push(dsp_slot_to_config(slot)?);
+        }
+        let preset = ChainPresetConfig {
+            description: p.description.clone(),
+            slots,
+        };
+        self.store
+            .save_chain_preset(&p.name, &preset)
+            .map_err(map_cfg_err)?;
+        to_ok(
+            &ChainPresetSummary {
+                name: p.name.clone(),
+                description: preset.description,
+                slot_count: preset.slots.len(),
+            },
+            Vec::new(),
+        )
+    }
+
+    fn op_load_chain_preset(&mut self, p: &LoadChainPresetParams) -> Result<Value, RpcError> {
+        let preset = self.store.load_chain_preset(&p.name).map_err(map_cfg_err)?;
+        let mut converted = Vec::with_capacity(preset.slots.len());
+        for slot_cfg in &preset.slots {
+            let slot = dsp_slot_from_config(slot_cfg)?;
+            validate_dsp_effect(&slot.effect)?;
+            if let DspEffectParams::ParametricEq { preamp_db, .. } = &slot.effect {
+                self.check_gain_ceiling(*preamp_db)?;
+            }
+            converted.push(slot);
+        }
+        let target_chain = self.dsp_chain_mut(&p.target)?;
+        target_chain.clone_from(&converted);
+        serde_json::to_value(&converted).map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("failed to serialize loaded chain preset: {err}"),
+            )
+        })
     }
 
     fn dispatch_profile(

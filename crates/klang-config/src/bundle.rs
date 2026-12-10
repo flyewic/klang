@@ -12,7 +12,7 @@ use crate::devices::DevicesConfig;
 use crate::error::{ConfigError, Result};
 use crate::fs::validate_slug;
 use crate::midi::MidiConfig;
-use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
+use crate::model::{ChainPresetConfig, EffectPresetConfig, GlobalConfig, ProfileConfig};
 
 /// Current schema version for [`SettingsBundle`].
 pub const SETTINGS_BUNDLE_VERSION: u32 = 1;
@@ -45,6 +45,9 @@ pub struct SettingsBundle {
     /// Reusable per-effect presets (`presets/<effect>/<name>.toml`), nested as `effect -> name -> preset`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub presets: BTreeMap<String, BTreeMap<String, EffectPresetConfig>>,
+    /// Whole-chain DSP presets (`chains/<name>.toml`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chains: BTreeMap<String, ChainPresetConfig>,
     /// Optional MIDI device and binding configuration (`midi.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi: Option<MidiConfig>,
@@ -60,6 +63,7 @@ impl Default for SettingsBundle {
             global: None,
             profiles: BTreeMap::new(),
             presets: BTreeMap::new(),
+            chains: BTreeMap::new(),
             midi: None,
             devices: None,
         }
@@ -117,6 +121,10 @@ impl SettingsBundle {
                     )));
                 }
             }
+        }
+        for (name, chain) in &self.chains {
+            validate_slug("chain", name)?;
+            chain.validate()?;
         }
         if let Some(midi) = &self.midi {
             midi.validate()?;
@@ -196,6 +204,7 @@ mod tests {
             global: Some(GlobalConfig::default()),
             profiles,
             presets,
+            chains: BTreeMap::new(),
             midi: Some(MidiConfig::default()),
             devices: None,
         };

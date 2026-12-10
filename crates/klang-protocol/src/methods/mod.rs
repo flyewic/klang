@@ -25,10 +25,11 @@ pub use config::{
 
 pub use devices::{DeviceBindingInfo, RemoveDeviceBindingParams, SetDeviceBindingParams};
 pub use dsp::{
-    AddEffectParams, DspEffectParams, DspPluginFormat, DspPluginInfo, DspPluginParamInfo,
-    DspPluginParamsRequest, DspSlot, EqBand, EqFilterKind, ImportAutoEqParams, ListPresetsParams,
-    LoadPresetParams, RemoveEffectParams, ReorderEffectsParams, SavePresetParams, SetBypassParams,
-    TargetNodeParams, UpdateEffectParams,
+    AddEffectParams, ChainPresetNameParams, ChainPresetSummary, DspEffectParams, DspPluginFormat,
+    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EqBand, EqFilterKind,
+    ImportAutoEqParams, ListPresetsParams, LoadChainPresetParams, LoadPresetParams,
+    RemoveEffectParams, ReorderEffectsParams, SaveChainPresetParams, SavePresetParams,
+    SetBypassParams, TargetNodeParams, UpdateEffectParams,
 };
 pub use graph::{
     LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo, PortPair,
@@ -147,6 +148,14 @@ pub mod method {
     pub const DSP_PRESETS_LOAD: &str = "dsp.presets.load";
     /// `dsp.presets.save`
     pub const DSP_PRESETS_SAVE: &str = "dsp.presets.save";
+    /// `dsp.chains.list`
+    pub const DSP_CHAINS_LIST: &str = "dsp.chains.list";
+    /// `dsp.chains.save`
+    pub const DSP_CHAINS_SAVE: &str = "dsp.chains.save";
+    /// `dsp.chains.load`
+    pub const DSP_CHAINS_LOAD: &str = "dsp.chains.load";
+    /// `dsp.chains.delete`
+    pub const DSP_CHAINS_DELETE: &str = "dsp.chains.delete";
     /// `dsp.plugins.list`
     pub const DSP_PLUGINS_LIST: &str = "dsp.plugins.list";
     /// `dsp.plugins.params`

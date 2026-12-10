@@ -1029,3 +1029,132 @@ fn mixer_pan_mono_and_solo_apply_in_rt_dsp() {
         al[2047]
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end save, list, load, undo, and delete test for whole-chain DSP presets"
+)]
+fn dsp_chain_presets_save_list_load_undo_and_delete() {
+    use klang_protocol::{
+        AddEffectParams, ChainPresetNameParams, ChainPresetSummary, LoadChainPresetParams,
+        SaveChainPresetParams, VirtualNodeInfo,
+    };
+
+    let (_dir, mut engine) = test_engine();
+    drop(call_ok::<VirtualNodeInfo>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "a".to_owned(),
+            label: "A".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    ));
+    drop(call_ok::<VirtualNodeInfo>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "b".to_owned(),
+            label: "B".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    ));
+    drop(call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "a".to_owned(),
+            effect: DspEffectParams::Limiter {
+                ceiling_db: Decibels::new(-3.0).unwrap(),
+                release_ms: 50.0,
+            },
+            index: None,
+        })
+        .unwrap(),
+    ));
+
+    let saved: ChainPresetSummary = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_CHAINS_SAVE,
+        serde_json::to_value(SaveChainPresetParams {
+            target: "a".to_owned(),
+            name: "headphone-gaming".to_owned(),
+            description: Some("Low-latency limiter".to_owned()),
+        })
+        .unwrap(),
+    );
+    assert_eq!(saved.name, "headphone-gaming");
+    assert_eq!(saved.slot_count, 1);
+
+    let listed: Vec<ChainPresetSummary> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_CHAINS_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(listed, vec![saved]);
+
+    // Load chain preset onto node "b", then undo.
+    let loaded: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_CHAINS_LOAD,
+        serde_json::to_value(LoadChainPresetParams {
+            target: "b".to_owned(),
+            name: "headphone-gaming".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(loaded.len(), 1);
+    let b_chain: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_GET_CHAIN,
+        serde_json::json!({ "target": "b" }),
+    );
+    assert_eq!(b_chain.len(), 1);
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let b_after_undo: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_GET_CHAIN,
+        serde_json::json!({ "target": "b" }),
+    );
+    assert_eq!(b_after_undo, []);
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_CHAINS_DELETE,
+        serde_json::to_value(ChainPresetNameParams {
+            name: "headphone-gaming".to_owned(),
+        })
+        .unwrap(),
+    );
+    let listed_after: Vec<ChainPresetSummary> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_CHAINS_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(listed_after, []);
+}

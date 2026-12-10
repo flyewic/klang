@@ -207,6 +207,33 @@
         ],
         "type": "object"
       },
+      "ChainPresetSummary": {
+        "description": "Summary of a saved whole-chain DSP preset returned by `dsp.chains.list` / `dsp.chains.save`.",
+        "properties": {
+          "description": {
+            "description": "Optional human-readable description.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Preset slug name (stem of `chains/<name>.toml`).",
+            "type": "string"
+          },
+          "slot_count": {
+            "description": "Number of DSP slots in the preset.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "slot_count"
+        ],
+        "type": "object"
+      },
       "ClientSource": {
         "description": "Client attribution tag recorded in `klangd` undo history and push events.",
         "oneOf": [
@@ -4209,6 +4236,136 @@
         }
       },
       "summary": "Save a DSP effect slot's current parameters as a named preset.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.chains.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ChainPresetSummary"
+          },
+          "title": "Array_of_ChainPresetSummary",
+          "type": "array"
+        }
+      },
+      "summary": "List saved whole-chain DSP presets under $XDG_CONFIG_HOME/klang/chains/.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.chains.save",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Optional human-readable description.",
+          "name": "description",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Preset slug name to save under `chains/<name>.toml`.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Source Klang virtual node logical ID, or hardware sink/source by `node.name` or numeric ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ChainPresetSummary"
+        }
+      },
+      "summary": "Save a node's full ordered DSP chain as a named chain preset.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.chains.load",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Saved chain preset name to apply.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Target Klang virtual node logical ID, or hardware sink/source by `node.name` or numeric ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/DspSlot"
+          },
+          "title": "Array_of_DspSlot",
+          "type": "array"
+        }
+      },
+      "summary": "Load a named whole-chain DSP preset onto a virtual node or hardware device (undoable).",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.chains.delete",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Saved chain preset name to delete.",
+          "name": "name",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Delete a saved whole-chain DSP preset from $XDG_CONFIG_HOME/klang/chains/.",
       "tags": [
         {
           "name": "dsp"
