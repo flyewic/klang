@@ -89,6 +89,14 @@ pub(super) enum PwCommand {
         processor: Option<Box<dyn AudioProcessor>>,
         reply: mpsc::Sender<Result<()>>,
     },
+    SetVolumeMirror {
+        insert: NodeId,
+        device: NodeId,
+    },
+    ClearVolumeMirror {
+        insert: NodeId,
+        device: NodeId,
+    },
     Shutdown,
 }
 

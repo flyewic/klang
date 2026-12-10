@@ -114,6 +114,11 @@ pub(super) struct LiveProxies {
     pub(super) insert_wiring: HashMap<NodeId, InsertWiring>,
     pub(super) awaiting_nodes: Vec<AwaitingNode>,
     pub(super) bound_nodes: HashMap<NodeId, BoundNode>,
+    /// Bidirectional volume/mute mirror pairs (sink Device FX insert <-> hardware sink).
+    pub(super) volume_mirrors: HashMap<NodeId, NodeId>,
+    /// Last `(gain_db, muted)` written to each mirrored node so late PipeWire Props echoes are
+    /// ignored instead of reverting newer values during fast drags.
+    pub(super) mirror_echo: HashMap<NodeId, (Option<f32>, Option<bool>)>,
     pub(super) links: HashMap<LinkId, ManagedLink>,
     pub(super) pending_links: HashMap<u32, ManagedLink>,
     pub(super) pending_link_batches: Vec<PendingLinkBatch>,
@@ -139,6 +144,8 @@ impl LiveProxies {
             insert_wiring: HashMap::new(),
             awaiting_nodes: Vec::new(),
             bound_nodes: HashMap::new(),
+            volume_mirrors: HashMap::new(),
+            mirror_echo: HashMap::new(),
             links: HashMap::new(),
             pending_links: HashMap::new(),
             pending_link_batches: Vec::new(),
@@ -175,7 +182,10 @@ impl LiveProxies {
         }
     }
 
-    pub(super) fn clear_all(&mut self) {
+    /// Clears all proxies and returns owned `LiveFilter`s so the caller drops them *after*
+    /// releasing the `RefCell` borrow on `LiveProxies` (avoids re-entrant borrow panics if
+    /// `pw_filter_destroy` invokes `on_state_changed`).
+    pub(super) fn clear_all(&mut self) -> Vec<LiveFilter> {
         self.pending_syncs.clear();
         self.pending_link_batches.clear();
         self.pending_links.clear();
@@ -183,12 +193,17 @@ impl LiveProxies {
         self.awaiting_nodes.clear();
         self.pending_nodes.clear();
         self.managed_nodes.clear();
-        self.pending_filters.clear();
-        self.retired_filters.clear();
         self.insert_wiring.clear();
-        self.filters.clear();
+        self.volume_mirrors.clear();
+        self.mirror_echo.clear();
         self.bound_nodes.clear();
         self.default_metadata = None;
         self.settings_metadata = None;
+
+        let mut filters_to_drop = Vec::new();
+        filters_to_drop.extend(self.pending_filters.drain().map(|(_, f)| f));
+        filters_to_drop.append(&mut self.retired_filters);
+        filters_to_drop.extend(self.filters.drain().map(|(_, f)| f));
+        filters_to_drop
     }
 }

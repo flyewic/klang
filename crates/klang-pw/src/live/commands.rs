@@ -34,6 +34,10 @@ use crate::model::{
 };
 use crate::{MANAGED_PROPERTY, TARGET_OBJECT_METADATA_KEY};
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches all PipeWire main-loop commands"
+)]
 pub(super) fn handle_pw_command(
     cmd: PwCommand,
     mainloop: &MainLoopRc,
@@ -67,10 +71,21 @@ pub(super) fn handle_pw_command(
             processor,
             reply,
         } => drop(reply.send(attach_processor(proxies, node_id, processor))),
+        PwCommand::SetVolumeMirror { insert, device } => {
+            set_volume_mirror(proxies, graph, insert, device);
+        }
+        PwCommand::ClearVolumeMirror { insert, device } => {
+            let mut state = proxies.borrow_mut();
+            state.volume_mirrors.remove(&insert);
+            state.volume_mirrors.remove(&device);
+        }
         PwCommand::DestroyVirtualNode { id, reply } => {
             let (insert, pending) = {
                 let mut state = proxies.borrow_mut();
                 state.insert_wiring.remove(&id);
+                if let Some(peer) = state.volume_mirrors.remove(&id) {
+                    state.volume_mirrors.remove(&peer);
+                }
                 (state.filters.remove(&id), state.pending_filters.remove(&id))
             };
             drop(insert);
@@ -137,7 +152,8 @@ pub(super) fn handle_pw_command(
             set_live_node_volume(core, proxies, graph, node_id, gain_db, muted, reply);
         }
         PwCommand::Shutdown => {
-            proxies.borrow_mut().clear_all();
+            let retired = proxies.borrow_mut().clear_all();
+            drop(retired);
             mainloop.quit();
         }
     }
@@ -182,9 +198,9 @@ fn create_live_virtual_node(
         "audio.channels" => channels_str.as_str(),
         "audio.position" => positions.as_str(),
         "node.passive" => "true",
-        // Sinks feed downstream (via their DSP insert) from monitor ports, which are
-        // pre-volume by default: carry the native volume and mute so Klang gain is audible.
-        "monitor.channel-volumes" => "true",
+        // Sinks apply fader, mute, pan, and mono post-DSP inside DspNodeProcessor; keep the
+        // adapter's monitor ports at unity so the PipeWire volume acts as a control value only.
+        "monitor.channel-volumes" => "false",
         "object.linger" => "false",
         MANAGED_PROPERTY => "true",
     };
@@ -625,6 +641,54 @@ fn set_live_default_node(
     Ok(())
 }
 
+fn set_volume_mirror(
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+    insert: NodeId,
+    device: NodeId,
+) {
+    {
+        let mut state = proxies.borrow_mut();
+        state.volume_mirrors.insert(insert, device);
+        state.volume_mirrors.insert(device, insert);
+    }
+    let initial = graph.read().ok().and_then(|guard| {
+        guard
+            .node(device)
+            .map(|n| (n.gain_db, n.muted, node_channel_count(&guard, insert)))
+    });
+    if let Some((gain_db, muted, channels)) = initial
+        && let Ok(pod_bytes) = build_volume_pod(Some(gain_db), Some(muted), channels)
+        && let Some(pod) = Pod::from_bytes(&pod_bytes)
+    {
+        let mut state = proxies.borrow_mut();
+        if let Some(bound) = state.bound_nodes.get(&insert) {
+            bound.node.set_param(ParamType::Props, 0, pod);
+            state
+                .mirror_echo
+                .insert(insert, (Some(gain_db), Some(muted)));
+        }
+    }
+}
+
+fn node_channel_count(guard: &GraphSnapshot, node_id: NodeId) -> usize {
+    let count = guard
+        .ports
+        .iter()
+        .filter(|p| p.node_id == node_id && p.direction == PortDirection::Input)
+        .count();
+    if count > 0 {
+        count
+    } else {
+        guard
+            .ports
+            .iter()
+            .filter(|p| p.node_id == node_id && p.direction == PortDirection::Output)
+            .count()
+            .max(1)
+    }
+}
+
 fn set_live_node_volume(
     core: &CoreRc,
     proxies: &Rc<RefCell<LiveProxies>>,
@@ -634,23 +698,10 @@ fn set_live_node_volume(
     muted: Option<bool>,
     reply: mpsc::Sender<Result<()>>,
 ) {
-    let channels = graph.read().ok().map_or(2, |guard| {
-        let count = guard
-            .ports
-            .iter()
-            .filter(|p| p.node_id == node_id && p.direction == PortDirection::Input)
-            .count();
-        if count > 0 {
-            count
-        } else {
-            guard
-                .ports
-                .iter()
-                .filter(|p| p.node_id == node_id && p.direction == PortDirection::Output)
-                .count()
-                .max(1)
-        }
-    });
+    let channels = graph
+        .read()
+        .ok()
+        .map_or(2, |guard| node_channel_count(&guard, node_id));
 
     let pod_bytes = match build_volume_pod(gain_db, muted, channels) {
         Ok(bytes) => bytes,

@@ -203,6 +203,9 @@ impl LivePipeWire {
                 name: &entry.insert_name,
             },
         );
+        if kind == VirtualNodeKind::Sink {
+            drop(self.tx.send(PwCommand::SetVolumeMirror { insert, device }));
+        }
         self.device_inserts.insert(device, entry);
         Ok(insert)
     }
@@ -238,6 +241,12 @@ impl LivePipeWire {
         let Some(entry) = self.device_inserts.remove(&device) else {
             return;
         };
+        if entry.kind == VirtualNodeKind::Sink {
+            drop(self.tx.send(PwCommand::ClearVolumeMirror {
+                insert: entry.insert,
+                device,
+            }));
+        }
         self.move_traffic(
             &entry,
             &Endpoint {

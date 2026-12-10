@@ -904,3 +904,128 @@ fn editing_builtin_eq_in_place_or_structurally_preserves_sibling_external_plugin
     assert!(left[63].is_finite());
     assert!(left[63] > 0.1 && left[63] < 0.45);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end RT verification of pan, mono, and solo across two virtual sinks"
+)]
+fn mixer_pan_mono_and_solo_apply_in_rt_dsp() {
+    use klang_protocol::{Pan, SetPanParams, ToggleAction, ToggleTargetParams, VirtualNodeInfo};
+
+    let (_dir, mut engine) = test_engine();
+    let v1: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "a".to_owned(),
+            label: "A".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let v2: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "b".to_owned(),
+            label: "B".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let n1 = v1.node_id.unwrap();
+    let n2 = v2.node_id.unwrap();
+
+    // Pan hard right (+1.0): left channel attenuates toward 0, right stays at 1.0.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_PAN,
+        serde_json::to_value(SetPanParams {
+            target: "a".to_owned(),
+            pan: Pan::new(1.0).unwrap(),
+        })
+        .unwrap(),
+    );
+    let (mut l, mut r) = ([1.0_f32; 2048], [1.0_f32; 2048]);
+    engine.pump_mock_audio(n1, &mut l, &mut r).unwrap();
+    assert!(
+        l[2047] < 0.01,
+        "hard-right pan should mute left: {}",
+        l[2047]
+    );
+    assert!(
+        (r[2047] - 1.0).abs() < 0.01,
+        "right should stay ~1.0: {}",
+        r[2047]
+    );
+
+    // Reset pan to center, enable mono: asymmetric (1.0, 0.0) sums to (0.5, 0.5).
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_PAN,
+        serde_json::to_value(SetPanParams {
+            target: "a".to_owned(),
+            pan: Pan::CENTER,
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_MONO,
+        serde_json::to_value(ToggleTargetParams {
+            target: "a".to_owned(),
+            action: ToggleAction::Enable,
+        })
+        .unwrap(),
+    );
+    let (mut ml, mut mr) = ([1.0_f32; 2048], [0.0_f32; 2048]);
+    engine.pump_mock_audio(n1, &mut ml, &mut mr).unwrap();
+    assert!(
+        (ml[2047] - 0.5).abs() < 0.01,
+        "mono L expected ~0.5, got {}",
+        ml[2047]
+    );
+    assert!(
+        (mr[2047] - 0.5).abs() < 0.01,
+        "mono R expected ~0.5, got {}",
+        mr[2047]
+    );
+
+    // Solo "a": "a" stays audible, sibling sink "b" is silenced.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_SOLO,
+        serde_json::to_value(ToggleTargetParams {
+            target: "a".to_owned(),
+            action: ToggleAction::Enable,
+        })
+        .unwrap(),
+    );
+    let (mut bl, mut br) = ([1.0_f32; 2048], [1.0_f32; 2048]);
+    engine.pump_mock_audio(n2, &mut bl, &mut br).unwrap();
+    assert!(
+        bl[2047] < 0.01,
+        "non-soloed sink should be silenced: {}",
+        bl[2047]
+    );
+    let (mut al, mut ar) = ([1.0_f32; 2048], [1.0_f32; 2048]);
+    engine.pump_mock_audio(n1, &mut al, &mut ar).unwrap();
+    assert!(
+        al[2047] > 0.99,
+        "soloed sink should remain audible: {}",
+        al[2047]
+    );
+}
