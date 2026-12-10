@@ -7,24 +7,24 @@ use super::{MethodSchema, ProtocolSchema};
 use crate::PROTOCOL_VERSION;
 use crate::methods::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
-    AudioStatus, BatchParams, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
-    DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo,
-    DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult,
-    GlobalSettings, HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams,
-    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
-    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadMidiPresetParams,
-    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, MigrateEasyEffectsParams,
-    MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo, PluginLogsParams,
-    PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary, PublishServiceEventParams,
-    RegisterServiceParams, RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams,
-    RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
-    ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo,
-    ServiceLeaseParams, SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
-    SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, SettingsExportResult, SettingsImportParams, SettingsImportResult,
-    StartMidiLearnParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
-    VirtualNodeInfo, method,
+    AudioStatus, BatchParams, ChainPresetNameParams, ChainPresetSummary, CreateProfileParams,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DeviceBindingInfo,
+    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
+    EasyEffectsDiscoveryResult, GlobalSettings, HelloParams, HelloResult, HistoryEntry,
+    ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
+    ImportProfileParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadChainPresetParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
+    MidiBindingIdParams, MidiState, MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo,
+    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
+    ProfileSummary, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
+    ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
+    SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
+    SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
+    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -248,6 +248,10 @@ fn mixer_methods() -> Vec<MethodSchema> {
     ]
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "declarative catalog of dsp.* RPC methods"
+)]
 fn dsp_methods() -> Vec<MethodSchema> {
     vec![
         entry(
@@ -314,6 +318,30 @@ fn dsp_methods() -> Vec<MethodSchema> {
             method::DSP_PRESETS_SAVE,
             "Save a DSP effect slot's current parameters as a named preset.",
             Some(schema_value::<SavePresetParams>()),
+            None,
+        ),
+        entry(
+            method::DSP_CHAINS_LIST,
+            "List saved whole-chain DSP presets under $XDG_CONFIG_HOME/klang/chains/.",
+            None,
+            Some(schema_value::<Vec<ChainPresetSummary>>()),
+        ),
+        entry(
+            method::DSP_CHAINS_SAVE,
+            "Save a node's full ordered DSP chain as a named chain preset.",
+            Some(schema_value::<SaveChainPresetParams>()),
+            Some(schema_value::<ChainPresetSummary>()),
+        ),
+        entry(
+            method::DSP_CHAINS_LOAD,
+            "Load a named whole-chain DSP preset onto a virtual node or hardware device (undoable).",
+            Some(schema_value::<LoadChainPresetParams>()),
+            Some(schema_value::<Vec<DspSlot>>()),
+        ),
+        entry(
+            method::DSP_CHAINS_DELETE,
+            "Delete a saved whole-chain DSP preset from $XDG_CONFIG_HOME/klang/chains/.",
+            Some(schema_value::<ChainPresetNameParams>()),
             None,
         ),
         entry(

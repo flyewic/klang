@@ -300,6 +300,46 @@ pub struct SavePresetParams {
     pub params: DspEffectParams,
 }
 
+/// Summary of a saved whole-chain DSP preset returned by `dsp.chains.list` / `dsp.chains.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChainPresetSummary {
+    /// Preset slug name (stem of `chains/<name>.toml`).
+    pub name: String,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Number of DSP slots in the preset.
+    pub slot_count: usize,
+}
+
+/// Parameters for `dsp.chains.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SaveChainPresetParams {
+    /// Source Klang virtual node logical ID, or hardware sink/source by `node.name` or numeric ID.
+    pub target: String,
+    /// Preset slug name to save under `chains/<name>.toml`.
+    pub name: String,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Parameters for `dsp.chains.load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoadChainPresetParams {
+    /// Target Klang virtual node logical ID, or hardware sink/source by `node.name` or numeric ID.
+    pub target: String,
+    /// Saved chain preset name to apply.
+    pub name: String,
+}
+
+/// Parameters for `dsp.chains.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChainPresetNameParams {
+    /// Saved chain preset name to delete.
+    pub name: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

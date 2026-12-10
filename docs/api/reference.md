@@ -13,7 +13,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (5 methods)
 - [`mixer.*`](#mixer) (6 methods)
-- [`dsp.*`](#dsp) (13 methods)
+- [`dsp.*`](#dsp) (17 methods)
 - [`profile.*`](#profile) (5 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
@@ -526,6 +526,53 @@ Save a DSP effect slot's current parameters as a named preset.
 | `effect` | `string` | yes | Effect type identifier (e.g. `"parametric_eq"`). |
 | `name` | `string` | yes | Preset name to save. |
 | `params` | [`DspEffectParams`](#type-dspeffectparams) | yes | Effect parameters to persist. |
+
+**Result:** `null`
+
+### `dsp.chains.list`
+
+List saved whole-chain DSP presets under $XDG_CONFIG_HOME/klang/chains/.
+
+**Parameters:** None
+
+**Result:** array&lt;[`ChainPresetSummary`](#type-chainpresetsummary)&gt;
+
+### `dsp.chains.save`
+
+Save a node's full ordered DSP chain as a named chain preset.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `description` | `string` \| `null` | no | Optional human-readable description. |
+| `name` | `string` | yes | Preset slug name to save under `chains/<name>.toml`. |
+| `target` | `string` | yes | Source Klang virtual node logical ID, or hardware sink/source by `node.name` or numeric ID. |
+
+**Result:** [`ChainPresetSummary`](#type-chainpresetsummary)
+
+### `dsp.chains.load`
+
+Load a named whole-chain DSP preset onto a virtual node or hardware device (undoable).
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | Saved chain preset name to apply. |
+| `target` | `string` | yes | Target Klang virtual node logical ID, or hardware sink/source by `node.name` or numeric ID. |
+
+**Result:** array&lt;[`DspSlot`](#type-dspslot)&gt;
+
+### `dsp.chains.delete`
+
+Delete a saved whole-chain DSP preset from $XDG_CONFIG_HOME/klang/chains/.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `name` | `string` | yes | Saved chain preset name to delete. |
 
 **Result:** `null`
 
@@ -1196,6 +1243,16 @@ One operation inside a `history.batch` atomic transaction.
 |---|---|---|---|
 | `method` | `string` | yes | RPC method name (e.g. `"mixer.set_gain"`, `"dsp.add_effect"`). |
 | `params` | `any` | no | Method parameters object. |
+
+### `ChainPresetSummary` <a id="type-chainpresetsummary"></a>
+
+Summary of a saved whole-chain DSP preset returned by `dsp.chains.list` / `dsp.chains.save`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `description` | `string` \| `null` | no | Optional human-readable description. |
+| `name` | `string` | yes | Preset slug name (stem of `chains/<name>.toml`). |
+| `slot_count` | `uint` (`>= 0`) | yes | Number of DSP slots in the preset. |
 
 ### `ClientSource` <a id="type-clientsource"></a>
 

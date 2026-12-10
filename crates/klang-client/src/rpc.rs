@@ -2,17 +2,18 @@
 
 use klang_protocol::{
     AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
-    AudioStatus, BatchParams, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
-    DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo,
-    DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic,
-    GlobalSettings, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
-    ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo, LinkParams, ListNodesParams,
-    ListPortsParams, ListPresetsParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
-    MidiBindingIdParams, MidiState, MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo,
-    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams,
-    ProfileSummary, ProtocolSchema, PublishServiceEventParams, RegisterServiceParams,
-    RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
+    AudioStatus, BatchParams, ChainPresetNameParams, ChainPresetSummary, CreateProfileParams,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DeviceBindingInfo,
+    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
+    EasyEffectsDiscoveryResult, EventTopic, GlobalSettings, HistoryEntry, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
+    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadChainPresetParams,
+    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState,
+    MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo,
+    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
+    ProtocolSchema, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
     ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
     SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
     SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
@@ -124,9 +125,15 @@ impl KlangClient {
         pub async fn export_settings(&self) -> Result<SettingsExportResult> => method::CONFIG_EXPORT;
         /// Queries `devices.list`.
         pub async fn list_devices(&self) -> Result<Vec<DeviceBindingInfo>> => method::DEVICES_LIST;
+        /// Queries `dsp.chains.list`.
+        pub async fn list_chain_presets(&self) -> Result<Vec<ChainPresetSummary>> => method::DSP_CHAINS_LIST;
     }
 
     rpc_param_methods! {
+        /// Invokes `dsp.chains.save`.
+        pub async fn save_chain_preset(&self, params: &SaveChainPresetParams) -> Result<ChainPresetSummary> => method::DSP_CHAINS_SAVE;
+        /// Invokes `dsp.chains.load`.
+        pub async fn load_chain_preset(&self, params: &LoadChainPresetParams) -> Result<Vec<DspSlot>> => method::DSP_CHAINS_LOAD;
         /// Invokes `system.set_clock`.
         pub async fn set_clock(&self, params: &SetClockParams) -> Result<AudioStatus> => method::SYSTEM_SET_CLOCK;
         /// Queries `dsp.plugins.params`.
@@ -210,6 +217,8 @@ impl KlangClient {
     }
 
     rpc_void_methods! {
+        /// Invokes `dsp.chains.delete`.
+        pub async fn delete_chain_preset(&self, params: &ChainPresetNameParams) -> Result<()> => method::DSP_CHAINS_DELETE;
         /// Invokes `graph.unlink`.
         pub async fn unlink(&self, params: &UnlinkParams) -> Result<()> => method::GRAPH_UNLINK;
         /// Invokes `graph.set_default`.

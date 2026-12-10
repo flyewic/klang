@@ -308,6 +308,36 @@ pub struct EffectPresetConfig {
     pub params: toml::Table,
 }
 
+/// Reusable whole-chain DSP preset persisted at `$XDG_CONFIG_HOME/klang/chains/<name>.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChainPresetConfig {
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Ordered DSP effect slots in this chain preset.
+    #[serde(default)]
+    pub slots: Vec<DspSlotConfig>,
+}
+
+impl ChainPresetConfig {
+    /// Validates that every slot has a non-empty, unique `slot_id`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Validation`] if any slot ID is empty or duplicated.
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for slot in &self.slots {
+            if slot.slot_id.trim().is_empty() || !seen.insert(slot.slot_id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "chain preset has an empty or duplicate DSP slot_id {:?}",
+                    slot.slot_id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_profile_name() -> String {
     "default".to_owned()
 }

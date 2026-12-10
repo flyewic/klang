@@ -118,6 +118,7 @@ Built cleanly on top of virtual/hardware nodes:
 | `dsp.import_autoeq` | Parse and apply an AutoEQ / EqualizerAPO `.txt` filter file to a node's Parametric EQ. |
 | `dsp.export_autoeq` | Export a node's Parametric EQ to AutoEQ `.txt` format. |
 | `dsp.presets.list` / `dsp.presets.load` / `dsp.presets.save` | Manage reusable per-effect TOML presets. |
+| `dsp.chains.list` / `dsp.chains.save` / `dsp.chains.load` / `dsp.chains.delete` | Manage reusable whole-chain DSP presets under `$XDG_CONFIG_HOME/klang/chains/` (`dsp.chains.load` is undoable and applies to virtual nodes or hardware devices). |
 | `dsp.plugins.list` | Discover installed native CLAP and LV2 DSP plugins (`DspPluginInfo[]`). |
 | `dsp.plugins.params` | Inspect exposed parameter metadata for a discovered CLAP or LV2 plugin (`DspPluginParamInfo[]`). |
 

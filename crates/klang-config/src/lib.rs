@@ -43,9 +43,9 @@ pub use midi::{
     MidiButtonModeConfig, MidiConfig, MidiMatcherConfig, MidiTakeoverConfig, MidiTaperConfig,
 };
 pub use model::{
-    DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig,
-    RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
-    is_lowercase_slug,
+    ChainPresetConfig, DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig,
+    ProfileConfig, RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig,
+    VirtualNodeKindConfig, is_lowercase_slug,
 };
 pub use plugin::{
     DiscoveredPlugin, PLUGIN_API_VERSION, PluginConfigMeta, PluginManifest, PluginMeta,

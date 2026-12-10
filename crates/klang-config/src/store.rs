@@ -18,7 +18,7 @@ use crate::fs::{
     write_toml_atomic,
 };
 use crate::midi::MidiConfig;
-use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
+use crate::model::{ChainPresetConfig, EffectPresetConfig, GlobalConfig, ProfileConfig};
 use crate::{CONFIG_DIR_NAME, SYSTEM_CONFIG_DIR};
 
 /// Returns the default Klang configuration root (`$XDG_CONFIG_HOME/klang` or `~/.config/klang`).
@@ -322,6 +322,74 @@ impl ConfigStore {
         Ok(effects)
     }
 
+    fn chain_preset_path(&self, name: &str) -> PathBuf {
+        self.root.join("chains").join(format!("{name}.toml"))
+    }
+
+    /// Lists saved whole-chain preset names under `chains/` across primary and fallback roots.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Io`] if a `chains/` directory cannot be read.
+    pub fn list_chain_presets(&self) -> Result<Vec<String>> {
+        let mut names = list_toml_stems(&self.root.join("chains"))?;
+        if let Some(fallback) = &self.fallback_root {
+            names.extend(list_toml_stems(&fallback.join("chains"))?);
+            names.sort();
+            names.dedup();
+        }
+        Ok(names)
+    }
+
+    /// Loads and validates `chains/<name>.toml` (checking fallback root if absent in primary).
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], or parse/validation errors.
+    pub fn load_chain_preset(&self, name: &str) -> Result<ChainPresetConfig> {
+        validate_slug("chain", name)?;
+        let rel = PathBuf::from("chains").join(format!("{name}.toml"));
+        let Some(preset) = self.read_with_fallback::<ChainPresetConfig>(&rel)? else {
+            return Err(ConfigError::NotFound {
+                kind: "chain",
+                name: name.to_owned(),
+            });
+        };
+        preset.validate()?;
+        Ok(preset)
+    }
+
+    /// Atomically saves `chains/<name>.toml`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] if `name` or slots are invalid or writing fails.
+    pub fn save_chain_preset(&self, name: &str, preset: &ChainPresetConfig) -> Result<()> {
+        validate_slug("chain", name)?;
+        preset.validate()?;
+        write_toml_atomic(&self.chain_preset_path(name), preset)
+    }
+
+    /// Deletes `chains/<name>.toml` from the primary root.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidName`], [`ConfigError::NotFound`], [`ConfigError::ReadOnly`],
+    /// or I/O errors.
+    pub fn delete_chain_preset(&self, name: &str) -> Result<()> {
+        validate_slug("chain", name)?;
+        let path = self.chain_preset_path(name);
+        ensure_writable_target(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == ErrorKind::NotFound => Err(ConfigError::NotFound {
+                kind: "chain",
+                name: name.to_owned(),
+            }),
+            Err(source) => Err(map_io_or_readonly(
+                &path,
+                source,
+                "filesystem or directory is read-only",
+            )),
+        }
+    }
+
     /// Exports a saved profile as pretty-printed TOML.
     ///
     /// # Errors
@@ -373,6 +441,12 @@ impl ConfigStore {
             }
         }
 
+        let mut chains = BTreeMap::new();
+        for name in self.list_chain_presets()? {
+            let chain = self.load_chain_preset(&name)?;
+            chains.insert(name, chain);
+        }
+
         let midi = self.read_with_fallback::<MidiConfig>(Path::new("midi.toml"))?;
         if let Some(cfg) = &midi {
             cfg.validate()?;
@@ -388,6 +462,7 @@ impl ConfigStore {
             global,
             profiles,
             presets,
+            chains,
             midi,
             devices,
         })
@@ -450,6 +525,20 @@ impl ConfigStore {
                     }
                 }
             }
+            for existing in list_toml_stems(&self.root.join("chains"))? {
+                if !bundle.chains.contains_key(&existing) {
+                    match self.delete_chain_preset(&existing) {
+                        Ok(()) => {}
+                        Err(ConfigError::ReadOnly { path, reason }) => {
+                            report.warnings.push(format!(
+                                "could not remove read-only chain preset {existing:?} ({}): {reason}",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             if bundle.devices.is_none() && self.root.join("devices.toml").exists() {
                 match self.save_devices(&DevicesConfig::default()) {
                     Ok(()) => {
@@ -487,6 +576,9 @@ impl ConfigStore {
                 self.save_preset(effect, name, preset)?;
                 report.presets_imported.push(format!("{effect}/{name}"));
             }
+        }
+        for (name, chain) in &bundle.chains {
+            self.save_chain_preset(name, chain)?;
         }
 
         Ok(report)
