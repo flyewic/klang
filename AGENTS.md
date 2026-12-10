@@ -19,6 +19,13 @@ Klang is a daemon-first Linux PipeWire audio router, virtual device manager, and
 - [Doc Sync Rules](.agents/doc-sync.md): change-to-doc checklist for keeping docs aligned with code
 - [Git & Release Workflow](.agents/git-workflow.md) — branching, commits, PRs, versioning
 
+## Skills
+
+Load these when the task touches their area (each `SKILL.md` says when):
+
+- [Testing Conventions](.agents/skills/testing-conventions/SKILL.md): deterministic headless tests, wait-for-condition instead of sleeps, fork/fd races, Offscreen visual tests, debugging flakes
+- [Security Conventions](.agents/skills/security-conventions/SKILL.md): socket and runtime-dir hardening, untrusted input limits, atomic and read-only config, subprocess isolation, `unsafe`/FFI, supply chain
+
 ## Non-Negotiable Rules
 
 1. **Respect crate layering** (enforced by `cargo xtask deps`):
