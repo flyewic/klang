@@ -41,7 +41,7 @@ cargo_metadata = "0.23"
 clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "latency", "params", "state"] }
 clack-host = "0.2"
 clap = { version = "4.5", features = ["derive"] }
-cpui = { version = "0.1.4", features = ["jpeg", "webp"] }
+cpui = { version = "0.2.1", features = ["jpeg", "webp"] }
 livi = "0.9"
 mlua = { version = "0.10", features = ["luau", "send", "serialize"] }
 nnnoiseless = { version = "0.5", default-features = false }

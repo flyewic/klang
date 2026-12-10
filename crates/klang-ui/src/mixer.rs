@@ -5,13 +5,13 @@
 //! Hardware devices are endpoints, not mix channels, so they live in the rack instead of taking
 //! a full-height strip each; strips route to them with `A1`/`A2` (outputs) or `I1` (inputs) pills.
 
-use cpui::{Align, IconName, Rect, Sizing, Theme, Ui};
+use cpui::{IconName, Sizing, Theme, Ui};
 use klang_protocol::{AppStreamInfo, NodeId, VirtualNodeInfo, VirtualNodeKind};
 
 use crate::state::{ActiveView, Device, PluginKey, StripDensity, UiCommand, UiState};
 use crate::widgets::{
-    Axis, GainReduction, PillTone, caption, db_scale, fit_text, format_gain, gain_fader, h_meter,
-    hline, label_button, pill, stereo_meter, vline,
+    Axis, GainReduction, PillTone, RenameEvent, caption, db_scale, format_gain, gain_fader,
+    h_meter, inline_rename_editor, label_button, pill, stereo_meter,
 };
 
 /// Width of the device rack.
@@ -36,10 +36,7 @@ pub(crate) enum MixerAction {
     SelectBand(usize),
     CreateStrip(VirtualNodeKind),
     BeginRename(String),
-    UpdateRename {
-        draft: String,
-        focused: bool,
-    },
+    UpdateRename(String),
     CommitRename,
     CancelRename,
     /// Open the Plugins view aimed at inserting into this chain.
@@ -63,7 +60,7 @@ pub(crate) fn view_mixer(state: &mut UiState, ui: &mut Ui<'_>) {
                 .px(6)
                 .children(|ui| render_virtual_group(state, &theme, &mut actions, ui));
         });
-        vline(&theme, ui);
+        ui.vertical_separator();
         render_device_rack(state, &theme, &mut actions, ui);
     });
 
@@ -109,10 +106,9 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
             }
             MixerAction::SelectBand(idx) => state.selected_eq_band = idx,
             MixerAction::BeginRename(id) => state.begin_rename(&id),
-            MixerAction::UpdateRename { draft, focused } => {
+            MixerAction::UpdateRename(draft) => {
                 if let Some(r) = &mut state.renaming {
                     r.draft = draft;
-                    r.had_focus |= focused;
                 }
             }
             MixerAction::CommitRename => state.commit_rename(),
@@ -142,7 +138,6 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
                 state.renaming = Some(crate::state::RenameDraft {
                     id: id.clone(),
                     draft: label.clone(),
-                    had_focus: false,
                 });
                 state.push_command(UiCommand::CreateVirtual { id, label, kind });
             }
@@ -221,7 +216,7 @@ fn render_virtual_group(
             }
         });
         if state.virtual_nodes.is_empty() {
-            render_empty_console(theme, actions, ui);
+            render_empty_console(actions, ui);
             return;
         }
         ui.row().h_fill().gap(6).children(|ui| {
@@ -234,19 +229,12 @@ fn render_virtual_group(
     });
 }
 
-fn render_empty_console(theme: &Theme, actions: &mut Vec<MixerAction>, ui: &mut Ui<'_>) {
-    ui.column().fill().center().children(|ui| {
-        ui.column().w(320).items_center().gap(10).children(|ui| {
-            ui.text("No channels yet")
-                .text_size(13)
-                .font_semibold()
-                .text_color(theme.foreground);
-            ui.text(
-                "Channels are virtual sinks apps play into, or virtual sources apps record from.",
-            )
-            .text_align(Align::Center)
-            .text_size(11)
-            .text_color(theme.muted_foreground);
+fn render_empty_console(actions: &mut Vec<MixerAction>, ui: &mut Ui<'_>) {
+    ui.empty("No channels yet")
+        .description(
+            "Channels are virtual sinks apps play into, or virtual sources apps record from.",
+        )
+        .children(|ui| {
             if ui
                 .button("Add virtual sink")
                 .icon(IconName::Plus)
@@ -256,7 +244,6 @@ fn render_empty_console(theme: &Theme, actions: &mut Vec<MixerAction>, ui: &mut 
                 actions.push(MixerAction::CreateStrip(VirtualNodeKind::Sink));
             }
         });
-    });
 }
 
 fn drag_app(ui: &mut Ui<'_>, handle: &cpui::Response, app: &AppStreamInfo) {
@@ -436,23 +423,15 @@ fn strip_name_editor(
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
-    let mut draft = r.draft.clone();
-    let resp = ui
-        .text_input(&mut draft)
-        .small()
-        .autofocus()
-        .max_length(48)
-        .aria_label(format!("Rename {}", v.label))
-        .response();
-    let focused = resp.focused();
-    if focused && ui.key_pressed(cpui::Key::Escape) {
-        actions.push(MixerAction::CancelRename);
-        return;
-    }
-    let done = resp.submitted() || (r.had_focus && !focused);
-    actions.push(MixerAction::UpdateRename { draft, focused });
-    if done {
-        actions.push(MixerAction::CommitRename);
+    match inline_rename_editor(ui, r, &format!("Rename {}", v.label), None) {
+        RenameEvent::Cancel => actions.push(MixerAction::CancelRename),
+        RenameEvent::Editing(draft) => {
+            actions.push(MixerAction::UpdateRename(draft));
+        }
+        RenameEvent::Commit(draft) => {
+            actions.push(MixerAction::UpdateRename(draft));
+            actions.push(MixerAction::CommitRename);
+        }
     }
 }
 
@@ -510,6 +489,7 @@ fn strip_fader(
     ui.row().w_fill().justify_center().children(|ui| {
         ui.text(format_gain(gain))
             .mono()
+            .tabular_nums(true)
             .text_size(11)
             .text_color(if is_selected {
                 theme.foreground
@@ -625,7 +605,7 @@ fn strip_routes(
 /// Fixed-height footer so every strip's fader lines up: sinks list the apps playing into them
 /// (draggable), sources list the apps recording from them.
 fn strip_apps(state: &UiState, theme: &Theme, v: &VirtualNodeInfo, ui: &mut Ui<'_>) {
-    hline(theme, ui);
+    ui.separator();
     ui.column()
         .w_fill()
         .h(52)
@@ -810,7 +790,6 @@ fn device_row(
         .map(|v| v.label.as_str())
         .collect();
     let muted_fg = theme.muted_foreground;
-    let accent = theme.accent;
 
     let ((), card) = ui
         .column()
@@ -824,22 +803,13 @@ fn device_row(
         .opacity(if node.muted { 0.6 } else { 1.0 })
         .children_with_response(|ui| {
             ui.row().w_fill().items_center().gap(6).children(|ui| {
-                let short = dev.short;
-                let _badge = ui.canvas(24, 16).paint(|p| {
-                    let (w, h) = p.size();
-                    p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, accent.alpha(0.16));
-                    let font = cpui::Font::mono(9.5);
-                    let tw = p.measure(font, short);
-                    p.text(font, ((w - tw) / 2.0, (h - 12.0) / 2.0), short, accent);
-                });
-                let label = node.label.clone();
-                let name_color = theme.foreground;
-                let _name = ui.canvas(Sizing::FILL, 18).aria_label(&label).paint(|p| {
-                    let (w, _) = p.size();
-                    let font = cpui::Font::ui(12.0).weight(cpui::FontWeight::SEMIBOLD);
-                    let text = fit_text(&label, w, |t| p.measure(font, t));
-                    p.text(font, (0.0, 1.0), text, name_color);
-                });
+                ui.badge(dev.short).primary();
+                ui.text(&node.label)
+                    .text_size(12)
+                    .font_semibold()
+                    .truncate()
+                    .w_fill()
+                    .text_color(theme.foreground);
                 let mute = if node.muted {
                     PillTone::Danger
                 } else {
@@ -902,6 +872,7 @@ fn device_row(
                 ui.row().w(34).justify_end().children(|ui| {
                     ui.text(format_gain(gain))
                         .mono()
+                        .tabular_nums(true)
                         .text_size(10)
                         .text_color(muted_fg);
                 });

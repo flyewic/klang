@@ -80,7 +80,7 @@ impl LocalStore {
                     };
                     if let Err(err) = self.store.save_gui_state(&saved) {
                         warn!(%err, "could not remember the theme");
-                        state.toast = Some(format!(
+                        state.set_toast(format!(
                             "Theme applied, but it could not be saved for next time: {err}"
                         ));
                     }
@@ -93,10 +93,10 @@ impl LocalStore {
                         .filter(|t| t.source != ThemeSource::BuiltIn)
                         .count();
                     let problems = catalog.diagnostics().len();
-                    state.toast = None;
+                    state.clear_toast();
                     state.install_themes(catalog);
                     if state.toast.is_none() {
-                        state.toast = Some(match problems {
+                        state.set_toast(match problems {
                             0 => format!("Reloaded themes: {custom} custom."),
                             n => format!(
                                 "Reloaded themes: {custom} custom, {n} with problems (see \

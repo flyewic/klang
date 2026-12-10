@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use klang_protocol::{default_control_socket_path, default_telemetry_socket_path};
+use klang_protocol::{resolve_control_socket_path, resolve_telemetry_socket_path};
 use klang_ui::{
     KlangApp, SCENES, SnapOptions, UiState, builtin_theme_toml, render_scene, run_window,
 };
@@ -104,13 +104,6 @@ fn main() -> Result<()> {
     let themes = local.load_themes();
 
     if let Some(scene) = args.scene.as_deref() {
-        if !args.width.is_finite()
-            || !(64.0..=8192.0).contains(&args.width)
-            || !args.height.is_finite()
-            || !(64.0..=8192.0).contains(&args.height)
-        {
-            bail!("--width and --height must be finite numbers in 64..=8192");
-        }
         render_scene(&SnapOptions {
             scene,
             theme: args.theme.as_deref().unwrap_or("dark"),
@@ -142,16 +135,8 @@ fn main() -> Result<()> {
             }
         }))
     } else {
-        let control_socket = resolve_path(
-            args.socket,
-            "KLANG_CONTROL_SOCKET",
-            default_control_socket_path,
-        );
-        let telemetry_socket = resolve_path(
-            args.telemetry_socket,
-            "KLANG_TELEMETRY_SOCKET",
-            default_telemetry_socket_path,
-        );
+        let control_socket = resolve_control_socket_path(args.socket);
+        let telemetry_socket = resolve_telemetry_socket_path(args.telemetry_socket);
         let poll_bridge = GuiBridge::spawn(control_socket, telemetry_socket);
         let flush_bridge = poll_bridge.clone();
         KlangApp::new(state)
@@ -168,16 +153,6 @@ fn main() -> Result<()> {
 
     run_window(app)?;
     Ok(())
-}
-
-fn resolve_path(cli: Option<PathBuf>, env_key: &str, default: fn() -> PathBuf) -> PathBuf {
-    cli.filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os(env_key)
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-        })
-        .unwrap_or_else(default)
 }
 
 #[cfg(test)]

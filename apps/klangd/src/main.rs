@@ -66,6 +66,37 @@ struct Args {
     dsp_worker: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+enum PluginIsolation {
+    InProcess,
+    Isolated,
+}
+
+fn build_dsp_host(
+    mode: PluginIsolation,
+    store: &ConfigStore,
+) -> Arc<dyn klang_dsp::ExternalPluginHost> {
+    let isolate_plugins = matches!(mode, PluginIsolation::Isolated)
+        || env_flag_enabled("KLANG_ISOLATE_PLUGINS")
+        || store.load_global().is_ok_and(|g| g.isolate_plugins);
+    if isolate_plugins {
+        match klang_plugin_host::IsolatedPluginHost::current_exe() {
+            Ok(isolated) => {
+                info!("native CLAP/LV2 DSP plugin crash isolation enabled");
+                return Arc::new(isolated);
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to initialize isolated plugin host; falling back to in-process");
+            }
+        }
+    }
+    Arc::new(klang_plugin_host::NativePluginHost::new())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level daemon startup and shutdown wiring"
+)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -97,23 +128,12 @@ async fn main() -> Result<()> {
     };
 
     let config_root = store.root().to_path_buf();
-    let isolate_plugins = args.isolate_plugins
-        || env_flag_enabled("KLANG_ISOLATE_PLUGINS")
-        || store.load_global().is_ok_and(|g| g.isolate_plugins);
-    let dsp_host: Arc<dyn klang_dsp::ExternalPluginHost> = if isolate_plugins {
-        match klang_plugin_host::IsolatedPluginHost::current_exe() {
-            Ok(isolated) => {
-                info!("native CLAP/LV2 DSP plugin crash isolation enabled");
-                Arc::new(isolated)
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to initialize isolated plugin host; falling back to in-process");
-                Arc::new(klang_plugin_host::NativePluginHost::new())
-            }
-        }
+    let isolation = if args.isolate_plugins {
+        PluginIsolation::Isolated
     } else {
-        Arc::new(klang_plugin_host::NativePluginHost::new())
+        PluginIsolation::InProcess
     };
+    let dsp_host = build_dsp_host(isolation, &store);
     let engine = build_engine(
         backend,
         store,

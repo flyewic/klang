@@ -14,8 +14,8 @@ use crate::bundle::{
 use crate::devices::DevicesConfig;
 use crate::error::{ConfigError, Result};
 use crate::fs::{
-    ensure_writable_target, list_subdirs, list_toml_stems, map_io_or_readonly, read_toml_optional,
-    validate_slug, write_toml_atomic,
+    ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
+    write_toml_atomic,
 };
 use crate::midi::MidiConfig;
 use crate::model::{EffectPresetConfig, GlobalConfig, ProfileConfig};
@@ -242,22 +242,6 @@ impl ConfigStore {
                 "filesystem or directory is read-only",
             )),
         }
-    }
-
-    /// Lists effect directories present under `presets/` across primary and fallback roots
-    /// in sorted order.
-    ///
-    /// # Errors
-    /// Returns [`ConfigError::Io`] if a `presets/` directory cannot be read.
-    pub fn list_preset_effects(&self) -> Result<Vec<String>> {
-        let rel_dir = Path::new("presets");
-        let mut names = list_subdirs(&self.root.join(rel_dir))?;
-        if let Some(fallback) = &self.fallback_root {
-            names.extend(list_subdirs(&fallback.join(rel_dir))?);
-            names.sort();
-            names.dedup();
-        }
-        Ok(names)
     }
 
     /// Lists saved preset names for `effect` under `presets/<effect>/` across primary and fallback.

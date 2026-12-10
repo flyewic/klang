@@ -6,6 +6,8 @@ use cpui::accesskit::Role;
 use cpui::{Color, Font, FontWeight, Key, Rect, Sizing, Theme, Ui};
 use klang_protocol::{MeterRecord, NodeId};
 
+use crate::state::RenameDraft;
+
 /// Lowest fader gain; the bottom of the travel reads `−∞`.
 pub(crate) const GAIN_MIN_DB: f32 = -60.0;
 /// Highest fader gain.
@@ -530,14 +532,53 @@ pub(crate) fn db_scale(ui: &mut Ui<'_>) {
     });
 }
 
-/// A 1 px horizontal hairline across the parent.
-pub(crate) fn hline(theme: &Theme, ui: &mut Ui<'_>) {
-    ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
+/// Subtle rounded panel used for grouped controls and detail sections.
+pub(crate) fn well(theme: &Theme, ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
+    ui.column()
+        .w_fill()
+        .bg(theme.background.mix(theme.foreground, 0.03))
+        .border(1, theme.border)
+        .rounded(8)
+        .children(body);
 }
 
-/// A 1 px vertical hairline down the parent.
-pub(crate) fn vline(theme: &Theme, ui: &mut Ui<'_>) {
-    ui.column().w(1).h_fill().bg(theme.border).children(|_| {});
+/// Result of one frame of [`inline_rename_editor`].
+pub(crate) enum RenameEvent {
+    /// Escape was pressed while focused.
+    Cancel,
+    /// Still editing; sync the draft text.
+    Editing(String),
+    /// Enter was pressed or focus left; sync the draft and commit.
+    Commit(String),
+}
+
+/// Inline single-line rename field: Enter or focus loss commits, Esc cancels.
+pub(crate) fn inline_rename_editor(
+    ui: &mut Ui<'_>,
+    rename: &RenameDraft,
+    aria_label: &str,
+    placeholder: Option<&str>,
+) -> RenameEvent {
+    let mut draft = rename.draft.clone();
+    let mut input = ui
+        .text_input(&mut draft)
+        .small()
+        .w_fill()
+        .autofocus()
+        .max_length(48)
+        .aria_label(aria_label);
+    if let Some(placeholder) = placeholder {
+        input = input.placeholder(placeholder);
+    }
+    let resp = input.response();
+    if resp.focused() && ui.key_pressed(Key::Escape) {
+        return RenameEvent::Cancel;
+    }
+    if resp.submitted() || resp.lost_focus() {
+        RenameEvent::Commit(draft)
+    } else {
+        RenameEvent::Editing(draft)
+    }
 }
 
 /// Small uppercase section caption.

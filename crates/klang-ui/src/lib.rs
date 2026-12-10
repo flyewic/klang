@@ -82,7 +82,14 @@ pub fn run_window(app: KlangApp) -> Result<()> {
     let options = match chrome {
         WindowChrome::System => options,
         WindowChrome::Integrated => options.integrated_title_bar(true),
-        WindowChrome::ClientSide { .. } => options.decorations(false),
+        WindowChrome::ClientSide { .. } => {
+            let options = options.decorations(false);
+            if cfg!(target_os = "linux") {
+                options.transparent(true)
+            } else {
+                options
+            }
+        }
     };
 
     cpui::run(options, app).map_err(|err| UiError::Cpui(err.to_string()))
@@ -225,5 +232,34 @@ mod tests {
             tree.iter()
                 .any(|n| n.label.as_deref() == Some("Param EQ effect"))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn client_side_chrome_renders_transparent_rounded_corners_on_linux() {
+        let mut app = KlangApp::new(UiState::demo_console())
+            .with_window_chrome(WindowChrome::ClientSide { minimize: true });
+        let mut target = Offscreen::new_transparent(820.0, 540.0, 1.0).unwrap();
+        let mut ctx = Context::new(dark_theme());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        let snap = target.snapshot();
+        let w = usize::try_from(snap.width).unwrap();
+        let h = usize::try_from(snap.height).unwrap();
+        let alpha = |x: usize, y: usize| snap.pixels[y * w + x].to_be_bytes()[0];
+        assert_eq!(alpha(0, 0), 0, "top-left corner should be transparent");
+        assert_eq!(alpha(w - 1, 0), 0, "top-right corner should be transparent");
+        assert_eq!(
+            alpha(0, h - 1),
+            0,
+            "bottom-left corner should be transparent"
+        );
+        assert_eq!(
+            alpha(w - 1, h - 1),
+            0,
+            "bottom-right corner should be transparent"
+        );
+        assert_eq!(alpha(w / 2, h / 2), 255, "window interior should be opaque");
     }
 }

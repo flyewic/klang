@@ -10,7 +10,6 @@ use crate::plugins::view_plugins;
 use crate::settings::view_settings;
 use crate::state::{ActiveView, StripDensity, UiCommand, UiState};
 use crate::theme::KlangTheme;
-use crate::widgets::hline;
 
 /// Window decoration mode active for the current native window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,6 +92,7 @@ pub struct KlangApp {
     pub state: UiState,
     chrome: WindowChrome,
     applied_theme: Option<std::sync::Arc<KlangTheme>>,
+    shown_toast_seq: u64,
     on_frame: Option<FrameHook>,
     on_after_frame: Option<FrameHook>,
 }
@@ -113,6 +113,7 @@ impl KlangApp {
             state,
             chrome: WindowChrome::System,
             applied_theme: None,
+            shown_toast_seq: 0,
             on_frame: None,
             on_after_frame: None,
         }
@@ -153,6 +154,16 @@ impl App for KlangApp {
             ui.set_theme(self.state.theme.ui);
             self.applied_theme = Some(std::sync::Arc::clone(&self.state.theme));
         }
+        let toast_seq = self.state.toast_seq();
+        if toast_seq != self.shown_toast_seq {
+            match self.state.toast.as_deref() {
+                Some(msg) => {
+                    ui.toast(msg).key("klang-status").warning().persistent();
+                }
+                None => ui.close_toast("klang-status"),
+            }
+            self.shown_toast_seq = toast_seq;
+        }
 
         handle_shortcuts(&mut self.state, ui);
         // The plugin list feeds the Plugins view and every add-effect menu.
@@ -165,21 +176,22 @@ impl App for KlangApp {
 
         let root = ui.column().fill().bg(theme.background);
         let root = if show_outer_border {
-            root.border(1, theme.border_strong)
+            let root = root.border(1, theme.border_strong);
+            if cfg!(target_os = "linux") {
+                root.rounded(8).overflow_hidden()
+            } else {
+                root
+            }
         } else {
             root
         };
 
         root.children(|body| {
             render_top_bar(&mut self.state, self.chrome, &theme, body);
-            hline(&theme, body);
+            body.separator();
             body.row().fill().children(|main| {
                 render_rail(&mut self.state, &theme, main);
-                main.column()
-                    .w(1)
-                    .h_fill()
-                    .bg(theme.border)
-                    .children(|_| {});
+                main.vertical_separator();
                 if self.state.view != ActiveView::Plugins {
                     self.state.plugins.search_focused = false;
                 }
@@ -191,11 +203,7 @@ impl App for KlangApp {
                     ActiveView::Settings => view_settings(&mut self.state, main),
                 }
             });
-            if self.state.toast.is_some() {
-                hline(&theme, body);
-                render_toast_bar(&mut self.state, &theme, body);
-            }
-            hline(&theme, body);
+            body.separator();
             render_status_bar(&self.state, &theme, body);
         });
         crate::settings_transfer::render_transfer_report(&mut self.state, &theme, ui);
@@ -348,7 +356,11 @@ fn render_top_bar(state: &mut UiState, chrome: WindowChrome, theme: &Theme, root
         } else {
             ("● offline".to_owned(), theme.danger)
         };
-        ui.text(&status).mono().text_size(11).text_color(color);
+        ui.text(&status)
+            .mono()
+            .tabular_nums(true)
+            .text_size(11)
+            .text_color(color);
 
         for (label, icon, tip, cmd) in [
             ("Undo", IconName::Undo, "Undo (Ctrl+Z)", UiCommand::Undo),
@@ -383,7 +395,7 @@ fn render_top_bar(state: &mut UiState, chrome: WindowChrome, theme: &Theme, root
     match win_action {
         Some(WindowAction::Minimize) => root.minimize_window(),
         Some(WindowAction::ToggleMaximize) => root.set_window_maximized(!maximized),
-        Some(WindowAction::Close) => root.close_window(),
+        Some(WindowAction::Close) => root.request_close(),
         None => {}
     }
     for cmd in commands {
@@ -412,6 +424,7 @@ fn render_window_controls(
                 .ghost()
                 .small()
                 .icon_only()
+                .tab_stop(false)
                 .tooltip("Minimize")
                 .clicked()
         {
@@ -428,6 +441,8 @@ fn render_window_controls(
             .ghost()
             .small()
             .icon_only()
+            .tab_stop(false)
+            .maximize_button()
             .tooltip(label)
             .clicked()
         {
@@ -439,6 +454,7 @@ fn render_window_controls(
             .ghost()
             .small()
             .icon_only()
+            .tab_stop(false)
             .tooltip("Close")
             .clicked()
         {
@@ -491,33 +507,6 @@ fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
     }
 }
 
-fn render_toast_bar(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
-    let Some(msg) = state.toast.clone() else {
-        return;
-    };
-    let mut dismiss = false;
-    ui.row()
-        .w_fill()
-        .bg(theme.surface)
-        .px(14)
-        .py(6)
-        .items_center()
-        .gap(8)
-        .children(|ui| {
-            ui.icon(IconName::Warning)
-                .size(13)
-                .text_color(theme.warning);
-            ui.text(&msg).text_size(11).text_color(theme.foreground);
-            ui.spacer();
-            if ui.button("Dismiss").ghost().small().clicked() {
-                dismiss = true;
-            }
-        });
-    if dismiss {
-        state.toast = None;
-    }
-}
-
 fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
     let (dot, conn) = if state.connected {
         (theme.success, format!("klangd {}", state.daemon_version))
@@ -555,6 +544,7 @@ fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
             ui.text("●").text_size(9).text_color(dot);
             ui.text(&left)
                 .mono()
+                .tabular_nums(true)
                 .text_size(11)
                 .text_color(theme.muted_foreground);
             ui.spacer();

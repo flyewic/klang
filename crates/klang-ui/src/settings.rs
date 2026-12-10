@@ -6,7 +6,7 @@ use klang_protocol::RuleMatchField;
 
 use crate::state::{LocalRequest, StripDensity, UiCommand, UiState};
 use crate::theme::ThemeSource;
-use crate::widgets::{caption, hline};
+use crate::widgets::caption;
 
 /// Renders the Settings view.
 pub(crate) fn view_settings(state: &mut UiState, ui: &mut Ui<'_>) {
@@ -163,7 +163,7 @@ fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
             },
         );
         render_theme_files(state, theme, ui);
-        hline(theme, ui);
+        ui.separator();
         setting_row(
             theme,
             ui,
@@ -202,7 +202,7 @@ fn render_profiles(
     let mut export: Option<(String, std::path::PathBuf)> = None;
     card(theme, ui, "PROFILES", |ui| {
         render_auto_save(state, theme, commands, ui);
-        hline(theme, ui);
+        ui.separator();
         if state.profiles.is_empty() {
             setting_row(
                 theme,
@@ -214,7 +214,7 @@ fn render_profiles(
         }
         for (idx, profile) in state.profiles.iter().enumerate() {
             if idx > 0 {
-                hline(theme, ui);
+                ui.separator();
             }
             let name = profile.name.clone();
             let active = profile.active || state.active_profile.as_deref() == Some(name.as_str());
@@ -259,9 +259,9 @@ fn render_profiles(
                 });
             });
         }
-        hline(theme, ui);
+        ui.separator();
         crate::settings_transfer::render_profile_create(state, theme, ui);
-        hline(theme, ui);
+        ui.separator();
         crate::settings_transfer::render_profile_import(state, theme, ui);
     });
     if let Some((name, path)) = export {
@@ -310,18 +310,14 @@ fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, u
         }
         for (idx, rule) in state.rules.iter().enumerate() {
             if idx > 0 {
-                hline(theme, ui);
+                ui.separator();
             }
             let field = match rule.match_field {
                 RuleMatchField::AppName => "App name",
                 RuleMatchField::Binary => "Binary",
                 RuleMatchField::MediaRole => "Media role",
             };
-            let target = state
-                .virtual_nodes
-                .iter()
-                .find(|v| v.id == rule.target)
-                .map_or(rule.target.as_str(), |v| v.label.as_str());
+            let target = state.target_label(&rule.target);
             let title = format!("{} → {target}", rule.pattern);
             let desc = format!("{field} matches “{}”", rule.pattern);
             ui.key(("rule", idx), |ui| {
@@ -359,7 +355,7 @@ fn render_history(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>,
         }
         for (idx, entry) in state.history.iter().rev().take(8).enumerate() {
             if idx > 0 {
-                hline(theme, ui);
+                ui.separator();
             }
             let desc = format!("rev {} · {:?}", entry.revision.0, entry.source);
             ui.key(("hist", idx), |ui| {
