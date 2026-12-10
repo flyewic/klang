@@ -380,11 +380,9 @@ impl KlangEngine {
             for slot_cfg in &device.dsp_chain {
                 chain.push(dsp_slot_from_config(slot_cfg)?);
             }
-            if !chain.is_empty() {
-                desired
-                    .device_chains
-                    .insert(device.node_name.clone(), chain);
-            }
+            desired
+                .device_chains
+                .insert(device.node_name.clone(), chain);
         }
 
         for v in &profile.virtual_nodes {

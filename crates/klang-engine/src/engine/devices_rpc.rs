@@ -243,8 +243,24 @@ impl KlangEngine {
         None
     }
 
+    /// Returns `node.name`s of currently connected hardware devices that have a non-empty
+    /// fallback DSP chain configured in `devices.toml`.
+    pub(super) fn devices_toml_chain_names(&self, snap: &GraphSnapshot) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for binding in self.devices.devices.values() {
+            if binding.dsp_chain.is_empty() {
+                continue;
+            }
+            if let Some(node) = match_device_binding(binding, snap) {
+                names.insert(node.name.clone());
+            }
+        }
+        names
+    }
+
     /// Computes effective per-device DSP chains by merging profile-level `[[device_fx]]` (higher
-    /// precedence) with `[devices.<alias>]` chains matched against currently connected hardware.
+    /// precedence, including explicit empty overrides) with `[devices.<alias>]` chains matched
+    /// against currently connected hardware.
     pub(super) fn effective_device_chains(
         &self,
         snap: &GraphSnapshot,
@@ -269,6 +285,7 @@ impl KlangEngine {
                 effective.insert(node.name.clone(), slots);
             }
         }
+        effective.retain(|_, chain| !chain.is_empty());
         effective
     }
 

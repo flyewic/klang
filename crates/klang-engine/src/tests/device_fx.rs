@@ -178,3 +178,93 @@ fn device_chain_persists_in_profiles() {
     assert_eq!(hp.dsp_chain.len(), 1);
     assert!(processed_peak(&mut fresh, hp.id) < 0.3);
 }
+
+#[test]
+fn devices_toml_chain_supports_bypass_remove_empty_override_undo_and_profile_save() {
+    let (dir, mut engine) = test_engine();
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_SET,
+        serde_json::json!({
+            "alias": "hp",
+            "node_name": HEADPHONES,
+            "dsp_chain": [{
+                "slot_id": "hp-lim",
+                "bypassed": false,
+                "effect": limiter(-12.0),
+            }],
+        }),
+    );
+
+    let hp_initial = node(&mut engine, HEADPHONES);
+    assert_eq!(hp_initial.dsp_chain.len(), 1);
+    assert!(!hp_initial.dsp_chain[0].bypassed);
+    assert!(processed_peak(&mut engine, hp_initial.id) < 0.3);
+
+    // Bypassing a devices.toml chain seeds it into state via copy-on-write.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_SET_BYPASS,
+        serde_json::json!({
+            "target": HEADPHONES,
+            "slot_id": "hp-lim",
+            "action": "enable",
+        }),
+    );
+    let hp_bypassed = node(&mut engine, HEADPHONES);
+    assert_eq!(hp_bypassed.dsp_chain.len(), 1);
+    assert!(hp_bypassed.dsp_chain[0].bypassed);
+    assert!(processed_peak(&mut engine, hp_bypassed.id) > 0.45);
+
+    // Removing the last slot keeps an explicit empty override rather than resurrecting devices.toml.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_REMOVE_EFFECT,
+        serde_json::json!({
+            "target": HEADPHONES,
+            "slot_id": "hp-lim",
+        }),
+    );
+    assert_eq!(node(&mut engine, HEADPHONES).dsp_chain, []);
+    assert!(processed_peak(&mut engine, hp_initial.id) > 0.45);
+
+    // The explicit empty override survives profile save and reload.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::json!({ "name": "dry" }),
+    );
+    let mut fresh = KlangEngine::with_startup_profile(
+        Box::new(MockPipeWire::seeded_desktop()),
+        ConfigStore::new(dir.path()),
+        Some("dry"),
+    )
+    .unwrap();
+    assert_eq!(node(&mut fresh, HEADPHONES).dsp_chain, []);
+
+    // Undo restores the bypassed slot; undoing again restores the active devices.toml chain.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let hp_undo_one = node(&mut engine, HEADPHONES);
+    assert_eq!(hp_undo_one.dsp_chain.len(), 1);
+    assert!(hp_undo_one.dsp_chain[0].bypassed);
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let hp_undo_two = node(&mut engine, HEADPHONES);
+    assert_eq!(hp_undo_two.dsp_chain.len(), 1);
+    assert!(!hp_undo_two.dsp_chain[0].bypassed);
+    assert!(processed_peak(&mut engine, hp_undo_two.id) < 0.3);
+}
