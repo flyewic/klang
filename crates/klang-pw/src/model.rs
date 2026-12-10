@@ -2,6 +2,14 @@
 
 use std::fmt;
 
+use crate::error::{PwError, Result};
+
+/// Canonical mono channel label list.
+pub(crate) const MONO_CHANNELS: &[&str] = &["MONO"];
+
+/// Canonical stereo channel label list.
+pub(crate) const STEREO_CHANNELS: &[&str] = &["FL", "FR"];
+
 /// PipeWire object ID for a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
@@ -93,6 +101,37 @@ pub struct VirtualNodeSpec {
     pub kind: VirtualNodeKind,
     /// Number of audio channels (`1` mono or `2` stereo).
     pub channels: u16,
+}
+
+impl VirtualNodeSpec {
+    /// Validates that `node_name` is non-empty and `channels` is `1` (mono) or `2` (stereo).
+    ///
+    /// # Errors
+    /// Returns [`PwError::InvalidSpec`] if the specification is invalid.
+    pub fn validate(&self) -> Result<()> {
+        if self.node_name.trim().is_empty() {
+            return Err(PwError::InvalidSpec(
+                "node_name must not be empty".to_owned(),
+            ));
+        }
+        if self.channels == 0 || self.channels > 2 {
+            return Err(PwError::InvalidSpec(format!(
+                "unsupported channel count {}; expected 1 or 2",
+                self.channels
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Validates that an optional gain value in dB is finite.
+pub(crate) fn validate_gain_db(gain_db: Option<f32>) -> Result<()> {
+    if let Some(db) = gain_db
+        && !db.is_finite()
+    {
+        return Err(PwError::InvalidSpec("gain_db must be finite".to_owned()));
+    }
+    Ok(())
 }
 
 /// A PipeWire audio port belonging to a [`PwNode`].
@@ -202,6 +241,59 @@ impl GraphSnapshot {
     /// Looks up a node by its stable `node.name`.
     pub fn node_by_name(&self, name: &str) -> Option<&PwNode> {
         self.nodes.iter().find(|n| n.name == name)
+    }
+
+    /// Removes `id` along with all ports and links referencing it, clearing default sink/source
+    /// if they pointed to `id`.
+    pub fn remove_node(&mut self, id: NodeId) {
+        self.nodes.retain(|n| n.id != id);
+        self.ports.retain(|p| p.node_id != id);
+        self.links
+            .retain(|l| l.output_node != id && l.input_node != id);
+        if self.default_sink == Some(id) {
+            self.default_sink = None;
+        }
+        if self.default_source == Some(id) {
+            self.default_source = None;
+        }
+    }
+
+    /// Validates both endpoints exist and returns their matched `(output_port, input_port)` pairs.
+    pub(crate) fn validated_link_pairs(
+        &self,
+        output_node: NodeId,
+        input_node: NodeId,
+    ) -> Result<Vec<(PortId, PortId)>> {
+        if self.node(output_node).is_none() {
+            return Err(PwError::UnknownNode(output_node));
+        }
+        if self.node(input_node).is_none() {
+            return Err(PwError::UnknownNode(input_node));
+        }
+        let pairs = self.match_port_pairs(output_node, input_node);
+        if pairs.is_empty() {
+            return Err(PwError::IncompatiblePorts {
+                output: output_node,
+                input: input_node,
+            });
+        }
+        Ok(pairs)
+    }
+
+    /// Validates that `node_id` exists and its media class is compatible with `kind`.
+    pub(crate) fn validate_default_node(
+        &self,
+        kind: VirtualNodeKind,
+        node_id: NodeId,
+    ) -> Result<&PwNode> {
+        let node = self.node(node_id).ok_or(PwError::UnknownNode(node_id))?;
+        if !kind.matches_media_class(node.media_class) {
+            return Err(PwError::InvalidSpec(format!(
+                "node {node_id} with media class {:?} cannot be set as default {kind:?}",
+                node.media_class
+            )));
+        }
+        Ok(node)
     }
 
     /// Computes channel-matched `(output_port, input_port)` pairs between two nodes,

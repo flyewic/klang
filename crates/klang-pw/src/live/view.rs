@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{GraphSnapshot, MediaClass, NodeId, PortDirection};
+use crate::model::{GraphSnapshot, MediaClass, NodeId, PortDirection, PwLink};
 
 /// Virtual node ID to its hidden insert filter's node ID.
 pub(super) type InsertMap = HashMap<NodeId, NodeId>;
@@ -32,6 +32,44 @@ fn facing(class: MediaClass) -> Option<PortDirection> {
     }
 }
 
+/// Replaces `target`'s ports on `side` with `source`'s ports on `side`, drops internal links
+/// rejected by `keep_link`, and rewrites remaining `source` endpoints to `target`.
+///
+/// Returns `false` (leaving `view` unchanged) if `source` has no registered ports on `side`.
+fn fold_node_side(
+    view: &mut GraphSnapshot,
+    target: NodeId,
+    source: NodeId,
+    side: PortDirection,
+    keep_link: impl Fn(&PwLink) -> bool,
+) -> bool {
+    if !view
+        .ports
+        .iter()
+        .any(|p| p.node_id == source && p.direction == side)
+    {
+        return false;
+    }
+    view.ports.retain(|p| {
+        !(p.node_id == target && p.direction == side || p.node_id == source && p.direction != side)
+    });
+    for port in &mut view.ports {
+        if port.node_id == source {
+            port.node_id = target;
+        }
+    }
+    view.links.retain(keep_link);
+    for link in &mut view.links {
+        if link.output_node == source {
+            link.output_node = target;
+        }
+        if link.input_node == source {
+            link.input_node = target;
+        }
+    }
+    true
+}
+
 /// Rewrites `raw` so every insert filter appears as part of its virtual node.
 pub(super) fn fold_inserts(raw: &GraphSnapshot, inserts: &InsertMap) -> GraphSnapshot {
     let mut view = raw.clone();
@@ -39,35 +77,10 @@ pub(super) fn fold_inserts(raw: &GraphSnapshot, inserts: &InsertMap) -> GraphSna
         let Some(side) = view.node(virtual_id).and_then(|n| facing(n.media_class)) else {
             continue;
         };
-        // Without the filter's outward ports (still registering, or gone) keep the raw node.
-        if !raw
-            .ports
-            .iter()
-            .any(|p| p.node_id == filter_id && p.direction == side)
-        {
-            continue;
-        }
-        view.ports.retain(|p| {
-            !(p.node_id == virtual_id && p.direction == side
-                || p.node_id == filter_id && p.direction != side)
-        });
-        for port in &mut view.ports {
-            if port.node_id == filter_id {
-                port.node_id = virtual_id;
-            }
-        }
-        view.links.retain(|l| match side {
+        fold_node_side(&mut view, virtual_id, filter_id, side, |l| match side {
             PortDirection::Output => l.input_node != filter_id,
             PortDirection::Input => l.output_node != filter_id,
         });
-        for link in &mut view.links {
-            if link.output_node == filter_id {
-                link.output_node = virtual_id;
-            }
-            if link.input_node == filter_id {
-                link.input_node = virtual_id;
-            }
-        }
     }
     view
 }
@@ -102,34 +115,11 @@ pub(super) fn fold_devices(view: &mut GraphSnapshot, folds: &[DeviceFold]) {
         ) else {
             continue;
         };
-        // Without the insert's client-facing ports (still registering, or gone) keep the
-        // device's own ports usable.
-        if !view
-            .ports
-            .iter()
-            .any(|p| p.node_id == fold.insert && p.direction == fold.side)
-        {
-            continue;
-        }
         let pair = [fold.device, fold.insert];
-        view.ports.retain(|p| {
-            !(p.node_id == fold.device && p.direction == fold.side
-                || p.node_id == fold.insert && p.direction != fold.side)
-        });
-        for port in &mut view.ports {
-            if port.node_id == fold.insert {
-                port.node_id = fold.device;
-            }
-        }
-        view.links
-            .retain(|l| !(pair.contains(&l.output_node) && pair.contains(&l.input_node)));
-        for link in &mut view.links {
-            if link.output_node == fold.insert {
-                link.output_node = fold.device;
-            }
-            if link.input_node == fold.insert {
-                link.input_node = fold.device;
-            }
+        if !fold_node_side(view, fold.device, fold.insert, fold.side, |l| {
+            !(pair.contains(&l.output_node) && pair.contains(&l.input_node))
+        }) {
+            continue;
         }
         view.nodes.retain(|n| n.id != fold.insert);
         for default in [&mut view.default_sink, &mut view.default_source] {

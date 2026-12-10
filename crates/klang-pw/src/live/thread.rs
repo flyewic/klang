@@ -18,7 +18,7 @@ use super::PwCommand;
 use super::bindings::{bind_audio_node, bind_default_metadata, bind_settings_metadata};
 use super::commands::{ensure_insert_links, handle_pw_command};
 use super::parse::{parse_link, parse_node, parse_nonzero_u32, parse_port};
-use super::state::{LiveProxies, PendingLinkBatch};
+use super::state::{AwaitingNode, LiveProxies, PendingLinkBatch};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId};
 
@@ -236,11 +236,9 @@ fn handle_global_remove(
         state.metadata_state.target_objects.remove(&id);
     }
     if let Ok(mut guard) = graph.write() {
-        guard.nodes.retain(|n| n.id.0 != id);
-        guard.ports.retain(|p| p.id.0 != id && p.node_id.0 != id);
-        guard
-            .links
-            .retain(|l| l.id.0 != id && l.output_node.0 != id && l.input_node.0 != id);
+        guard.remove_node(NodeId(id));
+        guard.ports.retain(|p| p.id.0 != id);
+        guard.links.retain(|l| l.id.0 != id);
         proxies.borrow().metadata_state.resolve_defaults(&mut guard);
     }
     drop(removed_filter);
@@ -268,31 +266,23 @@ fn handle_core_done(
 
     try_complete_awaiting_nodes(proxies, graph, Some(seq));
 
-    let completed_syncs =
-        drain_matching(&mut proxies.borrow_mut().pending_syncs, |(s, _)| *s == seq);
+    let completed_syncs: Vec<_> = proxies
+        .borrow_mut()
+        .pending_syncs
+        .extract_if(.., |(s, _)| *s == seq)
+        .collect();
     for (_, reply) in completed_syncs {
         drop(reply.send(Ok(())));
     }
 
-    let completed_batches = drain_matching(&mut proxies.borrow_mut().pending_link_batches, |b| {
-        b.sync_seq == seq
-    });
+    let completed_batches: Vec<_> = proxies
+        .borrow_mut()
+        .pending_link_batches
+        .extract_if(.., |b| b.sync_seq == seq)
+        .collect();
     for batch in completed_batches {
         complete_link_batch(batch, proxies);
     }
-}
-
-fn drain_matching<T>(items: &mut Vec<T>, pred: impl Fn(&T) -> bool) -> Vec<T> {
-    let mut matched = Vec::new();
-    let mut idx = 0;
-    while idx < items.len() {
-        if items.get(idx).is_some_and(&pred) {
-            matched.push(items.remove(idx));
-        } else {
-            idx += 1;
-        }
-    }
-    matched
 }
 
 fn complete_link_batch(batch: PendingLinkBatch, proxies: &Rc<RefCell<LiveProxies>>) {
@@ -323,6 +313,23 @@ fn complete_link_batch(batch: PendingLinkBatch, proxies: &Rc<RefCell<LiveProxies
     }
 }
 
+fn awaiting_outcome(guard: &GraphSnapshot, awaiting: &AwaitingNode) -> Option<Result<NodeId>> {
+    if !awaiting.hidden && guard.node(awaiting.global_id).is_none() {
+        return awaiting.synced.then(|| {
+            Err(PwError::Backend(format!(
+                "virtual node {} did not appear in PipeWire registry before sync",
+                awaiting.global_id
+            )))
+        });
+    }
+    let port_count = guard
+        .ports
+        .iter()
+        .filter(|p| p.node_id == awaiting.global_id)
+        .count();
+    (port_count >= awaiting.expected_ports || awaiting.synced).then_some(Ok(awaiting.global_id))
+}
+
 pub(super) fn try_complete_awaiting_nodes(
     proxies: &Rc<RefCell<LiveProxies>>,
     graph: &Arc<RwLock<GraphSnapshot>>,
@@ -341,30 +348,12 @@ pub(super) fn try_complete_awaiting_nodes(
                 }
             }
         }
-        let mut idx = 0;
-        while idx < state.awaiting_nodes.len() {
-            let outcome = state.awaiting_nodes.get(idx).and_then(|awaiting| {
-                if !awaiting.hidden && guard.node(awaiting.global_id).is_none() {
-                    return awaiting.synced.then(|| {
-                        Err(PwError::Backend(format!(
-                            "virtual node {} did not appear in PipeWire registry before sync",
-                            awaiting.global_id
-                        )))
-                    });
-                }
-                let port_count = guard
-                    .ports
-                    .iter()
-                    .filter(|p| p.node_id == awaiting.global_id)
-                    .count();
-                (port_count >= awaiting.expected_ports || awaiting.synced)
-                    .then_some(Ok(awaiting.global_id))
-            });
-            if let Some(result) = outcome {
-                let item = state.awaiting_nodes.remove(idx);
-                ready_replies.push((item.reply, result));
-            } else {
-                idx += 1;
+        for awaiting in state
+            .awaiting_nodes
+            .extract_if(.., |awaiting| awaiting_outcome(&guard, awaiting).is_some())
+        {
+            if let Some(result) = awaiting_outcome(&guard, &awaiting) {
+                ready_replies.push((awaiting.reply, result));
             }
         }
     }
