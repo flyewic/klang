@@ -14,7 +14,7 @@ use pw::spa::utils::dict::DictRef;
 use tracing::debug;
 
 use super::parse::{parse_default_node_name, parse_nonzero_u32};
-use super::pod::parse_props_pod;
+use super::pod::{build_volume_pod, parse_props_pod};
 use super::state::{BoundNode, LiveProxies};
 use crate::TARGET_OBJECT_METADATA_KEY;
 use crate::model::{GraphSnapshot, NodeId};
@@ -179,6 +179,7 @@ pub(super) fn bind_audio_node(
     };
     let graph_info = Arc::clone(graph);
     let graph_param = Arc::clone(graph);
+    let proxies_param = Rc::clone(proxies);
     let listener = node
         .add_listener_local()
         .info(move |info| {
@@ -213,8 +214,10 @@ pub(super) fn bind_audio_node(
                 return;
             };
             let (gain_db, muted) = parse_props_pod(pod);
-            if (gain_db.is_some() || muted.is_some())
-                && let Ok(mut guard) = graph_param.write()
+            if gain_db.is_none() && muted.is_none() {
+                return;
+            }
+            if let Ok(mut guard) = graph_param.write()
                 && let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id)
             {
                 if let Some(db) = gain_db {
@@ -222,6 +225,76 @@ pub(super) fn bind_audio_node(
                 }
                 if let Some(m) = muted {
                     n.muted = m;
+                }
+            }
+            let peer_id = proxies_param.borrow().volume_mirrors.get(&node_id).copied();
+            if let Some(peer_id) = peer_id {
+                // Ignore late echoes of values Klang itself just forwarded to `node_id`.
+                let is_echo = {
+                    let mut state = proxies_param.borrow_mut();
+                    if let Some(&(exp_gain, exp_mute)) = state.mirror_echo.get(&node_id) {
+                        let gain_matches = match (exp_gain, gain_db) {
+                            (Some(e), Some(g)) => (e - g).abs() <= 0.05,
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                        };
+                        let mute_matches = match (exp_mute, muted) {
+                            (Some(e), Some(m)) => e == m,
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                        };
+                        if gain_matches && mute_matches {
+                            state.mirror_echo.remove(&node_id);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if is_echo {
+                    return;
+                }
+                let forward = graph_param.read().ok().and_then(|guard| {
+                    let peer = guard.node(peer_id)?;
+                    let fwd_gain = gain_db.filter(|&db| (peer.gain_db - db).abs() > 0.05);
+                    let fwd_mute = muted.filter(|&m| peer.muted != m);
+                    if fwd_gain.is_none() && fwd_mute.is_none() {
+                        return None;
+                    }
+                    let in_ch = guard
+                        .ports
+                        .iter()
+                        .filter(|p| {
+                            p.node_id == peer_id
+                                && p.direction == crate::model::PortDirection::Input
+                        })
+                        .count();
+                    let channels = if in_ch > 0 {
+                        in_ch
+                    } else {
+                        guard
+                            .ports
+                            .iter()
+                            .filter(|p| {
+                                p.node_id == peer_id
+                                    && p.direction == crate::model::PortDirection::Output
+                            })
+                            .count()
+                            .max(1)
+                    };
+                    Some((fwd_gain, fwd_mute, channels))
+                });
+                if let Some((fwd_gain, fwd_mute, channels)) = forward
+                    && let Ok(pod_bytes) = build_volume_pod(fwd_gain, fwd_mute, channels)
+                    && let Some(out_pod) = pw::spa::pod::Pod::from_bytes(&pod_bytes)
+                {
+                    let mut state = proxies_param.borrow_mut();
+                    if let Some(bound) = state.bound_nodes.get(&peer_id) {
+                        bound.node.set_param(ParamType::Props, 0, out_pod);
+                        state.mirror_echo.insert(peer_id, (fwd_gain, fwd_mute));
+                    }
                 }
             }
         })

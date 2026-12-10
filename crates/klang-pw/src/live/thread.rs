@@ -238,6 +238,9 @@ fn handle_global_remove(
         }
         state.managed_nodes.remove(&NodeId(id));
         state.bound_nodes.remove(&NodeId(id));
+        if let Some(peer) = state.volume_mirrors.remove(&NodeId(id)) {
+            state.volume_mirrors.remove(&peer);
+        }
         state.links.remove(&LinkId(id));
         state.metadata_state.target_objects.remove(&id);
     }

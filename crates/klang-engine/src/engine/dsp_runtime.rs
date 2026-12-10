@@ -12,7 +12,7 @@ use klang_effects::{
     CompressorEffect, DeEsserEffect, EqBandConfig, LimiterEffect, NoiseGateEffect,
     NoiseSuppressionEffect, ParametricEqEffect,
 };
-use klang_protocol::{DspEffectParams, DspSlot, EqFilterKind, NodeId};
+use klang_protocol::{Decibels, DspEffectParams, DspSlot, EqFilterKind, NodeId, VirtualNodeKind};
 use klang_pw::{AudioProcessor, MediaClass, NodeId as PwNodeId};
 use tracing::warn;
 
@@ -45,7 +45,11 @@ pub(super) struct ManagedNodeDsp {
     last_slots: Vec<DspSlot>,
     last_sample_rate_hz: f32,
     last_gain_db: f32,
+    last_pan: f32,
+    last_mono: bool,
     last_muted: bool,
+    last_pw_gain_db: f32,
+    last_pw_muted: bool,
 }
 
 /// Device FX processor attached to a hardware sink or source.
@@ -564,6 +568,10 @@ impl KlangEngine {
 
     /// Reconciles inline DSP processors for virtual nodes without clearing failed device insert
     /// backoff (used by both committed mutations and periodic reconciliation ticks).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reconciles virtual node DSP chains, sample rates, gain, pan, mono, and solo state"
+    )]
     pub(super) fn sync_virtual_dsp_nodes(&mut self) {
         let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
 
@@ -586,20 +594,113 @@ impl KlangEngine {
             self.telemetry.unregister_node(id);
         }
 
-        // Attach or update active virtual nodes.
-        // On live PipeWire, native node volume already applies gain/mute, so keep inline
-        // post-DSP gain at unity to avoid doubling attenuation.
-        let apply_inline_gain = !self.backend.is_live();
+        // Sinks always run fader/mute post-DSP inside DspNodeProcessor (on live PipeWire,
+        // `monitor.channel-volumes = false` keeps the adapter at unity). Sources apply native
+        // adapter volume post-DSP on live PipeWire, so only solo-mute runs inline on live sources.
+        let is_live = self.backend.is_live();
+
+        // On live PipeWire, external tools (wpctl, media keys, pavucontrol) write PipeWire Props
+        // on our virtual sinks. Since sink faders run post-DSP inside DspNodeProcessor with
+        // `monitor.channel-volumes = false`, pull any external Props changes into engine state.
+        if is_live && let Ok(snap) = self.backend.snapshot() {
+            let max_gain = self.global.max_gain_db.min(Decibels::HARD_MAX_GAIN.get());
+            for v in &mut self.state.virtual_nodes {
+                if v.kind != VirtualNodeKind::Sink {
+                    continue;
+                }
+                let Some(node_id) = v.node_id else {
+                    continue;
+                };
+                let Some(entry) = self.dsp_nodes.get_mut(&node_id) else {
+                    continue;
+                };
+                let Some(pw_node) = snap.node(PwNodeId(node_id.0)) else {
+                    continue;
+                };
+                if (v.gain_db.get() - entry.last_pw_gain_db).abs() <= 1e-4 {
+                    if (pw_node.gain_db - entry.last_pw_gain_db).abs() > 0.05 {
+                        let clamped = pw_node.gain_db.clamp(Decibels::MIN_FLOOR.get(), max_gain);
+                        if let Ok(db) = Decibels::new(clamped) {
+                            v.gain_db = db;
+                            entry.last_pw_gain_db = clamped;
+                        }
+                    }
+                } else {
+                    entry.last_pw_gain_db = v.gain_db.get();
+                }
+                if v.muted == entry.last_pw_muted {
+                    if pw_node.muted != entry.last_pw_muted {
+                        v.muted = pw_node.muted;
+                        entry.last_pw_muted = pw_node.muted;
+                    }
+                } else {
+                    entry.last_pw_muted = v.muted;
+                }
+            }
+        }
+
+        let any_sink_solo = self
+            .state
+            .virtual_nodes
+            .iter()
+            .any(|n| n.kind == VirtualNodeKind::Sink && n.solo);
+        let any_source_solo = self
+            .state
+            .virtual_nodes
+            .iter()
+            .any(|n| n.kind == VirtualNodeKind::Source && n.solo);
+
+        // Keep virtual sinks reachable via sends from any soloed sink audible so soloing a bus
+        // does not silence the downstream virtual bus it routes through.
+        let mut solo_audible_sinks: HashSet<String> = HashSet::new();
+        if any_sink_solo {
+            let mut queue: Vec<String> = self
+                .state
+                .virtual_nodes
+                .iter()
+                .filter(|n| n.kind == VirtualNodeKind::Sink && n.solo)
+                .map(|n| n.id.clone())
+                .collect();
+            while let Some(id) = queue.pop() {
+                if !solo_audible_sinks.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(node) = self.state.virtual_nodes.iter().find(|n| n.id == id) {
+                    for dest in node.sends.keys() {
+                        if self
+                            .state
+                            .virtual_nodes
+                            .iter()
+                            .any(|n| n.kind == VirtualNodeKind::Sink && n.id == *dest)
+                        {
+                            queue.push(dest.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         for v in &self.state.virtual_nodes {
             let Some(node_id) = v.node_id else {
                 continue;
+            };
+            let apply_inline_gain = v.kind == VirtualNodeKind::Sink || !is_live;
+            let solo_muted = match v.kind {
+                VirtualNodeKind::Sink => any_sink_solo && !solo_audible_sinks.contains(&v.id),
+                VirtualNodeKind::Source => any_source_solo && !v.solo,
             };
             let gain_db = if apply_inline_gain {
                 v.gain_db.get()
             } else {
                 0.0
             };
-            let muted = apply_inline_gain && v.muted;
+            let muted = if apply_inline_gain {
+                v.muted || solo_muted
+            } else {
+                solo_muted
+            };
+            let pan = v.pan.get();
+            let mono = v.mono;
 
             if let Some(entry) = self.dsp_nodes.get_mut(&node_id) {
                 entry.controller.drain_trash();
@@ -620,6 +721,14 @@ impl KlangEngine {
                 {
                     entry.last_gain_db = gain_db;
                 }
+                if (entry.last_pan - pan).abs() > 1e-6
+                    && entry.controller.send(DspCommand::SetPan(pan))
+                {
+                    entry.last_pan = pan;
+                }
+                if entry.last_mono != mono && entry.controller.send(DspCommand::SetMono(mono)) {
+                    entry.last_mono = mono;
+                }
                 if entry.last_muted != muted && entry.controller.send(DspCommand::SetMuted(muted)) {
                     entry.last_muted = muted;
                 }
@@ -636,6 +745,12 @@ impl KlangEngine {
                     max_block_size,
                 );
                 let _ = ctrl.send(DspCommand::SwapChain(chain));
+                if pan.abs() > 1e-6 {
+                    let _ = ctrl.send(DspCommand::SetPan(pan));
+                }
+                if mono {
+                    let _ = ctrl.send(DspCommand::SetMono(true));
+                }
 
                 let meter = ctrl.meter_snapshot();
                 if let Err(err) = self.backend.attach_audio_processor(
@@ -658,7 +773,11 @@ impl KlangEngine {
                         last_slots: v.dsp_chain.clone(),
                         last_sample_rate_hz: sample_rate_hz,
                         last_gain_db: gain_db,
+                        last_pan: pan,
+                        last_mono: mono,
                         last_muted: muted,
+                        last_pw_gain_db: v.gain_db.get(),
+                        last_pw_muted: v.muted,
                     },
                 );
             }

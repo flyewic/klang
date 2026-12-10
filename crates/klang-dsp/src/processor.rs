@@ -76,6 +76,10 @@ pub enum DspCommand {
     SetSampleRate(f32),
     /// Updates the node's post-DSP trim gain in dB (smoothed per sample).
     SetGainDb(f32),
+    /// Updates the node's stereo balance pan (`-1.0` hard left .. `0.0` center .. `1.0` hard right).
+    SetPan(f32),
+    /// Updates the node's mono-sum flag (sums L+R to `0.5 * (L + R)` when enabled).
+    SetMono(bool),
     /// Updates the node's mute state (smoothed to silence when muted).
     SetMuted(bool),
     /// Updates the chain-wide bypass state.
@@ -112,13 +116,32 @@ pub struct DspNodeProcessor {
     chain: DspChain,
     chain_bypass: BypassState,
     gain_db: f32,
+    pan: f32,
+    mono: bool,
     muted: bool,
     gain_smoother: OnePoleSmoother,
+    pan_left_smoother: OnePoleSmoother,
+    pan_right_smoother: OnePoleSmoother,
     meter: StereoMeter,
     atomic_meter: Arc<AtomicMeterSnapshot>,
     tap: AudioTapProducer,
     cmd_rx: rtrb::Consumer<DspCommand>,
     trash_tx: rtrb::Producer<DspTrash>,
+}
+
+fn pan_gains(pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    let left = if p > 0.0 {
+        (p * std::f32::consts::FRAC_PI_2).cos()
+    } else {
+        1.0
+    };
+    let right = if p < 0.0 {
+        (-p * std::f32::consts::FRAC_PI_2).cos()
+    } else {
+        1.0
+    };
+    (left, right)
 }
 
 impl fmt::Debug for DspNodeProcessor {
@@ -151,13 +174,35 @@ impl DspNodeProcessor {
 
         self.chain.process(&mut buf);
 
+        if self.mono
+            && let Some((left, right)) = buf.stereo_mut()
+        {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                let m = f32::midpoint(sanitize_sample(*l), sanitize_sample(*r));
+                *l = m;
+                *r = m;
+            }
+        }
+
         let frames = buf.frames();
         let chans = buf.channels_mut();
+        let is_stereo_or_more = chans.len() >= 2;
         for frame_idx in 0..frames {
             let g = self.gain_smoother.next_sample();
-            for ch in &mut *chans {
+            let pl = self.pan_left_smoother.next_sample();
+            let pr = self.pan_right_smoother.next_sample();
+            for (ch_idx, ch) in chans.iter_mut().enumerate() {
+                let pan_scale = if is_stereo_or_more {
+                    match ch_idx {
+                        0 => pl,
+                        1 => pr,
+                        _ => 1.0,
+                    }
+                } else {
+                    1.0
+                };
                 if let Some(sample) = ch.get_mut(frame_idx) {
-                    *sample = sanitize_sample(*sample) * g;
+                    *sample = sanitize_sample(*sample) * g * pan_scale;
                 }
             }
         }
@@ -199,6 +244,8 @@ impl DspNodeProcessor {
                 DspCommand::SetSampleRate(sr) => {
                     let safe_sr = sanitize_sample_rate(sr);
                     self.gain_smoother.prepare(safe_sr);
+                    self.pan_left_smoother.prepare(safe_sr);
+                    self.pan_right_smoother.prepare(safe_sr);
                     self.meter.prepare(safe_sr);
                 }
                 DspCommand::SetGainDb(db) => {
@@ -206,6 +253,17 @@ impl DspNodeProcessor {
                         self.gain_db = db.clamp(-96.0, 24.0);
                         self.update_target_gain();
                     }
+                }
+                DspCommand::SetPan(pan) => {
+                    if pan.is_finite() {
+                        self.pan = pan.clamp(-1.0, 1.0);
+                        let (pl, pr) = pan_gains(self.pan);
+                        self.pan_left_smoother.set_target(pl);
+                        self.pan_right_smoother.set_target(pr);
+                    }
+                }
+                DspCommand::SetMono(mono) => {
+                    self.mono = mono;
                 }
                 DspCommand::SetMuted(muted) => {
                     self.muted = muted;
@@ -333,6 +391,10 @@ pub fn dsp_node_channel(
     };
     let mut gain_smoother = OnePoleSmoother::new(initial_linear, 5.0);
     gain_smoother.prepare(sr);
+    let mut pan_left_smoother = OnePoleSmoother::new(1.0, 5.0);
+    pan_left_smoother.prepare(sr);
+    let mut pan_right_smoother = OnePoleSmoother::new(1.0, 5.0);
+    pan_right_smoother.prepare(sr);
 
     let mut meter = StereoMeter::default();
     meter.prepare(sr);
@@ -341,8 +403,12 @@ pub fn dsp_node_channel(
         chain: DspChain::new(sr, max_block_size),
         chain_bypass: BypassState::Active,
         gain_db,
+        pan: 0.0,
+        mono: false,
         muted: initial.muted,
         gain_smoother,
+        pan_left_smoother,
+        pan_right_smoother,
         meter,
         atomic_meter: Arc::clone(&atomic_meter),
         tap: tap_tx,
