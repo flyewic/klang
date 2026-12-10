@@ -96,6 +96,15 @@ This runs `cargo xtask check`:
 - `cargo nextest run --workspace` (all unit & mock PipeWire integration tests)
 - `cargo shear` (unused dependency check)
 
+To check a test for flakiness (or prove a flake fix), rerun it under load:
+
+```sh
+cargo xtask stress -n 50 -p klangd serve_control_socket   # one crate, filtered
+cargo xtask stress                                        # whole workspace, 20 runs
+```
+
+This uses `cargo nextest run --stress-count` when nextest is installed, and otherwise repeats `cargo test`. See [`.agents/skills/testing-conventions`](.agents/skills/testing-conventions/SKILL.md) for paused-time (`#[tokio::test(start_paused = true)]`) and property (`proptest`) tests.
+
 ---
 
 ## Commit & Pull Request Guidelines

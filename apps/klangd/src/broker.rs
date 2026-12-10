@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use klang_protocol::{
     ClientSource, DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS, EventNotification,
@@ -21,6 +21,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
+// Tokio's clock (identical to `std` in production) so lease expiry can be tested with paused time.
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// Maximum concurrent in-flight proxied requests allowed per registered service.
@@ -696,5 +698,75 @@ fn ok_json<T: Serialize>(id: RequestId, value: &T) -> RpcResponse {
             Some(id),
             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    fn params(ttl_secs: u32) -> RegisterServiceParams {
+        RegisterServiceParams {
+            id: "midi-test".to_owned(),
+            namespace: "midi".to_owned(),
+            capabilities: Vec::new(),
+            methods: Vec::new(),
+            topics: Vec::new(),
+            ttl_secs: Some(ttl_secs),
+            request_timeout_ms: None,
+        }
+    }
+
+    // Paused time: `advance` moves the clock instantly, so a 5 s minimum TTL costs no wall time
+    // and the test cannot flake on a slow machine.
+    #[tokio::test(start_paused = true)]
+    async fn leases_expire_without_heartbeats_and_heartbeats_extend_them() {
+        let (events_tx, mut events_rx) = broadcast::channel(16);
+        let broker = ServiceBroker::new(events_tx);
+        let (writer_tx, _writer_rx) = mpsc::channel(8);
+        let lease = broker
+            .register(7, ClientSource::Script, writer_tx, params(5))
+            .unwrap()
+            .lease_id;
+        assert!(broker.has_namespace("midi"));
+
+        // A heartbeat before expiry extends the lease past the original deadline.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        broker.heartbeat(7, &lease).unwrap();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        broker.sweep_expired();
+        assert!(
+            broker.has_namespace("midi"),
+            "heartbeat must extend the lease"
+        );
+
+        // Another connection cannot heartbeat someone else's lease.
+        assert!(broker.heartbeat(8, &lease).is_err());
+
+        // Silence past the TTL: the sweep evicts it and announces why.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            !broker.has_namespace("midi"),
+            "expired leases are inactive before the sweep"
+        );
+        broker.sweep_expired();
+        assert_eq!(broker.list(), []);
+        assert!(
+            broker.heartbeat(7, &lease).is_err(),
+            "expired leases cannot be revived"
+        );
+
+        let actions: Vec<String> = std::iter::from_fn(|| events_rx.try_recv().ok())
+            .filter_map(|e| e.payload["action"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(actions, ["registered", "expired"]);
+
+        // The namespace is free again.
+        let (new_writer_tx, _new_writer_rx) = mpsc::channel(8);
+        assert!(
+            broker
+                .register(9, ClientSource::Script, new_writer_tx, params(5))
+                .is_ok()
+        );
     }
 }
