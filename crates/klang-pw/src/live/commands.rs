@@ -16,11 +16,11 @@ use pw::registry::RegistryRc;
 use pw::spa::param::ParamType;
 use pw::spa::pod::Pod;
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::PwCommand;
 use super::filter::LiveFilter;
-use super::pod::{build_profile_pod, build_volume_pod};
+use super::pod::{build_profile_pod, build_route_volume_pod, build_volume_pod};
 use super::state::{
     AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, PassiveTapWiring,
     PendingLinkBatch, PendingVirtualNode,
@@ -954,18 +954,81 @@ fn set_volume_mirror(
             .node(device)
             .map(|n| (n.gain_db, n.muted, node_channel_count(&guard, insert)))
     });
-    if let Some((gain_db, muted, channels)) = initial
-        && let Ok(pod_bytes) = build_volume_pod(Some(gain_db), Some(muted), channels)
-        && let Some(pod) = Pod::from_bytes(&pod_bytes)
-    {
+    if let Some((gain_db, muted, channels)) = initial {
         let mut state = proxies.borrow_mut();
-        if let Some(bound) = state.bound_nodes.get(&insert) {
-            bound.node.set_param(ParamType::Props, 0, pod);
+        if apply_node_volume_param(&state, insert, Some(gain_db), Some(muted), channels).is_ok() {
             state
                 .mirror_echo
                 .insert(insert, (Some(gain_db), Some(muted)));
         }
     }
+}
+
+/// Resolves `(device_id, route_index, card_profile_device)` when `node_id` is a routed hardware
+/// node whose parent PipeWire `Device` is bound with a matching active `Route`.
+fn resolve_node_route(state: &LiveProxies, node_id: NodeId) -> Option<(NodeId, i32, i32)> {
+    let info = state.bound_nodes.get(&node_id)?.route_info?;
+    if info.device_routes == 0 {
+        return None;
+    }
+    let route_index = state
+        .bound_devices
+        .get(&info.device_id)?
+        .active_routes
+        .get(&info.card_profile_device)?
+        .index;
+    Some((info.device_id, route_index, info.card_profile_device))
+}
+
+/// Writes volume/mute to `node_id`, using the parent PipeWire `Device`'s `ParamType::Route` for
+/// routed ALSA hardware nodes and falling back to `Node` `ParamType::Props` otherwise.
+pub(super) fn apply_node_volume_param(
+    state: &LiveProxies,
+    node_id: NodeId,
+    gain_db: Option<f32>,
+    muted: Option<bool>,
+    channels: usize,
+) -> Result<()> {
+    if !state.bound_nodes.contains_key(&node_id) {
+        return Err(PwError::UnknownNode(node_id));
+    }
+    if let Some((device_id, route_index, route_device)) = resolve_node_route(state, node_id) {
+        debug!(
+            node = node_id.0,
+            device = device_id.0,
+            route_index,
+            route_device,
+            ?gain_db,
+            ?muted,
+            "writing volume/mute via PipeWire Device Route"
+        );
+        let pod_bytes =
+            build_route_volume_pod(route_index, route_device, gain_db, muted, channels)?;
+        let pod = Pod::from_bytes(&pod_bytes).ok_or_else(|| {
+            PwError::Backend("failed to construct SPA Route Pod for volume update".to_owned())
+        })?;
+        if let Some(bound_dev) = state.bound_devices.get(&device_id) {
+            bound_dev.device.set_param(ParamType::Route, 0, pod);
+            return Ok(());
+        }
+    }
+    debug!(
+        node = node_id.0,
+        route_info = ?state.bound_nodes.get(&node_id).and_then(|b| b.route_info),
+        ?gain_db,
+        ?muted,
+        "writing volume/mute via PipeWire Node Props"
+    );
+    let pod_bytes = build_volume_pod(gain_db, muted, channels)?;
+    let pod = Pod::from_bytes(&pod_bytes).ok_or_else(|| {
+        PwError::Backend("failed to construct SPA Props Pod for volume update".to_owned())
+    })?;
+    let bound = state
+        .bound_nodes
+        .get(&node_id)
+        .ok_or(PwError::UnknownNode(node_id))?;
+    bound.node.set_param(ParamType::Props, 0, pod);
+    Ok(())
 }
 
 fn node_channel_count(guard: &GraphSnapshot, node_id: NodeId) -> usize {
@@ -1000,27 +1063,13 @@ fn set_live_node_volume(
         .ok()
         .map_or(2, |guard| node_channel_count(&guard, node_id));
 
-    let pod_bytes = match build_volume_pod(gain_db, muted, channels) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            drop(reply.send(Err(err)));
-            return;
-        }
-    };
-    let Some(pod) = Pod::from_bytes(&pod_bytes) else {
-        drop(reply.send(Err(PwError::Backend(
-            "failed to construct SPA Props Pod for volume update".to_owned(),
-        ))));
-        return;
-    };
-
-    {
+    let apply_result = {
         let state = proxies.borrow();
-        let Some(bound) = state.bound_nodes.get(&node_id) else {
-            drop(reply.send(Err(PwError::UnknownNode(node_id))));
-            return;
-        };
-        bound.node.set_param(ParamType::Props, 0, pod);
+        apply_node_volume_param(&state, node_id, gain_db, muted, channels)
+    };
+    if let Err(err) = apply_result {
+        drop(reply.send(Err(err)));
+        return;
     }
 
     match core.sync(0) {

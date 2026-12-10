@@ -16,14 +16,36 @@ use super::filter::{LiveFilter, XrunTracker};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind};
 
+/// PipeWire Device Route metadata for a hardware node managed by WirePlumber routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NodeRouteInfo {
+    /// Parent `Audio/Device` PipeWire global ID (`device.id`).
+    pub(super) device_id: NodeId,
+    /// Card profile device index (`card.profile.device`).
+    pub(super) card_profile_device: i32,
+    /// Number of routes exposed on this node (`device.routes`).
+    pub(super) device_routes: u32,
+}
+
 pub(super) struct BoundNode {
     pub(super) node: Node,
     pub(super) _listener: NodeListener,
+    pub(super) route_info: Option<NodeRouteInfo>,
+}
+
+/// Active PipeWire Device Route state tracked per `card.profile.device`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ActiveRoute {
+    pub(super) index: i32,
+    pub(super) gain_db: Option<f32>,
+    pub(super) muted: Option<bool>,
 }
 
 pub(super) struct BoundDevice {
     pub(super) device: Device,
     pub(super) _listener: DeviceListener,
+    /// Active routes mapped by `SPA_PARAM_ROUTE_device` (`card.profile.device`).
+    pub(super) active_routes: HashMap<i32, ActiveRoute>,
 }
 
 pub(super) struct ManagedNode {

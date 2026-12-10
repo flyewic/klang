@@ -1,4 +1,5 @@
-//! SPA Props pod serialization/deserialization for node volume and mute state.
+//! SPA Props, Profile, and Route pod serialization/deserialization for node volume, mute, and
+//! device routing state.
 
 use std::io::Cursor;
 
@@ -63,13 +64,54 @@ pub(super) fn build_volume_pod(
     Ok(cursor.into_inner())
 }
 
-pub(super) fn parse_props_pod(pod: &Pod) -> (Option<f32>, Option<bool>) {
-    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
-        return (None, None);
+pub(super) fn build_route_volume_pod(
+    route_index: i32,
+    route_device: i32,
+    gain_db: Option<f32>,
+    muted: Option<bool>,
+    channels: usize,
+) -> Result<Vec<u8>> {
+    let mut props_properties = Vec::new();
+    if let Some(m) = muted {
+        props_properties.push(Property::new(pw::spa::sys::SPA_PROP_mute, Value::Bool(m)));
+    }
+    if let Some(db) = gain_db {
+        let linear = db_to_linear(db);
+        props_properties.push(Property::new(
+            pw::spa::sys::SPA_PROP_channelVolumes,
+            Value::ValueArray(ValueArray::Float(vec![linear; channels.max(1)])),
+        ));
+    }
+    let props_obj = Object {
+        type_: SpaTypes::ObjectParamProps.as_raw(),
+        id: ParamType::Props.as_raw(),
+        properties: props_properties,
     };
+    let obj = Object {
+        type_: SpaTypes::ObjectParamRoute.as_raw(),
+        id: ParamType::Route.as_raw(),
+        properties: vec![
+            Property::new(pw::spa::sys::SPA_PARAM_ROUTE_index, Value::Int(route_index)),
+            Property::new(
+                pw::spa::sys::SPA_PARAM_ROUTE_device,
+                Value::Int(route_device),
+            ),
+            Property::new(
+                pw::spa::sys::SPA_PARAM_ROUTE_props,
+                Value::Object(props_obj),
+            ),
+            Property::new(pw::spa::sys::SPA_PARAM_ROUTE_save, Value::Bool(true)),
+        ],
+    };
+    let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
+        .map_err(|err| PwError::Backend(format!("failed to serialize SPA Route Pod: {err}")))?;
+    Ok(cursor.into_inner())
+}
+
+fn parse_props_object(obj: &Object) -> (Option<f32>, Option<bool>) {
     let mut gain_db = None;
     let mut muted = None;
-    for prop in obj.properties {
+    for prop in &obj.properties {
         match prop.key {
             pw::spa::sys::SPA_PROP_mute => {
                 if let Value::Bool(m) = prop.value {
@@ -77,7 +119,7 @@ pub(super) fn parse_props_pod(pod: &Pod) -> (Option<f32>, Option<bool>) {
                 }
             }
             pw::spa::sys::SPA_PROP_channelVolumes => {
-                if let Value::ValueArray(ValueArray::Float(vols)) = prop.value
+                if let Value::ValueArray(ValueArray::Float(ref vols)) = prop.value
                     && let Some(&first) = vols.first()
                 {
                     gain_db = Some(linear_to_db(first));
@@ -92,6 +134,61 @@ pub(super) fn parse_props_pod(pod: &Pod) -> (Option<f32>, Option<bool>) {
         }
     }
     (gain_db, muted)
+}
+
+/// Parsed fields from a PipeWire `ParamType::Route` pod.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ParsedRoute {
+    pub(super) index: i32,
+    pub(super) device: i32,
+    pub(super) gain_db: Option<f32>,
+    pub(super) muted: Option<bool>,
+}
+
+/// Parses route index, profile device index, and nested volume/mute props from a
+/// `ParamType::Route` pod.
+pub(super) fn parse_route_pod(pod: &Pod) -> Option<ParsedRoute> {
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return None;
+    };
+    let mut index = None;
+    let mut device = None;
+    let mut gain_db = None;
+    let mut muted = None;
+    for prop in obj.properties {
+        match prop.key {
+            pw::spa::sys::SPA_PARAM_ROUTE_index => {
+                if let Value::Int(i) = prop.value {
+                    index = Some(i);
+                }
+            }
+            pw::spa::sys::SPA_PARAM_ROUTE_device => {
+                if let Value::Int(d) = prop.value {
+                    device = Some(d);
+                }
+            }
+            pw::spa::sys::SPA_PARAM_ROUTE_props => {
+                if let Value::Object(ref props_obj) = prop.value {
+                    (gain_db, muted) = parse_props_object(props_obj);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (index, device) = (index?, device?);
+    (index >= 0 && device >= 0).then_some(ParsedRoute {
+        index,
+        device,
+        gain_db,
+        muted,
+    })
+}
+
+pub(super) fn parse_props_pod(pod: &Pod) -> (Option<f32>, Option<bool>) {
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return (None, None);
+    };
+    parse_props_object(&obj)
 }
 
 pub(super) fn build_profile_pod(profile_index: u32) -> Result<Vec<u8>> {
@@ -217,5 +314,115 @@ mod tests {
             (db - MAX_GAIN_DB).abs() < 0.01,
             "expected ~{MAX_GAIN_DB} dB, got {db}"
         );
+    }
+
+    #[test]
+    fn route_volume_pod_roundtrips_route_fields_and_props() {
+        let bytes = build_route_volume_pod(3, 10, Some(-12.0), Some(true), 2).unwrap();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        let parsed = parse_route_pod(pod).expect("parsed route pod");
+        assert_eq!(parsed.index, 3);
+        assert_eq!(parsed.device, 10);
+        assert_eq!(parsed.muted, Some(true));
+        let db = parsed.gain_db.expect("route gain_db parsed");
+        assert!((db - (-12.0)).abs() < 0.01, "expected ~-12.0 dB, got {db}");
+
+        let (_, Value::Object(obj)) = PodDeserializer::deserialize_any_from(&bytes).unwrap() else {
+            panic!("expected SPA Route object");
+        };
+        assert_eq!(obj.type_, SpaTypes::ObjectParamRoute.as_raw());
+        assert_eq!(obj.id, ParamType::Route.as_raw());
+
+        let mut saw_save = false;
+        let mut saw_props = false;
+        for prop in obj.properties {
+            match prop.key {
+                pw::spa::sys::SPA_PARAM_ROUTE_save => {
+                    assert_eq!(prop.value, Value::Bool(true));
+                    saw_save = true;
+                }
+                pw::spa::sys::SPA_PARAM_ROUTE_props => {
+                    let Value::Object(props_obj) = prop.value else {
+                        panic!("expected nested SPA Props object");
+                    };
+                    assert_eq!(props_obj.type_, SpaTypes::ObjectParamProps.as_raw());
+                    assert_eq!(props_obj.id, ParamType::Props.as_raw());
+                    let (mut mute, mut vols) = (None, None);
+                    for p in props_obj.properties {
+                        match p.key {
+                            pw::spa::sys::SPA_PROP_mute => {
+                                if let Value::Bool(m) = p.value {
+                                    mute = Some(m);
+                                }
+                            }
+                            pw::spa::sys::SPA_PROP_channelVolumes => {
+                                if let Value::ValueArray(ValueArray::Float(v)) = p.value {
+                                    vols = Some(v);
+                                }
+                            }
+                            other => panic!("unexpected route prop key {other}"),
+                        }
+                    }
+                    assert_eq!(mute, Some(true));
+                    let vols = vols.expect("channelVolumes present");
+                    assert_eq!(vols.len(), 2);
+                    assert!((linear_to_db(vols[0]) - (-12.0)).abs() < 0.01);
+                    assert!((linear_to_db(vols[1]) - (-12.0)).abs() < 0.01);
+                    saw_props = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_save, "expected SPA_PARAM_ROUTE_save = true");
+        assert!(saw_props, "expected SPA_PARAM_ROUTE_props object");
+    }
+
+    #[test]
+    fn route_volume_pod_handles_mute_only_update() {
+        let bytes = build_route_volume_pod(0, 5, None, Some(false), 2).unwrap();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            parse_route_pod(pod),
+            Some(ParsedRoute {
+                index: 0,
+                device: 5,
+                gain_db: None,
+                muted: Some(false),
+            })
+        );
+
+        let (_, Value::Object(obj)) = PodDeserializer::deserialize_any_from(&bytes).unwrap() else {
+            panic!("expected SPA Route object");
+        };
+        let props_obj = obj
+            .properties
+            .into_iter()
+            .find_map(|p| {
+                if p.key == pw::spa::sys::SPA_PARAM_ROUTE_props
+                    && let Value::Object(o) = p.value
+                {
+                    Some(o)
+                } else {
+                    None
+                }
+            })
+            .expect("nested props object");
+        assert_eq!(props_obj.properties.len(), 1);
+        assert_eq!(props_obj.properties[0].key, pw::spa::sys::SPA_PROP_mute);
+        assert_eq!(props_obj.properties[0].value, Value::Bool(false));
+    }
+
+    #[test]
+    fn parse_route_pod_rejects_non_route_pod() {
+        let bytes = build_profile_pod(1).unwrap();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        assert_eq!(parse_route_pod(pod), None);
+    }
+
+    #[test]
+    fn parse_route_pod_rejects_negative_indices() {
+        let bytes = build_route_volume_pod(-1, 0, None, Some(true), 2).unwrap();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        assert_eq!(parse_route_pod(pod), None);
     }
 }

@@ -14,12 +14,13 @@ use pw::spa::param::ParamType;
 use pw::spa::utils::dict::DictRef;
 use tracing::debug;
 
+use super::commands::apply_node_volume_param;
 use super::parse::{parse_default_node_name, parse_nonzero_u32};
 use super::pod::{
-    ActiveProfileIndex, build_volume_pod, parse_active_profile_index, parse_profile_pod,
-    parse_props_pod,
+    ActiveProfileIndex, parse_active_profile_index, parse_profile_pod, parse_props_pod,
+    parse_route_pod,
 };
-use super::state::{BoundDevice, BoundNode, LiveProxies};
+use super::state::{ActiveRoute, BoundDevice, BoundNode, LiveProxies, NodeRouteInfo};
 use crate::TARGET_OBJECT_METADATA_KEY;
 use crate::model::{GraphSnapshot, NodeId, PwDevice};
 
@@ -181,10 +182,107 @@ pub(super) fn bind_settings_metadata(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "binds PipeWire audio node params and bidirectional sink volume mirroring"
-)]
+fn parse_node_route_info(props: &DictRef) -> Option<NodeRouteInfo> {
+    let device_id = props.get("device.id")?.parse::<u32>().ok().map(NodeId)?;
+    let card_profile_device = props.get("card.profile.device")?.parse::<i32>().ok()?;
+    let device_routes = props
+        .get("device.routes")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some(NodeRouteInfo {
+        device_id,
+        card_profile_device,
+        device_routes,
+    })
+}
+
+fn handle_node_volume_update(
+    node_id: NodeId,
+    gain_db: Option<f32>,
+    muted: Option<bool>,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+) {
+    if gain_db.is_none() && muted.is_none() {
+        return;
+    }
+    if let Ok(mut guard) = graph.write()
+        && let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id)
+    {
+        if let Some(db) = gain_db {
+            n.gain_db = db;
+        }
+        if let Some(m) = muted {
+            n.muted = m;
+        }
+    }
+    proxies.borrow().notify_graph_changed();
+    let peer_id = proxies.borrow().volume_mirrors.get(&node_id).copied();
+    if let Some(peer_id) = peer_id {
+        // Ignore late echoes of values Klang itself just forwarded to `node_id`.
+        let is_echo = {
+            let mut state = proxies.borrow_mut();
+            if let Some(&(exp_gain, exp_mute)) = state.mirror_echo.get(&node_id) {
+                let gain_matches = match (exp_gain, gain_db) {
+                    (Some(e), Some(g)) => (e - g).abs() <= 0.05,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                let mute_matches = match (exp_mute, muted) {
+                    (Some(e), Some(m)) => e == m,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if gain_matches && mute_matches {
+                    state.mirror_echo.remove(&node_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if is_echo {
+            return;
+        }
+        let forward = graph.read().ok().and_then(|guard| {
+            let peer = guard.node(peer_id)?;
+            let fwd_gain = gain_db.filter(|&db| (peer.gain_db - db).abs() > 0.05);
+            let fwd_mute = muted.filter(|&m| peer.muted != m);
+            if fwd_gain.is_none() && fwd_mute.is_none() {
+                return None;
+            }
+            let in_ch = guard
+                .ports
+                .iter()
+                .filter(|p| {
+                    p.node_id == peer_id && p.direction == crate::model::PortDirection::Input
+                })
+                .count();
+            let channels = if in_ch > 0 {
+                in_ch
+            } else {
+                guard
+                    .ports
+                    .iter()
+                    .filter(|p| {
+                        p.node_id == peer_id && p.direction == crate::model::PortDirection::Output
+                    })
+                    .count()
+                    .max(1)
+            };
+            Some((fwd_gain, fwd_mute, channels))
+        });
+        if let Some((fwd_gain, fwd_mute, channels)) = forward {
+            let mut state = proxies.borrow_mut();
+            if apply_node_volume_param(&state, peer_id, fwd_gain, fwd_mute, channels).is_ok() {
+                state.mirror_echo.insert(peer_id, (fwd_gain, fwd_mute));
+            }
+        }
+    }
+}
+
 pub(super) fn bind_audio_node(
     registry: &RegistryRc,
     global: &GlobalObject<&DictRef>,
@@ -198,15 +296,44 @@ pub(super) fn bind_audio_node(
     let Ok(node) = registry.bind::<Node, _>(global) else {
         return;
     };
+    let initial_route_info = global.props.and_then(parse_node_route_info);
     let graph_info = Arc::clone(graph);
+    let proxies_info = Rc::clone(proxies);
     let graph_param = Arc::clone(graph);
     let proxies_param = Rc::clone(proxies);
     let listener = node
         .add_listener_local()
         .info(move |info| {
+            if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
+                return;
+            }
             let Some(props) = info.props() else {
                 return;
             };
+            let route_info = parse_node_route_info(props);
+            let cached_route = {
+                let mut state = proxies_info.borrow_mut();
+                if let Some(bound) = state.bound_nodes.get_mut(&node_id) {
+                    bound.route_info = route_info;
+                }
+                route_info.filter(|r| r.device_routes > 0).and_then(|r| {
+                    state
+                        .bound_devices
+                        .get(&r.device_id)?
+                        .active_routes
+                        .get(&r.card_profile_device)
+                        .copied()
+                })
+            };
+            if let Some(route) = cached_route {
+                handle_node_volume_update(
+                    node_id,
+                    route.gain_db,
+                    route.muted,
+                    &proxies_info,
+                    &graph_info,
+                );
+            }
             let device_serial = props
                 .get("device.serial")
                 .filter(|v| !v.is_empty())
@@ -235,90 +362,7 @@ pub(super) fn bind_audio_node(
                 return;
             };
             let (gain_db, muted) = parse_props_pod(pod);
-            if gain_db.is_none() && muted.is_none() {
-                return;
-            }
-            if let Ok(mut guard) = graph_param.write()
-                && let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id)
-            {
-                if let Some(db) = gain_db {
-                    n.gain_db = db;
-                }
-                if let Some(m) = muted {
-                    n.muted = m;
-                }
-            }
-            proxies_param.borrow().notify_graph_changed();
-            let peer_id = proxies_param.borrow().volume_mirrors.get(&node_id).copied();
-            if let Some(peer_id) = peer_id {
-                // Ignore late echoes of values Klang itself just forwarded to `node_id`.
-                let is_echo = {
-                    let mut state = proxies_param.borrow_mut();
-                    if let Some(&(exp_gain, exp_mute)) = state.mirror_echo.get(&node_id) {
-                        let gain_matches = match (exp_gain, gain_db) {
-                            (Some(e), Some(g)) => (e - g).abs() <= 0.05,
-                            (None, _) => true,
-                            (Some(_), None) => false,
-                        };
-                        let mute_matches = match (exp_mute, muted) {
-                            (Some(e), Some(m)) => e == m,
-                            (None, _) => true,
-                            (Some(_), None) => false,
-                        };
-                        if gain_matches && mute_matches {
-                            state.mirror_echo.remove(&node_id);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-                if is_echo {
-                    return;
-                }
-                let forward = graph_param.read().ok().and_then(|guard| {
-                    let peer = guard.node(peer_id)?;
-                    let fwd_gain = gain_db.filter(|&db| (peer.gain_db - db).abs() > 0.05);
-                    let fwd_mute = muted.filter(|&m| peer.muted != m);
-                    if fwd_gain.is_none() && fwd_mute.is_none() {
-                        return None;
-                    }
-                    let in_ch = guard
-                        .ports
-                        .iter()
-                        .filter(|p| {
-                            p.node_id == peer_id
-                                && p.direction == crate::model::PortDirection::Input
-                        })
-                        .count();
-                    let channels = if in_ch > 0 {
-                        in_ch
-                    } else {
-                        guard
-                            .ports
-                            .iter()
-                            .filter(|p| {
-                                p.node_id == peer_id
-                                    && p.direction == crate::model::PortDirection::Output
-                            })
-                            .count()
-                            .max(1)
-                    };
-                    Some((fwd_gain, fwd_mute, channels))
-                });
-                if let Some((fwd_gain, fwd_mute, channels)) = forward
-                    && let Ok(pod_bytes) = build_volume_pod(fwd_gain, fwd_mute, channels)
-                    && let Some(out_pod) = pw::spa::pod::Pod::from_bytes(&pod_bytes)
-                {
-                    let mut state = proxies_param.borrow_mut();
-                    if let Some(bound) = state.bound_nodes.get(&peer_id) {
-                        bound.node.set_param(ParamType::Props, 0, out_pod);
-                        state.mirror_echo.insert(peer_id, (fwd_gain, fwd_mute));
-                    }
-                }
-            }
+            handle_node_volume_update(node_id, gain_db, muted, &proxies_param, &graph_param);
         })
         .register();
     node.subscribe_params(&[ParamType::Props]);
@@ -328,8 +372,49 @@ pub(super) fn bind_audio_node(
         BoundNode {
             node,
             _listener: listener,
+            route_info: initial_route_info,
         },
     );
+}
+
+fn handle_device_route_param(
+    device_id: NodeId,
+    pod: &pw::spa::pod::Pod,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+) {
+    let Some(route) = parse_route_pod(pod) else {
+        return;
+    };
+    let matched_nodes: Vec<NodeId> = {
+        let mut state = proxies.borrow_mut();
+        if let Some(bound) = state.bound_devices.get_mut(&device_id) {
+            bound.active_routes.insert(
+                route.device,
+                ActiveRoute {
+                    index: route.index,
+                    gain_db: route.gain_db,
+                    muted: route.muted,
+                },
+            );
+        }
+        state
+            .bound_nodes
+            .iter()
+            .filter_map(|(&nid, bn)| {
+                let info = bn.route_info?;
+                (info.device_id == device_id
+                    && info.card_profile_device == route.device
+                    && info.device_routes > 0)
+                    .then_some(nid)
+            })
+            .collect()
+    };
+    if route.gain_db.is_some() || route.muted.is_some() {
+        for nid in matched_nodes {
+            handle_node_volume_update(nid, route.gain_db, route.muted, proxies, graph);
+        }
+    }
 }
 
 pub(super) fn bind_audio_device(
@@ -373,15 +458,26 @@ pub(super) fn bind_audio_device(
             let Some(pod) = pod else {
                 return;
             };
+            if param_id == ParamType::Route {
+                handle_device_route_param(device_id, pod, &proxies_param, &graph_param);
+                return;
+            }
+            let mut profile_switched = false;
             if let Ok(mut guard) = graph_param.write()
                 && let Some(dev) = guard.devices.iter_mut().find(|d| d.id == device_id)
             {
                 if param_id == ParamType::Profile {
                     if let Some(active) = parse_active_profile_index(pod) {
-                        dev.active_profile_index = match active {
+                        let new_profile = match active {
                             ActiveProfileIndex::None => None,
                             ActiveProfileIndex::Index(idx) => Some(idx),
                         };
+                        if dev.active_profile_index.is_some()
+                            && dev.active_profile_index != new_profile
+                        {
+                            profile_switched = true;
+                        }
+                        dev.active_profile_index = new_profile;
                     }
                 } else if param_id == ParamType::EnumProfile
                     && let Some(profile) = parse_profile_pod(pod)
@@ -394,17 +490,24 @@ pub(super) fn bind_audio_device(
                     dev.profiles.sort_by_key(|p| p.index);
                 }
             }
+            if profile_switched
+                && let Some(bound) = proxies_param.borrow_mut().bound_devices.get_mut(&device_id)
+            {
+                bound.active_routes.clear();
+            }
             proxies_param.borrow().notify_graph_changed();
         })
         .register();
-    device.subscribe_params(&[ParamType::EnumProfile, ParamType::Profile]);
+    device.subscribe_params(&[ParamType::EnumProfile, ParamType::Profile, ParamType::Route]);
     device.enum_params(0, Some(ParamType::EnumProfile), 0, u32::MAX);
     device.enum_params(0, Some(ParamType::Profile), 0, u32::MAX);
+    device.enum_params(0, Some(ParamType::Route), 0, u32::MAX);
     proxies.borrow_mut().bound_devices.insert(
         device_id,
         BoundDevice {
             device,
             _listener: listener,
+            active_routes: std::collections::HashMap::new(),
         },
     );
 }
