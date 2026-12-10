@@ -22,7 +22,7 @@ fn pickup_mode_waits_until_physical_crosses_software_gain() {
     });
     let mut gains = HashMap::new();
     gains.insert("mic".to_owned(), -12.0); // 80% of -60..0
-    router.sync_software_state(gains, HashMap::new());
+    router.sync_software_state(gains, HashMap::new(), HashMap::new());
 
     // Far below software value -> ignored by pickup.
     let r1 = router.handle_message(
@@ -264,7 +264,7 @@ fn two_bindings_on_same_fader_both_cross_pickup_on_sweep() {
     let mut gains = HashMap::new();
     gains.insert("mic".to_owned(), -30.0); // 50%
     gains.insert("comms".to_owned(), -30.0); // 50%
-    router.sync_software_state(gains, HashMap::new());
+    router.sync_software_state(gains, HashMap::new(), HashMap::new());
 
     let low = router.handle_message(
         "20:0",

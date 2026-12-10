@@ -14,11 +14,12 @@ use klang_client::{ClientConfig, KlangClient, ServiceLease};
 use klang_config::{ConfigStore, MAX_MIDI_IDLE_DEADBAND, MidiConfig};
 use klang_protocol::methods::method;
 use klang_protocol::{
-    AddMidiBindingParams, ClientSource, Decibels, EventNotification, EventTopic, ListNodesParams,
-    LoadMidiPresetParams, MidiBinding, MidiBindingIdParams, MidiInputSummary, MidiPortInfo,
-    MidiState, Pan, ProfileNameParams, RegisterServiceParams, RpcError, RpcErrorCode, RpcRequest,
-    RpcResponse, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
-    SetPanParams, StartMidiLearnParams, ToggleTargetParams, UndoRedoParams,
+    AddMidiBindingParams, ClientSource, Decibels, DspEffectParams, EventNotification, EventTopic,
+    ListNodesParams, LoadMidiPresetParams, MidiAction, MidiBinding, MidiBindingIdParams,
+    MidiInputSummary, MidiPortInfo, MidiState, Pan, ProfileNameParams, RegisterServiceParams,
+    RpcError, RpcErrorCode, RpcRequest, RpcResponse, SetBypassParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetPanParams, StartMidiLearnParams, TargetNodeParams,
+    ToggleTargetParams, UndoRedoParams, UpdateEffectParams,
 };
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -109,6 +110,7 @@ async fn run_midi_service_inner(
         transport,
         available,
         last_input: None,
+        dsp_slots: HashMap::new(),
     };
 
     loop {
@@ -295,6 +297,7 @@ async fn run_connected_loop(
                             notif.topic,
                             EventTopic::Mixer
                                 | EventTopic::Virtual
+                                | EventTopic::Dsp
                                 | EventTopic::Graph
                                 | EventTopic::Profile
                                 | EventTopic::History
@@ -338,6 +341,7 @@ struct MidiServiceState {
     transport: Option<MidiTransportHandle>,
     available: bool,
     last_input: Option<MidiInputSummary>,
+    dsp_slots: HashMap<(String, String), DspEffectParams>,
 }
 
 impl MidiServiceState {
@@ -402,22 +406,75 @@ impl MidiServiceState {
     async fn sync_software_state(&mut self, client: &KlangClient) {
         let mut gains = HashMap::new();
         let mut pans = HashMap::new();
+        let mut dsp_slots = HashMap::new();
+        let mut dsp_params = HashMap::new();
 
-        if let Ok(virtuals) = client.list_virtual().await {
-            for v in virtuals {
+        if let Ok(snap) = client.snapshot().await {
+            for v in snap.virtual_nodes {
                 gains.insert(v.id.clone(), v.gain_db.get());
-                pans.insert(v.id, v.pan.get());
+                pans.insert(v.id.clone(), v.pan.get());
+                for slot in v.dsp_chain {
+                    collect_dsp_param_values(&v.id, &slot.slot_id, &slot.effect, &mut dsp_params);
+                    dsp_slots.insert((v.id.clone(), slot.slot_id), slot.effect);
+                }
             }
-        }
-        if let Ok(nodes) = client.list_nodes(&ListNodesParams::default()).await {
-            for n in nodes {
+            for n in snap.nodes {
                 gains.insert(n.id.0.to_string(), n.gain_db.get());
             }
+            let extra_targets: Vec<String> = self
+                .router
+                .bindings()
+                .iter()
+                .filter_map(|b| {
+                    if let MidiAction::DspParam { target, .. } = &b.action
+                        && !dsp_slots.keys().any(|(t, _)| t == target)
+                    {
+                        Some(target.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for target in extra_targets {
+                if let Ok(chain) = client
+                    .get_dsp_chain(&TargetNodeParams {
+                        target: target.clone(),
+                    })
+                    .await
+                {
+                    for slot in chain {
+                        collect_dsp_param_values(
+                            &target,
+                            &slot.slot_id,
+                            &slot.effect,
+                            &mut dsp_params,
+                        );
+                        dsp_slots.insert((target.clone(), slot.slot_id), slot.effect);
+                    }
+                }
+            }
+        } else {
+            if let Ok(virtuals) = client.list_virtual().await {
+                for v in virtuals {
+                    gains.insert(v.id.clone(), v.gain_db.get());
+                    pans.insert(v.id, v.pan.get());
+                }
+            }
+            if let Ok(nodes) = client.list_nodes(&ListNodesParams::default()).await {
+                for n in nodes {
+                    gains.insert(n.id.0.to_string(), n.gain_db.get());
+                }
+            }
         }
 
-        self.router.sync_software_state(gains, pans);
+        self.dsp_slots = dsp_slots;
+        self.router.sync_software_state(gains, pans, dsp_params);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches every MidiDispatch variant to klangd RPCs"
+    )]
     async fn dispatch_action(&mut self, client: &KlangClient, dispatch: MidiDispatch) {
         match dispatch {
             MidiDispatch::SetGain { target, gain_db } => {
@@ -497,6 +554,42 @@ impl MidiServiceState {
                     .await
                 {
                     debug!(target = %target, error = %err, "MIDI set_bypass failed");
+                }
+            }
+            MidiDispatch::SetDspParam {
+                target,
+                slot_id,
+                param,
+                value,
+            } => {
+                let key = (target.clone(), slot_id.clone());
+                if !self.dsp_slots.contains_key(&key) {
+                    self.sync_software_state(client).await;
+                }
+                let Some(mut effect) = self.dsp_slots.get(&key).cloned() else {
+                    debug!(target = %target, slot_id = %slot_id, "MIDI dsp_param slot not found");
+                    return;
+                };
+                if !apply_dsp_param(&mut effect, &param, value) {
+                    debug!(target = %target, slot_id = %slot_id, param = %param, "MIDI dsp_param unsupported parameter");
+                    return;
+                }
+                match client
+                    .update_effect(&UpdateEffectParams {
+                        target: target.clone(),
+                        slot_id: slot_id.clone(),
+                        effect: effect.clone(),
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        self.dsp_slots.insert(key, effect);
+                        self.router
+                            .confirm_dsp_param(&target, &slot_id, &param, value);
+                    }
+                    Err(err) => {
+                        debug!(target = %target, slot_id = %slot_id, param = %param, error = %err, "MIDI dsp_param update failed");
+                    }
                 }
             }
             MidiDispatch::LoadProfile { name } => {
@@ -826,5 +919,242 @@ impl MidiServiceState {
                 false,
             ),
         }
+    }
+}
+
+fn collect_dsp_param_values(
+    target: &str,
+    slot_id: &str,
+    effect: &DspEffectParams,
+    out: &mut HashMap<(String, String, String), f32>,
+) {
+    let mut put = |param: String, val: f32| {
+        out.insert((target.to_owned(), slot_id.to_owned(), param), val);
+    };
+    match effect {
+        DspEffectParams::ParametricEq { preamp_db, bands } => {
+            put("preamp_db".to_owned(), preamp_db.get());
+            for (idx, band) in bands.iter().enumerate() {
+                put(format!("band.{idx}.gain_db"), band.gain_db.get());
+                put(format!("band.{idx}.freq_hz"), band.freq_hz);
+                put(format!("band.{idx}.q"), band.q);
+            }
+        }
+        DspEffectParams::Compressor {
+            threshold_db,
+            ratio,
+            makeup_db,
+            ..
+        } => {
+            put("threshold_db".to_owned(), threshold_db.get());
+            put("ratio".to_owned(), *ratio);
+            put("makeup_db".to_owned(), makeup_db.get());
+        }
+        DspEffectParams::Limiter {
+            ceiling_db,
+            release_ms,
+        } => {
+            put("ceiling_db".to_owned(), ceiling_db.get());
+            put("release_ms".to_owned(), *release_ms);
+        }
+        DspEffectParams::NoiseGate { threshold_db, .. } => {
+            put("threshold_db".to_owned(), threshold_db.get());
+        }
+        DspEffectParams::DeEsser {
+            threshold_db,
+            freq_hz,
+            ..
+        } => {
+            put("threshold_db".to_owned(), threshold_db.get());
+            put("freq_hz".to_owned(), *freq_hz);
+        }
+        DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
+            put("fcut_hz".to_owned(), *fcut_hz);
+            put("feed_db".to_owned(), *feed_db);
+        }
+        DspEffectParams::StereoTools { width, .. } => {
+            put("width".to_owned(), *width);
+        }
+        DspEffectParams::Convolver { gain_db, mix, .. } => {
+            put("gain_db".to_owned(), gain_db.get());
+            put("mix".to_owned(), *mix);
+        }
+        DspEffectParams::Loudness {
+            target_lufs,
+            max_boost_db,
+        } => {
+            put("target_lufs".to_owned(), *target_lufs);
+            put("max_boost_db".to_owned(), *max_boost_db);
+        }
+        DspEffectParams::SidechainDucker {
+            threshold_db,
+            reduction_db,
+            ..
+        } => {
+            put("threshold_db".to_owned(), threshold_db.get());
+            put("reduction_db".to_owned(), reduction_db.get());
+        }
+        DspEffectParams::NoiseSuppression { .. }
+        | DspEffectParams::SignalGenerator { .. }
+        | DspEffectParams::MultibandCompressor { .. }
+        | DspEffectParams::Crossover { .. }
+        | DspEffectParams::External { .. } => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps MIDI dsp_param names across built-in DspEffectParams variants"
+)]
+fn apply_dsp_param(effect: &mut DspEffectParams, param: &str, value: f32) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    match effect {
+        DspEffectParams::ParametricEq { preamp_db, bands } => {
+            if param == "preamp_db" {
+                let Ok(db) = Decibels::new(value.clamp(-24.0, 24.0)) else {
+                    return false;
+                };
+                *preamp_db = db;
+                return true;
+            }
+            if let Some(rest) = param.strip_prefix("band.")
+                && let Some((idx_str, field)) = rest.split_once('.')
+                && let Ok(idx) = idx_str.parse::<usize>()
+                && let Some(band) = bands.get_mut(idx)
+            {
+                match field {
+                    "gain_db" => {
+                        let Ok(db) = Decibels::new(value.clamp(-24.0, 24.0)) else {
+                            return false;
+                        };
+                        band.gain_db = db;
+                        return true;
+                    }
+                    "freq_hz" => {
+                        band.freq_hz = value.clamp(20.0, 20_000.0);
+                        return true;
+                    }
+                    "q" => {
+                        band.q = value.clamp(0.1, 24.0);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        }
+        DspEffectParams::Compressor {
+            threshold_db,
+            ratio,
+            makeup_db,
+            ..
+        } => match param {
+            "threshold_db" => Decibels::new(value.clamp(-60.0, 0.0))
+                .map(|db| *threshold_db = db)
+                .is_ok(),
+            "ratio" => {
+                *ratio = value.clamp(1.0, 20.0);
+                true
+            }
+            "makeup_db" => Decibels::new(value.clamp(-12.0, 24.0))
+                .map(|db| *makeup_db = db)
+                .is_ok(),
+            _ => false,
+        },
+        DspEffectParams::Limiter {
+            ceiling_db,
+            release_ms,
+        } => match param {
+            "ceiling_db" => Decibels::new(value.clamp(-24.0, 0.0))
+                .map(|db| *ceiling_db = db)
+                .is_ok(),
+            "release_ms" => {
+                *release_ms = value.clamp(5.0, 500.0);
+                true
+            }
+            _ => false,
+        },
+        DspEffectParams::NoiseGate { threshold_db, .. } => match param {
+            "threshold_db" => Decibels::new(value.clamp(-80.0, 0.0))
+                .map(|db| *threshold_db = db)
+                .is_ok(),
+            _ => false,
+        },
+        DspEffectParams::DeEsser {
+            threshold_db,
+            freq_hz,
+            ..
+        } => match param {
+            "threshold_db" => Decibels::new(value.clamp(-60.0, 0.0))
+                .map(|db| *threshold_db = db)
+                .is_ok(),
+            "freq_hz" => {
+                *freq_hz = value.clamp(2_000.0, 12_000.0);
+                true
+            }
+            _ => false,
+        },
+        DspEffectParams::Crossfeed { fcut_hz, feed_db } => match param {
+            "fcut_hz" => {
+                *fcut_hz = value.clamp(300.0, 2_000.0);
+                true
+            }
+            "feed_db" => {
+                *feed_db = value.clamp(1.0, 15.0);
+                true
+            }
+            _ => false,
+        },
+        DspEffectParams::StereoTools { width, .. } => match param {
+            "width" => {
+                *width = value.clamp(0.0, 2.0);
+                true
+            }
+            _ => false,
+        },
+        DspEffectParams::Convolver { gain_db, mix, .. } => match param {
+            "gain_db" => Decibels::new(value.clamp(-24.0, 24.0))
+                .map(|db| *gain_db = db)
+                .is_ok(),
+            "mix" => {
+                *mix = value.clamp(0.0, 1.0);
+                true
+            }
+            _ => false,
+        },
+        DspEffectParams::Loudness {
+            target_lufs,
+            max_boost_db,
+        } => match param {
+            "target_lufs" => {
+                *target_lufs = value.clamp(-36.0, -6.0);
+                true
+            }
+            "max_boost_db" => {
+                *max_boost_db = value.clamp(0.0, 18.0);
+                true
+            }
+            _ => false,
+        },
+        DspEffectParams::SidechainDucker {
+            threshold_db,
+            reduction_db,
+            ..
+        } => match param {
+            "threshold_db" => Decibels::new(value.clamp(-60.0, 0.0))
+                .map(|db| *threshold_db = db)
+                .is_ok(),
+            "reduction_db" => Decibels::new(value.clamp(-48.0, 0.0))
+                .map(|db| *reduction_db = db)
+                .is_ok(),
+            _ => false,
+        },
+        DspEffectParams::NoiseSuppression { .. }
+        | DspEffectParams::SignalGenerator { .. }
+        | DspEffectParams::MultibandCompressor { .. }
+        | DspEffectParams::Crossover { .. }
+        | DspEffectParams::External { .. } => false,
     }
 }

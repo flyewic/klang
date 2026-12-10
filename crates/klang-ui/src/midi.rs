@@ -52,19 +52,21 @@ enum ActionKind {
     Solo,
     Mono,
     DspBypass,
+    DspParam,
     LoadProfile,
     Undo,
     Redo,
 }
 
 impl ActionKind {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Gain,
         Self::Pan,
         Self::Mute,
         Self::Solo,
         Self::Mono,
         Self::DspBypass,
+        Self::DspParam,
         Self::LoadProfile,
         Self::Undo,
         Self::Redo,
@@ -78,6 +80,7 @@ impl ActionKind {
             MidiAction::Solo { .. } => Self::Solo,
             MidiAction::Mono { .. } => Self::Mono,
             MidiAction::DspBypass { .. } => Self::DspBypass,
+            MidiAction::DspParam { .. } => Self::DspParam,
             MidiAction::LoadProfile { .. } => Self::LoadProfile,
             MidiAction::Undo => Self::Undo,
             MidiAction::Redo => Self::Redo,
@@ -92,6 +95,7 @@ impl ActionKind {
             Self::Solo => "Solo",
             Self::Mono => "Mono",
             Self::DspBypass => "FX bypass",
+            Self::DspParam => "FX param",
             Self::LoadProfile => "Load profile",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
@@ -101,7 +105,9 @@ impl ActionKind {
     /// Which targets this kind can address.
     const fn targets(self) -> TargetSet {
         match self {
-            Self::Gain | Self::Mute | Self::DspBypass => TargetSet::ChannelsAndDevices,
+            Self::Gain | Self::Mute | Self::DspBypass | Self::DspParam => {
+                TargetSet::ChannelsAndDevices
+            }
             Self::Pan | Self::Solo | Self::Mono => TargetSet::Channels,
             Self::LoadProfile => TargetSet::Profiles,
             Self::Undo | Self::Redo => TargetSet::None,
@@ -125,7 +131,8 @@ fn action_target(action: &MidiAction) -> Option<&str> {
         | MidiAction::Mute { target, .. }
         | MidiAction::Solo { target, .. }
         | MidiAction::Mono { target, .. }
-        | MidiAction::DspBypass { target, .. } => Some(target),
+        | MidiAction::DspBypass { target, .. }
+        | MidiAction::DspParam { target, .. } => Some(target),
         MidiAction::LoadProfile { name } => Some(name),
         MidiAction::Undo | MidiAction::Redo => None,
     }
@@ -138,7 +145,8 @@ fn set_action_target(action: &mut MidiAction, value: String) {
         | MidiAction::Mute { target, .. }
         | MidiAction::Solo { target, .. }
         | MidiAction::Mono { target, .. }
-        | MidiAction::DspBypass { target, .. } => *target = value,
+        | MidiAction::DspBypass { target, .. }
+        | MidiAction::DspParam { target, .. } => *target = value,
         MidiAction::LoadProfile { name } => *name = value,
         MidiAction::Undo | MidiAction::Redo => {}
     }
@@ -153,6 +161,7 @@ const fn action_mode(action: &MidiAction) -> Option<MidiButtonMode> {
         | MidiAction::DspBypass { mode, .. } => Some(*mode),
         MidiAction::Gain { .. }
         | MidiAction::Pan { .. }
+        | MidiAction::DspParam { .. }
         | MidiAction::LoadProfile { .. }
         | MidiAction::Undo
         | MidiAction::Redo => None,
@@ -191,6 +200,9 @@ fn describe_action(state: &UiState, action: &MidiAction) -> String {
         | MidiAction::DspBypass { target, .. } => {
             format!("{} · {kind}", state.target_label(target))
         }
+        MidiAction::DspParam { target, param, .. } => {
+            format!("{} · {param}", state.target_label(target))
+        }
     }
 }
 
@@ -210,7 +222,9 @@ fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> Opt
     };
     let mode = action_mode(action).unwrap_or_default();
     let takeover = match action {
-        MidiAction::Gain { takeover, .. } | MidiAction::Pan { takeover, .. } => *takeover,
+        MidiAction::Gain { takeover, .. }
+        | MidiAction::Pan { takeover, .. }
+        | MidiAction::DspParam { takeover, .. } => *takeover,
         MidiAction::Mute { .. }
         | MidiAction::Solo { .. }
         | MidiAction::Mono { .. }
@@ -235,6 +249,14 @@ fn convert_action(state: &UiState, action: &MidiAction, kind: ActionKind) -> Opt
             target,
             slot_id: None,
             mode,
+        },
+        ActionKind::DspParam => MidiAction::DspParam {
+            target,
+            slot_id: "slot-1".to_owned(),
+            param: "band.0.gain_db".to_owned(),
+            min: -12.0,
+            max: 12.0,
+            takeover,
         },
         ActionKind::LoadProfile => MidiAction::LoadProfile { name: target },
         ActionKind::Undo => MidiAction::Undo,
@@ -1293,6 +1315,16 @@ fn render_params(
             | MidiAction::Solo { mode, .. }
             | MidiAction::Mono { mode, .. } => {
                 mode_control(theme, mode, &mut changed, ui);
+            }
+            MidiAction::DspParam {
+                param,
+                min,
+                max,
+                takeover,
+                ..
+            } => {
+                ui.text(format!("{param} ({min:.1}..{max:.1})")).muted();
+                takeover_control(theme, takeover, &mut changed, ui);
             }
             MidiAction::DspBypass {
                 target,

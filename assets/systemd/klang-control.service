@@ -1,0 +1,17 @@
+[Unit]
+Description=Klang MIDI/OSC/hotkey hardware controller daemon
+Documentation=https://github.com/flyewic/klang
+After=klangd.service
+Wants=klangd.service
+BindsTo=klangd.service
+PartOf=klangd.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/klang-control
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

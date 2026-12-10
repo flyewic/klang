@@ -106,6 +106,12 @@ pub(crate) enum MidiDispatch {
         slot_id: Option<String>,
         action: ToggleAction,
     },
+    SetDspParam {
+        target: String,
+        slot_id: String,
+        param: String,
+        value: f32,
+    },
     LoadProfile {
         name: String,
     },
@@ -168,6 +174,7 @@ pub(crate) struct MidiRouter {
     continuous: HashMap<(String, MidiMatcher), ContinuousState>,
     software_gains: HashMap<String, f32>,
     software_pans: HashMap<String, f32>,
+    software_dsp_params: HashMap<(String, String, String), f32>,
     picked_up: HashMap<String, bool>,
     button_down: HashMap<(String, MidiMatcher), bool>,
     learn: Option<LearnSession>,
@@ -184,6 +191,7 @@ impl MidiRouter {
             continuous: HashMap::new(),
             software_gains: HashMap::new(),
             software_pans: HashMap::new(),
+            software_dsp_params: HashMap::new(),
             picked_up: HashMap::new(),
             button_down: HashMap::new(),
             learn: None,
@@ -284,6 +292,14 @@ impl MidiRouter {
         self.software_pans.insert(target.to_owned(), pan);
     }
 
+    /// Records a DSP parameter value confirmed by `klang-engine` for soft-takeover pickup.
+    pub(crate) fn confirm_dsp_param(&mut self, target: &str, slot_id: &str, param: &str, val: f32) {
+        self.software_dsp_params.insert(
+            (target.to_owned(), slot_id.to_owned(), param.to_owned()),
+            val,
+        );
+    }
+
     pub(crate) fn start_learn(
         &mut self,
         binding_id: Option<String>,
@@ -312,9 +328,11 @@ impl MidiRouter {
         &mut self,
         gains: HashMap<String, f32>,
         pans: HashMap<String, f32>,
+        dsp_params: HashMap<(String, String, String), f32>,
     ) {
         self.software_gains = gains;
         self.software_pans = pans;
+        self.software_dsp_params = dsp_params;
         self.picked_up.clear();
     }
 
@@ -577,6 +595,31 @@ impl MidiRouter {
                     target: target.clone(),
                     slot_id: slot_id.clone(),
                     action,
+                })
+            }
+            MidiAction::DspParam {
+                target,
+                slot_id,
+                param,
+                min,
+                max,
+                takeover,
+            } => {
+                let sample = continuous_sample?;
+                let span = *max - *min;
+                let soft_norm = self
+                    .software_dsp_params
+                    .get(&(target.clone(), slot_id.clone(), param.clone()))
+                    .and_then(|&v| {
+                        (span.abs() > 1e-6).then(|| ((v - *min) / span).clamp(0.0, 1.0))
+                    });
+                let norm = self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?;
+                let value = *min + norm * span;
+                Some(MidiDispatch::SetDspParam {
+                    target: target.clone(),
+                    slot_id: slot_id.clone(),
+                    param: param.clone(),
+                    value,
                 })
             }
             MidiAction::LoadProfile { name } => (button_edge? == ButtonEdge::Pressed)
@@ -924,6 +967,24 @@ pub(crate) fn binding_from_config(cfg: &MidiBindingConfig) -> MidiBinding {
                 slot_id: slot_id.clone(),
                 mode: button_mode_from_config(*mode),
             },
+            MidiActionConfig::DspParam {
+                target,
+                slot_id,
+                param,
+                min,
+                max,
+                takeover,
+            } => MidiAction::DspParam {
+                target: target.clone(),
+                slot_id: slot_id.clone(),
+                param: param.clone(),
+                min: *min,
+                max: *max,
+                takeover: match takeover {
+                    MidiTakeoverConfig::Pickup => MidiTakeover::Pickup,
+                    MidiTakeoverConfig::Immediate => MidiTakeover::Immediate,
+                },
+            },
             MidiActionConfig::LoadProfile { name } => {
                 MidiAction::LoadProfile { name: name.clone() }
             }
@@ -998,6 +1059,24 @@ pub(crate) fn binding_to_config(binding: &MidiBinding) -> MidiBindingConfig {
                 target: target.clone(),
                 slot_id: slot_id.clone(),
                 mode: button_mode_to_config(*mode),
+            },
+            MidiAction::DspParam {
+                target,
+                slot_id,
+                param,
+                min,
+                max,
+                takeover,
+            } => MidiActionConfig::DspParam {
+                target: target.clone(),
+                slot_id: slot_id.clone(),
+                param: param.clone(),
+                min: *min,
+                max: *max,
+                takeover: match takeover {
+                    MidiTakeover::Pickup => MidiTakeoverConfig::Pickup,
+                    MidiTakeover::Immediate => MidiTakeoverConfig::Immediate,
+                },
             },
             MidiAction::LoadProfile { name } => {
                 MidiActionConfig::LoadProfile { name: name.clone() }
