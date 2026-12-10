@@ -45,9 +45,9 @@ pub use methods::{
     SetDeviceBindingParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportMode,
     SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo, StartMidiLearnParams,
-    StreamDirection, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
-    VirtualNodeInfo,
+    StreamDirection, SubscribeParams, TargetNodeParams, TestSignalKind, ToggleTargetParams,
+    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams,
+    UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{

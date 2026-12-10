@@ -102,6 +102,19 @@ pub enum EqChannel {
     Right,
 }
 
+/// Waveform type for [`DspEffectParams::SignalGenerator`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TestSignalKind {
+    /// -3 dB/oct pink noise.
+    #[default]
+    PinkNoise,
+    /// Uniform-spectrum white noise.
+    WhiteNoise,
+    /// Pure sine wave at `freq_hz`.
+    Sine,
+}
+
 /// Single band in a Parametric EQ chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EqBand {
@@ -204,6 +217,48 @@ pub enum DspEffectParams {
         /// Invert right channel polarity.
         #[serde(default)]
         invert_right: bool,
+    },
+    /// Built-in test signal generator (pink noise, white noise, or sine wave).
+    SignalGenerator {
+        /// Waveform kind (`pink_noise`, `white_noise`, `sine`).
+        #[serde(default)]
+        kind: TestSignalKind,
+        /// Sine frequency in Hz (`20.0..=20000.0`).
+        freq_hz: f32,
+        /// Output level in dBFS (`-60.0..=-3.0`).
+        level_db: Decibels,
+        /// Channel target (`both`, `left`, or `right`).
+        #[serde(default)]
+        channel: EqChannel,
+    },
+    /// ITU-R BS.1770 / EBU R128 K-weighted automatic loudness normalizer.
+    Loudness {
+        /// Target loudness in LUFS (`-36.0..=-6.0`).
+        target_lufs: f32,
+        /// Maximum positive boost in dB (`0.0..=18.0`).
+        max_boost_db: f32,
+    },
+    /// 3-band Linkwitz-Riley (LR4) multiband compressor.
+    MultibandCompressor {
+        /// Low/mid crossover frequency in Hz (`60.0..=1000.0`).
+        low_crossover_hz: f32,
+        /// Mid/high crossover frequency in Hz (`1000.0..=12000.0`).
+        high_crossover_hz: f32,
+        /// Compression threshold in dBFS (`-60.0..=0.0`).
+        threshold_db: Decibels,
+        /// Compression ratio (`1.0..=20.0`).
+        ratio: f32,
+        /// Output makeup gain in dB (`-12.0..=24.0`).
+        makeup_db: Decibels,
+    },
+    /// Uniform partitioned FFT convolver loading a `.wav` or `.irs` impulse response.
+    Convolver {
+        /// Filesystem path to the `.wav` or `.irs` impulse response file.
+        ir_path: String,
+        /// Wet IR gain trim in dB (`-24.0..=24.0`).
+        gain_db: Decibels,
+        /// Wet/dry mix (`0.0..=1.0`).
+        mix: f32,
     },
     /// Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
     External {

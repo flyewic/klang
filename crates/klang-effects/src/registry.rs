@@ -48,6 +48,10 @@ impl EffectRegistry {
                 feature = "de-esser",
                 feature = "crossfeed",
                 feature = "stereo-tools",
+                feature = "signal-generator",
+                feature = "loudness",
+                feature = "multiband-compressor",
+                feature = "convolver",
             )),
             expect(unused_mut, reason = "no built-in effect features enabled")
         )]
@@ -87,6 +91,22 @@ impl EffectRegistry {
         #[cfg(feature = "stereo-tools")]
         registry.register(&crate::stereo_tools::DESCRIPTOR, || {
             Box::new(crate::stereo_tools::StereoToolsEffect::default())
+        });
+        #[cfg(feature = "signal-generator")]
+        registry.register(&crate::signal_generator::DESCRIPTOR, || {
+            Box::new(crate::signal_generator::SignalGeneratorEffect::default())
+        });
+        #[cfg(feature = "loudness")]
+        registry.register(&crate::loudness::DESCRIPTOR, || {
+            Box::new(crate::loudness::LoudnessEffect::default())
+        });
+        #[cfg(feature = "multiband-compressor")]
+        registry.register(&crate::multiband_compressor::DESCRIPTOR, || {
+            Box::new(crate::multiband_compressor::MultibandCompressorEffect::default())
+        });
+        #[cfg(feature = "convolver")]
+        registry.register(&crate::convolver::DESCRIPTOR, || {
+            Box::new(crate::convolver::ConvolverEffect::default())
         });
         registry
     }

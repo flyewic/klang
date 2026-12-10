@@ -13,7 +13,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (5 methods)
 - [`mixer.*`](#mixer) (6 methods)
-- [`dsp.*`](#dsp) (17 methods)
+- [`dsp.*`](#dsp) (20 methods)
 - [`profile.*`](#profile) (9 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
@@ -573,6 +573,42 @@ Delete a saved whole-chain DSP preset from $XDG_CONFIG_HOME/klang/chains/.
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `name` | `string` | yes | Saved chain preset name to delete. |
+
+**Result:** `null`
+
+### `dsp.ab.store`
+
+Snapshot a node's current DSP chain into its per-node B slot for A/B comparison.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
+
+**Result:** `null`
+
+### `dsp.ab.swap`
+
+Swap a node's live DSP chain (A) with its stored B snapshot (undoable).
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
+
+**Result:** array&lt;[`DspSlot`](#type-dspslot)&gt;
+
+### `dsp.ab.clear`
+
+Clear a node's stored B comparison snapshot.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `target` | `string` | yes | Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire `node.name` or numeric node ID. |
 
 **Result:** `null`
 
@@ -1456,6 +1492,52 @@ Stereo utility (Mid/Side width, channel swap, polarity invert).
 | `type` | `"stereo_tools"` | yes |  |
 | `width` | `float` | yes | Mid/Side stereo width (`0.0` mono .. `1.0` unity .. `2.0` wide). |
 
+#### Variant `signal_generator`
+
+Built-in test signal generator (pink noise, white noise, or sine wave).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `channel` | [`EqChannel`](#type-eqchannel) | no | Channel target (`both`, `left`, or `right`). |
+| `freq_hz` | `float` | yes | Sine frequency in Hz (`20.0..=20000.0`). |
+| `kind` | [`TestSignalKind`](#type-testsignalkind) | no | Waveform kind (`pink_noise`, `white_noise`, `sine`). |
+| `level_db` | [`Decibels`](#type-decibels) | yes | Output level in dBFS (`-60.0..=-3.0`). |
+| `type` | `"signal_generator"` | yes |  |
+
+#### Variant `loudness`
+
+ITU-R BS.1770 / EBU R128 K-weighted automatic loudness normalizer.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `max_boost_db` | `float` | yes | Maximum positive boost in dB (`0.0..=18.0`). |
+| `target_lufs` | `float` | yes | Target loudness in LUFS (`-36.0..=-6.0`). |
+| `type` | `"loudness"` | yes |  |
+
+#### Variant `multiband_compressor`
+
+3-band Linkwitz-Riley (LR4) multiband compressor.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `high_crossover_hz` | `float` | yes | Mid/high crossover frequency in Hz (`1000.0..=12000.0`). |
+| `low_crossover_hz` | `float` | yes | Low/mid crossover frequency in Hz (`60.0..=1000.0`). |
+| `makeup_db` | [`Decibels`](#type-decibels) | yes | Output makeup gain in dB (`-12.0..=24.0`). |
+| `ratio` | `float` | yes | Compression ratio (`1.0..=20.0`). |
+| `threshold_db` | [`Decibels`](#type-decibels) | yes | Compression threshold in dBFS (`-60.0..=0.0`). |
+| `type` | `"multiband_compressor"` | yes |  |
+
+#### Variant `convolver`
+
+Uniform partitioned FFT convolver loading a `.wav` or `.irs` impulse response.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `gain_db` | [`Decibels`](#type-decibels) | yes | Wet IR gain trim in dB (`-24.0..=24.0`). |
+| `ir_path` | `string` | yes | Filesystem path to the `.wav` or `.irs` impulse response file. |
+| `mix` | `float` | yes | Wet/dry mix (`0.0..=1.0`). |
+| `type` | `"convolver"` | yes |  |
+
 #### Variant `external`
 
 Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
@@ -2236,6 +2318,16 @@ Signal direction of an application audio stream.
 
 - `"stream_out"`: Application playback stream (`Stream/Output/Audio`).
 - `"stream_in"`: Application capture stream (`Stream/Input/Audio`).
+
+### `TestSignalKind` <a id="type-testsignalkind"></a>
+
+Waveform type for [`DspEffectParams::SignalGenerator`].
+
+**Variants:**
+
+- `"pink_noise"`: -3 dB/oct pink noise.
+- `"white_noise"`: Uniform-spectrum white noise.
+- `"sine"`: Pure sine wave at `freq_hz`.
 
 ### `ToggleAction` <a id="type-toggleaction"></a>
 

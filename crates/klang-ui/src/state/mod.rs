@@ -1010,7 +1010,11 @@ impl UiState {
                     | DspEffectParams::Limiter { .. }
                     | DspEffectParams::DeEsser { .. }
                     | DspEffectParams::Crossfeed { .. }
-                    | DspEffectParams::StereoTools { .. } => None,
+                    | DspEffectParams::StereoTools { .. }
+                    | DspEffectParams::SignalGenerator { .. }
+                    | DspEffectParams::Loudness { .. }
+                    | DspEffectParams::MultibandCompressor { .. }
+                    | DspEffectParams::Convolver { .. } => None,
                 });
         if let Some((format, id)) = wanted {
             self.request_plugin_params(format, &id);

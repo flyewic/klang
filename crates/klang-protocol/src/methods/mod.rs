@@ -29,7 +29,7 @@ pub use dsp::{
     DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EqBand, EqChannel,
     EqFilterKind, ImportAutoEqParams, ListPresetsParams, LoadChainPresetParams, LoadPresetParams,
     RemoveEffectParams, ReorderEffectsParams, SaveChainPresetParams, SavePresetParams,
-    SetBypassParams, TargetNodeParams, UpdateEffectParams,
+    SetBypassParams, TargetNodeParams, TestSignalKind, UpdateEffectParams,
 };
 pub use graph::{
     LinkInfo, LinkParams, ListNodesParams, ListPortsParams, NodeInfo, PortInfo, PortPair,
@@ -158,6 +158,12 @@ pub mod method {
     pub const DSP_CHAINS_LOAD: &str = "dsp.chains.load";
     /// `dsp.chains.delete`
     pub const DSP_CHAINS_DELETE: &str = "dsp.chains.delete";
+    /// `dsp.ab.store`
+    pub const DSP_AB_STORE: &str = "dsp.ab.store";
+    /// `dsp.ab.swap`
+    pub const DSP_AB_SWAP: &str = "dsp.ab.swap";
+    /// `dsp.ab.clear`
+    pub const DSP_AB_CLEAR: &str = "dsp.ab.clear";
     /// `dsp.plugins.list`
     pub const DSP_PLUGINS_LIST: &str = "dsp.plugins.list";
     /// `dsp.plugins.params`

@@ -515,6 +515,10 @@ impl KlangEngine {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch table for all dsp.* RPC methods"
+    )]
     fn dispatch_dsp(
         &mut self,
         source: ClientSource,
@@ -599,6 +603,10 @@ impl KlangEngine {
                     | DspEffectParams::DeEsser { .. }
                     | DspEffectParams::Crossfeed { .. }
                     | DspEffectParams::StereoTools { .. }
+                    | DspEffectParams::SignalGenerator { .. }
+                    | DspEffectParams::Loudness { .. }
+                    | DspEffectParams::MultibandCompressor { .. }
+                    | DspEffectParams::Convolver { .. }
                     | DspEffectParams::External { .. } => None,
                 });
                 let Some((preamp_db, bands)) = eq else {
@@ -618,11 +626,18 @@ impl KlangEngine {
             | method::DSP_CHAINS_LIST
             | method::DSP_CHAINS_SAVE
             | method::DSP_CHAINS_LOAD
-            | method::DSP_CHAINS_DELETE => self.dispatch_dsp_presets(source, method_name, params),
+            | method::DSP_CHAINS_DELETE
+            | method::DSP_AB_STORE
+            | method::DSP_AB_SWAP
+            | method::DSP_AB_CLEAR => self.dispatch_dsp_presets(source, method_name, params),
             _ => unknown_method(method_name),
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch table for dsp preset, chain, plugin, and A/B RPCs"
+    )]
     fn dispatch_dsp_presets(
         &mut self,
         source: ClientSource,
@@ -718,6 +733,27 @@ impl KlangEngine {
                     .map_err(map_cfg_err)?;
                 to_ok(&Value::Null, Vec::new())
             }
+            method::DSP_AB_STORE => {
+                let p: TargetNodeParams = parse_params(params)?;
+                let chain = self.dsp_chain(&p.target)?;
+                self.state.ab_chains.insert(p.target, chain);
+                to_ok(&Value::Null, Vec::new())
+            }
+            method::DSP_AB_SWAP => {
+                let p: TargetNodeParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("A/B swap DSP chain on {}", p.target),
+                    None,
+                    EventTopic::Dsp,
+                    |engine| engine.op_ab_swap(&p.target),
+                )
+            }
+            method::DSP_AB_CLEAR => {
+                let p: TargetNodeParams = parse_params(params)?;
+                self.state.ab_chains.remove(&p.target);
+                to_ok(&Value::Null, Vec::new())
+            }
             _ => unknown_method(method_name),
         }
     }
@@ -759,6 +795,25 @@ impl KlangEngine {
             },
             Vec::new(),
         )
+    }
+
+    pub(super) fn op_ab_swap(&mut self, target: &str) -> Result<Value, RpcError> {
+        let Some(stored) = self.state.ab_chains.get(target).cloned() else {
+            return Err(RpcError::new(
+                RpcErrorCode::NOT_FOUND,
+                format!("no A/B snapshot stored for target {target:?}"),
+            ));
+        };
+        let active_chain = self.dsp_chain_mut(target)?;
+        let previous = std::mem::replace(active_chain, stored);
+        self.state.ab_chains.insert(target.to_string(), previous);
+        let active = self.dsp_chain(target)?;
+        serde_json::to_value(&active).map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("failed to serialize A/B swapped chain: {err}"),
+            )
+        })
     }
 
     pub(super) fn op_load_chain_preset(

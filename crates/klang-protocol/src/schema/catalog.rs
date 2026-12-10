@@ -346,6 +346,24 @@ fn dsp_methods() -> Vec<MethodSchema> {
             None,
         ),
         entry(
+            method::DSP_AB_STORE,
+            "Snapshot a node's current DSP chain into its per-node B slot for A/B comparison.",
+            Some(schema_value::<TargetNodeParams>()),
+            None,
+        ),
+        entry(
+            method::DSP_AB_SWAP,
+            "Swap a node's live DSP chain (A) with its stored B snapshot (undoable).",
+            Some(schema_value::<TargetNodeParams>()),
+            Some(schema_value::<Vec<DspSlot>>()),
+        ),
+        entry(
+            method::DSP_AB_CLEAR,
+            "Clear a node's stored B comparison snapshot.",
+            Some(schema_value::<TargetNodeParams>()),
+            None,
+        ),
+        entry(
             method::DSP_PLUGINS_LIST,
             "List discovered Tier 3 native CLAP and LV2 DSP plugins on the host.",
             None,

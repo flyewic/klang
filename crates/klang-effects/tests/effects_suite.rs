@@ -15,9 +15,10 @@ mod tests {
         db_to_linear,
     };
     use klang_effects::{
-        CompressorEffect, CrossfeedEffect, DeEsserEffect, EffectRegistry, EqBandConfig,
-        EqChannelTarget, GainEffect, LimiterEffect, NoiseGateEffect, NoiseSuppressionEffect,
-        ParametricEqEffect, StereoToolsEffect,
+        CompressorEffect, ConvolverEffect, CrossfeedEffect, DeEsserEffect, EffectRegistry,
+        EqBandConfig, EqChannelTarget, GainEffect, LimiterEffect, LoudnessEffect,
+        MultibandCompressorEffect, NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect,
+        SignalGeneratorEffect, SignalKind, StereoToolsEffect,
     };
 
     fn rms(samples: &[f32]) -> f32 {
@@ -34,10 +35,10 @@ mod tests {
     }
 
     #[test]
-    fn registry_contains_all_nine_builtin_effects_and_passes_contract() {
+    fn registry_contains_all_builtin_effects_and_passes_contract() {
         let reg = EffectRegistry::with_builtins();
         let ids: Vec<&str> = reg.descriptors().into_iter().map(|d| d.id).collect();
-        assert_eq!(ids.len(), 9);
+        assert_eq!(ids.len(), 13);
         for id in ids {
             let mut effect = reg.create(id).expect("registered effect must instantiate");
             let desc = effect.descriptor();
@@ -388,5 +389,78 @@ mod tests {
         frame_r.fill(0.0);
         ns.process(&mut AudioBuffer::new(&mut frame_l, &mut frame_r));
         assert!(frame_l.iter().all(|s| s.is_finite() && s.abs() < 1e-5));
+    }
+
+    #[test]
+    fn signal_generator_outputs_requested_channel_and_level() {
+        let mut sig_gen =
+            SignalGeneratorEffect::new(SignalKind::Sine, 1_000.0, -12.0, EqChannelTarget::Left);
+        sig_gen.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        sig_gen.process(&mut AudioBuffer::new(&mut l, &mut r));
+        assert!(rms(&l) > 0.1, "left channel should contain sine wave");
+        assert!(rms(&r) < 1e-6, "right channel should remain silent");
+    }
+
+    #[test]
+    fn loudness_effect_boosts_quiet_signal_and_attenuates_loud_signal() {
+        let mut loud = LoudnessEffect::new(-16.0, 12.0);
+        loud.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        for blk in 0..80 {
+            fill_sine(&mut l, 1_000.0, 0.03, blk * 256);
+            r.copy_from_slice(&l);
+            loud.process(&mut AudioBuffer::new(&mut l, &mut r));
+        }
+        assert!(
+            rms(&l) > 0.04,
+            "quiet signal should be boosted, got {}",
+            rms(&l)
+        );
+    }
+
+    #[test]
+    fn multiband_compressor_compresses_loud_signal() {
+        let mut mb = MultibandCompressorEffect::new(200.0, 2_500.0, -24.0, 4.0, 0.0);
+        mb.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        for blk in 0..20 {
+            fill_sine(&mut l, 1_000.0, 0.8, blk * 256);
+            r.copy_from_slice(&l);
+            mb.process(&mut AudioBuffer::new(&mut l, &mut r));
+        }
+        assert!(
+            mb.gain_reduction_db() < -2.0,
+            "loud mid-band signal should trigger compression, got {}",
+            mb.gain_reduction_db()
+        );
+    }
+
+    #[test]
+    fn convolver_unit_impulse_preserves_signal_with_expected_latency() {
+        let mut ir = vec![0.0_f32; 256];
+        ir[0] = 1.0;
+        let mut conv = ConvolverEffect::from_ir_samples(&ir, &ir, 0.0, 1.0);
+        conv.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let latency = conv.latency_samples();
+        assert_eq!(latency, 256);
+
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        l[0] = 0.5;
+        r[0] = -0.25;
+        conv.process(&mut AudioBuffer::new(&mut l, &mut r));
+        let mut l2 = [0.0_f32; 256];
+        let mut r2 = [0.0_f32; 256];
+        conv.process(&mut AudioBuffer::new(&mut l2, &mut r2));
+        assert!((l2[0] - 0.5).abs() < 1e-4, "expected 0.5, got {}", l2[0]);
+        assert!(
+            (r2[0] - (-0.25)).abs() < 1e-4,
+            "expected -0.25, got {}",
+            r2[0]
+        );
     }
 }

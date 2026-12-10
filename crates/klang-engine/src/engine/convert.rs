@@ -138,6 +138,87 @@ pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcErr
                 return Err(bad("stereo_tools width must be finite and in 0.0..=2.0"));
             }
         }
+        DspEffectParams::SignalGenerator {
+            freq_hz, level_db, ..
+        } => {
+            if !freq_hz.is_finite() || !(20.0..=20_000.0).contains(freq_hz) {
+                return Err(bad(
+                    "signal_generator freq_hz must be finite and in 20..=20000",
+                ));
+            }
+            if !(-60.0..=-3.0).contains(&level_db.get()) {
+                return Err(bad("signal_generator level_db must be in -60.0..=-3.0"));
+            }
+        }
+        DspEffectParams::Loudness {
+            target_lufs,
+            max_boost_db,
+        } => {
+            if !target_lufs.is_finite() || !(-36.0..=-6.0).contains(target_lufs) {
+                return Err(bad(
+                    "loudness target_lufs must be finite and in -36.0..=-6.0",
+                ));
+            }
+            if !max_boost_db.is_finite() || !(0.0..=18.0).contains(max_boost_db) {
+                return Err(bad(
+                    "loudness max_boost_db must be finite and in 0.0..=18.0",
+                ));
+            }
+        }
+        DspEffectParams::MultibandCompressor {
+            low_crossover_hz,
+            high_crossover_hz,
+            threshold_db,
+            ratio,
+            makeup_db,
+        } => {
+            if !low_crossover_hz.is_finite() || !(60.0..=1_000.0).contains(low_crossover_hz) {
+                return Err(bad(
+                    "multiband_compressor low_crossover_hz must be finite and in 60..=1000",
+                ));
+            }
+            if !high_crossover_hz.is_finite() || !(1_000.0..=12_000.0).contains(high_crossover_hz) {
+                return Err(bad(
+                    "multiband_compressor high_crossover_hz must be finite and in 1000..=12000",
+                ));
+            }
+            if *low_crossover_hz >= *high_crossover_hz {
+                return Err(bad(
+                    "multiband_compressor low_crossover_hz must be strictly less than high_crossover_hz",
+                ));
+            }
+            if !(-60.0..=0.0).contains(&threshold_db.get()) {
+                return Err(bad(
+                    "multiband_compressor threshold_db must be in -60.0..=0.0",
+                ));
+            }
+            if !ratio.is_finite() || !(1.0..=20.0).contains(ratio) {
+                return Err(bad(
+                    "multiband_compressor ratio must be finite and in 1.0..=20.0",
+                ));
+            }
+            if !(-12.0..=24.0).contains(&makeup_db.get()) {
+                return Err(bad(
+                    "multiband_compressor makeup_db must be in -12.0..=24.0",
+                ));
+            }
+        }
+        DspEffectParams::Convolver {
+            ir_path,
+            gain_db,
+            mix,
+        } => {
+            if !ir_path.trim().is_empty() {
+                klang_effects::ConvolverEffect::validate_ir_file(ir_path)
+                    .map_err(|err| bad(&err))?;
+            }
+            if !(-24.0..=24.0).contains(&gain_db.get()) {
+                return Err(bad("convolver gain_db must be in -24.0..=24.0"));
+            }
+            if !mix.is_finite() || !(0.0..=1.0).contains(mix) {
+                return Err(bad("convolver mix must be finite and in 0.0..=1.0"));
+            }
+        }
         DspEffectParams::External {
             plugin_id,
             format,
