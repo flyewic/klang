@@ -9,7 +9,6 @@ use cpui::{Align, IconName, Rect, Sizing, Theme, Ui};
 use klang_protocol::{AppStreamInfo, NodeId, VirtualNodeInfo, VirtualNodeKind};
 
 use crate::state::{ActiveView, Device, PluginKey, StripDensity, UiCommand, UiState};
-use crate::theme::strip_accent;
 use crate::widgets::{
     Axis, GainReduction, PillTone, caption, db_scale, fit_text, format_gain, gain_fader, h_meter,
     hline, label_button, pill, stereo_meter, vline,
@@ -288,7 +287,7 @@ fn channel_strip(
     };
     let any_solo = state.virtual_nodes.iter().any(|s| s.solo);
     let dimmed = any_solo && !v.solo;
-    let accent = strip_accent(v.color.as_deref());
+    let accent = state.theme.signal.strip_accent(v.color.as_deref());
     let drop_hover = ui.drag_payload::<AppDrag>().is_some()
         && v.kind == VirtualNodeKind::Sink
         && ui.local_mut("strip_hover", || false, |h| *h);
@@ -483,9 +482,15 @@ fn strip_fader(
             if state.density.roomy() {
                 db_scale(ui);
             }
-            stereo_meter(ui, &format!("{} level", v.label), meter, gr);
+            stereo_meter(
+                ui,
+                &state.theme.signal,
+                &format!("{} level", v.label),
+                meter,
+                gr,
+            );
             let fill = Some(if is_selected {
-                strip_accent(v.color.as_deref())
+                state.theme.signal.strip_accent(v.color.as_deref())
             } else {
                 theme.muted_foreground.alpha(0.45)
             });
@@ -876,6 +881,7 @@ fn device_row(
                 .truncate();
             h_meter(
                 ui,
+                &state.theme.signal,
                 &format!("{} level", node.label),
                 state.meters.get(&node.id).copied(),
             );

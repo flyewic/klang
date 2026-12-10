@@ -4,8 +4,8 @@
 use cpui::{FileDialog, IconName, Theme, Ui};
 use klang_protocol::RuleMatchField;
 
-use crate::state::{StripDensity, UiCommand, UiState};
-use crate::theme::ThemeMode;
+use crate::state::{LocalRequest, StripDensity, UiCommand, UiState};
+use crate::theme::ThemeSource;
 use crate::widgets::{caption, hline};
 
 /// Renders the Settings view.
@@ -78,6 +78,46 @@ pub(crate) fn setting_row(
         });
 }
 
+/// Where custom themes go, and anything wrong with the ones found.
+fn render_theme_files(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let problems = state.themes.diagnostics();
+    if state.theme_dir.is_none() && problems.is_empty() {
+        return;
+    }
+    ui.column().w_fill().px(16).pb(12).gap(6).children(|ui| {
+        if let Some(dir) = &state.theme_dir {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::Palette)
+                    .size(12)
+                    .text_color(theme.muted_foreground);
+                ui.text("Custom themes:")
+                    .text_size(11)
+                    .text_color(theme.muted_foreground);
+                ui.text(format!("{dir}/*.toml"))
+                    .mono()
+                    .text_size(11)
+                    .truncate()
+                    .text_color(theme.foreground);
+            });
+        }
+        for problem in problems {
+            ui.row()
+                .w_fill()
+                .gap(6)
+                .px(8)
+                .py(6)
+                .rounded(6)
+                .bg(theme.warning.alpha(0.10))
+                .children(|ui| {
+                    ui.icon(IconName::Alert).size(12).text_color(theme.warning);
+                    ui.text(problem.to_string())
+                        .text_size(11)
+                        .text_color(theme.foreground);
+                });
+        }
+    });
+}
+
 fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
     card(theme, ui, "APPEARANCE", |ui| {
         setting_row(
@@ -86,25 +126,43 @@ fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
             "Theme",
             "Colour is reserved for signal: meters, curves, and channel accents.",
             |ui| {
-                let mut mode = state.theme_mode;
-                if ui
-                    .segmented(&mut mode)
-                    .aria_label("Theme")
-                    .small()
-                    .children(|g| {
-                        for m in [
-                            ThemeMode::DarkDiscord,
-                            ThemeMode::SlateDark,
-                            ThemeMode::SlateLight,
-                        ] {
-                            g.item(m, m.label());
-                        }
+                let options: Vec<(String, String)> = state
+                    .themes
+                    .themes()
+                    .iter()
+                    .map(|t| {
+                        let label = match t.source {
+                            ThemeSource::BuiltIn => t.name.clone(),
+                            ThemeSource::User => format!("{} · custom", t.name),
+                            ThemeSource::System => format!("{} · system", t.name),
+                        };
+                        (t.id.clone(), label)
                     })
+                    .collect();
+                let mut id = state.theme_id().to_owned();
+                if ui
+                    .select(&mut id, &options)
+                    .small()
+                    .w(200)
+                    .aria_label("Theme")
+                    .changed()
                 {
-                    state.theme_mode = mode;
+                    state.choose_theme(&id);
+                }
+                if ui
+                    .button("Reload themes")
+                    .icon(IconName::Refresh)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .tooltip("Reread theme files")
+                    .clicked()
+                {
+                    state.local_requests.push(LocalRequest::ReloadThemes);
                 }
             },
         );
+        render_theme_files(state, theme, ui);
         hline(theme, ui);
         setting_row(
             theme,

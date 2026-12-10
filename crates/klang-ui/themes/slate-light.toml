@@ -1,0 +1,56 @@
+# Built-in theme. Copy it to ~/.config/klang/themes/<id>.toml to start your own, or
+# write a small file with `inherits = "slate-light"` that overrides only a few tokens.
+name = "Slate Light"
+appearance = "light"
+
+# Chrome: surfaces, 1 px hairlines, text, accents, and status colours.
+[colors]
+background = "#ffffff"
+foreground = "#0f172a"
+surface = "#ffffff"
+muted = "#f1f5f9"
+muted_foreground = "#64748b"
+border = "#e2e8f0"
+border_strong = "#bbc6d5"
+accent = "#2563eb"
+accent_hover = "#2055ca"
+accent_active = "#1b47a9"
+accent_foreground = "#ffffff"
+secondary = "#e7ecf3"
+secondary_foreground = "#0f172a"
+danger = "#dc2626"
+danger_hover = "#b91c1c"
+danger_active = "#991b1b"
+danger_foreground = "#ffffff"
+success = "#16a34a"
+success_foreground = "#ffffff"
+warning = "#d97706"
+warning_foreground = "#ffffff"
+ring = "#2563eb47"
+shadow = "#00000012"
+scrim = "#00000052"
+tooltip = "#0f172a"
+tooltip_foreground = "#f8fafc"
+selection = "#2563eb38"
+
+# Signal: the only saturated colours (meters, curves, gain reduction, patchbay nodes).
+[signal]
+meter_low = "#16a34a"
+meter_mid = "#d97706"
+meter_high = "#dc2626"
+gain_reduction = "#d97706"
+eq_curve = "#2563eb"
+spectrum = "#64748b1f"
+node_sink = "#5eaab5"
+node_source = "#e6cc77"
+node_stream_out = "#8a8f98"
+node_stream_in = "#b08ed8"
+
+# Channel strip accents by colour key.
+[strips]
+blue = "#5197ed"
+emerald = "#4d9375"
+amber = "#e6cc77"
+violet = "#8b92d8"
+rose = "#d9739f"
+cyan = "#5eaab5"

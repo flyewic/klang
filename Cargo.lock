@@ -1671,8 +1671,10 @@ dependencies = [
  "clap",
  "cpui",
  "klang-client",
+ "klang-config",
  "klang-protocol",
  "klang-ui",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1723,6 +1725,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]

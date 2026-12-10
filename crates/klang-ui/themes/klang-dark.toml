@@ -1,0 +1,56 @@
+# Built-in theme. Copy it to ~/.config/klang/themes/<id>.toml to start your own, or
+# write a small file with `inherits = "klang-dark"` that overrides only a few tokens.
+name = "Klang Dark"
+appearance = "dark"
+
+# Chrome: surfaces, 1 px hairlines, text, accents, and status colours.
+[colors]
+background = "#1a1a1e"
+foreground = "#c8c7c7"
+surface = "#121214"
+muted = "#242428"
+muted_foreground = "#84848c"
+border = "#222225"
+border_strong = "#323238"
+accent = "#5197ed"
+accent_hover = "#66a5f0"
+accent_active = "#3d84dc"
+accent_foreground = "#121214"
+secondary = "#242428"
+secondary_foreground = "#bfbaaa"
+danger = "#cb7676"
+danger_hover = "#d68888"
+danger_active = "#b86363"
+danger_foreground = "#121214"
+success = "#4d9375"
+success_foreground = "#121214"
+warning = "#e6cc77"
+warning_foreground = "#121214"
+ring = "#5197ed59"
+shadow = "#00000059"
+scrim = "#00000099"
+tooltip = "#242428"
+tooltip_foreground = "#bfbaaa"
+selection = "#eeeeee18"
+
+# Signal: the only saturated colours (meters, curves, gain reduction, patchbay nodes).
+[signal]
+meter_low = "#4d9375"
+meter_mid = "#e6cc77"
+meter_high = "#cb7676"
+gain_reduction = "#e6cc77"
+eq_curve = "#5197ed"
+spectrum = "#84848c1f"
+node_sink = "#5eaab5"
+node_source = "#e6cc77"
+node_stream_out = "#8a8f98"
+node_stream_in = "#b08ed8"
+
+# Channel strip accents by colour key.
+[strips]
+blue = "#5197ed"
+emerald = "#4d9375"
+amber = "#e6cc77"
+violet = "#8b92d8"
+rose = "#d9739f"
+cyan = "#5eaab5"
