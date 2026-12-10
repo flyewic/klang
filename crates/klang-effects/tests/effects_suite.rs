@@ -15,8 +15,9 @@ mod tests {
         db_to_linear,
     };
     use klang_effects::{
-        CompressorEffect, DeEsserEffect, EffectRegistry, EqBandConfig, GainEffect, LimiterEffect,
-        NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect,
+        CompressorEffect, CrossfeedEffect, DeEsserEffect, EffectRegistry, EqBandConfig,
+        EqChannelTarget, GainEffect, LimiterEffect, NoiseGateEffect, NoiseSuppressionEffect,
+        ParametricEqEffect, StereoToolsEffect,
     };
 
     fn rms(samples: &[f32]) -> f32 {
@@ -33,10 +34,10 @@ mod tests {
     }
 
     #[test]
-    fn registry_contains_all_seven_builtin_effects_and_passes_contract() {
+    fn registry_contains_all_nine_builtin_effects_and_passes_contract() {
         let reg = EffectRegistry::with_builtins();
         let ids: Vec<&str> = reg.descriptors().into_iter().map(|d| d.id).collect();
-        assert_eq!(ids.len(), 7);
+        assert_eq!(ids.len(), 9);
         for id in ids {
             let mut effect = reg.create(id).expect("registered effect must instantiate");
             let desc = effect.descriptor();
@@ -118,6 +119,7 @@ mod tests {
                 freq_hz: 1_000.0,
                 gain_db: 6.0,
                 q: 1.0,
+                channel: EqChannelTarget::Both,
             }],
         );
         eq.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
@@ -138,10 +140,74 @@ mod tests {
             freq_hz: f32::NAN,
             gain_db: f32::INFINITY,
             q: -5.0,
+            channel: EqChannelTarget::Both,
         }]);
         assert!(eq.bands()[0].freq_hz.is_finite());
         assert!(eq.bands()[0].gain_db.is_finite());
         assert!(eq.bands()[0].q >= 0.05);
+
+        // Split-channel band affects only the left channel.
+        eq.set_bands(&[EqBandConfig {
+            enabled: true,
+            kind: BiquadKind::Peaking,
+            freq_hz: 1_000.0,
+            gain_db: 6.0,
+            q: 1.0,
+            channel: EqChannelTarget::Left,
+        }]);
+        let mut sl = [0.0_f32; 512];
+        let mut sr = [0.0_f32; 512];
+        fill_sine(&mut sl, 1_000.0, 0.25, 0);
+        sr.copy_from_slice(&sl);
+        let orig_rms = rms(&sr[128..]);
+        eq.process(&mut AudioBuffer::new(&mut sl, &mut sr));
+        assert!(rms(&sl[128..]) > orig_rms * 1.7);
+        assert!((rms(&sr[128..]) - orig_rms).abs() < 1e-4);
+    }
+
+    #[test]
+    fn crossfeed_blends_low_frequencies_and_preserves_mono_unity() {
+        let mut cf = CrossfeedEffect::new(700.0, 4.5);
+        cf.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+
+        // Mono input passes at exact unity.
+        let mut ml = [0.5_f32; 256];
+        let mut mr = [0.5_f32; 256];
+        cf.process(&mut AudioBuffer::new(&mut ml, &mut mr));
+        assert!((ml[255] - 0.5).abs() < 1e-6);
+        assert!((mr[255] - 0.5).abs() < 1e-6);
+
+        // Hard-left DC bleeds into right at -4.5 dB relative to left.
+        cf.reset();
+        let mut l = [1.0_f32; 1024];
+        let mut r = [0.0_f32; 1024];
+        cf.process(&mut AudioBuffer::new(&mut l, &mut r));
+        let ratio = r[1023] / l[1023];
+        let expected = db_to_linear(-4.5);
+        assert!(
+            (ratio - expected).abs() < 0.02,
+            "expected crossfeed ratio ~{expected}, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn stereo_tools_handles_width_swap_and_invert() {
+        let mut st = StereoToolsEffect::new(0.0, false, false, false);
+        st.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut l = [1.0_f32; 64];
+        let mut r = [0.0_f32; 64];
+        st.process(&mut AudioBuffer::new(&mut l, &mut r));
+        assert!((l[63] - 0.5).abs() < 1e-4);
+        assert!((r[63] - 0.5).abs() < 1e-4);
+
+        let mut sw = StereoToolsEffect::new(1.0, true, true, false);
+        sw.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut l2 = [0.8_f32; 16];
+        let mut r2 = [0.2_f32; 16];
+        sw.process(&mut AudioBuffer::new(&mut l2, &mut r2));
+        // Swapped -> (0.2, 0.8), invert left -> (-0.2, 0.8)
+        assert!((l2[15] - (-0.2)).abs() < 1e-4);
+        assert!((r2[15] - 0.8).abs() < 1e-4);
     }
 
     #[test]

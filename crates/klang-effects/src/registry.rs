@@ -46,6 +46,8 @@ impl EffectRegistry {
                 feature = "compressor",
                 feature = "limiter",
                 feature = "de-esser",
+                feature = "crossfeed",
+                feature = "stereo-tools",
             )),
             expect(unused_mut, reason = "no built-in effect features enabled")
         )]
@@ -77,6 +79,14 @@ impl EffectRegistry {
         #[cfg(feature = "de-esser")]
         registry.register(&crate::de_esser::DESCRIPTOR, || {
             Box::new(crate::de_esser::DeEsserEffect::default())
+        });
+        #[cfg(feature = "crossfeed")]
+        registry.register(&crate::crossfeed::DESCRIPTOR, || {
+            Box::new(crate::crossfeed::CrossfeedEffect::default())
+        });
+        #[cfg(feature = "stereo-tools")]
+        registry.register(&crate::stereo_tools::DESCRIPTOR, || {
+            Box::new(crate::stereo_tools::StereoToolsEffect::default())
         });
         registry
     }

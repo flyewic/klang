@@ -27,13 +27,25 @@ pub(super) fn parse_autoeq(contents: &str) -> Result<DspEffectParams, RpcError> 
             freq_hz: band.freq_hz,
             gain_db,
             q: band.q,
+            channel: klang_protocol::EqChannel::Both,
         });
     }
     Ok(DspEffectParams::ParametricEq { preamp_db, bands })
 }
 
 /// Formats a [`DspEffectParams::ParametricEq`] as EqualizerAPO / AutoEQ `.txt`.
-pub(super) fn format_autoeq(preamp_db: Decibels, bands: &[EqBand]) -> String {
+///
+/// Rejects EQs with per-channel (`Left` / `Right`) bands since AutoEQ `.txt` has no per-channel syntax.
+pub(super) fn format_autoeq(preamp_db: Decibels, bands: &[EqBand]) -> Result<String, RpcError> {
+    if bands
+        .iter()
+        .any(|b| b.channel != klang_protocol::EqChannel::Both)
+    {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            "AutoEQ export does not support per-channel (Left/Right) EQ bands",
+        ));
+    }
     let profile = AutoEqProfile {
         preamp_db: preamp_db.get(),
         bands: bands
@@ -47,7 +59,7 @@ pub(super) fn format_autoeq(preamp_db: Decibels, bands: &[EqBand]) -> String {
             })
             .collect(),
     };
-    klang_config::format_autoeq(&profile)
+    Ok(klang_config::format_autoeq(&profile))
 }
 
 const fn from_config_kind(kind: AutoEqFilterKind) -> EqFilterKind {
@@ -100,7 +112,7 @@ Filter 4: OFF NONE
         assert!(!bands[2].enabled);
         assert_eq!(bands[2].kind, EqFilterKind::HighPass);
 
-        let formatted = format_autoeq(preamp_db, &bands);
+        let formatted = format_autoeq(preamp_db, &bands).unwrap();
         let reparsed = parse_autoeq(&formatted).unwrap();
         assert_eq!(reparsed, DspEffectParams::ParametricEq { preamp_db, bands });
     }

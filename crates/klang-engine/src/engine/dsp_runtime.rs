@@ -9,10 +9,12 @@ use klang_dsp::{
     ExternalPluginState, InitialNodeGain, ParamKey, dsp_node_channel,
 };
 use klang_effects::{
-    CompressorEffect, DeEsserEffect, EqBandConfig, LimiterEffect, NoiseGateEffect,
-    NoiseSuppressionEffect, ParametricEqEffect,
+    CompressorEffect, CrossfeedEffect, DeEsserEffect, EqBandConfig, EqChannelTarget, LimiterEffect,
+    NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect, StereoToolsEffect,
 };
-use klang_protocol::{Decibels, DspEffectParams, DspSlot, EqFilterKind, NodeId, VirtualNodeKind};
+use klang_protocol::{
+    Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, NodeId, VirtualNodeKind,
+};
 use klang_pw::{AudioProcessor, MediaClass, NodeId as PwNodeId};
 use tracing::warn;
 
@@ -185,7 +187,7 @@ fn plan_slot_param_updates(
             && old_bands
                 .iter()
                 .zip(new_bands.iter())
-                .all(|(a, b)| a.kind == b.kind) =>
+                .all(|(a, b)| a.kind == b.kind && a.channel == b.channel) =>
         {
             push_param_if_changed(cmds, slot_index, "preamp_db", old_pre.get(), new_pre.get())?;
             for (band_idx, (old_b, new_b)) in old_bands.iter().zip(new_bands.iter()).enumerate() {
@@ -338,6 +340,56 @@ fn plan_slot_param_updates(
             push_param_if_changed(cmds, slot_index, "max_reduction_db", *old_max, *new_max)
         }
         (
+            DspEffectParams::Crossfeed {
+                fcut_hz: old_fcut,
+                feed_db: old_feed,
+            },
+            DspEffectParams::Crossfeed {
+                fcut_hz: new_fcut,
+                feed_db: new_feed,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "fcut_hz", *old_fcut, *new_fcut)?;
+            push_param_if_changed(cmds, slot_index, "feed_db", *old_feed, *new_feed)
+        }
+        (
+            DspEffectParams::StereoTools {
+                width: old_w,
+                swap_channels: old_swap,
+                invert_left: old_inv_left,
+                invert_right: old_inv_right,
+            },
+            DspEffectParams::StereoTools {
+                width: new_w,
+                swap_channels: new_swap,
+                invert_left: new_inv_left,
+                invert_right: new_inv_right,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "width", *old_w, *new_w)?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "swap_channels",
+                if *old_swap { 1.0 } else { 0.0 },
+                if *new_swap { 1.0 } else { 0.0 },
+            )?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "invert_left",
+                if *old_inv_left { 1.0 } else { 0.0 },
+                if *new_inv_left { 1.0 } else { 0.0 },
+            )?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "invert_right",
+                if *old_inv_right { 1.0 } else { 0.0 },
+                if *new_inv_right { 1.0 } else { 0.0 },
+            )
+        }
+        (
             DspEffectParams::External {
                 plugin_id: old_id,
                 format: old_fmt,
@@ -414,6 +466,10 @@ fn plan_in_place_slot_updates(
     Some(cmds)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "instantiates every built-in and external DspEffectParams variant"
+)]
 fn instantiate_effect(
     params: &DspEffectParams,
     plugin_host: &dyn ExternalPluginHost,
@@ -438,6 +494,11 @@ fn instantiate_effect(
                     freq_hz: b.freq_hz,
                     gain_db: b.gain_db.get(),
                     q: b.q,
+                    channel: match b.channel {
+                        EqChannel::Both => EqChannelTarget::Both,
+                        EqChannel::Left => EqChannelTarget::Left,
+                        EqChannel::Right => EqChannelTarget::Right,
+                    },
                 })
                 .collect();
             Box::new(ParametricEqEffect::new(preamp_db.get(), &configs))
@@ -487,6 +548,20 @@ fn instantiate_effect(
             threshold_db.get(),
             *ratio,
             *max_reduction_db,
+        )),
+        DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
+            Box::new(CrossfeedEffect::new(*fcut_hz, *feed_db))
+        }
+        DspEffectParams::StereoTools {
+            width,
+            swap_channels,
+            invert_left,
+            invert_right,
+        } => Box::new(StereoToolsEffect::new(
+            *width,
+            *swap_channels,
+            *invert_left,
+            *invert_right,
         )),
         DspEffectParams::External {
             plugin_id,

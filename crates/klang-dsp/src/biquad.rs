@@ -243,6 +243,28 @@ impl BiquadFilter {
         *right = y_r;
     }
 
+    /// Processes only the left channel in place.
+    #[inline]
+    pub fn process_left(&mut self, left: &mut f32) {
+        let c = self.coeffs;
+        let x_l = crate::sanitize_sample(*left);
+        let y_l = c.b0 * x_l + self.z1_l;
+        self.z1_l = flush_denormal(c.b1 * x_l - c.a1 * y_l + self.z2_l);
+        self.z2_l = flush_denormal(c.b2 * x_l - c.a2 * y_l);
+        *left = y_l;
+    }
+
+    /// Processes only the right channel in place.
+    #[inline]
+    pub fn process_right(&mut self, right: &mut f32) {
+        let c = self.coeffs;
+        let x_r = crate::sanitize_sample(*right);
+        let y_r = c.b0 * x_r + self.z1_r;
+        self.z1_r = flush_denormal(c.b1 * x_r - c.a1 * y_r + self.z2_r);
+        self.z2_r = flush_denormal(c.b2 * x_r - c.a2 * y_r);
+        *right = y_r;
+    }
+
     /// Processes a mono sample using the left-channel state (useful for sidechain detectors).
     #[inline]
     pub fn process_mono(&mut self, x: f32) -> f32 {

@@ -833,6 +833,7 @@ fn editing_builtin_eq_in_place_or_structurally_preserves_sibling_external_plugin
                     freq_hz: 1_000.0,
                     gain_db: Decibels::ZERO,
                     q: 1.0,
+                    channel: klang_protocol::EqChannel::Both,
                 }],
             },
             index: None,
@@ -857,6 +858,7 @@ fn editing_builtin_eq_in_place_or_structurally_preserves_sibling_external_plugin
                     freq_hz: 1_200.0,
                     gain_db: Decibels::new(-3.0).unwrap(),
                     q: 1.4,
+                    channel: klang_protocol::EqChannel::Both,
                 }],
             },
         })
@@ -881,6 +883,7 @@ fn editing_builtin_eq_in_place_or_structurally_preserves_sibling_external_plugin
                         freq_hz: 1_200.0,
                         gain_db: Decibels::new(-3.0).unwrap(),
                         q: 1.4,
+                        channel: klang_protocol::EqChannel::Both,
                     },
                     EqBand {
                         enabled: true,
@@ -888,6 +891,7 @@ fn editing_builtin_eq_in_place_or_structurally_preserves_sibling_external_plugin
                         freq_hz: 8_000.0,
                         gain_db: Decibels::new(2.0).unwrap(),
                         q: 0.71,
+                        channel: klang_protocol::EqChannel::Both,
                     },
                 ],
             },

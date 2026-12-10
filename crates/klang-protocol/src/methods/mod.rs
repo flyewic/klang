@@ -26,8 +26,8 @@ pub use config::{
 pub use devices::{DeviceBindingInfo, RemoveDeviceBindingParams, SetDeviceBindingParams};
 pub use dsp::{
     AddEffectParams, ChainPresetNameParams, ChainPresetSummary, DspEffectParams, DspPluginFormat,
-    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EqBand, EqFilterKind,
-    ImportAutoEqParams, ListPresetsParams, LoadChainPresetParams, LoadPresetParams,
+    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EqBand, EqChannel,
+    EqFilterKind, ImportAutoEqParams, ListPresetsParams, LoadChainPresetParams, LoadPresetParams,
     RemoveEffectParams, ReorderEffectsParams, SaveChainPresetParams, SavePresetParams,
     SetBypassParams, TargetNodeParams, UpdateEffectParams,
 };
@@ -304,6 +304,7 @@ mod tests {
                 freq_hz: 3200.0,
                 gain_db: Decibels::new(2.5).unwrap(),
                 q: 1.4,
+                channel: EqChannel::Both,
             }],
         };
         let encoded = serde_json::to_string(&eq).unwrap();

@@ -5,6 +5,8 @@
 
 #[cfg(feature = "compressor")]
 pub mod compressor;
+#[cfg(feature = "crossfeed")]
+pub mod crossfeed;
 #[cfg(feature = "de-esser")]
 pub mod de_esser;
 #[cfg(feature = "gain")]
@@ -18,9 +20,13 @@ pub mod noise_suppression;
 #[cfg(feature = "parametric-eq")]
 pub mod parametric_eq;
 mod registry;
+#[cfg(feature = "stereo-tools")]
+pub mod stereo_tools;
 
 #[cfg(feature = "compressor")]
 pub use compressor::CompressorEffect;
+#[cfg(feature = "crossfeed")]
+pub use crossfeed::CrossfeedEffect;
 #[cfg(feature = "de-esser")]
 pub use de_esser::DeEsserEffect;
 #[cfg(feature = "gain")]
@@ -32,5 +38,7 @@ pub use noise_gate::NoiseGateEffect;
 #[cfg(feature = "noise-suppression")]
 pub use noise_suppression::NoiseSuppressionEffect;
 #[cfg(feature = "parametric-eq")]
-pub use parametric_eq::{EqBandConfig, MAX_EQ_BANDS, ParametricEqEffect};
+pub use parametric_eq::{EqBandConfig, EqChannelTarget, MAX_EQ_BANDS, ParametricEqEffect};
 pub use registry::{EffectConstructor, EffectRegistry};
+#[cfg(feature = "stereo-tools")]
+pub use stereo_tools::StereoToolsEffect;

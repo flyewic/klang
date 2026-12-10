@@ -270,7 +270,9 @@ fn render_chain_tabs(
                         | DspEffectParams::NoiseGate { .. }
                         | DspEffectParams::Compressor { .. }
                         | DspEffectParams::Limiter { .. }
-                        | DspEffectParams::DeEsser { .. } => title.to_owned(),
+                        | DspEffectParams::DeEsser { .. }
+                        | DspEffectParams::Crossfeed { .. }
+                        | DspEffectParams::StereoTools { .. } => title.to_owned(),
                         DspEffectParams::External {
                             plugin_id, format, ..
                         } => state.plugins.display_name(*format, plugin_id),
@@ -535,13 +537,14 @@ pub(crate) fn add_effect_items(
 }
 
 /// Menu label and default parameters for every built-in effect.
-pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 6] {
+pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 8] {
     let band = |kind, freq_hz| EqBand {
         enabled: true,
         kind,
         freq_hz,
         gain_db: Decibels::ZERO,
         q: 0.71,
+        channel: klang_protocol::EqChannel::Both,
     };
     [
         (
@@ -599,6 +602,22 @@ pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 6] {
                 threshold_db: db(-24.0),
                 ratio: 4.0,
                 max_reduction_db: 12.0,
+            },
+        ),
+        (
+            "BS2B Crossfeed",
+            DspEffectParams::Crossfeed {
+                fcut_hz: 700.0,
+                feed_db: 4.5,
+            },
+        ),
+        (
+            "Stereo tools",
+            DspEffectParams::StereoTools {
+                width: 1.0,
+                swap_channels: false,
+                invert_left: false,
+                invert_right: false,
             },
         ),
     ]
@@ -1034,6 +1053,8 @@ pub(crate) const fn effect_title(effect: &DspEffectParams) -> &'static str {
         DspEffectParams::Compressor { .. } => "Comp",
         DspEffectParams::Limiter { .. } => "Limiter",
         DspEffectParams::DeEsser { .. } => "De-esser",
+        DspEffectParams::Crossfeed { .. } => "Crossfeed",
+        DspEffectParams::StereoTools { .. } => "Stereo",
         DspEffectParams::External { .. } => "Plugin",
     }
 }
@@ -1393,6 +1414,79 @@ fn render_effect_editor(
                         threshold_db: db(round_tenth(thr)),
                         ratio: round_tenth(rat),
                         max_reduction_db: round_tenth(max_red),
+                    });
+                }
+            }
+            DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
+                let mut fcut = *fcut_hz;
+                let mut feed = *feed_db;
+                ui.column().fill().gap(8).children(|ui| {
+                    param_row(
+                        ui,
+                        theme,
+                        vec![
+                            Param {
+                                name: "Cutoff",
+                                value: &mut fcut,
+                                min: 300.0,
+                                max: 2_000.0,
+                                readout: format!("{fcut_hz:.0} Hz"),
+                            },
+                            Param {
+                                name: "Feed",
+                                value: &mut feed,
+                                min: 1.0,
+                                max: 15.0,
+                                readout: format!("{feed_db:.1} dB"),
+                            },
+                        ],
+                    );
+                });
+                if changed(fcut, *fcut_hz, 0.9) || changed(feed, *feed_db, 0.05) {
+                    updated = Some(DspEffectParams::Crossfeed {
+                        fcut_hz: fcut.round(),
+                        feed_db: round_tenth(feed),
+                    });
+                }
+            }
+            DspEffectParams::StereoTools {
+                width,
+                swap_channels,
+                invert_left,
+                invert_right,
+            } => {
+                let mut w = *width;
+                let mut swap = *swap_channels;
+                let mut inv_l = *invert_left;
+                let mut inv_r = *invert_right;
+                ui.column().fill().gap(8).children(|ui| {
+                    param_row(
+                        ui,
+                        theme,
+                        vec![Param {
+                            name: "Width",
+                            value: &mut w,
+                            min: 0.0,
+                            max: 2.0,
+                            readout: format!("{:.0}%", width * 100.0),
+                        }],
+                    );
+                    ui.row().gap(10).children(|ui| {
+                        drop(ui.checkbox(&mut swap, "Swap L/R"));
+                        drop(ui.checkbox(&mut inv_l, "Invert L"));
+                        drop(ui.checkbox(&mut inv_r, "Invert R"));
+                    });
+                });
+                if changed(w, *width, 0.01)
+                    || swap != *swap_channels
+                    || inv_l != *invert_left
+                    || inv_r != *invert_right
+                {
+                    updated = Some(DspEffectParams::StereoTools {
+                        width: (w * 100.0).round() / 100.0,
+                        swap_channels: swap,
+                        invert_left: inv_l,
+                        invert_right: inv_r,
                     });
                 }
             }
