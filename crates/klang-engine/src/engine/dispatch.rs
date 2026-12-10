@@ -594,6 +594,8 @@ impl KlangEngine {
                     | DspEffectParams::Compressor { .. }
                     | DspEffectParams::Limiter { .. }
                     | DspEffectParams::DeEsser { .. }
+                    | DspEffectParams::Crossfeed { .. }
+                    | DspEffectParams::StereoTools { .. }
                     | DspEffectParams::External { .. } => None,
                 });
                 let Some((preamp_db, bands)) = eq else {
@@ -602,7 +604,8 @@ impl KlangEngine {
                         format!("no parametric_eq slot found on {:?}", p.target),
                     ));
                 };
-                to_ok(&format_autoeq(preamp_db, bands), Vec::new())
+                let formatted = format_autoeq(preamp_db, bands)?;
+                to_ok(&formatted, Vec::new())
             }
             method::DSP_PLUGINS_LIST
             | method::DSP_PLUGINS_PARAMS

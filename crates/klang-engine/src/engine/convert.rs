@@ -35,6 +35,10 @@ pub(super) fn dsp_effect_to_table(
     Ok((kind, params))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates parameter ranges across all built-in and external DspEffectParams variants"
+)]
 pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcError> {
     let bad = |msg: &str| RpcError::new(RpcErrorCode::INVALID_PARAMS, msg);
     match effect {
@@ -119,6 +123,19 @@ pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcErr
             }
             if !max_reduction_db.is_finite() || *max_reduction_db < 0.0 {
                 return Err(bad("de_esser max_reduction_db must be finite and >= 0.0"));
+            }
+        }
+        DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
+            if !fcut_hz.is_finite() || !(300.0..=2_000.0).contains(fcut_hz) {
+                return Err(bad("crossfeed fcut_hz must be finite and in 300..=2000"));
+            }
+            if !feed_db.is_finite() || !(1.0..=15.0).contains(feed_db) {
+                return Err(bad("crossfeed feed_db must be finite and in 1.0..=15.0"));
+            }
+        }
+        DspEffectParams::StereoTools { width, .. } => {
+            if !width.is_finite() || !(0.0..=2.0).contains(width) {
+                return Err(bad("stereo_tools width must be finite and in 0.0..=2.0"));
             }
         }
         DspEffectParams::External {

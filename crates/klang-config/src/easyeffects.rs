@@ -401,6 +401,7 @@ pub fn convert_easyeffects_preset(
             }),
             "rnnoise" => Some(convert_rnnoise(plugin_cfg, &slot_id)),
             "deesser" => Some(convert_deesser(plugin_cfg, &slot_id)),
+            "crossfeed" => Some(convert_crossfeed(plugin_cfg, &slot_id)),
             "level_meter" => {
                 // Klang meters all nodes natively via telemetry.sock; skip silently with a note.
                 warnings.push(format!(
@@ -978,6 +979,20 @@ fn convert_deesser(cfg: &Map<String, Value>, slot_id: &str) -> DspSlotConfig {
     DspSlotConfig {
         slot_id: slot_id.to_owned(),
         effect: "de_esser".to_owned(),
+        bypassed: false,
+        params,
+    }
+}
+
+fn convert_crossfeed(cfg: &Map<String, Value>, slot_id: &str) -> DspSlotConfig {
+    let fcut_hz = json_f32(cfg, "fcut", 700.0).clamp(300.0, 2_000.0);
+    let feed_db = json_f32(cfg, "feed", 4.5).clamp(1.0, 15.0);
+    let mut params = toml::Table::new();
+    params.insert("fcut_hz".to_owned(), toml::Value::Float(f64::from(fcut_hz)));
+    params.insert("feed_db".to_owned(), toml::Value::Float(f64::from(feed_db)));
+    DspSlotConfig {
+        slot_id: slot_id.to_owned(),
+        effect: "crossfeed".to_owned(),
         bypassed: false,
         params,
     }

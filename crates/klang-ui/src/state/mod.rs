@@ -1008,7 +1008,9 @@ impl UiState {
                     | DspEffectParams::NoiseGate { .. }
                     | DspEffectParams::Compressor { .. }
                     | DspEffectParams::Limiter { .. }
-                    | DspEffectParams::DeEsser { .. } => None,
+                    | DspEffectParams::DeEsser { .. }
+                    | DspEffectParams::Crossfeed { .. }
+                    | DspEffectParams::StereoTools { .. } => None,
                 });
         if let Some((format, id)) = wanted {
             self.request_plugin_params(format, &id);
@@ -1385,6 +1387,7 @@ mod demo {
             freq_hz,
             gain_db: db(gain),
             q,
+            channel: klang_protocol::EqChannel::Both,
         }
     }
 

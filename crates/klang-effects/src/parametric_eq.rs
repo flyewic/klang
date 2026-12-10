@@ -28,6 +28,18 @@ pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
     parameters: PARAMETERS,
 };
 
+/// Channel routing target for an individual Parametric EQ band.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum EqChannelTarget {
+    /// Apply the band to both left and right channels (stereo linked).
+    #[default]
+    Both,
+    /// Apply the band to the left channel only.
+    Left,
+    /// Apply the band to the right channel only.
+    Right,
+}
+
 /// Configuration for a single Parametric EQ band.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqBandConfig {
@@ -41,6 +53,8 @@ pub struct EqBandConfig {
     pub gain_db: f32,
     /// Quality factor (`Q`).
     pub q: f32,
+    /// Channel target (`Both`, `Left`, or `Right`).
+    pub channel: EqChannelTarget,
 }
 
 impl Default for EqBandConfig {
@@ -51,6 +65,7 @@ impl Default for EqBandConfig {
             freq_hz: 1_000.0,
             gain_db: 0.0,
             q: 0.707,
+            channel: EqChannelTarget::Both,
         }
     }
 }
@@ -64,6 +79,7 @@ impl EqBandConfig {
             freq_hz: sanitize_param(self.freq_hz, 1_000.0, 10.0, nyquist_cap),
             gain_db: sanitize_param(self.gain_db, 0.0, -30.0, 30.0),
             q: sanitize_param(self.q, 0.707, 0.05, 30.0),
+            channel: self.channel,
         }
     }
 }
@@ -229,8 +245,26 @@ impl AudioEffect for ParametricEqEffect {
             if !cfg.enabled {
                 continue;
             }
-            for (left, right) in buffer.iter_frames_mut() {
-                filter.process_stereo(left, right);
+            match cfg.channel {
+                EqChannelTarget::Both => {
+                    for (left, right) in buffer.iter_frames_mut() {
+                        filter.process_stereo(left, right);
+                    }
+                }
+                EqChannelTarget::Left => {
+                    if let Some(left_ch) = buffer.channel_mut(0) {
+                        for sample in left_ch {
+                            filter.process_left(sample);
+                        }
+                    }
+                }
+                EqChannelTarget::Right => {
+                    if let Some(right_ch) = buffer.channel_mut(1) {
+                        for sample in right_ch {
+                            filter.process_right(sample);
+                        }
+                    }
+                }
             }
         }
     }

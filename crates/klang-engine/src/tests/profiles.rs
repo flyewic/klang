@@ -104,6 +104,7 @@ fn profile_roundtrip_preserves_dsp_chains_and_avoids_id_collisions() {
             freq_hz: 80.0,
             gain_db: Decibels::ZERO,
             q: 0.707,
+            channel: klang_protocol::EqChannel::Both,
         }],
     };
     call(

@@ -257,6 +257,10 @@ fn effect_detail(effect: &DspEffectParams) -> String {
         } => format!("{:.0} dB · {ratio:.1}:1", threshold_db.get()),
         DspEffectParams::Limiter { ceiling_db, .. } => format!("{:+.1} dB", ceiling_db.get()),
         DspEffectParams::DeEsser { freq_hz, .. } => format!("{:.1} kHz", freq_hz / 1_000.0),
+        DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
+            format!("{fcut_hz:.0} Hz · {feed_db:.1} dB")
+        }
+        DspEffectParams::StereoTools { width, .. } => format!("{:.0}%", width * 100.0),
         DspEffectParams::External {
             format, parameters, ..
         } => match parameters.len() {
@@ -667,7 +671,9 @@ fn add_chain(
                 | DspEffectParams::NoiseGate { .. }
                 | DspEffectParams::Compressor { .. }
                 | DspEffectParams::Limiter { .. }
-                | DspEffectParams::DeEsser { .. }) => effect_title(other).to_owned(),
+                | DspEffectParams::DeEsser { .. }
+                | DspEffectParams::Crossfeed { .. }
+                | DspEffectParams::StereoTools { .. }) => effect_title(other).to_owned(),
             },
             kind_label: "",
             color,

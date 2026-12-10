@@ -89,6 +89,19 @@ pub enum EqFilterKind {
     Notch,
 }
 
+/// Channel target for a single Parametric EQ band.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EqChannel {
+    /// Apply to both left and right channels (stereo linked).
+    #[default]
+    Both,
+    /// Apply to the left channel only.
+    Left,
+    /// Apply to the right channel only.
+    Right,
+}
+
 /// Single band in a Parametric EQ chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EqBand {
@@ -102,6 +115,9 @@ pub struct EqBand {
     pub gain_db: Decibels,
     /// Quality factor (`Q`).
     pub q: f32,
+    /// Channel target (`both`, `left`, or `right`; defaults to `both`).
+    #[serde(default)]
+    pub channel: EqChannel,
 }
 
 /// Built-in inline DSP effect configuration.
@@ -167,6 +183,27 @@ pub enum DspEffectParams {
         ratio: f32,
         /// Maximum attenuation depth in dB.
         max_reduction_db: f32,
+    },
+    /// BS2B headphone crossfeed network.
+    Crossfeed {
+        /// Low-pass crossfeed cutoff frequency in Hz (`300.0..=2000.0`).
+        fcut_hz: f32,
+        /// Low-frequency crossfeed level in dB (`1.0..=15.0`).
+        feed_db: f32,
+    },
+    /// Stereo utility (Mid/Side width, channel swap, polarity invert).
+    StereoTools {
+        /// Mid/Side stereo width (`0.0` mono .. `1.0` unity .. `2.0` wide).
+        width: f32,
+        /// Swap left and right channels.
+        #[serde(default)]
+        swap_channels: bool,
+        /// Invert left channel polarity.
+        #[serde(default)]
+        invert_left: bool,
+        /// Invert right channel polarity.
+        #[serde(default)]
+        invert_right: bool,
     },
     /// Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
     External {

@@ -1385,6 +1385,28 @@ Split-band vocal de-esser.
 | `threshold_db` | [`Decibels`](#type-decibels) | yes | Detection threshold in dBFS. |
 | `type` | `"de_esser"` | yes |  |
 
+#### Variant `crossfeed`
+
+BS2B headphone crossfeed network.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `fcut_hz` | `float` | yes | Low-pass crossfeed cutoff frequency in Hz (`300.0..=2000.0`). |
+| `feed_db` | `float` | yes | Low-frequency crossfeed level in dB (`1.0..=15.0`). |
+| `type` | `"crossfeed"` | yes |  |
+
+#### Variant `stereo_tools`
+
+Stereo utility (Mid/Side width, channel swap, polarity invert).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `invert_left` | `boolean` | no | Invert left channel polarity. |
+| `invert_right` | `boolean` | no | Invert right channel polarity. |
+| `swap_channels` | `boolean` | no | Swap left and right channels. |
+| `type` | `"stereo_tools"` | yes |  |
+| `width` | `float` | yes | Mid/Side stereo width (`0.0` mono .. `1.0` unity .. `2.0` wide). |
+
 #### Variant `external`
 
 Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
@@ -1493,11 +1515,22 @@ Single band in a Parametric EQ chain.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
+| `channel` | [`EqChannel`](#type-eqchannel) | no | Channel target (`both`, `left`, or `right`; defaults to `both`). |
 | `enabled` | `boolean` | yes | Whether this band is active. |
 | `freq_hz` | `float` | yes | Center or corner frequency in Hz. |
 | `gain_db` | [`Decibels`](#type-decibels) | yes | Band gain in dB (unused for HP/LP/BP/Notch). |
 | `kind` | [`EqFilterKind`](#type-eqfilterkind) | yes | Biquad filter shape. |
 | `q` | `float` | yes | Quality factor (`Q`). |
+
+### `EqChannel` <a id="type-eqchannel"></a>
+
+Channel target for a single Parametric EQ band.
+
+**Variants:**
+
+- `"both"`: Apply to both left and right channels (stereo linked).
+- `"left"`: Apply to the left channel only.
+- `"right"`: Apply to the right channel only.
 
 ### `EqFilterKind` <a id="type-eqfilterkind"></a>
 

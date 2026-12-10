@@ -675,6 +675,65 @@
             "type": "object"
           },
           {
+            "description": "BS2B headphone crossfeed network.",
+            "properties": {
+              "fcut_hz": {
+                "description": "Low-pass crossfeed cutoff frequency in Hz (`300.0..=2000.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "feed_db": {
+                "description": "Low-frequency crossfeed level in dB (`1.0..=15.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "type": {
+                "const": "crossfeed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "fcut_hz",
+              "feed_db"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Stereo utility (Mid/Side width, channel swap, polarity invert).",
+            "properties": {
+              "invert_left": {
+                "default": false,
+                "description": "Invert left channel polarity.",
+                "type": "boolean"
+              },
+              "invert_right": {
+                "default": false,
+                "description": "Invert right channel polarity.",
+                "type": "boolean"
+              },
+              "swap_channels": {
+                "default": false,
+                "description": "Swap left and right channels.",
+                "type": "boolean"
+              },
+              "type": {
+                "const": "stereo_tools",
+                "type": "string"
+              },
+              "width": {
+                "description": "Mid/Side stereo width (`0.0` mono .. `1.0` unity .. `2.0` wide).",
+                "format": "float",
+                "type": "number"
+              }
+            },
+            "required": [
+              "type",
+              "width"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.",
             "properties": {
               "format": {
@@ -972,6 +1031,11 @@
       "EqBand": {
         "description": "Single band in a Parametric EQ chain.",
         "properties": {
+          "channel": {
+            "$ref": "#/components/schemas/EqChannel",
+            "default": "both",
+            "description": "Channel target (`both`, `left`, or `right`; defaults to `both`)."
+          },
           "enabled": {
             "description": "Whether this band is active.",
             "type": "boolean"
@@ -1003,6 +1067,26 @@
           "q"
         ],
         "type": "object"
+      },
+      "EqChannel": {
+        "description": "Channel target for a single Parametric EQ band.",
+        "oneOf": [
+          {
+            "const": "both",
+            "description": "Apply to both left and right channels (stereo linked).",
+            "type": "string"
+          },
+          {
+            "const": "left",
+            "description": "Apply to the left channel only.",
+            "type": "string"
+          },
+          {
+            "const": "right",
+            "description": "Apply to the right channel only.",
+            "type": "string"
+          }
+        ]
       },
       "EqFilterKind": {
         "description": "Biquad filter shape for Parametric EQ bands.",

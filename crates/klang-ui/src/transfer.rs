@@ -965,6 +965,7 @@ mod tests {
             freq_hz: 1000.0,
             gain_db: Decibels::new(-2.0).unwrap(),
             q: 1.0,
+            channel: klang_protocol::EqChannel::Both,
         };
         state.apply_transfer(TransferResult::AutoEqImported {
             target: "music".to_owned(),
