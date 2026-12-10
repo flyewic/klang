@@ -232,6 +232,8 @@ External services (such as `klang-control` or Tier 1 integration plugins) can cl
 | `devices.list` | List configured hardware device bindings (`devices.toml`), live PipeWire matches, fallback resolution, and per-device DSP chains (`DeviceBindingInfo[]`). |
 | `devices.set` | Create or update a `[devices.<alias>]` hardware binding (globs on `node.name`, `device.serial`, `api.bluez5.address`, `node.description`, ordered `fallback`, and optional `dsp_chain`) and reconcile sends and device DSP (`SetDeviceBindingParams` -> `DeviceBindingInfo`). |
 | `devices.remove` | Remove a hardware device binding by alias and reconcile sends and device DSP (`RemoveDeviceBindingParams` -> `null`). |
+| `devices.profiles.list` | List PipeWire hardware audio devices (cards) and their selectable card profiles (`AudioDeviceProfilesInfo[]`). |
+| `devices.profiles.set` | Switch a PipeWire hardware audio device to another card profile index via `SPA_PARAM_Profile` (`SetDeviceProfileParams` -> `null`). |
 
 ---
 

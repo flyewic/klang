@@ -2,26 +2,27 @@
 
 use klang_protocol::{
     AcquireProfileLeaseParams, AddEffectParams, AddMidiBindingParams, AddPatchbayRuleParams,
-    AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchParams, ChainPresetNameParams,
-    ChainPresetSummary, CreateProfileParams, CreateVirtualParams, DaemonSnapshot,
-    DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo,
-    DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic,
-    GlobalSettings, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
-    ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo, LinkParams, ListNodesParams,
-    ListPortsParams, ListPresetsParams, LoadChainPresetParams, LoadMidiPresetParams,
-    LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState, MigrateEasyEffectsParams,
-    MigrateEasyEffectsResult, NodeInfo, PatchbayRule, PluginIdParams, PluginInfo, PluginLogsParams,
-    PluginLogsResult, PortInfo, ProfileLeaseInfo, ProfileLeaseTokenParams, ProfileNameParams,
-    ProfileSummary, ProtocolSchema, PublishServiceEventParams, RegisterServiceParams,
-    RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams,
-    ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo,
-    ServiceLeaseParams, SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
-    SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, SettingsExportResult, SettingsImportParams, SettingsImportResult,
-    StartMidiLearnParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
-    VirtualNodeInfo, methods::method,
+    AddRuleParams, AppStreamInfo, AssignAppParams, AudioDeviceProfilesInfo, AudioStatus,
+    BatchParams, ChainPresetNameParams, ChainPresetSummary, CreateProfileParams,
+    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DeviceBindingInfo,
+    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
+    EasyEffectsDiscoveryResult, EventTopic, GlobalSettings, HistoryEntry, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
+    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadChainPresetParams,
+    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState,
+    MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo, PatchbayRule, PluginIdParams,
+    PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileLeaseInfo,
+    ProfileLeaseTokenParams, ProfileNameParams, ProfileSummary, ProtocolSchema,
+    PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
+    RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
+    ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
+    SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
+    SetDeviceProfileParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
+    SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
+    SettingsImportResult, StartMidiLearnParams, SubscribeParams, TargetNodeParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
 };
 
 use crate::control::KlangClient;
@@ -128,6 +129,8 @@ impl KlangClient {
         pub async fn export_settings(&self) -> Result<SettingsExportResult> => method::CONFIG_EXPORT;
         /// Queries `devices.list`.
         pub async fn list_devices(&self) -> Result<Vec<DeviceBindingInfo>> => method::DEVICES_LIST;
+        /// Queries `devices.profiles.list`.
+        pub async fn list_device_profiles(&self) -> Result<Vec<AudioDeviceProfilesInfo>> => method::DEVICES_PROFILES_LIST;
         /// Queries `dsp.chains.list`.
         pub async fn list_chain_presets(&self) -> Result<Vec<ChainPresetSummary>> => method::DSP_CHAINS_LIST;
         /// Queries `profile.leases.list`.
@@ -288,6 +291,8 @@ impl KlangClient {
         pub async fn publish_service_event(&self, params: &PublishServiceEventParams) -> Result<()> => method::SERVICES_PUBLISH_EVENT;
         /// Invokes `devices.remove`.
         pub async fn remove_device_binding(&self, params: &RemoveDeviceBindingParams) -> Result<()> => method::DEVICES_REMOVE;
+        /// Invokes `devices.profiles.set`.
+        pub async fn set_device_profile(&self, params: &SetDeviceProfileParams) -> Result<()> => method::DEVICES_PROFILES_SET;
     }
 
     /// Subscribes to `events.notify` push deltas for `topics`.

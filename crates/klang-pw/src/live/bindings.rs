@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use pipewire as pw;
 use pw::core::CoreRc;
+use pw::device::Device;
 use pw::metadata::Metadata;
 use pw::node::Node;
 use pw::registry::{GlobalObject, RegistryRc};
@@ -14,10 +15,13 @@ use pw::spa::utils::dict::DictRef;
 use tracing::debug;
 
 use super::parse::{parse_default_node_name, parse_nonzero_u32};
-use super::pod::{build_volume_pod, parse_props_pod};
-use super::state::{BoundNode, LiveProxies};
+use super::pod::{
+    ActiveProfileIndex, build_volume_pod, parse_active_profile_index, parse_profile_pod,
+    parse_props_pod,
+};
+use super::state::{BoundDevice, BoundNode, LiveProxies};
 use crate::TARGET_OBJECT_METADATA_KEY;
-use crate::model::{GraphSnapshot, NodeId};
+use crate::model::{GraphSnapshot, NodeId, PwDevice};
 
 pub(super) fn bind_default_metadata(
     registry: &RegistryRc,
@@ -177,6 +181,10 @@ pub(super) fn bind_settings_metadata(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "binds PipeWire audio node params and bidirectional sink volume mirroring"
+)]
 pub(super) fn bind_audio_node(
     registry: &RegistryRc,
     global: &GlobalObject<&DictRef>,
@@ -319,6 +327,83 @@ pub(super) fn bind_audio_node(
         node_id,
         BoundNode {
             node,
+            _listener: listener,
+        },
+    );
+}
+
+pub(super) fn bind_audio_device(
+    registry: &RegistryRc,
+    global: &GlobalObject<&DictRef>,
+    props: &DictRef,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+) {
+    let device_id = NodeId(global.id);
+    if proxies.borrow().bound_devices.contains_key(&device_id) {
+        return;
+    }
+    let Ok(device) = registry.bind::<Device, _>(global) else {
+        return;
+    };
+    let name = props
+        .get("device.name")
+        .map_or_else(|| format!("device-{}", global.id), ToOwned::to_owned);
+    let description = props
+        .get("device.description")
+        .or_else(|| props.get("device.nick"))
+        .map_or_else(|| name.clone(), ToOwned::to_owned);
+
+    if let Ok(mut guard) = graph.write() {
+        guard.devices.retain(|d| d.id != device_id);
+        guard.devices.push(PwDevice {
+            id: device_id,
+            name,
+            description,
+            active_profile_index: None,
+            profiles: Vec::new(),
+        });
+    }
+
+    let graph_param = Arc::clone(graph);
+    let proxies_param = Rc::clone(proxies);
+    let listener = device
+        .add_listener_local()
+        .param(move |_seq, param_id, index, _next, pod| {
+            let Some(pod) = pod else {
+                return;
+            };
+            if let Ok(mut guard) = graph_param.write()
+                && let Some(dev) = guard.devices.iter_mut().find(|d| d.id == device_id)
+            {
+                if param_id == ParamType::Profile {
+                    if let Some(active) = parse_active_profile_index(pod) {
+                        dev.active_profile_index = match active {
+                            ActiveProfileIndex::None => None,
+                            ActiveProfileIndex::Index(idx) => Some(idx),
+                        };
+                    }
+                } else if param_id == ParamType::EnumProfile
+                    && let Some(profile) = parse_profile_pod(pod)
+                {
+                    if index == 0 {
+                        dev.profiles.clear();
+                    }
+                    dev.profiles.retain(|p| p.index != profile.index);
+                    dev.profiles.push(profile);
+                    dev.profiles.sort_by_key(|p| p.index);
+                }
+            }
+            proxies_param.borrow().notify_graph_changed();
+        })
+        .register();
+    device.subscribe_params(&[ParamType::EnumProfile, ParamType::Profile]);
+    device.enum_params(0, Some(ParamType::EnumProfile), 0, u32::MAX);
+    device.enum_params(0, Some(ParamType::Profile), 0, u32::MAX);
+    proxies.borrow_mut().bound_devices.insert(
+        device_id,
+        BoundDevice {
+            device,
             _listener: listener,
         },
     );

@@ -191,6 +191,7 @@ mod tests {
             nodes,
             ports,
             links,
+            devices: Vec::new(),
         }
     }
 

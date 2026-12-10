@@ -20,12 +20,13 @@ pub use jsonrpc::{
 };
 pub use methods::{
     AcquireProfileLeaseParams, AddEffectParams, AddMidiBindingParams, AddPatchbayRuleParams,
-    AddRuleParams, AppStreamInfo, AssignAppParams, AudioStatus, BatchOperation, BatchParams,
-    ChainPresetNameParams, ChainPresetSummary, CreateProfileParams, CreateVirtualParams,
-    DEFAULT_PROFILE_LEASE_TTL_SECS, DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS,
-    DaemonSnapshot, DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams,
-    DspEffectParams, DspPluginFormat, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest,
-    DspSlot, EasyEffectsAutoloadInfo, EasyEffectsDirection, EasyEffectsDiscoveryResult,
+    AddRuleParams, AppStreamInfo, AssignAppParams, AudioDeviceProfilesInfo, AudioStatus,
+    BatchOperation, BatchParams, CardProfileInfo, ChainPresetNameParams, ChainPresetSummary,
+    CreateProfileParams, CreateVirtualParams, DEFAULT_PROFILE_LEASE_TTL_SECS,
+    DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS, DaemonSnapshot,
+    DeleteVirtualParams, DeviceBindingInfo, DiscoverEasyEffectsParams, DspEffectParams,
+    DspPluginFormat, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
+    EasyEffectsAutoloadInfo, EasyEffectsDirection, EasyEffectsDiscoveryResult,
     EasyEffectsPresetInfo, EqBand, EqChannel, EqFilterKind, EventNotification, GlobalSettings,
     HelloParams, HelloResult, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
     ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo, LinkParams, ListNodesParams,
@@ -43,12 +44,12 @@ pub use methods::{
     ReorderEffectsParams, RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams,
     ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo,
     ServiceLeaseParams, SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
-    SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams,
-    SetSendParams, SettingsExportResult, SettingsImportMode, SettingsImportParams,
-    SettingsImportResult, SkippedEasyEffectsPluginInfo, StartMidiLearnParams, StreamDirection,
-    SubscribeParams, TargetNodeParams, TestSignalKind, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
-    VirtualNodeInfo,
+    SetDeviceProfileParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
+    SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportMode,
+    SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo, StartMidiLearnParams,
+    StreamDirection, SubscribeParams, TargetNodeParams, TestSignalKind, ToggleTargetParams,
+    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams,
+    UpdateVirtualParams, VirtualNodeInfo,
 };
 pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema};
 pub use telemetry::{

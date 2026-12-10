@@ -132,6 +132,46 @@
         ],
         "type": "object"
       },
+      "AudioDeviceProfilesInfo": {
+        "description": "Hardware audio card (`Audio/Device`) and its selectable PipeWire profiles.",
+        "properties": {
+          "active_profile_index": {
+            "description": "Currently active profile index, if known.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "Human-readable device description.",
+            "type": "string"
+          },
+          "device_id": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "PipeWire global object ID of the audio device."
+          },
+          "name": {
+            "description": "Stable `device.name` (e.g. `\"alsa_card.pci-0000_00_1f.3\"`).",
+            "type": "string"
+          },
+          "profiles": {
+            "default": [],
+            "description": "Available hardware profiles on this device.",
+            "items": {
+              "$ref": "#/components/schemas/CardProfileInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "device_id",
+          "name",
+          "description"
+        ],
+        "type": "object"
+      },
       "AudioStatus": {
         "description": "Live audio engine health returned by `system.status`.",
         "properties": {
@@ -204,6 +244,36 @@
         },
         "required": [
           "method"
+        ],
+        "type": "object"
+      },
+      "CardProfileInfo": {
+        "description": "One selectable hardware card profile reported by PipeWire (`SPA_PARAM_EnumProfile`).",
+        "properties": {
+          "available": {
+            "description": "Whether PipeWire reports this profile as available.",
+            "type": "boolean"
+          },
+          "description": {
+            "description": "Human-readable profile description.",
+            "type": "string"
+          },
+          "index": {
+            "description": "PipeWire profile index passed to `devices.profiles.set`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Stable profile name (e.g. `\"output:analog-stereo\"`, `\"pro-audio\"`, `\"off\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "index",
+          "name",
+          "description",
+          "available"
         ],
         "type": "object"
       },
@@ -6897,6 +6967,63 @@
         }
       },
       "summary": "Remove a persistent hardware device binding by alias and reconcile sends and device DSP.",
+      "tags": [
+        {
+          "name": "devices"
+        }
+      ]
+    },
+    {
+      "name": "devices.profiles.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AudioDeviceProfilesInfo"
+          },
+          "title": "Array_of_AudioDeviceProfilesInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List PipeWire hardware audio devices (cards) and their selectable card profiles.",
+      "tags": [
+        {
+          "name": "devices"
+        }
+      ]
+    },
+    {
+      "name": "devices.profiles.set",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "PipeWire global object ID of the target audio device.",
+          "name": "device_id",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
+          }
+        },
+        {
+          "description": "Profile index to activate.",
+          "name": "profile_index",
+          "required": true,
+          "schema": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Switch a PipeWire hardware audio device to a different card profile index (thin pass-through to SPA_PARAM_Profile).",
       "tags": [
         {
           "name": "devices"

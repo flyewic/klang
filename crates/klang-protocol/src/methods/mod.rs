@@ -23,7 +23,10 @@ pub use config::{
     UpdateGlobalSettingsParams,
 };
 
-pub use devices::{DeviceBindingInfo, RemoveDeviceBindingParams, SetDeviceBindingParams};
+pub use devices::{
+    AudioDeviceProfilesInfo, CardProfileInfo, DeviceBindingInfo, RemoveDeviceBindingParams,
+    SetDeviceBindingParams, SetDeviceProfileParams,
+};
 pub use dsp::{
     AddEffectParams, ChainPresetNameParams, ChainPresetSummary, DspEffectParams, DspPluginFormat,
     DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot, EqBand, EqChannel,
@@ -288,6 +291,10 @@ pub mod method {
     pub const DEVICES_SET: &str = "devices.set";
     /// `devices.remove`
     pub const DEVICES_REMOVE: &str = "devices.remove";
+    /// `devices.profiles.list`
+    pub const DEVICES_PROFILES_LIST: &str = "devices.profiles.list";
+    /// `devices.profiles.set`
+    pub const DEVICES_PROFILES_SET: &str = "devices.profiles.set";
 }
 
 #[cfg(test)]
