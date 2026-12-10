@@ -26,7 +26,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use self::router::{
-    MidiDispatch, MidiRouter, available_presets, build_preset, validate_action, validate_binding,
+    MidiDispatch, MidiRouter, available_presets, build_preset, push_coalesced_dispatch,
+    validate_action, validate_binding,
 };
 use self::transport::{
     MidiTransportCommand, MidiTransportEvent, MidiTransportHandle, PortFilter, RawMidiPort,
@@ -35,8 +36,8 @@ use self::transport::{
 
 /// Idle timeout before the ADC jitter deadband re-engages on continuous controls.
 const IDLE_DEADBAND_TIMEOUT: Duration = Duration::from_millis(500);
-/// Minimum interval between throttled `EventTopic::Midi` live-monitor broadcasts.
-const MIDI_MONITOR_THROTTLE: Duration = Duration::from_millis(40);
+/// Minimum interval between throttled `EventTopic::Midi` live-monitor broadcasts (~60 Hz).
+const MIDI_MONITOR_THROTTLE: Duration = Duration::from_millis(16);
 /// Delay before retrying connection / service registration after `klangd` disconnects.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
@@ -176,6 +177,7 @@ async fn run_midi_service_inner(
             .subscribe(vec![
                 EventTopic::Mixer,
                 EventTopic::Virtual,
+                EventTopic::Dsp,
                 EventTopic::Graph,
                 EventTopic::Profile,
                 EventTopic::History,
@@ -255,61 +257,54 @@ async fn run_connected_loop(
                 }
             }
 
-            Some(ev) = transport_rx.recv() => {
-                match ev {
-                    MidiTransportEvent::PortsChanged(ports) => {
-                        state.discovered_ports = ports;
-                        monitor_dirty = false;
-                        if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "ports_changed" })).await {
-                            debug!(error = %err, "failed to publish midi ports_changed event");
-                        }
-                    }
-                    MidiTransportEvent::Message { port_id, port_name, message } => {
-                        let result = state.router.handle_message(&port_id, &port_name, message);
-                        state.last_input = Some(result.summary);
-                        if !result.suppressed_jitter {
-                            last_continuous_at = Some(Instant::now());
-                            monitor_dirty = true;
-                        }
-                        if result.learned {
-                            if let Err(err) = state.persist_config() {
-                                warn!(error = %err, "failed to persist learned MIDI binding");
-                            }
+            Some(first_ev) = transport_rx.recv() => {
+                let mut batch = vec![first_ev];
+                while let Ok(next_ev) = transport_rx.try_recv() {
+                    batch.push(next_ev);
+                }
+                let mut dispatches = Vec::new();
+                for ev in batch {
+                    match ev {
+                        MidiTransportEvent::PortsChanged(ports) => {
+                            state.discovered_ports = ports;
                             monitor_dirty = false;
-                            if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "learned" })).await {
-                                debug!(error = %err, "failed to publish midi learned event");
+                            if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "ports_changed" })).await {
+                                debug!(error = %err, "failed to publish midi ports_changed event");
                             }
                         }
-                        for dispatch in result.dispatches {
-                            state.dispatch_action(client, dispatch).await;
+                        MidiTransportEvent::Message { port_id, port_name, message } => {
+                            let result = state.router.handle_message(&port_id, &port_name, message);
+                            state.last_input = Some(result.summary);
+                            if !result.suppressed_jitter {
+                                last_continuous_at = Some(Instant::now());
+                                monitor_dirty = true;
+                            }
+                            if result.learned {
+                                if let Err(err) = state.persist_config() {
+                                    warn!(error = %err, "failed to persist learned MIDI binding");
+                                }
+                                monitor_dirty = false;
+                                if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "learned" })).await {
+                                    debug!(error = %err, "failed to publish midi learned event");
+                                }
+                            }
+                            for dispatch in result.dispatches {
+                                push_coalesced_dispatch(&mut dispatches, dispatch);
+                            }
                         }
                     }
+                }
+                for dispatch in dispatches {
+                    state.dispatch_action(client, dispatch).await;
                 }
             }
 
             ev = events.recv() => {
-                match ev {
-                    Ok(notif) => {
-                        if notif.source == ClientSource::Control {
-                            continue;
-                        }
-                        if matches!(
-                            notif.topic,
-                            EventTopic::Mixer
-                                | EventTopic::Virtual
-                                | EventTopic::Dsp
-                                | EventTopic::Graph
-                                | EventTopic::Profile
-                                | EventTopic::History
-                        ) {
-                            state.sync_software_state(client).await;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        debug!(skipped, "MIDI service lagged behind klangd events; resyncing pickup state");
-                        state.sync_software_state(client).await;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return false,
+                let Some(need_sync) = drain_resync_events(ev, events) else {
+                    return false;
+                };
+                if need_sync {
+                    state.sync_software_state(client).await;
                 }
             }
 
@@ -330,6 +325,52 @@ async fn run_connected_loop(
             }
         }
     }
+}
+
+/// Drains `first` plus everything already queued on `events`, returning whether any of them
+/// calls for a pickup resync, or `None` once the event stream closed.
+fn drain_resync_events(
+    first: Result<EventNotification, broadcast::error::RecvError>,
+    events: &mut broadcast::Receiver<EventNotification>,
+) -> Option<bool> {
+    let mut need_sync = match first {
+        Ok(notif) => should_resync_for_event(&notif),
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            debug!(
+                skipped,
+                "MIDI service lagged behind klangd events; resyncing pickup state"
+            );
+            true
+        }
+        Err(broadcast::error::RecvError::Closed) => return None,
+    };
+    loop {
+        match events.try_recv() {
+            Ok(notif) => need_sync |= should_resync_for_event(&notif),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                debug!(
+                    skipped,
+                    "MIDI service lagged behind klangd events; resyncing pickup state"
+                );
+                need_sync = true;
+            }
+            Err(broadcast::error::TryRecvError::Empty) => return Some(need_sync),
+            Err(broadcast::error::TryRecvError::Closed) => return None,
+        }
+    }
+}
+
+fn should_resync_for_event(notif: &EventNotification) -> bool {
+    notif.source != ClientSource::Control
+        && matches!(
+            notif.topic,
+            EventTopic::Mixer
+                | EventTopic::Virtual
+                | EventTopic::Dsp
+                | EventTopic::Graph
+                | EventTopic::Profile
+                | EventTopic::History
+        )
 }
 
 struct MidiServiceState {
