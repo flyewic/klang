@@ -36,10 +36,10 @@ impl KlangEngine {
                 "virtual node label must not be empty",
             ));
         }
-        if p.channels == 0 || p.channels > 2 {
+        if p.channels == 0 || p.channels > 8 {
             return Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
-                format!("unsupported channel count {}; expected 1 or 2", p.channels),
+                format!("unsupported channel count {}; expected 1..=8", p.channels),
             ));
         }
         if self.state.virtual_nodes.iter().any(|n| n.id == p.id) {

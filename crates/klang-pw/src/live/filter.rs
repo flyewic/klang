@@ -39,7 +39,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::AudioProcessor;
 use crate::MANAGED_PROPERTY;
-use crate::model::{MONO_CHANNELS, NodeId, STEREO_CHANNELS, VirtualNodeSpec};
+use crate::model::{NodeId, VirtualNodeSpec, channel_labels};
 
 /// A processor handed to (or returned from) the real-time thread; `None` detaches.
 type Slot = Option<Box<dyn AudioProcessor>>;
@@ -187,11 +187,7 @@ impl LiveFilter {
         on_ready: Box<dyn FnOnce(NodeId)>,
         on_error: Box<dyn FnOnce(String)>,
     ) -> Result<Self, String> {
-        let labels: &[&str] = if spec.channels == 1 {
-            MONO_CHANNELS
-        } else {
-            STEREO_CHANNELS
-        };
+        let labels = channel_labels(spec.channels);
         let node_name = insert_node_name(spec);
         let description = format!("{} (DSP)", spec.description);
         let name = CString::new(node_name.as_str())

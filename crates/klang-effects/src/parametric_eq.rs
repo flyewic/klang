@@ -231,11 +231,16 @@ impl AudioEffect for ParametricEqEffect {
         if buffer.is_empty() {
             return;
         }
-        // Pass 1: sanitize inputs and apply smoothed preamp trim.
-        for (left, right) in buffer.iter_frames_mut() {
+        // Pass 1: sanitize inputs and apply smoothed preamp trim across all channels.
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        for frame_idx in 0..frames {
             let preamp = self.preamp_smoother.next_sample();
-            *left = sanitize_sample(*left) * preamp;
-            *right = sanitize_sample(*right) * preamp;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample = sanitize_sample(*sample) * preamp;
+                }
+            }
         }
 
         // Pass 2: outer-band / inner-frame keeps each biquad's state in registers.
@@ -247,20 +252,26 @@ impl AudioEffect for ParametricEqEffect {
             }
             match cfg.channel {
                 EqChannelTarget::Both => {
-                    for (left, right) in buffer.iter_frames_mut() {
-                        filter.process_stereo(left, right);
+                    for (ch_idx, ch) in chans
+                        .iter_mut()
+                        .take(klang_dsp::MAX_AUDIO_CHANNELS)
+                        .enumerate()
+                    {
+                        for sample in ch.iter_mut().take(frames) {
+                            filter.process_channel(ch_idx, sample);
+                        }
                     }
                 }
                 EqChannelTarget::Left => {
-                    if let Some(left_ch) = buffer.channel_mut(0) {
-                        for sample in left_ch {
+                    if let Some(left_ch) = chans.first_mut() {
+                        for sample in left_ch.iter_mut().take(frames) {
                             filter.process_left(sample);
                         }
                     }
                 }
                 EqChannelTarget::Right => {
-                    if let Some(right_ch) = buffer.channel_mut(1) {
-                        for sample in right_ch {
+                    if let Some(right_ch) = chans.get_mut(1) {
+                        for sample in right_ch.iter_mut().take(frames) {
                             filter.process_right(sample);
                         }
                     }

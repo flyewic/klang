@@ -284,7 +284,8 @@ fn render_chain_tabs(
                         | DspEffectParams::Loudness { .. }
                         | DspEffectParams::MultibandCompressor { .. }
                         | DspEffectParams::Convolver { .. }
-                        | DspEffectParams::SidechainDucker { .. } => title.to_owned(),
+                        | DspEffectParams::SidechainDucker { .. }
+                        | DspEffectParams::Crossover { .. } => title.to_owned(),
                         DspEffectParams::External {
                             plugin_id, format, ..
                         } => state.plugins.display_name(*format, plugin_id),
@@ -553,7 +554,7 @@ pub(crate) fn add_effect_items(
     clippy::too_many_lines,
     reason = "declarative catalog of all built-in DSP effect presets"
 )]
-pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 13] {
+pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 14] {
     let band = |kind, freq_hz| EqBand {
         enabled: true,
         kind,
@@ -678,6 +679,15 @@ pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 13] {
                 reduction_db: db(-12.0),
                 attack_ms: 10.0,
                 release_ms: 250.0,
+            },
+        ),
+        (
+            "2-way crossover",
+            DspEffectParams::Crossover {
+                crossover_hz: 120.0,
+                low_gain_db: Decibels::ZERO,
+                high_gain_db: Decibels::ZERO,
+                invert_high: false,
             },
         ),
     ]
@@ -1120,6 +1130,7 @@ pub(crate) const fn effect_title(effect: &DspEffectParams) -> &'static str {
         DspEffectParams::MultibandCompressor { .. } => "Multiband",
         DspEffectParams::Convolver { .. } => "Convolver",
         DspEffectParams::SidechainDucker { .. } => "Ducker",
+        DspEffectParams::Crossover { .. } => "Crossover",
         DspEffectParams::External { .. } => "Plugin",
     }
 }
@@ -1934,6 +1945,59 @@ fn render_effect_editor(
                         reduction_db: db((red * 2.0).round() / 2.0),
                         attack_ms: atk.round(),
                         release_ms: rel.round(),
+                    });
+                }
+            }
+            DspEffectParams::Crossover {
+                crossover_hz,
+                low_gain_db,
+                high_gain_db,
+                invert_high,
+            } => {
+                let mut xo = *crossover_hz;
+                let mut lo = low_gain_db.get();
+                let mut hi = high_gain_db.get();
+                let mut inv = *invert_high;
+                ui.column().fill().gap(8).children(|ui| {
+                    param_row(
+                        ui,
+                        theme,
+                        vec![
+                            Param {
+                                name: "Freq",
+                                value: &mut xo,
+                                min: 40.0,
+                                max: 16_000.0,
+                                readout: format!("{crossover_hz:.0} Hz"),
+                            },
+                            Param {
+                                name: "Low",
+                                value: &mut lo,
+                                min: -24.0,
+                                max: 12.0,
+                                readout: format!("{:+.1} dB", low_gain_db.get()),
+                            },
+                            Param {
+                                name: "High",
+                                value: &mut hi,
+                                min: -24.0,
+                                max: 12.0,
+                                readout: format!("{:+.1} dB", high_gain_db.get()),
+                            },
+                        ],
+                    );
+                    drop(ui.checkbox(&mut inv, "Invert high band"));
+                });
+                if changed(xo, *crossover_hz, 2.0)
+                    || changed(lo, low_gain_db.get(), 0.25)
+                    || changed(hi, high_gain_db.get(), 0.25)
+                    || inv != *invert_high
+                {
+                    updated = Some(DspEffectParams::Crossover {
+                        crossover_hz: xo.round(),
+                        low_gain_db: db((lo * 2.0).round() / 2.0),
+                        high_gain_db: db((hi * 2.0).round() / 2.0),
+                        invert_high: inv,
                     });
                 }
             }

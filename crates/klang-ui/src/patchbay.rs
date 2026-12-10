@@ -272,6 +272,7 @@ fn effect_detail(effect: &DspEffectParams) -> String {
         DspEffectParams::SidechainDucker { reduction_db, .. } => {
             format!("{:+.0} dB", reduction_db.get())
         }
+        DspEffectParams::Crossover { crossover_hz, .. } => format!("{crossover_hz:.0} Hz"),
         DspEffectParams::External {
             format, parameters, ..
         } => match parameters.len() {
@@ -689,7 +690,8 @@ fn add_chain(
                 | DspEffectParams::Loudness { .. }
                 | DspEffectParams::MultibandCompressor { .. }
                 | DspEffectParams::Convolver { .. }
-                | DspEffectParams::SidechainDucker { .. }) => effect_title(other).to_owned(),
+                | DspEffectParams::SidechainDucker { .. }
+                | DspEffectParams::Crossover { .. }) => effect_title(other).to_owned(),
             },
             kind_label: "",
             color,

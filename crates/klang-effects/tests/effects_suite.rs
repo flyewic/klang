@@ -15,8 +15,8 @@ mod tests {
         SidechainEnvelopeBus, db_to_linear,
     };
     use klang_effects::{
-        CompressorEffect, ConvolverEffect, CrossfeedEffect, DeEsserEffect, EffectRegistry,
-        EqBandConfig, EqChannelTarget, GainEffect, LimiterEffect, LoudnessEffect,
+        CompressorEffect, ConvolverEffect, CrossfeedEffect, CrossoverEffect, DeEsserEffect,
+        EffectRegistry, EqBandConfig, EqChannelTarget, GainEffect, LimiterEffect, LoudnessEffect,
         MultibandCompressorEffect, NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect,
         SidechainDuckerEffect, SignalGeneratorEffect, SignalKind, StereoToolsEffect,
     };
@@ -38,7 +38,7 @@ mod tests {
     fn registry_contains_all_builtin_effects_and_passes_contract() {
         let reg = EffectRegistry::with_builtins();
         let ids: Vec<&str> = reg.descriptors().into_iter().map(|d| d.id).collect();
-        assert_eq!(ids.len(), 14);
+        assert_eq!(ids.len(), 15);
         for id in ids {
             let mut effect = reg.create(id).expect("registered effect must instantiate");
             let desc = effect.descriptor();
@@ -495,6 +495,49 @@ mod tests {
             ducker.gain_reduction_db() > -0.5,
             "stale key bus must release ducking, got {} dB",
             ducker.gain_reduction_db()
+        );
+    }
+
+    #[test]
+    fn crossover_splits_low_and_high_bands_across_four_channels() {
+        let mut xo = CrossoverEffect::new(500.0, 0.0, 0.0, false);
+        xo.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+
+        let mut ch0 = [0.0_f32; 256];
+        let mut ch1 = [0.0_f32; 256];
+        let mut ch2 = [0.0_f32; 256];
+        let mut ch3 = [0.0_f32; 256];
+
+        // Feed 100 Hz (well below 500 Hz crossover): should emerge on ch0/ch1, attenuated on ch2/ch3.
+        for blk in 0..10 {
+            fill_sine(&mut ch0, 100.0, 0.5, blk * 256);
+            ch1.copy_from_slice(&ch0);
+            ch2.fill(0.0);
+            ch3.fill(0.0);
+            let mut chans = [&mut ch0[..], &mut ch1[..], &mut ch2[..], &mut ch3[..]];
+            xo.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(
+            rms(&ch0) > rms(&ch2) * 10.0,
+            "100 Hz should stay on low channels (lo={}, hi={})",
+            rms(&ch0),
+            rms(&ch2)
+        );
+
+        // Feed 4000 Hz (well above 500 Hz crossover): should emerge on ch2/ch3, attenuated on ch0/ch1.
+        for blk in 0..10 {
+            fill_sine(&mut ch0, 4_000.0, 0.5, blk * 256);
+            ch1.copy_from_slice(&ch0);
+            ch2.fill(0.0);
+            ch3.fill(0.0);
+            let mut chans = [&mut ch0[..], &mut ch1[..], &mut ch2[..], &mut ch3[..]];
+            xo.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(
+            rms(&ch2) > rms(&ch0) * 10.0,
+            "4 kHz should route to high channels (lo={}, hi={})",
+            rms(&ch0),
+            rms(&ch2)
         );
     }
 }

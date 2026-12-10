@@ -9,6 +9,8 @@ pub mod compressor;
 pub mod convolver;
 #[cfg(feature = "crossfeed")]
 pub mod crossfeed;
+#[cfg(feature = "crossover")]
+pub mod crossover;
 #[cfg(feature = "de-esser")]
 pub mod de_esser;
 #[cfg(feature = "gain")]
@@ -39,6 +41,8 @@ pub use compressor::CompressorEffect;
 pub use convolver::ConvolverEffect;
 #[cfg(feature = "crossfeed")]
 pub use crossfeed::CrossfeedEffect;
+#[cfg(feature = "crossover")]
+pub use crossover::CrossoverEffect;
 #[cfg(feature = "de-esser")]
 pub use de_esser::DeEsserEffect;
 #[cfg(feature = "gain")]

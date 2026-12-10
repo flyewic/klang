@@ -168,10 +168,18 @@ impl AudioEffect for NoiseGateEffect {
         let mut gain_db = self.gain_db;
         let mut hold_rem = self.hold_remaining;
 
-        for (left, right) in buffer.iter_frames_mut() {
-            let l = sanitize_sample(*left);
-            let r = sanitize_sample(*right);
-            let env_lin = detector.process_sample(l.abs().max(r.abs()));
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        for frame_idx in 0..frames {
+            let mut peak = 0.0_f32;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    let s = sanitize_sample(*sample);
+                    *sample = s;
+                    peak = peak.max(s.abs());
+                }
+            }
+            let env_lin = detector.process_sample(peak);
 
             let level_db = linear_to_db(env_lin);
             let target_db = if level_db >= thresh {
@@ -191,8 +199,11 @@ impl AudioEffect for NoiseGateEffect {
             } else {
                 1.0
             };
-            *left = l * lin;
-            *right = r * lin;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample *= lin;
+                }
+            }
         }
 
         detector.flush_denormals();

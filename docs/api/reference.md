@@ -1551,6 +1551,19 @@ Cross-node sidechain ducker attenuated by another node's post-chain envelope.
 | `threshold_db` | [`Decibels`](#type-decibels) | yes | Trigger threshold in dBFS (`-60.0..=0.0`). |
 | `type` | `"sidechain_ducker"` | yes |  |
 
+#### Variant `crossover`
+
+Linkwitz-Riley 4th-order (LR4, 24 dB/oct) 2-way active crossover (splits ch 0..2 into
+low ch 0..2 and high ch 2..4 on 4..=8 channel nodes; re-sums with trims on stereo nodes).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `crossover_hz` | `float` | yes | Crossover frequency in Hz (`40.0..=16000.0`). |
+| `high_gain_db` | [`Decibels`](#type-decibels) | yes | High-band output gain in dB (`-24.0..=12.0`). |
+| `invert_high` | `boolean` | no | Invert high-band polarity. |
+| `low_gain_db` | [`Decibels`](#type-decibels) | yes | Low-band output gain in dB (`-24.0..=12.0`). |
+| `type` | `"crossover"` | yes |  |
+
 #### Variant `external`
 
 Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.

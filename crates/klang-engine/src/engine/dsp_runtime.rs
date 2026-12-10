@@ -9,10 +9,10 @@ use klang_dsp::{
     ExternalPluginState, InitialNodeGain, ParamKey, SidechainEnvelopeBus, dsp_node_channel,
 };
 use klang_effects::{
-    CompressorEffect, ConvolverEffect, CrossfeedEffect, DeEsserEffect, EqBandConfig,
-    EqChannelTarget, LimiterEffect, LoudnessEffect, MultibandCompressorEffect, NoiseGateEffect,
-    NoiseSuppressionEffect, ParametricEqEffect, SidechainDuckerEffect, SignalGeneratorEffect,
-    SignalKind, StereoToolsEffect,
+    CompressorEffect, ConvolverEffect, CrossfeedEffect, CrossoverEffect, DeEsserEffect,
+    EqBandConfig, EqChannelTarget, LimiterEffect, LoudnessEffect, MultibandCompressorEffect,
+    NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect, SidechainDuckerEffect,
+    SignalGeneratorEffect, SignalKind, StereoToolsEffect,
 };
 use klang_protocol::{
     Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, NodeId, TestSignalKind,
@@ -531,6 +531,31 @@ fn plan_slot_param_updates(
             push_param_if_changed(cmds, slot_index, "release_ms", *old_rel, *new_rel)
         }
         (
+            DspEffectParams::Crossover {
+                crossover_hz: old_freq,
+                low_gain_db: old_lo,
+                high_gain_db: old_hi,
+                invert_high: old_inv,
+            },
+            DspEffectParams::Crossover {
+                crossover_hz: new_freq,
+                low_gain_db: new_lo,
+                high_gain_db: new_hi,
+                invert_high: new_inv,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "crossover_hz", *old_freq, *new_freq)?;
+            push_param_if_changed(cmds, slot_index, "low_gain_db", old_lo.get(), new_lo.get())?;
+            push_param_if_changed(cmds, slot_index, "high_gain_db", old_hi.get(), new_hi.get())?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "invert_high",
+                if *old_inv { 1.0 } else { 0.0 },
+                if *new_inv { 1.0 } else { 0.0 },
+            )
+        }
+        (
             DspEffectParams::External {
                 plugin_id: old_id,
                 format: old_fmt,
@@ -769,6 +794,17 @@ fn instantiate_effect(
             reduction_db.get(),
             *attack_ms,
             *release_ms,
+        )),
+        DspEffectParams::Crossover {
+            crossover_hz,
+            low_gain_db,
+            high_gain_db,
+            invert_high,
+        } => Box::new(CrossoverEffect::new(
+            *crossover_hz,
+            low_gain_db.get(),
+            high_gain_db.get(),
+            *invert_high,
         )),
         DspEffectParams::External {
             plugin_id,

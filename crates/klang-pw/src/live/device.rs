@@ -141,9 +141,9 @@ impl LivePipeWire {
             .iter()
             .filter(|p| p.node_id == device && p.direction == side)
             .count();
-        let Ok(channels @ 1..=2) = u16::try_from(channels) else {
+        let Ok(channels @ 1..=8) = u16::try_from(channels) else {
             return Err(PwError::InvalidSpec(format!(
-                "device FX supports mono and stereo devices; {} has {channels} channels",
+                "device FX supports 1..=8 channel devices; {} has {channels} channels",
                 node.name
             )));
         };

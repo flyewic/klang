@@ -160,15 +160,23 @@ impl AudioEffect for DeEsserEffect {
         let mut env = self.envelope;
         let mut min_gr = 0.0_f32;
 
-        for (left, right) in buffer.iter_frames_mut() {
-            let l = sanitize_sample(*left);
-            let r = sanitize_sample(*right);
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        let ch_count = chans.len().min(klang_dsp::MAX_AUDIO_CHANNELS);
 
-            // Stereo sidechain detection prevents out-of-phase stereo sibilance cancellation.
-            let mut sib_l = l;
-            let mut sib_r = r;
-            self.detector_bp.process_stereo(&mut sib_l, &mut sib_r);
-            let env_lin = env.process_sample(sib_l.abs().max(sib_r.abs()));
+        for frame_idx in 0..frames {
+            let mut sib_peak = 0.0_f32;
+            let mut raw = [0.0_f32; klang_dsp::MAX_AUDIO_CHANNELS];
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                let s = ch.get(frame_idx).copied().map_or(0.0, sanitize_sample);
+                if let Some(slot) = raw.get_mut(ch_idx) {
+                    *slot = s;
+                }
+                let mut sib = s;
+                self.detector_bp.process_channel(ch_idx, &mut sib);
+                sib_peak = sib_peak.max(sib.abs());
+            }
+            let env_lin = env.process_sample(sib_peak);
 
             let gr_db = if env_lin > 1e-6 {
                 let sib_db = linear_to_db(env_lin);
@@ -184,21 +192,22 @@ impl AudioEffect for DeEsserEffect {
                 min_gr = gr_db;
             }
 
-            let mut lo_l = l;
-            let mut lo_r = r;
-            self.split_lp.process_stereo(&mut lo_l, &mut lo_r);
-
-            let mut hi_l = l;
-            let mut hi_r = r;
-            self.split_hp.process_stereo(&mut hi_l, &mut hi_r);
-
             let hi_gain = if gr_db < -1e-4 {
                 db_to_linear(gr_db)
             } else {
                 1.0
             };
-            *left = lo_l - hi_l * hi_gain;
-            *right = lo_r - hi_r * hi_gain;
+
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                let base = raw.get(ch_idx).copied().unwrap_or(0.0);
+                let mut lo = base;
+                self.split_lp.process_channel(ch_idx, &mut lo);
+                let mut hi = base;
+                self.split_hp.process_channel(ch_idx, &mut hi);
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample = lo - hi * hi_gain;
+                }
+            }
         }
 
         env.flush_denormals();

@@ -4,6 +4,23 @@ use std::fmt;
 
 use crate::error::{PwError, Result};
 
+/// Maximum supported audio channel count for virtual nodes and device FX (7.1 / 4-way stereo).
+pub(crate) const MAX_CHANNELS: u16 = 8;
+
+/// Standard PipeWire `audio.position` labels for 1..=8 channel nodes.
+pub(crate) fn channel_labels(channels: u16) -> &'static [&'static str] {
+    match channels {
+        1 => &["MONO"],
+        2 => &["FL", "FR"],
+        3 => &["FL", "FR", "FC"],
+        4 => &["FL", "FR", "RL", "RR"],
+        5 => &["FL", "FR", "FC", "RL", "RR"],
+        6 => &["FL", "FR", "FC", "LFE", "RL", "RR"],
+        7 => &["FL", "FR", "FC", "LFE", "SL", "SR", "RC"],
+        _ => &["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"],
+    }
+}
+
 /// Canonical mono channel label list.
 pub(crate) const MONO_CHANNELS: &[&str] = &["MONO"];
 
@@ -104,7 +121,7 @@ pub struct VirtualNodeSpec {
 }
 
 impl VirtualNodeSpec {
-    /// Validates that `node_name` is non-empty and `channels` is `1` (mono) or `2` (stereo).
+    /// Validates that `node_name` is non-empty and `channels` is in `1..=8`.
     ///
     /// # Errors
     /// Returns [`PwError::InvalidSpec`] if the specification is invalid.
@@ -114,9 +131,9 @@ impl VirtualNodeSpec {
                 "node_name must not be empty".to_owned(),
             ));
         }
-        if self.channels == 0 || self.channels > 2 {
+        if self.channels == 0 || self.channels > MAX_CHANNELS {
             return Err(PwError::InvalidSpec(format!(
-                "unsupported channel count {}; expected 1 or 2",
+                "unsupported channel count {}; expected 1..={MAX_CHANNELS}",
                 self.channels
             )));
         }

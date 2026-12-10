@@ -118,8 +118,7 @@ pub struct LimiterEffect {
     sample_rate_hz: f32,
     attack_coeff: f32,
     release_coeff: f32,
-    delay_l: Vec<f32>,
-    delay_r: Vec<f32>,
+    delays: [Vec<f32>; klang_dsp::MAX_AUDIO_CHANNELS],
     peak_window: SlidingWindowMax,
     delay_pos: usize,
     gain: f32,
@@ -144,8 +143,7 @@ impl LimiterEffect {
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             attack_coeff: 0.9,
             release_coeff: 0.999,
-            delay_l: Vec::new(),
-            delay_r: Vec::new(),
+            delays: std::array::from_fn(|_| Vec::new()),
             peak_window: SlidingWindowMax::default(),
             delay_pos: 0,
             gain: 1.0,
@@ -178,15 +176,17 @@ impl AudioEffect for LimiterEffect {
         let lookahead = ((LOOKAHEAD_MS * 0.001) * self.sample_rate_hz)
             .round()
             .max(1.0) as usize;
-        self.delay_l.resize(lookahead, 0.0);
-        self.delay_r.resize(lookahead, 0.0);
+        for delay in &mut self.delays {
+            delay.resize(lookahead, 0.0);
+        }
         self.peak_window.resize(lookahead);
         self.reset();
     }
 
     fn reset(&mut self) {
-        self.delay_l.fill(0.0);
-        self.delay_r.fill(0.0);
+        for delay in &mut self.delays {
+            delay.fill(0.0);
+        }
         self.peak_window.reset();
         self.delay_pos = 0;
         self.gain = 1.0;
@@ -197,7 +197,7 @@ impl AudioEffect for LimiterEffect {
         if buffer.is_empty() {
             return;
         }
-        let delay_len = self.delay_l.len().min(self.delay_r.len());
+        let delay_len = self.delays[0].len();
         let ceiling = self.ceiling_linear;
         let att = self.attack_coeff;
         let rel = self.release_coeff;
@@ -205,28 +205,43 @@ impl AudioEffect for LimiterEffect {
         let mut min_gain = 1.0_f32;
         let mut pos = self.delay_pos;
 
-        for (left, right) in buffer.iter_frames_mut() {
-            let in_l = sanitize_sample(*left);
-            let in_r = sanitize_sample(*right);
-            let in_peak = in_l.abs().max(in_r.abs());
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        let ch_count = chans.len().min(klang_dsp::MAX_AUDIO_CHANNELS);
 
-            let (del_l, del_r, window_peak) = if delay_len > 0 {
-                let dl = self.delay_l.get(pos).copied().unwrap_or(0.0);
-                let dr = self.delay_r.get(pos).copied().unwrap_or(0.0);
-                if let Some(slot) = self.delay_l.get_mut(pos) {
-                    *slot = in_l;
+        for frame_idx in 0..frames {
+            let mut in_peak = 0.0_f32;
+            let mut delayed = [0.0_f32; klang_dsp::MAX_AUDIO_CHANNELS];
+            let mut del_peak = 0.0_f32;
+
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                let x = ch.get(frame_idx).copied().map_or(0.0, sanitize_sample);
+                in_peak = in_peak.max(x.abs());
+                let d = if delay_len > 0 {
+                    let prev = self
+                        .delays
+                        .get(ch_idx)
+                        .and_then(|v| v.get(pos))
+                        .copied()
+                        .unwrap_or(0.0);
+                    if let Some(slot) = self.delays.get_mut(ch_idx).and_then(|v| v.get_mut(pos)) {
+                        *slot = x;
+                    }
+                    prev
+                } else {
+                    x
+                };
+                if let Some(slot) = delayed.get_mut(ch_idx) {
+                    *slot = d;
                 }
-                if let Some(slot) = self.delay_r.get_mut(pos) {
-                    *slot = in_r;
-                }
+                del_peak = del_peak.max(d.abs());
+            }
+
+            let window_peak = if delay_len > 0 {
                 pos = (pos + 1) % delay_len;
-                let max_pk = self
-                    .peak_window
-                    .push_and_max(in_peak)
-                    .max(dl.abs().max(dr.abs()));
-                (dl, dr, max_pk)
+                self.peak_window.push_and_max(in_peak).max(del_peak)
             } else {
-                (in_l, in_r, in_peak)
+                in_peak
             };
 
             let target_gain = if window_peak > ceiling && window_peak > 1e-12 {
@@ -237,7 +252,6 @@ impl AudioEffect for LimiterEffect {
 
             let coeff = if target_gain < gain { att } else { rel };
             gain = coeff * gain + (1.0 - coeff) * target_gain;
-            let del_peak = del_l.abs().max(del_r.abs());
             if del_peak * gain > ceiling && del_peak > 1e-12 {
                 gain = ceiling / del_peak;
             }
@@ -246,8 +260,12 @@ impl AudioEffect for LimiterEffect {
                 min_gain = gain;
             }
 
-            *left = (del_l * gain).clamp(-ceiling, ceiling);
-            *right = (del_r * gain).clamp(-ceiling, ceiling);
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                let d = delayed.get(ch_idx).copied().unwrap_or(0.0);
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample = (d * gain).clamp(-ceiling, ceiling);
+                }
+            }
         }
 
         self.delay_pos = pos;
@@ -283,7 +301,7 @@ impl AudioEffect for LimiterEffect {
     }
 
     fn latency_samples(&self) -> usize {
-        self.delay_l.len()
+        self.delays[0].len()
     }
 
     fn gain_reduction_db(&self) -> f32 {

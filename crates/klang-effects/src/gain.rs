@@ -77,10 +77,15 @@ impl AudioEffect for GainEffect {
     }
 
     fn process(&mut self, buffer: &mut AudioBuffer<'_>) {
-        for (left, right) in buffer.iter_frames_mut() {
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        for frame_idx in 0..frames {
             let g = self.smoother.next_sample();
-            *left = sanitize_sample(*left) * g;
-            *right = sanitize_sample(*right) * g;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample = sanitize_sample(*sample) * g;
+                }
+            }
         }
     }
 

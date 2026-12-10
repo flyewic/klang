@@ -110,7 +110,7 @@ Built cleanly on top of virtual/hardware nodes:
 | Method | Description |
 |---|---|
 | `dsp.get_chain` | Inspect the ordered DSP chain on a virtual node or hardware device (device FX). |
-| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `crossfeed`, `stereo_tools`, `signal_generator`, `loudness`, `multiband_compressor`, `convolver`, `sidechain_ducker`, `external`). |
+| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `crossfeed`, `stereo_tools`, `signal_generator`, `loudness`, `multiband_compressor`, `convolver`, `sidechain_ducker`, `crossover`, `external`). |
 | `dsp.update_effect` | Update parameters of a specific effect slot (live lock-free RT update). |
 | `dsp.set_bypass` | Bypass/enable a single effect slot or the entire node chain. |
 | `dsp.reorder` | Reorder effect slots in a node's DSP chain. |
@@ -129,7 +129,7 @@ Built cleanly on top of virtual/hardware nodes:
 - They are undoable like any other change.
 - Snapshots report them on the device's `NodeInfo.dsp_chain`, which is omitted when empty.
 - Meters for a device's chain are published under the device's node ID.
-- Device FX supports mono and stereo devices.
+- Device FX supports 1..=8 channel devices (mono, stereo, quad, 5.1, 7.1).
 
 ### 7. `profile.*` — Topology Profiles
 
