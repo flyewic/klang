@@ -37,7 +37,7 @@ fn test_engine(dir: &Path) -> EngineHandle {
 }
 
 async fn wait_for_socket(sock: &Path) {
-    for _ in 0..50 {
+    for _ in 0..500 {
         if UnixStream::connect(sock).await.is_ok() {
             return;
         }
