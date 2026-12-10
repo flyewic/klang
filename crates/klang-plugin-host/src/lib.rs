@@ -4,7 +4,10 @@
 //! behind [`klang_dsp::ExternalPluginHost`] and [`klang_dsp::ExternalAudioProcessor`].
 
 mod clap_host;
+mod isolated;
 mod lv2_host;
+
+pub use isolated::{IsolatedPluginHost, run_dsp_worker, run_dsp_worker_with_host};
 
 use klang_dsp::{
     ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginDescriptor, ExternalPluginError,
