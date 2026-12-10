@@ -13,6 +13,7 @@ use crate::buffer::AudioBuffer;
 use crate::chain::{BypassState, DspChain};
 use crate::effect::AudioEffect;
 use crate::meter::{AtomicMeterSnapshot, StereoMeter};
+use crate::sidechain::SidechainEnvelopeBus;
 use crate::smoother::OnePoleSmoother;
 use crate::spectrum::{AudioTapConsumer, AudioTapProducer, DEFAULT_TAP_CAPACITY, audio_tap};
 use crate::{db_to_linear, sanitize_sample, sanitize_sample_rate};
@@ -127,6 +128,7 @@ pub struct DspNodeProcessor {
     pan_right_smoother: OnePoleSmoother,
     meter: StereoMeter,
     atomic_meter: Arc<AtomicMeterSnapshot>,
+    envelope_bus: SidechainEnvelopeBus,
     cpu_percent_ema: f32,
     atomic_cpu_percent: Arc<AtomicU32>,
     tap: AudioTapProducer,
@@ -161,6 +163,11 @@ impl fmt::Debug for DspNodeProcessor {
 }
 
 impl DspNodeProcessor {
+    /// Attaches a shared [`SidechainEnvelopeBus`] before moving the processor to the RT thread.
+    pub fn set_envelope_bus(&mut self, bus: SidechainEnvelopeBus) {
+        self.envelope_bus = bus;
+    }
+
     /// Processes one stereo block in-place on the real-time audio thread (zero allocs, zero locks).
     pub fn process_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
         let mut channels = [left, right];
@@ -216,6 +223,15 @@ impl DspNodeProcessor {
         let gr_db = self.chain.gain_reduction_db();
         self.meter.analyze(&buf, gr_db);
         self.atomic_meter.store_linear(self.meter.linear_reading());
+        // Publish instantaneous block peak across all channels (not the 300 ms display ballistic)
+        // so downstream sidechain duckers track the key node's real envelope timing.
+        let mut block_peak = 0.0_f32;
+        for ch in buf.channels() {
+            for &s in &**ch {
+                block_peak = block_peak.max(sanitize_sample(s).abs());
+            }
+        }
+        self.envelope_bus.publish(block_peak);
         self.tap.push_if_enabled(&buf);
 
         let elapsed_secs = started.elapsed().as_secs_f32();
@@ -445,6 +461,7 @@ pub fn dsp_node_channel(
         pan_right_smoother,
         meter,
         atomic_meter: Arc::clone(&atomic_meter),
+        envelope_bus: SidechainEnvelopeBus::new(),
         cpu_percent_ema: 0.0,
         atomic_cpu_percent: Arc::clone(&atomic_cpu_percent),
         tap: tap_tx,

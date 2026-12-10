@@ -1,18 +1,18 @@
 //! Bridges [`KlangEngine`] virtual node state to live RT [`DspNodeProcessor`] chains
 //! attached to [`klang_pw::PipeWireBackend`] and [`crate::TelemetryHub`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use klang_dsp::{
     AudioEffect, BiquadKind, BypassState, DspChain, DspCommand, DspNodeController,
     DspNodeProcessor, ExternalPluginBridge, ExternalPluginFormat, ExternalPluginHost,
-    ExternalPluginState, InitialNodeGain, ParamKey, dsp_node_channel,
+    ExternalPluginState, InitialNodeGain, ParamKey, SidechainEnvelopeBus, dsp_node_channel,
 };
 use klang_effects::{
     CompressorEffect, ConvolverEffect, CrossfeedEffect, DeEsserEffect, EqBandConfig,
     EqChannelTarget, LimiterEffect, LoudnessEffect, MultibandCompressorEffect, NoiseGateEffect,
-    NoiseSuppressionEffect, ParametricEqEffect, SignalGeneratorEffect, SignalKind,
-    StereoToolsEffect,
+    NoiseSuppressionEffect, ParametricEqEffect, SidechainDuckerEffect, SignalGeneratorEffect,
+    SignalKind, StereoToolsEffect,
 };
 use klang_protocol::{
     Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, NodeId, TestSignalKind,
@@ -66,10 +66,18 @@ pub(super) struct DeviceDsp {
     last_sample_rate_hz: f32,
 }
 
+fn sidechain_bus_for(
+    buses: &mut HashMap<String, SidechainEnvelopeBus>,
+    target: &str,
+) -> SidechainEnvelopeBus {
+    buses.entry(target.to_owned()).or_default().clone()
+}
+
 /// Constructs an RT-ready [`DspChain`] from protocol [`DspSlot`] definitions.
 pub(super) fn build_dsp_chain(
     slots: &[DspSlot],
     plugin_host: &dyn ExternalPluginHost,
+    sidechain_buses: &mut HashMap<String, SidechainEnvelopeBus>,
     sample_rate_hz: f32,
     max_block_size: usize,
 ) -> DspChain {
@@ -78,7 +86,13 @@ pub(super) fn build_dsp_chain(
     let mut chain = DspChain::new(safe_rate, safe_block);
 
     for slot in slots {
-        let effect = instantiate_effect(&slot.effect, plugin_host, safe_rate, safe_block);
+        let effect = instantiate_effect(
+            &slot.effect,
+            plugin_host,
+            sidechain_buses,
+            safe_rate,
+            safe_block,
+        );
         match chain.push(slot.slot_id.clone(), effect) {
             Ok(()) => {
                 if slot.bypassed {
@@ -99,18 +113,29 @@ pub(super) fn build_dsp_chain(
 /// unchanged slots (e.g. external plugins, RNNoise, convolvers) stay loaded.
 ///
 /// Returns `true` if the sample rate changed and was pushed to the RT thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper syncing a single node's chain, rate, and sidechain bus bindings"
+)]
 fn sync_chain_slots(
     controller: &mut DspNodeController,
     last_slots: &mut Vec<DspSlot>,
     last_sample_rate_hz: &mut f32,
     target_slots: &[DspSlot],
     plugin_host: &dyn ExternalPluginHost,
+    sidechain_buses: &mut HashMap<String, SidechainEnvelopeBus>,
     sample_rate_hz: f32,
     max_block_size: usize,
 ) -> bool {
     let rate_changed = (*last_sample_rate_hz - sample_rate_hz).abs() > 1e-3;
     if rate_changed {
-        let chain = build_dsp_chain(target_slots, plugin_host, sample_rate_hz, max_block_size);
+        let chain = build_dsp_chain(
+            target_slots,
+            plugin_host,
+            sidechain_buses,
+            sample_rate_hz,
+            max_block_size,
+        );
         let cmds = vec![
             DspCommand::SetSampleRate(sample_rate_hz),
             DspCommand::SwapChain(chain),
@@ -130,6 +155,7 @@ fn sync_chain_slots(
         last_slots,
         target_slots,
         plugin_host,
+        sidechain_buses,
         sample_rate_hz,
         max_block_size,
     ) && controller.try_send_all(cmds)
@@ -137,7 +163,13 @@ fn sync_chain_slots(
         last_slots.clone_from_slice(target_slots);
         return false;
     }
-    let chain = build_dsp_chain(target_slots, plugin_host, sample_rate_hz, max_block_size);
+    let chain = build_dsp_chain(
+        target_slots,
+        plugin_host,
+        sidechain_buses,
+        sample_rate_hz,
+        max_block_size,
+    );
     if controller.send(DspCommand::SwapChain(chain)) {
         last_slots.clear();
         last_slots.extend_from_slice(target_slots);
@@ -466,6 +498,39 @@ fn plan_slot_param_updates(
             push_param_if_changed(cmds, slot_index, "mix", *old_mix, *new_mix)
         }
         (
+            DspEffectParams::SidechainDucker {
+                key_target: old_key,
+                threshold_db: old_thr,
+                reduction_db: old_duck,
+                attack_ms: old_atk,
+                release_ms: old_rel,
+            },
+            DspEffectParams::SidechainDucker {
+                key_target: new_key,
+                threshold_db: new_thr,
+                reduction_db: new_duck,
+                attack_ms: new_atk,
+                release_ms: new_rel,
+            },
+        ) if old_key == new_key => {
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "threshold_db",
+                old_thr.get(),
+                new_thr.get(),
+            )?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "reduction_db",
+                old_duck.get(),
+                new_duck.get(),
+            )?;
+            push_param_if_changed(cmds, slot_index, "attack_ms", *old_atk, *new_atk)?;
+            push_param_if_changed(cmds, slot_index, "release_ms", *old_rel, *new_rel)
+        }
+        (
             DspEffectParams::External {
                 plugin_id: old_id,
                 format: old_fmt,
@@ -507,6 +572,7 @@ fn plan_in_place_slot_updates(
     old: &[DspSlot],
     new: &[DspSlot],
     plugin_host: &dyn ExternalPluginHost,
+    sidechain_buses: &mut HashMap<String, SidechainEnvelopeBus>,
     sample_rate_hz: f32,
     max_block_size: usize,
 ) -> Option<Vec<DspCommand>> {
@@ -534,7 +600,13 @@ fn plan_in_place_slot_updates(
         let start_len = cmds.len();
         if plan_slot_param_updates(slot_index, &prev.effect, &next.effect, &mut cmds).is_none() {
             cmds.truncate(start_len);
-            let mut effect = instantiate_effect(&next.effect, plugin_host, safe_rate, safe_block);
+            let mut effect = instantiate_effect(
+                &next.effect,
+                plugin_host,
+                sidechain_buses,
+                safe_rate,
+                safe_block,
+            );
             effect.prepare(safe_rate, safe_block);
             cmds.push(DspCommand::ReplaceSlot { slot_index, effect });
         }
@@ -549,6 +621,7 @@ fn plan_in_place_slot_updates(
 fn instantiate_effect(
     params: &DspEffectParams,
     plugin_host: &dyn ExternalPluginHost,
+    sidechain_buses: &mut HashMap<String, SidechainEnvelopeBus>,
     sample_rate_hz: f32,
     max_block_size: usize,
 ) -> Box<dyn AudioEffect> {
@@ -684,6 +757,19 @@ fn instantiate_effect(
             gain_db,
             mix,
         } => Box::new(ConvolverEffect::from_file(ir_path, gain_db.get(), *mix)),
+        DspEffectParams::SidechainDucker {
+            key_target,
+            threshold_db,
+            reduction_db,
+            attack_ms,
+            release_ms,
+        } => Box::new(SidechainDuckerEffect::new(
+            Some(sidechain_bus_for(sidechain_buses, key_target)),
+            threshold_db.get(),
+            reduction_db.get(),
+            *attack_ms,
+            *release_ms,
+        )),
         DspEffectParams::External {
             plugin_id,
             format,
@@ -921,6 +1007,7 @@ impl KlangEngine {
                     &mut entry.last_sample_rate_hz,
                     &v.dsp_chain,
                     self.plugin_host.as_ref(),
+                    &mut self.sidechain_buses,
                     sample_rate_hz,
                     max_block_size,
                 );
@@ -944,14 +1031,16 @@ impl KlangEngine {
                     entry.last_muted = muted;
                 }
             } else {
-                let (proc, mut ctrl, tap) = dsp_node_channel(
+                let (mut proc, mut ctrl, tap) = dsp_node_channel(
                     sample_rate_hz,
                     max_block_size,
                     InitialNodeGain { gain_db, muted },
                 );
+                proc.set_envelope_bus(sidechain_bus_for(&mut self.sidechain_buses, &v.id));
                 let chain = build_dsp_chain(
                     &v.dsp_chain,
                     self.plugin_host.as_ref(),
+                    &mut self.sidechain_buses,
                     sample_rate_hz,
                     max_block_size,
                 );
@@ -1054,6 +1143,7 @@ impl KlangEngine {
                     &mut entry.last_sample_rate_hz,
                     slots,
                     self.plugin_host.as_ref(),
+                    &mut self.sidechain_buses,
                     sample_rate_hz,
                     max_block_size,
                 );
@@ -1087,7 +1177,7 @@ impl KlangEngine {
         sample_rate_hz: f32,
         max_block_size: usize,
     ) -> bool {
-        let (proc, mut ctrl, tap) = dsp_node_channel(
+        let (mut proc, mut ctrl, tap) = dsp_node_channel(
             sample_rate_hz,
             max_block_size,
             InitialNodeGain {
@@ -1095,9 +1185,11 @@ impl KlangEngine {
                 muted: false,
             },
         );
+        proc.set_envelope_bus(sidechain_bus_for(&mut self.sidechain_buses, name));
         let chain = build_dsp_chain(
             slots,
             self.plugin_host.as_ref(),
+            &mut self.sidechain_buses,
             sample_rate_hz,
             max_block_size,
         );

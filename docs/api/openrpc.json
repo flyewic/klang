@@ -863,6 +863,46 @@
             "type": "object"
           },
           {
+            "description": "Cross-node sidechain ducker attenuated by another node's post-chain envelope.",
+            "properties": {
+              "attack_ms": {
+                "description": "Attack time in ms (`1.0..=200.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "key_target": {
+                "description": "Logical virtual node ID or hardware device `node.name` whose level triggers ducking.",
+                "type": "string"
+              },
+              "reduction_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Ducking attenuation depth in dB (`-48.0..=0.0`)."
+              },
+              "release_ms": {
+                "description": "Release time in ms (`20.0..=2000.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "threshold_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Trigger threshold in dBFS (`-60.0..=0.0`)."
+              },
+              "type": {
+                "const": "sidechain_ducker",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "key_target",
+              "threshold_db",
+              "reduction_db",
+              "attack_ms",
+              "release_ms"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.",
             "properties": {
               "format": {

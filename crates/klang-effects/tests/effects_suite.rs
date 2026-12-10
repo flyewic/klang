@@ -12,13 +12,13 @@ mod tests {
 
     use klang_dsp::{
         AudioBuffer, AudioEffect as _, BiquadCoeffs, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-        db_to_linear,
+        SidechainEnvelopeBus, db_to_linear,
     };
     use klang_effects::{
         CompressorEffect, ConvolverEffect, CrossfeedEffect, DeEsserEffect, EffectRegistry,
         EqBandConfig, EqChannelTarget, GainEffect, LimiterEffect, LoudnessEffect,
         MultibandCompressorEffect, NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect,
-        SignalGeneratorEffect, SignalKind, StereoToolsEffect,
+        SidechainDuckerEffect, SignalGeneratorEffect, SignalKind, StereoToolsEffect,
     };
 
     fn rms(samples: &[f32]) -> f32 {
@@ -38,7 +38,7 @@ mod tests {
     fn registry_contains_all_builtin_effects_and_passes_contract() {
         let reg = EffectRegistry::with_builtins();
         let ids: Vec<&str> = reg.descriptors().into_iter().map(|d| d.id).collect();
-        assert_eq!(ids.len(), 13);
+        assert_eq!(ids.len(), 14);
         for id in ids {
             let mut effect = reg.create(id).expect("registered effect must instantiate");
             let desc = effect.descriptor();
@@ -461,6 +461,40 @@ mod tests {
             (r2[0] - (-0.25)).abs() < 1e-4,
             "expected -0.25, got {}",
             r2[0]
+        );
+    }
+
+    #[test]
+    fn sidechain_ducker_attenuates_on_active_key_and_releases_when_stale() {
+        let bus = SidechainEnvelopeBus::new();
+        let mut ducker = SidechainDuckerEffect::new(Some(bus.clone()), -24.0, -12.0, 5.0, 40.0);
+        ducker.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+
+        let mut l = [0.5_f32; 256];
+        let mut r = [0.5_f32; 256];
+        for _ in 0..10 {
+            bus.publish(0.5);
+            l.fill(0.5);
+            r.fill(0.5);
+            ducker.process(&mut AudioBuffer::new(&mut l, &mut r));
+        }
+        assert!(
+            ducker.gain_reduction_db() < -8.0,
+            "expected ducking, got {} dB",
+            ducker.gain_reduction_db()
+        );
+        assert!(l[255] < 0.2, "output should be attenuated, got {}", l[255]);
+
+        // Stop publishing on key bus (simulates suspended key node); ducker must release.
+        for _ in 0..40 {
+            l.fill(0.5);
+            r.fill(0.5);
+            ducker.process(&mut AudioBuffer::new(&mut l, &mut r));
+        }
+        assert!(
+            ducker.gain_reduction_db() > -0.5,
+            "stale key bus must release ducking, got {} dB",
+            ducker.gain_reduction_db()
         );
     }
 }

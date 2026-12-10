@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use klang_config::{ConfigError, ConfigStore, DevicesConfig, GlobalConfig};
-use klang_dsp::{ExternalPluginHost, PassthroughPluginHost};
+use klang_dsp::{ExternalPluginHost, PassthroughPluginHost, SidechainEnvelopeBus};
 use klang_protocol::{
     ClientSource, Decibels, DspSlot, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
     RpcRequest, RpcResponse, VirtualNodeInfo,
@@ -138,6 +138,8 @@ pub struct KlangEngine {
     pub(super) lease_base_state: Option<EngineState>,
     /// Monotonic sequence counter for profile lease tokens and tie-breaking.
     pub(super) next_lease_seq: u64,
+    /// Shared wait-free sidechain envelope buses keyed by virtual node ID or hardware `node.name`.
+    pub(super) sidechain_buses: HashMap<String, SidechainEnvelopeBus>,
 }
 
 /// Minimum idle window after the latest mutation before periodic auto-save writes to disk.
@@ -244,6 +246,7 @@ impl KlangEngine {
             profile_leases: Vec::new(),
             lease_base_state: None,
             next_lease_seq: 1,
+            sidechain_buses: HashMap::new(),
         }
     }
 

@@ -607,6 +607,7 @@ impl KlangEngine {
                     | DspEffectParams::Loudness { .. }
                     | DspEffectParams::MultibandCompressor { .. }
                     | DspEffectParams::Convolver { .. }
+                    | DspEffectParams::SidechainDucker { .. }
                     | DspEffectParams::External { .. } => None,
                 });
                 let Some((preamp_db, bands)) = eq else {

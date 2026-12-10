@@ -110,7 +110,7 @@ Built cleanly on top of virtual/hardware nodes:
 | Method | Description |
 |---|---|
 | `dsp.get_chain` | Inspect the ordered DSP chain on a virtual node or hardware device (device FX). |
-| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `crossfeed`, `stereo_tools`, `signal_generator`, `loudness`, `multiband_compressor`, `convolver`, `external`). |
+| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `crossfeed`, `stereo_tools`, `signal_generator`, `loudness`, `multiband_compressor`, `convolver`, `sidechain_ducker`, `external`). |
 | `dsp.update_effect` | Update parameters of a specific effect slot (live lock-free RT update). |
 | `dsp.set_bypass` | Bypass/enable a single effect slot or the entire node chain. |
 | `dsp.reorder` | Reorder effect slots in a node's DSP chain. |

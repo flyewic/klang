@@ -260,6 +260,19 @@ pub enum DspEffectParams {
         /// Wet/dry mix (`0.0..=1.0`).
         mix: f32,
     },
+    /// Cross-node sidechain ducker attenuated by another node's post-chain envelope.
+    SidechainDucker {
+        /// Logical virtual node ID or hardware device `node.name` whose level triggers ducking.
+        key_target: String,
+        /// Trigger threshold in dBFS (`-60.0..=0.0`).
+        threshold_db: Decibels,
+        /// Ducking attenuation depth in dB (`-48.0..=0.0`).
+        reduction_db: Decibels,
+        /// Attack time in ms (`1.0..=200.0`).
+        attack_ms: f32,
+        /// Release time in ms (`20.0..=2000.0`).
+        release_ms: f32,
+    },
     /// Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
     External {
         /// Stable plugin identifier (CLAP ID or LV2 URI).

@@ -219,6 +219,33 @@ pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcErr
                 return Err(bad("convolver mix must be finite and in 0.0..=1.0"));
             }
         }
+        DspEffectParams::SidechainDucker {
+            key_target,
+            threshold_db,
+            reduction_db,
+            attack_ms,
+            release_ms,
+        } => {
+            if key_target.trim().is_empty() {
+                return Err(bad("sidechain_ducker key_target must not be empty"));
+            }
+            if !(-60.0..=0.0).contains(&threshold_db.get()) {
+                return Err(bad("sidechain_ducker threshold_db must be in -60.0..=0.0"));
+            }
+            if !(-48.0..=0.0).contains(&reduction_db.get()) {
+                return Err(bad("sidechain_ducker reduction_db must be in -48.0..=0.0"));
+            }
+            if !attack_ms.is_finite() || !(1.0..=200.0).contains(attack_ms) {
+                return Err(bad(
+                    "sidechain_ducker attack_ms must be finite and in 1.0..=200.0",
+                ));
+            }
+            if !release_ms.is_finite() || !(20.0..=2_000.0).contains(release_ms) {
+                return Err(bad(
+                    "sidechain_ducker release_ms must be finite and in 20.0..=2000.0",
+                ));
+            }
+        }
         DspEffectParams::External {
             plugin_id,
             format,
