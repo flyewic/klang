@@ -15,7 +15,7 @@ use klang_ui::{
 use tracing_subscriber::EnvFilter;
 
 use crate::bridge::GuiBridge;
-use crate::local::LocalStore;
+use crate::local::{LocalStore, ThemeWatcher};
 
 /// Native CPUI desktop client for the `klangd` PipeWire audio daemon.
 #[derive(Debug, Parser)]
@@ -126,11 +126,13 @@ fn main() -> Result<()> {
     state.apply_startup_theme(preferred.as_deref());
     state.theme_dir = Some(local.theme_dir().display().to_string());
 
+    let theme_watcher = ThemeWatcher::spawn(local.theme_dir());
     let app = if args.demo {
         // Drain pending commands each frame in offline demo mode so they never accumulate.
         KlangApp::new(state).with_after_frame_hook(Box::new(move |ui_state, ui| {
             drop(ui_state.drain_commands());
-            if local.serve(ui_state) {
+            let changed = theme_watcher.poll(&local, ui_state, &ui.waker()) | local.serve(ui_state);
+            if changed {
                 ui.waker().wake();
             }
         }))
@@ -145,7 +147,9 @@ fn main() -> Result<()> {
             }))
             .with_after_frame_hook(Box::new(move |ui_state, ui| {
                 flush_bridge.flush_commands(ui_state);
-                if local.serve(ui_state) {
+                let changed =
+                    theme_watcher.poll(&local, ui_state, &ui.waker()) | local.serve(ui_state);
+                if changed {
                     ui.waker().wake();
                 }
             }))

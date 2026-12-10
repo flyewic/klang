@@ -1,10 +1,20 @@
 //! Local `klang-gui` state: theme files and `gui.toml` (never sent to `klangd`).
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
 
+use cpui::Waker;
 use klang_config::{ConfigStore, GuiStateConfig, THEMES_DIR, ThemeOrigin};
 use klang_ui::{LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
 use tracing::{info, warn};
+
+const THEME_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_HASHED_THEME_BYTES: u64 = 64 * 1024;
 
 /// Reads themes and remembers GUI choices under the Klang config directory.
 #[derive(Debug, Clone)]
@@ -109,6 +119,175 @@ impl LocalStore {
         }
         served
     }
+
+    /// Reloads themes in response to a background file change without showing a toast when
+    /// everything loaded cleanly.
+    pub(crate) fn reload_themes_quiet(&self, state: &mut UiState) {
+        let catalog = self.load_themes();
+        let problems = catalog.diagnostics().len();
+        state.install_themes(catalog);
+        if problems > 0 && state.toast.is_none() {
+            state.set_toast(format!(
+                "Theme reload had {problems} problem(s) (see Settings → Appearance)."
+            ));
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ThemeWatchState {
+    waker: Option<Waker>,
+    dirty: bool,
+}
+
+/// Polls the user themes directory in the background and wakes CPUI when `.toml` files change.
+pub(crate) struct ThemeWatcher {
+    shared: Arc<Mutex<ThemeWatchState>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ThemeWatcher {
+    /// Starts watching `dir` for `.toml` additions, edits, or removals.
+    pub(crate) fn spawn(dir: PathBuf) -> Self {
+        let shared = Arc::new(Mutex::new(ThemeWatchState::default()));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_shared = Arc::clone(&shared);
+        let thread_stop = Arc::clone(&stop);
+        let handle = match thread::Builder::new()
+            .name("klang-gui-theme-watch".to_owned())
+            .spawn(move || {
+                let mut last = theme_dir_fingerprint(&dir);
+                let (lock, cvar) = &*thread_stop;
+                let mut stopped = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                while !*stopped {
+                    let (guard, _) = match cvar.wait_timeout(stopped, THEME_WATCH_INTERVAL) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    drop(stopped);
+                    let current = theme_dir_fingerprint(&dir);
+                    if current != last {
+                        last = current;
+                        if let Ok(mut watch_state) = thread_shared.lock() {
+                            watch_state.dirty = true;
+                            if let Some(ref waker) = watch_state.waker {
+                                waker.wake();
+                            }
+                        }
+                    }
+                    stopped = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                warn!(%err, "failed to start theme watcher thread");
+                None
+            }
+        };
+        Self {
+            shared,
+            stop,
+            handle,
+        }
+    }
+
+    /// Registers `waker` and reloads themes if the watcher observed a filesystem change.
+    pub(crate) fn poll(&self, local: &LocalStore, state: &mut UiState, waker: &Waker) -> bool {
+        let dirty = self.shared.lock().is_ok_and(|mut guard| {
+            if guard.waker.is_none() {
+                guard.waker = Some(waker.clone());
+            }
+            let was_dirty = guard.dirty;
+            guard.dirty = false;
+            was_dirty
+        });
+        if dirty {
+            local.reload_themes_quiet(state);
+        }
+        dirty
+    }
+}
+
+impl Drop for ThemeWatcher {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ThemeFileStamp {
+    name: OsString,
+    len: u64,
+    modified: Option<SystemTime>,
+    content_hash: Option<u64>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn theme_dir_fingerprint(dir: &Path) -> Vec<ThemeFileStamp> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stamps = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        let content_hash = if file
+            .take(MAX_HASHED_THEME_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_HASHED_THEME_BYTES)
+        {
+            Some(fnv1a_64(&bytes))
+        } else {
+            None
+        };
+        stamps.push(ThemeFileStamp {
+            name: entry.file_name(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            content_hash,
+        });
+    }
+    stamps.sort_by(|a, b| a.name.cmp(&b.name));
+    stamps
 }
 
 #[cfg(test)]
@@ -189,5 +368,47 @@ mod tests {
                 .contains("could not be loaded")
         );
         assert_eq!(state.themes.diagnostics().len(), 1);
+    }
+
+    #[test]
+    fn theme_fingerprint_detects_create_edit_and_delete_and_quiet_reload_updates_active_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let themes = dir.path().join(THEMES_DIR);
+        let initial = theme_dir_fingerprint(&themes);
+        assert_eq!(initial, []);
+
+        fs::create_dir_all(&themes).unwrap();
+        let theme_path = themes.join("live.toml");
+        fs::write(
+            &theme_path,
+            "name = \"Live\"\ninherits = \"klang-dark\"\n[colors]\naccent = \"#112233\"\n",
+        )
+        .unwrap();
+        let after_create = theme_dir_fingerprint(&themes);
+        assert_ne!(after_create, initial);
+
+        let local = LocalStore::new(Some(dir.path().to_path_buf()));
+        let mut state = UiState::default();
+        state.install_themes(local.load_themes());
+        state.choose_theme("live");
+        assert_eq!(state.theme.ui.accent, cpui::Color::hex(0x11_22_33));
+
+        // Same byte length edit in place must still change the fingerprint.
+        fs::write(
+            &theme_path,
+            "name = \"Live\"\ninherits = \"klang-dark\"\n[colors]\naccent = \"#445566\"\n",
+        )
+        .unwrap();
+        let after_edit = theme_dir_fingerprint(&themes);
+        assert_ne!(after_edit, after_create);
+
+        local.reload_themes_quiet(&mut state);
+        assert_eq!(state.theme_id(), "live");
+        assert_eq!(state.theme.ui.accent, cpui::Color::hex(0x44_55_66));
+        assert!(state.toast.is_none());
+
+        fs::remove_file(&theme_path).unwrap();
+        let after_delete = theme_dir_fingerprint(&themes);
+        assert_eq!(after_delete, []);
     }
 }
