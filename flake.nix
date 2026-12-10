@@ -165,6 +165,21 @@
             description = "Klang CLI client for klangd";
           };
 
+          klangGuiDesktopItem = pkgs.makeDesktopItem {
+            name = "dev.klang.Klang";
+            desktopName = "Klang";
+            genericName = "Audio Router & DSP Console";
+            comment = "PipeWire audio router, virtual device manager, and real-time DSP console";
+            exec = "klang-gui";
+            terminal = false;
+            categories = [
+              "AudioVideo"
+              "Audio"
+              "Mixer"
+            ];
+            startupWMClass = "dev.klang.Klang";
+          };
+
           klang-gui = mkKlangBin {
             pname = "klang-gui";
             cargoPackage = "klang-gui";
@@ -176,8 +191,18 @@
             postFixup = ''
               wrapProgram $out/bin/klang-gui \
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath guiRuntimeLibs}"
+              mkdir -p $out/share/applications
+              cp ${klangGuiDesktopItem}/share/applications/*.desktop $out/share/applications/
             '';
             description = "Klang native CPUI desktop frontend";
+          };
+
+          klang-control = mkKlangBin {
+            pname = "klang-control";
+            cargoPackage = "klang-control";
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.alsa-lib ];
+            description = "Klang optional MIDI, OSC, and hotkey control-surface daemon";
           };
 
           default = pkgs.symlinkJoin {
@@ -197,6 +222,7 @@
             klangd
             klang
             klang-gui
+            klang-control
             default
             ;
         };
@@ -240,7 +266,8 @@
               "wireplumber.service"
             ];
             Wants = [ "pipewire.service" ];
-            PartOf = [ "graphical-session.target" ];
+            BindsTo = [ "pipewire.service" ];
+            PartOf = [ "pipewire.service" ];
           };
           Service = {
             Type = "simple";
@@ -257,7 +284,16 @@
         };
     in
     {
-      overlays.default = final: _prev: mkPackages final;
+      overlays.default =
+        final: prev:
+        let
+          pkgsWithRust =
+            if final ? rust-bin then
+              final
+            else
+              final // { inherit ((import rust-overlay) final prev) rust-bin; };
+        in
+        builtins.removeAttrs (mkPackages pkgsWithRust) [ "default" ];
 
       packages = forAllSystems ({ pkgs, ... }: mkPackages pkgs);
 
@@ -554,6 +590,8 @@
                   "wireplumber.service"
                 ];
                 wants = [ "pipewire.service" ];
+                bindsTo = [ "pipewire.service" ];
+                partOf = [ "pipewire.service" ];
                 wantedBy = [ "default.target" ];
                 serviceConfig = {
                   Type = "simple";

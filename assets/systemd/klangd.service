@@ -3,7 +3,8 @@ Description=Klang PipeWire audio routing and real-time DSP daemon
 Documentation=https://github.com/flyewic/klang
 After=pipewire.service wireplumber.service
 Wants=pipewire.service
-PartOf=graphical-session.target
+BindsTo=pipewire.service
+PartOf=pipewire.service
 
 [Service]
 Type=simple
