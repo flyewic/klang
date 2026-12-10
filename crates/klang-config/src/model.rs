@@ -27,6 +27,10 @@ pub struct GlobalConfig {
     /// Whether `klangd` automatically saves changes to the active profile and `config.toml`.
     #[serde(default = "default_true")]
     pub auto_save: bool,
+    /// Whether `klangd` hosts third-party native CLAP/LV2 plugins in isolated worker subprocesses
+    /// so a crashing or hanging plugin is bypassed without taking down `klangd`.
+    #[serde(default)]
+    pub isolate_plugins: bool,
 }
 
 impl Default for GlobalConfig {
@@ -38,6 +42,7 @@ impl Default for GlobalConfig {
             telemetry_fps: default_telemetry_fps(),
             remember_app_routes: true,
             auto_save: true,
+            isolate_plugins: false,
         }
     }
 }
