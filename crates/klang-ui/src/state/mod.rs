@@ -1014,7 +1014,8 @@ impl UiState {
                     | DspEffectParams::SignalGenerator { .. }
                     | DspEffectParams::Loudness { .. }
                     | DspEffectParams::MultibandCompressor { .. }
-                    | DspEffectParams::Convolver { .. } => None,
+                    | DspEffectParams::Convolver { .. }
+                    | DspEffectParams::SidechainDucker { .. } => None,
                 });
         if let Some((format, id)) = wanted {
             self.request_plugin_params(format, &id);

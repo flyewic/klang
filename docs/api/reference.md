@@ -1538,6 +1538,19 @@ Uniform partitioned FFT convolver loading a `.wav` or `.irs` impulse response.
 | `mix` | `float` | yes | Wet/dry mix (`0.0..=1.0`). |
 | `type` | `"convolver"` | yes |  |
 
+#### Variant `sidechain_ducker`
+
+Cross-node sidechain ducker attenuated by another node's post-chain envelope.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `attack_ms` | `float` | yes | Attack time in ms (`1.0..=200.0`). |
+| `key_target` | `string` | yes | Logical virtual node ID or hardware device `node.name` whose level triggers ducking. |
+| `reduction_db` | [`Decibels`](#type-decibels) | yes | Ducking attenuation depth in dB (`-48.0..=0.0`). |
+| `release_ms` | `float` | yes | Release time in ms (`20.0..=2000.0`). |
+| `threshold_db` | [`Decibels`](#type-decibels) | yes | Trigger threshold in dBFS (`-60.0..=0.0`). |
+| `type` | `"sidechain_ducker"` | yes |  |
+
 #### Variant `external`
 
 Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.

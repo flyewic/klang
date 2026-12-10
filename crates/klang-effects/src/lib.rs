@@ -26,6 +26,8 @@ pub mod noise_suppression;
 #[cfg(feature = "parametric-eq")]
 pub mod parametric_eq;
 mod registry;
+#[cfg(feature = "sidechain-ducker")]
+pub mod sidechain_ducker;
 #[cfg(feature = "signal-generator")]
 pub mod signal_generator;
 #[cfg(feature = "stereo-tools")]
@@ -54,6 +56,8 @@ pub use noise_suppression::NoiseSuppressionEffect;
 #[cfg(feature = "parametric-eq")]
 pub use parametric_eq::{EqBandConfig, EqChannelTarget, MAX_EQ_BANDS, ParametricEqEffect};
 pub use registry::{EffectConstructor, EffectRegistry};
+#[cfg(feature = "sidechain-ducker")]
+pub use sidechain_ducker::SidechainDuckerEffect;
 #[cfg(feature = "signal-generator")]
 pub use signal_generator::{SignalGeneratorEffect, SignalKind};
 #[cfg(feature = "stereo-tools")]

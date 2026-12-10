@@ -144,7 +144,14 @@ pub(crate) fn render_dsp_drawer(
                             } else if let DspEffectParams::External { .. } = &slot.effect {
                                 render_external_editor(state, &editing, theme, actions, ui);
                             } else {
-                                render_effect_editor(&editing, theme, state.theme.signal.eq_curve, actions, ui);
+                                render_effect_editor(
+                                    state,
+                                    &editing,
+                                    theme,
+                                    state.theme.signal.eq_curve,
+                                    actions,
+                                    ui,
+                                );
                             }
                         }
                         None => {
@@ -276,7 +283,8 @@ fn render_chain_tabs(
                         | DspEffectParams::SignalGenerator { .. }
                         | DspEffectParams::Loudness { .. }
                         | DspEffectParams::MultibandCompressor { .. }
-                        | DspEffectParams::Convolver { .. } => title.to_owned(),
+                        | DspEffectParams::Convolver { .. }
+                        | DspEffectParams::SidechainDucker { .. } => title.to_owned(),
                         DspEffectParams::External {
                             plugin_id, format, ..
                         } => state.plugins.display_name(*format, plugin_id),
@@ -545,7 +553,7 @@ pub(crate) fn add_effect_items(
     clippy::too_many_lines,
     reason = "declarative catalog of all built-in DSP effect presets"
 )]
-pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 12] {
+pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 13] {
     let band = |kind, freq_hz| EqBand {
         enabled: true,
         kind,
@@ -660,6 +668,16 @@ pub(crate) fn effect_presets() -> [(&'static str, DspEffectParams); 12] {
                 freq_hz: 1_000.0,
                 level_db: db(-18.0),
                 channel: klang_protocol::EqChannel::Both,
+            },
+        ),
+        (
+            "Sidechain ducker",
+            DspEffectParams::SidechainDucker {
+                key_target: "chat".to_owned(),
+                threshold_db: db(-24.0),
+                reduction_db: db(-12.0),
+                attack_ms: 10.0,
+                release_ms: 250.0,
             },
         ),
     ]
@@ -1101,6 +1119,7 @@ pub(crate) const fn effect_title(effect: &DspEffectParams) -> &'static str {
         DspEffectParams::Loudness { .. } => "Loudness",
         DspEffectParams::MultibandCompressor { .. } => "Multiband",
         DspEffectParams::Convolver { .. } => "Convolver",
+        DspEffectParams::SidechainDucker { .. } => "Ducker",
         DspEffectParams::External { .. } => "Plugin",
     }
 }
@@ -1142,6 +1161,7 @@ fn changed(a: f32, b: f32, eps: f32) -> bool {
 
 #[expect(clippy::too_many_lines, reason = "one editor arm per built-in effect")]
 fn render_effect_editor(
+    state: &UiState,
     editing: &Editing<'_>,
     theme: &Theme,
     curve: Color,
@@ -1752,7 +1772,6 @@ fn render_effect_editor(
                         if ui
                             .button("Choose IR…")
                             .ghost()
-                            .sm()
                             .icon(IconName::FolderOpen)
                             .clicked()
                         {
@@ -1785,12 +1804,136 @@ fn render_effect_editor(
                         ],
                     );
                 });
-                if next_path != *ir_path || changed(g, gain_db.get(), 0.25) || changed(m, *mix, 0.01)
+                if next_path != *ir_path
+                    || changed(g, gain_db.get(), 0.25)
+                    || changed(m, *mix, 0.01)
                 {
                     updated = Some(DspEffectParams::Convolver {
                         ir_path: next_path,
                         gain_db: db((g * 2.0).round() / 2.0),
                         mix: (m * 100.0).round() / 100.0,
+                    });
+                }
+            }
+            DspEffectParams::SidechainDucker {
+                key_target,
+                threshold_db,
+                reduction_db,
+                attack_ms,
+                release_ms,
+            } => {
+                let mut thr = threshold_db.get();
+                let mut red = reduction_db.get();
+                let mut atk = *attack_ms;
+                let mut rel = *release_ms;
+                let mut next_key = key_target.clone();
+                ui.column().fill().gap(8).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text("Key source:").muted();
+                        let hw_devices: Vec<&klang_protocol::NodeInfo> = state
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                !n.klang_managed
+                                    && matches!(
+                                        n.kind,
+                                        klang_protocol::NodeKind::Sink
+                                            | klang_protocol::NodeKind::Source
+                                    )
+                            })
+                            .collect();
+                        let current_label = state
+                            .virtual_nodes
+                            .iter()
+                            .find(|v| v.id == next_key)
+                            .map(|v| v.label.as_str())
+                            .or_else(|| {
+                                hw_devices
+                                    .iter()
+                                    .find(|d| d.name == next_key)
+                                    .map(|d| d.label.as_str())
+                            })
+                            .unwrap_or(next_key.as_str());
+                        let trigger = ui.button(current_label).ghost().response();
+                        ui.dropdown_menu(&trigger).children(|ui| {
+                            if !state.virtual_nodes.is_empty() {
+                                ui.menu_label("Virtual Nodes");
+                                for v in &state.virtual_nodes {
+                                    if v.id == editing.target {
+                                        continue;
+                                    }
+                                    if ui.menu_item(&v.label).clicked() {
+                                        next_key.clone_from(&v.id);
+                                    }
+                                }
+                            }
+                            if !hw_devices.is_empty() {
+                                ui.menu_separator();
+                                ui.menu_label("Hardware Devices");
+                                for d in &hw_devices {
+                                    if d.name == editing.target {
+                                        continue;
+                                    }
+                                    if ui.menu_item(&d.label).clicked() {
+                                        next_key.clone_from(&d.name);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    param_row(
+                        ui,
+                        theme,
+                        vec![
+                            Param {
+                                name: "Threshold",
+                                value: &mut thr,
+                                min: -60.0,
+                                max: 0.0,
+                                readout: format!("{:.1} dB", threshold_db.get()),
+                            },
+                            Param {
+                                name: "Reduction",
+                                value: &mut red,
+                                min: -48.0,
+                                max: 0.0,
+                                readout: format!("{:.1} dB", reduction_db.get()),
+                            },
+                        ],
+                    );
+                    param_row(
+                        ui,
+                        theme,
+                        vec![
+                            Param {
+                                name: "Attack",
+                                value: &mut atk,
+                                min: 1.0,
+                                max: 200.0,
+                                readout: format!("{attack_ms:.0} ms"),
+                            },
+                            Param {
+                                name: "Release",
+                                value: &mut rel,
+                                min: 20.0,
+                                max: 2_000.0,
+                                readout: format!("{release_ms:.0} ms"),
+                            },
+                        ],
+                    );
+                });
+                if next_key != *key_target
+                    || changed(thr, threshold_db.get(), 0.25)
+                    || changed(red, reduction_db.get(), 0.25)
+                    || changed(atk, *attack_ms, 1.0)
+                    || changed(rel, *release_ms, 5.0)
+                {
+                    updated = Some(DspEffectParams::SidechainDucker {
+                        key_target: next_key,
+                        threshold_db: db((thr * 2.0).round() / 2.0),
+                        reduction_db: db((red * 2.0).round() / 2.0),
+                        attack_ms: atk.round(),
+                        release_ms: rel.round(),
                     });
                 }
             }

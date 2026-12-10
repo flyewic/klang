@@ -52,6 +52,7 @@ impl EffectRegistry {
                 feature = "loudness",
                 feature = "multiband-compressor",
                 feature = "convolver",
+                feature = "sidechain-ducker",
             )),
             expect(unused_mut, reason = "no built-in effect features enabled")
         )]
@@ -107,6 +108,10 @@ impl EffectRegistry {
         #[cfg(feature = "convolver")]
         registry.register(&crate::convolver::DESCRIPTOR, || {
             Box::new(crate::convolver::ConvolverEffect::default())
+        });
+        #[cfg(feature = "sidechain-ducker")]
+        registry.register(&crate::sidechain_ducker::DESCRIPTOR, || {
+            Box::new(crate::sidechain_ducker::SidechainDuckerEffect::default())
         });
         registry
     }

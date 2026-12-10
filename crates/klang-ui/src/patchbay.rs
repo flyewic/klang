@@ -269,6 +269,9 @@ fn effect_detail(effect: &DspEffectParams) -> String {
         DspEffectParams::SignalGenerator { level_db, .. } => format!("{:+.0} dB", level_db.get()),
         DspEffectParams::Loudness { target_lufs, .. } => format!("{target_lufs:.0} LUFS"),
         DspEffectParams::Convolver { mix, .. } => format!("{:.0}%", mix * 100.0),
+        DspEffectParams::SidechainDucker { reduction_db, .. } => {
+            format!("{:+.0} dB", reduction_db.get())
+        }
         DspEffectParams::External {
             format, parameters, ..
         } => match parameters.len() {
@@ -685,7 +688,8 @@ fn add_chain(
                 | DspEffectParams::SignalGenerator { .. }
                 | DspEffectParams::Loudness { .. }
                 | DspEffectParams::MultibandCompressor { .. }
-                | DspEffectParams::Convolver { .. }) => effect_title(other).to_owned(),
+                | DspEffectParams::Convolver { .. }
+                | DspEffectParams::SidechainDucker { .. }) => effect_title(other).to_owned(),
             },
             kind_label: "",
             color,

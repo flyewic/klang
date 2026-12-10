@@ -11,6 +11,7 @@ mod effect;
 mod external;
 mod meter;
 mod processor;
+mod sidechain;
 mod smoother;
 mod spectrum;
 
@@ -40,6 +41,7 @@ pub use meter::{
 pub use processor::{
     DspCommand, DspNodeController, DspNodeProcessor, InitialNodeGain, ParamKey, dsp_node_channel,
 };
+pub use sidechain::SidechainEnvelopeBus;
 pub use smoother::{EnvelopeFollower, OnePoleSmoother, exp_decay_coeff};
 pub use spectrum::{
     AudioTapConsumer, AudioTapProducer, DEFAULT_FFT_SIZE, DEFAULT_SPECTRUM_BINS,
