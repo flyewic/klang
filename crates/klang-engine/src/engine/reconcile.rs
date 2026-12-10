@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 
 use klang_config::{
-    DeviceFxConfig, ProfileConfig, RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig,
-    VirtualNodeKindConfig,
+    DeviceFxConfig, PatchbayRuleActionConfig, PatchbayRuleConfig, ProfileConfig, RoutingRuleConfig,
+    RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
 };
 use klang_protocol::{
-    Decibels, NodeId, Pan, RoutingRule, RpcError, RpcErrorCode, RuleMatchField, VirtualNodeInfo,
-    VirtualNodeKind,
+    Decibels, NodeId, Pan, PatchbayRule, PatchbayRuleAction, RoutingRule, RpcError, RpcErrorCode,
+    RuleMatchField, VirtualNodeInfo, VirtualNodeKind,
 };
 use klang_pw::{
-    GraphSnapshot, MatchRule, MediaClass, NodeId as PwNodeId, RuleField, VirtualNodeSpec,
+    GraphSnapshot, MatchRule, MediaClass, NodeId as PwNodeId, PortDirection as PwPortDirection,
+    PortId as PwPortId, RuleField, VirtualNodeSpec, glob_matches_ignore_case,
     match_stream_to_target,
 };
 use tracing::warn;
@@ -208,6 +209,335 @@ impl KlangEngine {
         Ok(updates.len())
     }
 
+    /// Reconciles persistent port-to-port patchbay connection rules (`connect` and `block`)
+    /// against the live PipeWire graph. `block` rules take precedence over `connect` rules so
+    /// overlapping rules never thrash.
+    pub(super) fn apply_patchbay_rules(&mut self) -> Result<usize, RpcError> {
+        if self.state.patchbay_rules.is_empty() {
+            return Ok(0);
+        }
+        let rules = self.state.patchbay_rules.clone();
+        let block_rules: Vec<&PatchbayRule> = rules
+            .iter()
+            .filter(|r| r.enabled && r.action == PatchbayRuleAction::Block)
+            .collect();
+        let connect_rules: Vec<&PatchbayRule> = rules
+            .iter()
+            .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
+            .collect();
+
+        let mut applied = 0_usize;
+        if !block_rules.is_empty() {
+            let snap = self.backend.snapshot().map_err(map_pw_err)?;
+            for rule in &block_rules {
+                applied += self.apply_patchbay_block_rule(&snap, rule);
+            }
+        }
+        if !connect_rules.is_empty() {
+            let snap = self.backend.snapshot().map_err(map_pw_err)?;
+            let mut created_pairs: HashSet<(PwNodeId, PwPortId, PwNodeId, PwPortId)> =
+                HashSet::new();
+            for rule in &connect_rules {
+                applied +=
+                    self.apply_patchbay_connect_rule(&snap, rule, &block_rules, &mut created_pairs);
+            }
+        }
+        Ok(applied)
+    }
+
+    fn node_matches_patchbay(&self, node: &klang_pw::PwNode, pattern: &str) -> bool {
+        if node.name.starts_with("klang.send.") {
+            return false;
+        }
+        if glob_matches_ignore_case(pattern, &node.name) {
+            return true;
+        }
+        // Also match Klang virtual node logical IDs (e.g. "music" -> "klang.sink.music").
+        self.state.virtual_nodes.iter().any(|v| {
+            v.node_id == Some(NodeId(node.id.0)) && glob_matches_ignore_case(pattern, &v.id)
+        })
+    }
+
+    fn port_matches_patchbay(port: &klang_pw::PwPort, pattern: Option<&str>) -> bool {
+        let Some(pat) = pattern else {
+            return true;
+        };
+        glob_matches_ignore_case(pat, &port.name)
+            || port
+                .channel
+                .as_deref()
+                .is_some_and(|ch| glob_matches_ignore_case(pat, ch))
+    }
+
+    /// Returns `true` if any enabled `Block` patchbay rule blocks all links from `src_id` to
+    /// `dest_id` (used by `sync_virtual_sends` so sends do not fight active block rules).
+    pub(super) fn is_node_pair_blocked_by_patchbay(
+        &self,
+        snap: &GraphSnapshot,
+        src_id: PwNodeId,
+        dest_id: PwNodeId,
+    ) -> bool {
+        let (Some(out_node), Some(in_node)) = (snap.node(src_id), snap.node(dest_id)) else {
+            return false;
+        };
+        self.state.patchbay_rules.iter().any(|rule| {
+            rule.enabled
+                && rule.action == PatchbayRuleAction::Block
+                && rule.output_port.is_none()
+                && rule.input_port.is_none()
+                && self.node_matches_patchbay(out_node, &rule.output_node)
+                && self.node_matches_patchbay(in_node, &rule.input_node)
+        })
+    }
+
+    /// Tears down existing PipeWire links matched by a removed `Connect` patchbay rule unless
+    /// another remaining enabled `Connect` rule or managed send still requires them.
+    pub(super) fn disconnect_links_for_removed_patchbay_rule(&mut self, removed: &PatchbayRule) {
+        let Ok(snap) = self.backend.snapshot() else {
+            return;
+        };
+        let remaining_connects: Vec<&PatchbayRule> = self
+            .state
+            .patchbay_rules
+            .iter()
+            .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
+            .collect();
+        let to_destroy: Vec<klang_pw::LinkId> = snap
+            .links
+            .iter()
+            .filter(|link| {
+                let (Some(out_node), Some(in_node)) =
+                    (snap.node(link.output_node), snap.node(link.input_node))
+                else {
+                    return false;
+                };
+                let out_p = snap.ports.iter().find(|p| p.id == link.output_port);
+                let in_p = snap.ports.iter().find(|p| p.id == link.input_port);
+                let matches_rule = |rule: &PatchbayRule| {
+                    self.node_matches_patchbay(out_node, &rule.output_node)
+                        && self.node_matches_patchbay(in_node, &rule.input_node)
+                        && (rule.output_port.is_none()
+                            || out_p.is_some_and(|p| {
+                                Self::port_matches_patchbay(p, rule.output_port.as_deref())
+                            }))
+                        && (rule.input_port.is_none()
+                            || in_p.is_some_and(|p| {
+                                Self::port_matches_patchbay(p, rule.input_port.as_deref())
+                            }))
+                };
+                if !matches_rule(removed) {
+                    return false;
+                }
+                let kept_by_other_rule = remaining_connects.iter().any(|r| matches_rule(r));
+                let kept_by_send = self
+                    .managed_send_links
+                    .values()
+                    .any(|&(s, d)| s == link.output_node && d == link.input_node);
+                !kept_by_other_rule && !kept_by_send
+            })
+            .map(|l| l.id)
+            .collect();
+        for link_id in to_destroy {
+            drop(self.backend.destroy_link(link_id));
+        }
+    }
+
+    fn pair_blocked_by_rules(
+        &self,
+        snap: &GraphSnapshot,
+        out_id: PwNodeId,
+        out_port: PwPortId,
+        in_id: PwNodeId,
+        in_port: PwPortId,
+        block_rules: &[&PatchbayRule],
+    ) -> bool {
+        let (Some(out_node), Some(in_node)) = (snap.node(out_id), snap.node(in_id)) else {
+            return false;
+        };
+        let out_p = snap.ports.iter().find(|p| p.id == out_port);
+        let in_p = snap.ports.iter().find(|p| p.id == in_port);
+        block_rules.iter().any(|rule| {
+            self.node_matches_patchbay(out_node, &rule.output_node)
+                && self.node_matches_patchbay(in_node, &rule.input_node)
+                && (rule.output_port.is_none()
+                    || out_p.is_some_and(|p| {
+                        Self::port_matches_patchbay(p, rule.output_port.as_deref())
+                    }))
+                && (rule.input_port.is_none()
+                    || in_p.is_some_and(|p| {
+                        Self::port_matches_patchbay(p, rule.input_port.as_deref())
+                    }))
+        })
+    }
+
+    fn match_filtered_ports(
+        out_ports: &[&klang_pw::PwPort],
+        in_ports: &[&klang_pw::PwPort],
+    ) -> Vec<(PwPortId, PwPortId)> {
+        if out_ports.is_empty() || in_ports.is_empty() {
+            return Vec::new();
+        }
+        let mut pairs = Vec::new();
+        let mut used_in = HashSet::new();
+        let mut unmatched_out = Vec::new();
+        // Prefer matching by canonical channel label (e.g. FL -> FL, FR -> FR).
+        for &op in out_ports {
+            if let Some(ch) = op.channel.as_deref()
+                && let Some(&ip) = in_ports
+                    .iter()
+                    .find(|ip| ip.channel.as_deref() == Some(ch) && !used_in.contains(&ip.id))
+            {
+                used_in.insert(ip.id);
+                pairs.push((op.id, ip.id));
+            } else {
+                unmatched_out.push(op);
+            }
+        }
+        // Deterministic positional fallback sorted by port name for unmatched ports.
+        let mut remaining_in: Vec<&klang_pw::PwPort> = in_ports
+            .iter()
+            .copied()
+            .filter(|ip| !used_in.contains(&ip.id))
+            .collect();
+        unmatched_out.sort_by(|a, b| a.name.cmp(&b.name));
+        remaining_in.sort_by(|a, b| a.name.cmp(&b.name));
+        for (op, ip) in unmatched_out.into_iter().zip(remaining_in) {
+            pairs.push((op.id, ip.id));
+        }
+        pairs
+    }
+
+    fn apply_patchbay_connect_rule(
+        &mut self,
+        snap: &GraphSnapshot,
+        rule: &PatchbayRule,
+        block_rules: &[&PatchbayRule],
+        created_pairs: &mut HashSet<(PwNodeId, PwPortId, PwNodeId, PwPortId)>,
+    ) -> usize {
+        let out_nodes: Vec<PwNodeId> = snap
+            .nodes
+            .iter()
+            .filter(|n| self.node_matches_patchbay(n, &rule.output_node))
+            .map(|n| n.id)
+            .collect();
+        let in_nodes: Vec<PwNodeId> = snap
+            .nodes
+            .iter()
+            .filter(|n| self.node_matches_patchbay(n, &rule.input_node))
+            .map(|n| n.id)
+            .collect();
+
+        let mut changes = 0_usize;
+        for &out_id in &out_nodes {
+            for &in_id in &in_nodes {
+                if out_id == in_id {
+                    continue;
+                }
+                let candidate_pairs: Vec<(PwPortId, PwPortId)> =
+                    if rule.output_port.is_some() || rule.input_port.is_some() {
+                        let out_ports: Vec<&klang_pw::PwPort> = snap
+                            .ports
+                            .iter()
+                            .filter(|p| {
+                                p.node_id == out_id
+                                    && p.direction == PwPortDirection::Output
+                                    && Self::port_matches_patchbay(p, rule.output_port.as_deref())
+                            })
+                            .collect();
+                        let in_ports: Vec<&klang_pw::PwPort> = snap
+                            .ports
+                            .iter()
+                            .filter(|p| {
+                                p.node_id == in_id
+                                    && p.direction == PwPortDirection::Input
+                                    && Self::port_matches_patchbay(p, rule.input_port.as_deref())
+                            })
+                            .collect();
+                        Self::match_filtered_ports(&out_ports, &in_ports)
+                    } else {
+                        snap.match_port_pairs(out_id, in_id)
+                    };
+
+                let pairs: Vec<(PwPortId, PwPortId)> = candidate_pairs
+                    .into_iter()
+                    .filter(|&(op, ip)| {
+                        !created_pairs.contains(&(out_id, op, in_id, ip))
+                            && !snap.links.iter().any(|l| {
+                                l.output_node == out_id
+                                    && l.output_port == op
+                                    && l.input_node == in_id
+                                    && l.input_port == ip
+                            })
+                            && !self.pair_blocked_by_rules(snap, out_id, op, in_id, ip, block_rules)
+                    })
+                    .collect();
+
+                if !pairs.is_empty() {
+                    match self.backend.link_ports(out_id, in_id, &pairs) {
+                        Ok(created) => {
+                            for &(op, ip) in &pairs {
+                                created_pairs.insert((out_id, op, in_id, ip));
+                            }
+                            changes += created.len();
+                        }
+                        Err(err) => {
+                            warn!(
+                                rule_id = %rule.id,
+                                out = out_id.0,
+                                input = in_id.0,
+                                error = %err,
+                                "patchbay connect rule failed to link ports"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        changes
+    }
+
+    fn apply_patchbay_block_rule(&mut self, snap: &GraphSnapshot, rule: &PatchbayRule) -> usize {
+        let mut changes = 0_usize;
+        for link in &snap.links {
+            let (Some(out_node), Some(in_node)) =
+                (snap.node(link.output_node), snap.node(link.input_node))
+            else {
+                continue;
+            };
+            if !self.node_matches_patchbay(out_node, &rule.output_node)
+                || !self.node_matches_patchbay(in_node, &rule.input_node)
+            {
+                continue;
+            }
+            let out_port_ok = rule.output_port.is_none()
+                || snap
+                    .ports
+                    .iter()
+                    .find(|p| p.id == link.output_port)
+                    .is_some_and(|p| Self::port_matches_patchbay(p, rule.output_port.as_deref()));
+            let in_port_ok = rule.input_port.is_none()
+                || snap
+                    .ports
+                    .iter()
+                    .find(|p| p.id == link.input_port)
+                    .is_some_and(|p| Self::port_matches_patchbay(p, rule.input_port.as_deref()));
+            if out_port_ok && in_port_ok {
+                match self.backend.destroy_link(link.id) {
+                    Ok(()) => changes += 1,
+                    Err(err) => {
+                        warn!(
+                            rule_id = %rule.id,
+                            link = link.id.0,
+                            error = %err,
+                            "patchbay block rule failed to destroy link"
+                        );
+                    }
+                }
+            }
+        }
+        changes
+    }
+
     pub(super) fn reconcile_rollback(&mut self, before: &EngineState) {
         let mut current = self.state.clone();
         current.stream_targets = std::mem::take(&mut self.tx_log.after_streams);
@@ -358,8 +688,18 @@ impl KlangEngine {
                 }
             }
         }
+
+        if from.patchbay_rules != to.patchbay_rules
+            && let Err(err) = self.apply_patchbay_rules()
+        {
+            warn!(error = %err.message, "failed to reconcile patchbay rules after transition");
+        }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deserializes and reconciles virtual nodes, device FX, routing rules, and patchbay rules"
+    )]
     pub(super) fn apply_profile_config(
         &mut self,
         name: Option<String>,
@@ -370,6 +710,7 @@ impl KlangEngine {
             active_profile: name,
             virtual_nodes: Vec::with_capacity(profile.virtual_nodes.len()),
             rules: Vec::with_capacity(profile.rules.len()),
+            patchbay_rules: Vec::with_capacity(profile.patchbay_rules.len()),
             stream_targets: BTreeMap::new(),
             hardware_volumes: BTreeMap::new(),
             virtual_links: Vec::new(),
@@ -434,6 +775,20 @@ impl KlangEngine {
                 target: r.target.clone(),
             });
         }
+        for r in &profile.patchbay_rules {
+            desired.patchbay_rules.push(PatchbayRule {
+                id: r.id.clone(),
+                output_node: r.output_node.clone(),
+                output_port: r.output_port.clone(),
+                input_node: r.input_node.clone(),
+                input_port: r.input_port.clone(),
+                action: match r.action {
+                    PatchbayRuleActionConfig::Connect => PatchbayRuleAction::Connect,
+                    PatchbayRuleActionConfig::Block => PatchbayRuleAction::Block,
+                },
+                enabled: r.enabled,
+            });
+        }
 
         let error_mode = match ceiling_policy {
             GainCeilingPolicy::Reject => ReconcileErrorMode::Strict,
@@ -445,10 +800,14 @@ impl KlangEngine {
         match ceiling_policy {
             GainCeilingPolicy::Reject => {
                 self.apply_routing_rules()?;
+                self.apply_patchbay_rules()?;
             }
             GainCeilingPolicy::Clamp => {
                 if let Err(err) = self.apply_routing_rules() {
                     warn!(error = %err.message, "failed to apply routing rules on startup");
+                }
+                if let Err(err) = self.apply_patchbay_rules() {
+                    warn!(error = %err.message, "failed to apply patchbay rules on startup");
                 }
             }
         }
@@ -523,6 +882,23 @@ impl KlangEngine {
                     },
                     pattern: r.pattern.clone(),
                     target: r.target.clone(),
+                })
+                .collect(),
+            patchbay_rules: self
+                .state
+                .patchbay_rules
+                .iter()
+                .map(|r| PatchbayRuleConfig {
+                    id: r.id.clone(),
+                    output_node: r.output_node.clone(),
+                    output_port: r.output_port.clone(),
+                    input_node: r.input_node.clone(),
+                    input_port: r.input_port.clone(),
+                    action: match r.action {
+                        PatchbayRuleAction::Connect => PatchbayRuleActionConfig::Connect,
+                        PatchbayRuleAction::Block => PatchbayRuleActionConfig::Block,
+                    },
+                    enabled: r.enabled,
                 })
                 .collect(),
         })

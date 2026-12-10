@@ -168,6 +168,40 @@ pub struct DeviceFxConfig {
     pub dsp_chain: Vec<DspSlotConfig>,
 }
 
+/// Action performed by a persistent port-to-port patchbay connection rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchbayRuleActionConfig {
+    /// Ensure matching output and input ports/nodes remain linked.
+    #[default]
+    Connect,
+    /// Ensure matching links are disconnected whenever discovered.
+    Block,
+}
+
+/// Persistent port-to-port patchbay connection rule stored inside a [`ProfileConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchbayRuleConfig {
+    /// Unique rule identifier.
+    pub id: String,
+    /// Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.
+    pub output_node: String,
+    /// Optional case-insensitive glob matching output port name or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_port: Option<String>,
+    /// Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.
+    pub input_node: String,
+    /// Optional case-insensitive glob matching input port name or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_port: Option<String>,
+    /// Whether to maintain or block matching links.
+    #[serde(default)]
+    pub action: PatchbayRuleActionConfig,
+    /// Whether this rule is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// Full topology profile persisted at `$XDG_CONFIG_HOME/klang/profiles/<name>.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileConfig {
@@ -177,6 +211,9 @@ pub struct ProfileConfig {
     /// Persistent application auto-routing rules.
     #[serde(default)]
     pub rules: Vec<RoutingRuleConfig>,
+    /// Persistent port-to-port patchbay connection rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patchbay_rules: Vec<PatchbayRuleConfig>,
     /// Inline DSP chains on hardware devices, keyed by `node.name`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub device_fx: Vec<DeviceFxConfig>,
@@ -189,6 +226,10 @@ impl ProfileConfig {
     /// # Errors
     /// Returns [`ConfigError::Validation`] if any virtual node, DSP slot, or rule has invalid
     /// settings.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential validation across virtual nodes, device FX, routing rules, and patchbay rules"
+    )]
     pub fn validate(&self) -> Result<()> {
         let mut seen_ids = std::collections::HashSet::new();
         for node in &self.virtual_nodes {
@@ -279,6 +320,26 @@ impl ProfileConfig {
             if !seen_rule_ids.insert(rule.id.as_str()) {
                 return Err(ConfigError::Validation(format!(
                     "duplicate routing rule id {:?}",
+                    rule.id
+                )));
+            }
+        }
+        let mut seen_patchbay_ids = std::collections::HashSet::new();
+        for rule in &self.patchbay_rules {
+            if rule.id.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "patchbay rule id must not be empty".to_owned(),
+                ));
+            }
+            if !seen_patchbay_ids.insert(rule.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate patchbay rule id {:?}",
+                    rule.id
+                )));
+            }
+            if rule.output_node.trim().is_empty() || rule.input_node.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "patchbay rule {:?} must specify non-empty output_node and input_node",
                     rule.id
                 )));
             }
@@ -407,6 +468,7 @@ mod tests {
             let profile = ProfileConfig {
                 virtual_nodes: vec![sample_node(valid)],
                 rules: Vec::new(),
+                patchbay_rules: Vec::new(),
                 device_fx: Vec::new(),
             };
             assert!(profile.validate().is_ok(), "expected {valid:?} to be valid");
@@ -416,6 +478,7 @@ mod tests {
             let profile = ProfileConfig {
                 virtual_nodes: vec![sample_node(invalid)],
                 rules: Vec::new(),
+                patchbay_rules: Vec::new(),
                 device_fx: Vec::new(),
             };
             assert!(
@@ -432,6 +495,7 @@ mod tests {
         let dup_profile = ProfileConfig {
             virtual_nodes: vec![node],
             rules: Vec::new(),
+            patchbay_rules: Vec::new(),
             device_fx: Vec::new(),
         };
         assert!(matches!(
@@ -447,6 +511,7 @@ mod tests {
         let ok_profile = ProfileConfig {
             virtual_nodes: vec![node_a, node_b],
             rules: Vec::new(),
+            patchbay_rules: Vec::new(),
             device_fx: Vec::new(),
         };
         assert!(ok_profile.validate().is_ok());
@@ -457,6 +522,7 @@ mod tests {
         let dup = ProfileConfig {
             virtual_nodes: Vec::new(),
             rules: vec![sample_rule("rule-1"), sample_rule("rule-1")],
+            patchbay_rules: Vec::new(),
             device_fx: Vec::new(),
         };
         assert!(matches!(dup.validate(), Err(ConfigError::Validation(_))));
@@ -464,6 +530,7 @@ mod tests {
         let empty = ProfileConfig {
             virtual_nodes: Vec::new(),
             rules: vec![sample_rule("   ")],
+            patchbay_rules: Vec::new(),
             device_fx: Vec::new(),
         };
         assert!(matches!(empty.validate(), Err(ConfigError::Validation(_))));
@@ -477,6 +544,7 @@ mod tests {
             let profile = ProfileConfig {
                 virtual_nodes: vec![node],
                 rules: Vec::new(),
+                patchbay_rules: Vec::new(),
                 device_fx: Vec::new(),
             };
             assert!(

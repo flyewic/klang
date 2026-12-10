@@ -438,6 +438,27 @@ impl KlangEngine {
                     |engine| engine.op_remove_rule(&p.id),
                 )
             }
+            method::ROUTE_PATCHBAY_LIST => to_ok(&self.state.patchbay_rules, Vec::new()),
+            method::ROUTE_PATCHBAY_ADD => {
+                let p: klang_protocol::AddPatchbayRuleParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Add patchbay rule {} -> {}", p.output_node, p.input_node),
+                    None,
+                    EventTopic::Route,
+                    |engine| engine.op_add_patchbay_rule(p),
+                )
+            }
+            method::ROUTE_PATCHBAY_REMOVE => {
+                let p: RemoveRuleParams = parse_params(params)?;
+                self.mutate(
+                    source,
+                    format!("Remove patchbay rule {:?}", p.id),
+                    None,
+                    EventTopic::Route,
+                    |engine| engine.op_remove_patchbay_rule(&p.id),
+                )
+            }
             _ => unknown_method(method_name),
         }
     }

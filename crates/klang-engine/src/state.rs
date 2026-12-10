@@ -5,7 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use klang_config::ProfileConfig;
 use klang_protocol::{
-    ClientSource, Decibels, DspSlot, HistoryEntry, NodeId, Revision, RoutingRule, VirtualNodeInfo,
+    ClientSource, Decibels, DspSlot, HistoryEntry, NodeId, PatchbayRule, Revision, RoutingRule,
+    VirtualNodeInfo,
 };
 
 /// Window within which repeated edits to the same parameter from the same client coalesce.
@@ -30,6 +31,8 @@ pub struct EngineState {
     pub virtual_nodes: Vec<VirtualNodeInfo>,
     /// Persistent application auto-routing rules.
     pub rules: Vec<RoutingRule>,
+    /// Persistent port-to-port patchbay connection rules.
+    pub patchbay_rules: Vec<PatchbayRule>,
     /// PipeWire `target.object` overrides touched by a transaction (populated on history snapshots).
     pub stream_targets: BTreeMap<NodeId, StreamTargetRecord>,
     /// `(gain_db, muted)` state for non-virtual PipeWire nodes touched by a transaction.

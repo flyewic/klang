@@ -133,6 +133,11 @@ impl KlangEngine {
                 let p: RemoveRuleParams = parse_params(params)?;
                 self.op_remove_rule(&p.id)
             }
+            method::ROUTE_PATCHBAY_ADD => self.op_add_patchbay_rule(parse_params(params)?),
+            method::ROUTE_PATCHBAY_REMOVE => {
+                let p: RemoveRuleParams = parse_params(params)?;
+                self.op_remove_patchbay_rule(&p.id)
+            }
             method::MIXER_SET_GAIN => self.op_set_gain(&parse_params(params)?),
             method::MIXER_SET_PAN => self.op_set_pan(&parse_params(params)?),
             method::MIXER_SET_MUTE => self.op_set_mute(&parse_params(params)?),
@@ -375,7 +380,10 @@ fn diff_state_topics(before: &EngineState, after: &EngineState) -> Vec<EventTopi
         topics.push(EventTopic::Dsp);
     }
 
-    if before.rules != after.rules || before.stream_targets != after.stream_targets {
+    if before.rules != after.rules
+        || before.patchbay_rules != after.patchbay_rules
+        || before.stream_targets != after.stream_targets
+    {
         topics.push(EventTopic::Route);
     }
 

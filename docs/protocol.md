@@ -91,6 +91,9 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 | `route.rules.list` | List persistent auto-routing rules (`match_field`: `binary \| app_name \| media_role`, `pattern`, `target`). |
 | `route.rules.add` | Add a persistent auto-routing rule. |
 | `route.rules.remove` | Remove an auto-routing rule by ID. |
+| `route.patchbay.list` | List persistent port-to-port patchbay connection rules (`PatchbayRule[]`). |
+| `route.patchbay.add` | Add a persistent port-to-port patchbay `connect` or `block` rule (`AddPatchbayRuleParams` -> `PatchbayRule`). |
+| `route.patchbay.remove` | Remove a persistent patchbay connection rule by ID (`RemoveRuleParams` -> `null`). |
 
 ### 5. `mixer.*` — Optional Mixer & Bus Controls
 

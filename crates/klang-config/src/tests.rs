@@ -57,6 +57,7 @@ fn profile_and_preset_crud_with_path_traversal_guard() {
             pattern: "discord*".to_owned(),
             target: "comms".to_owned(),
         }],
+        patchbay_rules: Vec::new(),
         device_fx: Vec::new(),
     };
 

@@ -11,7 +11,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`system.*`](#system) (5 methods)
 - [`graph.*`](#graph) (7 methods)
 - [`virtual.*`](#virtual) (4 methods)
-- [`route.*`](#route) (5 methods)
+- [`route.*`](#route) (8 methods)
 - [`mixer.*`](#mixer) (6 methods)
 - [`dsp.*`](#dsp) (20 methods)
 - [`profile.*`](#profile) (9 methods)
@@ -287,6 +287,43 @@ Add a persistent application auto-routing rule.
 ### `route.rules.remove`
 
 Remove a persistent auto-routing rule by ID.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | yes | Rule identifier to remove. |
+
+**Result:** `null`
+
+### `route.patchbay.list`
+
+List persistent port-to-port patchbay connection rules.
+
+**Parameters:** None
+
+**Result:** array&lt;[`PatchbayRule`](#type-patchbayrule)&gt;
+
+### `route.patchbay.add`
+
+Add a persistent port-to-port patchbay connect or block rule.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`PatchbayRuleAction`](#type-patchbayruleaction) | no | Whether to maintain (`connect`) or disconnect (`block`) matching links. |
+| `enabled` | `boolean` | no | Whether this rule starts enabled (defaults to `true`). |
+| `input_node` | `string` | yes | Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID. |
+| `input_port` | `string` \| `null` | no | Optional case-insensitive glob matching input port name or channel. |
+| `output_node` | `string` | yes | Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID. |
+| `output_port` | `string` \| `null` | no | Optional case-insensitive glob matching output port name or channel. |
+
+**Result:** [`PatchbayRule`](#type-patchbayrule)
+
+### `route.patchbay.remove`
+
+Remove a persistent patchbay connection rule by ID.
 
 **Parameters:**
 
@@ -2087,6 +2124,29 @@ High-level classification of a PipeWire node.
 Stereo balance pan in the closed range [-1.0, 1.0].
 
 **Type:** `number` (`-1..=1`)
+
+### `PatchbayRule` <a id="type-patchbayrule"></a>
+
+Persistent port-to-port patchbay connection rule.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `action` | [`PatchbayRuleAction`](#type-patchbayruleaction) | no | Whether to maintain or block matching links. |
+| `enabled` | `boolean` | no | Whether this rule is active. |
+| `id` | `string` | yes | Unique rule identifier. |
+| `input_node` | `string` | yes | Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID. |
+| `input_port` | `string` \| `null` | no | Optional case-insensitive glob matching input port name or channel. |
+| `output_node` | `string` | yes | Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID. |
+| `output_port` | `string` \| `null` | no | Optional case-insensitive glob matching output port name or channel. |
+
+### `PatchbayRuleAction` <a id="type-patchbayruleaction"></a>
+
+Action performed by a persistent port-to-port patchbay connection rule.
+
+**Variants:**
+
+- `"connect"`: Ensure matching output and input ports/nodes remain linked.
+- `"block"`: Ensure matching links are disconnected whenever discovered.
 
 ### `PluginInfo` <a id="type-plugininfo"></a>
 

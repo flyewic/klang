@@ -2354,6 +2354,68 @@
         "minimum": -1.0,
         "type": "number"
       },
+      "PatchbayRule": {
+        "description": "Persistent port-to-port patchbay connection rule.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PatchbayRuleAction",
+            "default": "connect",
+            "description": "Whether to maintain or block matching links."
+          },
+          "enabled": {
+            "default": true,
+            "description": "Whether this rule is active.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Unique rule identifier.",
+            "type": "string"
+          },
+          "input_node": {
+            "description": "Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.",
+            "type": "string"
+          },
+          "input_port": {
+            "description": "Optional case-insensitive glob matching input port name or channel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_node": {
+            "description": "Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.",
+            "type": "string"
+          },
+          "output_port": {
+            "description": "Optional case-insensitive glob matching output port name or channel.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "output_node",
+          "input_node"
+        ],
+        "type": "object"
+      },
+      "PatchbayRuleAction": {
+        "description": "Action performed by a persistent port-to-port patchbay connection rule.",
+        "oneOf": [
+          {
+            "const": "connect",
+            "description": "Ensure matching output and input ports/nodes remain linked.",
+            "type": "string"
+          },
+          {
+            "const": "block",
+            "description": "Ensure matching links are disconnected whenever discovered.",
+            "type": "string"
+          }
+        ]
+      },
       "PluginInfo": {
         "description": "Public status summary for one discovered integration plugin.",
         "properties": {
@@ -3944,6 +4006,127 @@
         }
       },
       "summary": "Remove a persistent auto-routing rule by ID.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.patchbay.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/PatchbayRule"
+          },
+          "title": "Array_of_PatchbayRule",
+          "type": "array"
+        }
+      },
+      "summary": "List persistent port-to-port patchbay connection rules.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.patchbay.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Whether to maintain (`connect`) or disconnect (`block`) matching links.",
+          "name": "action",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/PatchbayRuleAction",
+            "default": "connect"
+          }
+        },
+        {
+          "description": "Whether this rule starts enabled (defaults to `true`).",
+          "name": "enabled",
+          "required": false,
+          "schema": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.",
+          "name": "input_node",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional case-insensitive glob matching input port name or channel.",
+          "name": "input_port",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.",
+          "name": "output_node",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional case-insensitive glob matching output port name or channel.",
+          "name": "output_port",
+          "required": false,
+          "schema": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PatchbayRule"
+        }
+      },
+      "summary": "Add a persistent port-to-port patchbay connect or block rule.",
+      "tags": [
+        {
+          "name": "route"
+        }
+      ]
+    },
+    {
+      "name": "route.patchbay.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Rule identifier to remove.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Remove a persistent patchbay connection rule by ID.",
       "tags": [
         {
           "name": "route"

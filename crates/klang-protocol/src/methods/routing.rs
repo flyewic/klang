@@ -97,3 +97,62 @@ pub struct RemoveRuleParams {
     /// Rule identifier to remove.
     pub id: String,
 }
+
+/// Action performed by a persistent port-to-port patchbay connection rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchbayRuleAction {
+    /// Ensure matching output and input ports/nodes remain linked.
+    #[default]
+    Connect,
+    /// Ensure matching links are disconnected whenever discovered.
+    Block,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Persistent port-to-port patchbay connection rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PatchbayRule {
+    /// Unique rule identifier.
+    pub id: String,
+    /// Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.
+    pub output_node: String,
+    /// Optional case-insensitive glob matching output port name or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_port: Option<String>,
+    /// Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.
+    pub input_node: String,
+    /// Optional case-insensitive glob matching input port name or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_port: Option<String>,
+    /// Whether to maintain or block matching links.
+    #[serde(default)]
+    pub action: PatchbayRuleAction,
+    /// Whether this rule is active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Parameters for `route.patchbay.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AddPatchbayRuleParams {
+    /// Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.
+    pub output_node: String,
+    /// Optional case-insensitive glob matching output port name or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_port: Option<String>,
+    /// Case-insensitive glob matching PipeWire `node.name` or Klang virtual node ID.
+    pub input_node: String,
+    /// Optional case-insensitive glob matching input port name or channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_port: Option<String>,
+    /// Whether to maintain (`connect`) or disconnect (`block`) matching links.
+    #[serde(default)]
+    pub action: PatchbayRuleAction,
+    /// Whether this rule starts enabled (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}

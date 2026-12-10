@@ -44,8 +44,8 @@ pub use midi::{
 };
 pub use model::{
     ChainPresetConfig, DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig,
-    ProfileConfig, RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig,
-    VirtualNodeKindConfig, is_lowercase_slug,
+    PatchbayRuleActionConfig, PatchbayRuleConfig, ProfileConfig, RoutingRuleConfig,
+    RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig, is_lowercase_slug,
 };
 pub use plugin::{
     DiscoveredPlugin, PLUGIN_API_VERSION, PluginConfigMeta, PluginManifest, PluginMeta,

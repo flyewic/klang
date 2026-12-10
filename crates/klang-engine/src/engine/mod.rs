@@ -315,8 +315,9 @@ impl KlangEngine {
         self.sync_device_dsp();
         self.sync_virtual_sends();
         self.flush_autosave_if_due();
+        let patchbay_changes = self.apply_patchbay_rules().unwrap_or(0);
         let stream_changes = self.apply_routing_rules()?;
-        Ok((stream_changes, lease_events))
+        Ok((stream_changes + patchbay_changes, lease_events))
     }
 
     /// Marks the active profile as having unsaved mutations (when `global.auto_save` is enabled).
@@ -662,7 +663,9 @@ impl KlangEngine {
         loop {
             let id = format!("rule-{}", self.next_rule_seq);
             self.next_rule_seq += 1;
-            if !self.state.rules.iter().any(|r| r.id == id) {
+            if !self.state.rules.iter().any(|r| r.id == id)
+                && !self.state.patchbay_rules.iter().any(|r| r.id == id)
+            {
                 return id;
             }
         }
