@@ -57,6 +57,13 @@ pub(super) struct ManagedNodeDsp {
     last_pw_muted: bool,
 }
 
+/// Passive input-only telemetry tap attached to a hardware sink or source without Device FX.
+#[derive(Debug)]
+pub(super) struct PassiveTapDsp {
+    controller: DspNodeController,
+    last_sample_rate_hz: f32,
+}
+
 /// Device FX processor attached to a hardware sink or source.
 #[derive(Debug)]
 pub(super) struct DeviceDsp {
@@ -896,6 +903,7 @@ impl KlangEngine {
         // A committed change may have fixed whatever made a device insert fail.
         self.failed_device_inserts.clear();
         self.sync_device_dsp();
+        self.sync_passive_taps();
         self.sync_virtual_sends();
     }
 
@@ -1253,5 +1261,90 @@ impl KlangEngine {
             },
         );
         true
+    }
+
+    /// Reconciles passive input-only telemetry taps on hardware sinks and sources that do not
+    /// currently have a Device FX chain attached, so every hardware device publishes live meters
+    /// and on-demand FFT without inserting into its audio path or adding latency.
+    pub(super) fn sync_passive_taps(&mut self) {
+        let Ok(snap) = self.backend.snapshot() else {
+            return;
+        };
+        let device_fx_ids: HashSet<NodeId> =
+            self.device_dsp.values().map(|d| d.device_id).collect();
+        let wanted: HashMap<NodeId, String> = snap
+            .nodes
+            .iter()
+            .filter(|n| {
+                !n.klang_managed
+                    && matches!(
+                        n.media_class,
+                        MediaClass::AudioSink | MediaClass::AudioSource
+                    )
+                    && !device_fx_ids.contains(&NodeId(n.id.0))
+            })
+            .map(|n| (NodeId(n.id.0), n.name.clone()))
+            .collect();
+
+        // Detach passive taps for hardware nodes that disappeared or now have Device FX.
+        let stale: Vec<NodeId> = self
+            .passive_taps
+            .keys()
+            .copied()
+            .filter(|id| !wanted.contains_key(id))
+            .collect();
+        for id in stale {
+            self.passive_taps.remove(&id);
+            if !device_fx_ids.contains(&id) {
+                self.telemetry.unregister_node(id);
+            }
+            drop(self.backend.attach_passive_tap(PwNodeId(id.0), None));
+        }
+
+        let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
+        for (id, node_name) in wanted {
+            if let Some(entry) = self.passive_taps.get_mut(&id) {
+                entry.controller.drain_trash();
+                if (entry.last_sample_rate_hz - sample_rate_hz).abs() > 1e-3
+                    && entry
+                        .controller
+                        .send(DspCommand::SetSampleRate(sample_rate_hz))
+                {
+                    entry.last_sample_rate_hz = sample_rate_hz;
+                    self.telemetry.update_sample_rate(id, sample_rate_hz);
+                }
+                continue;
+            }
+            let (mut proc, ctrl, tap) = dsp_node_channel(
+                sample_rate_hz,
+                max_block_size,
+                InitialNodeGain {
+                    gain_db: 0.0,
+                    muted: false,
+                },
+            );
+            proc.set_envelope_bus(sidechain_bus_for(&mut self.sidechain_buses, &node_name));
+            let meter = ctrl.meter_snapshot();
+            if self
+                .backend
+                .attach_passive_tap(
+                    PwNodeId(id.0),
+                    Some(Box::new(PwDspAdapter {
+                        inner: proc,
+                        max_block_frames: max_block_size,
+                    })),
+                )
+                .is_ok()
+            {
+                self.telemetry.register_node(id, meter, tap, sample_rate_hz);
+                self.passive_taps.insert(
+                    id,
+                    PassiveTapDsp {
+                        controller: ctrl,
+                        last_sample_rate_hz: sample_rate_hz,
+                    },
+                );
+            }
+        }
     }
 }

@@ -22,8 +22,8 @@ use super::PwCommand;
 use super::filter::LiveFilter;
 use super::pod::{build_profile_pod, build_volume_pod};
 use super::state::{
-    AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, PendingLinkBatch,
-    PendingVirtualNode,
+    AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, PassiveTapWiring,
+    PendingLinkBatch, PendingVirtualNode,
 };
 use super::thread::try_complete_awaiting_nodes;
 use crate::AudioProcessor;
@@ -53,6 +53,9 @@ pub(super) fn handle_pw_command(
         for filter in state.filters.values_mut() {
             filter.collect_retired();
         }
+        for filter in state.passive_taps.values_mut() {
+            filter.collect_retired();
+        }
         std::mem::take(&mut state.retired_filters)
     };
     drop(retired);
@@ -71,6 +74,14 @@ pub(super) fn handle_pw_command(
             processor,
             reply,
         } => drop(reply.send(attach_processor(proxies, node_id, processor))),
+        PwCommand::AttachPassiveTap {
+            device_id,
+            processor,
+            reply,
+        } => {
+            let res = attach_passive_tap(core, proxies, graph, device_id, processor);
+            drop(reply.send(res));
+        }
         PwCommand::SetVolumeMirror { insert, device } => {
             set_volume_mirror(proxies, graph, insert, device);
         }
@@ -166,8 +177,8 @@ pub(super) fn handle_pw_command(
             set_live_node_volume(core, proxies, graph, node_id, gain_db, muted, reply);
         }
         PwCommand::Shutdown => {
-            let retired = proxies.borrow_mut().clear_all();
-            drop(retired);
+            let shutdown_filters = proxies.borrow_mut().clear_all();
+            drop(shutdown_filters);
             mainloop.quit();
         }
     }
@@ -183,6 +194,146 @@ fn attach_processor(
         None => Err(PwError::Backend(format!(
             "node {node_id} has no DSP insert"
         ))),
+    }
+}
+
+fn attach_passive_tap(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+    device_id: NodeId,
+    processor: Option<Box<dyn AudioProcessor>>,
+) -> Result<()> {
+    let Some(processor) = processor else {
+        let removed_filter;
+        let removed_wiring;
+        {
+            let mut state = proxies.borrow_mut();
+            removed_wiring = state.passive_tap_wiring.remove(&device_id);
+            removed_filter = state.passive_taps.remove(&device_id);
+        }
+        drop(removed_wiring);
+        drop(removed_filter);
+        return Ok(());
+    };
+
+    if let Some(existing) = proxies.borrow_mut().passive_taps.get_mut(&device_id) {
+        return existing.attach(Some(processor)).map_err(PwError::Backend);
+    }
+
+    let (device_name, channels) = {
+        let guard = graph
+            .read()
+            .map_err(|_err| PwError::Backend("graph lock poisoned".to_owned()))?;
+        let node = guard
+            .node(device_id)
+            .ok_or(PwError::UnknownNode(device_id))?;
+        let out_ports = guard
+            .ports
+            .iter()
+            .filter(|p| p.node_id == device_id && p.direction == PortDirection::Output)
+            .count();
+        let ch = u16::try_from(out_ports.clamp(1, 2)).unwrap_or(2);
+        (node.name.clone(), ch)
+    };
+
+    let tap_name = format!("klang.tap.{device_name}");
+    let (xruns, observed_rate) = {
+        let borrow = proxies.borrow();
+        (Arc::clone(&borrow.xruns), Arc::clone(&borrow.observed_rate))
+    };
+    let core_ready = core.clone();
+    let proxies_ready = Rc::clone(proxies);
+    let graph_ready = Arc::clone(graph);
+    let proxies_err = Rc::clone(proxies);
+    let mut filter = LiveFilter::create_passive_tap(
+        core,
+        &tap_name,
+        channels,
+        xruns,
+        observed_rate,
+        Box::new(move |tap_node_id| {
+            proxies_ready.borrow_mut().passive_tap_wiring.insert(
+                device_id,
+                PassiveTapWiring {
+                    tap_node_id,
+                    links: HashMap::new(),
+                },
+            );
+            ensure_passive_tap_links(&core_ready, &proxies_ready, &graph_ready);
+        }),
+        Box::new(move |msg| {
+            warn!(device = device_id.0, error = %msg, "passive telemetry tap failed");
+            let mut state = proxies_err.borrow_mut();
+            state.passive_tap_wiring.remove(&device_id);
+            if let Some(failed) = state.passive_taps.remove(&device_id) {
+                state.retired_filters.push(failed);
+            }
+        }),
+    )
+    .map_err(PwError::Backend)?;
+    if let Err(err) = filter.attach(Some(processor)) {
+        proxies.borrow_mut().passive_tap_wiring.remove(&device_id);
+        return Err(PwError::Backend(err));
+    }
+    proxies.borrow_mut().passive_taps.insert(device_id, filter);
+    ensure_passive_tap_links(core, proxies, graph);
+    Ok(())
+}
+
+/// Ensures every registered passive telemetry tap has its hardware output/monitor ports linked
+/// once both the hardware node's output ports and the tap's input ports have arrived in `graph`.
+pub(super) fn ensure_passive_tap_links(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+) {
+    type PendingTapLinks = (NodeId, NodeId, Vec<(PortId, PortId)>);
+    let pending: Vec<PendingTapLinks> = {
+        let state = proxies.borrow();
+        if state.passive_tap_wiring.is_empty() {
+            return;
+        }
+        let Ok(guard) = graph.read() else {
+            return;
+        };
+        state
+            .passive_tap_wiring
+            .iter()
+            .filter_map(|(&device_id, wiring)| {
+                let missing: Vec<(PortId, PortId)> = guard
+                    .match_port_pairs(device_id, wiring.tap_node_id)
+                    .into_iter()
+                    .filter(|pair| !wiring.links.contains_key(pair))
+                    .collect();
+                (!missing.is_empty()).then_some((device_id, wiring.tap_node_id, missing))
+            })
+            .collect()
+    };
+
+    for (device_id, tap_node_id, pairs) in pending {
+        for (out_port, in_port) in pairs {
+            let props = properties! {
+                "link.output.node" => device_id.0.to_string().as_str(),
+                "link.output.port" => out_port.0.to_string().as_str(),
+                "link.input.node" => tap_node_id.0.to_string().as_str(),
+                "link.input.port" => in_port.0.to_string().as_str(),
+                "object.linger" => "false",
+                MANAGED_PROPERTY => "true",
+            };
+            if let Ok(link) = core.create_object::<Link>("link-factory", &props) {
+                let listener = link.upcast_ref().add_listener_local().register();
+                if let Some(wiring) = proxies.borrow_mut().passive_tap_wiring.get_mut(&device_id) {
+                    wiring.links.insert(
+                        (out_port, in_port),
+                        ManagedLink {
+                            _link: link,
+                            _listener: listener,
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 

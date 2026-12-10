@@ -112,6 +112,8 @@ pub struct KlangEngine {
     dsp_nodes: HashMap<NodeId, ManagedNodeDsp>,
     /// Attached device FX processors, by device `node.name`.
     device_dsp: HashMap<String, DeviceDsp>,
+    /// Passive input-only telemetry taps on hardware devices without Device FX, by `NodeId`.
+    passive_taps: HashMap<NodeId, dsp_runtime::PassiveTapDsp>,
     /// Active PipeWire links maintained for virtual-node `sends`, keyed by
     /// `(virtual_node_id, destination_key)` -> `(src_pw_id, dest_pw_id)`.
     pub(super) managed_send_links: HashMap<(String, String), (PwNodeId, PwNodeId)>,
@@ -233,6 +235,7 @@ impl KlangEngine {
             tx_log: TxTouchLog::default(),
             dsp_nodes: HashMap::new(),
             device_dsp: HashMap::new(),
+            passive_taps: HashMap::new(),
             managed_send_links: HashMap::new(),
             failed_device_inserts: HashSet::new(),
             dsp_block_frames: 0,
@@ -313,6 +316,7 @@ impl KlangEngine {
         // keep virtual DSP, device FX, and send links in sync.
         self.sync_virtual_dsp_nodes();
         self.sync_device_dsp();
+        self.sync_passive_taps();
         self.sync_virtual_sends();
         self.flush_autosave_if_due();
         let patchbay_changes = self.apply_patchbay_rules().unwrap_or(0);

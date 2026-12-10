@@ -268,3 +268,33 @@ fn devices_toml_chain_supports_bypass_remove_empty_override_undo_and_profile_sav
     assert!(!hp_undo_two.dsp_chain[0].bypassed);
     assert!(processed_peak(&mut engine, hp_undo_two.id) < 0.3);
 }
+
+#[test]
+fn passive_telemetry_tap_meters_hardware_without_device_fx() {
+    let (_dir, mut engine) = test_engine();
+    // Reconcile attaches passive telemetry taps to un-FX'd hardware sinks/sources.
+    engine.reconcile_streams().unwrap();
+
+    let hp = node(&mut engine, HEADPHONES);
+    assert_eq!(hp.dsp_chain, []);
+
+    // Pump audio through the hardware sink: passive tap observes it without altering samples.
+    let mut left = [0.5_f32; 256];
+    let mut right = [0.5_f32; 256];
+    engine
+        .pump_mock_audio(hp.id, &mut left, &mut right)
+        .unwrap();
+    assert!((left[0] - 0.5).abs() < 1e-6);
+
+    let frame = engine.telemetry_hub().sample_frame(1, None);
+    let rec = frame
+        .meters
+        .iter()
+        .find(|m| m.node_id == hp.id)
+        .expect("passive tap should register hardware sink telemetry");
+    assert!(
+        rec.peak_l_db > -10.0,
+        "expected ~-6 dBFS peak, got {} dB",
+        rec.peak_l_db
+    );
+}

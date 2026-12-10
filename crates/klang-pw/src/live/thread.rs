@@ -1,8 +1,8 @@
 //! PipeWire `MainLoop` thread, registry event handlers, and core sync completion.
 
+use super::filter::XrunTracker;
 use std::cell::RefCell;
 use std::rc::Rc;
-use super::filter::XrunTracker;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock, mpsc};
 
@@ -20,7 +20,7 @@ use super::PwCommand;
 use super::bindings::{
     bind_audio_device, bind_audio_node, bind_default_metadata, bind_settings_metadata,
 };
-use super::commands::{ensure_insert_links, handle_pw_command};
+use super::commands::{ensure_insert_links, ensure_passive_tap_links, handle_pw_command};
 use super::parse::{parse_link, parse_node, parse_nonzero_u32, parse_port};
 use super::state::{AwaitingNode, LiveProxies, PendingLinkBatch};
 use crate::error::{PwError, Result};
@@ -200,6 +200,7 @@ fn handle_global(
                     guard.ports.push(port);
                 }
                 ensure_insert_links(core, proxies, graph);
+                ensure_passive_tap_links(core, proxies, graph);
                 try_complete_awaiting_nodes(proxies, graph, None);
                 proxies.borrow().notify_graph_changed();
             }
@@ -243,10 +244,19 @@ fn handle_global_remove(
     // Dropped once the borrow ends, so destroying the filter never runs under it.
     let removed_filter;
     let removed_pending;
+    let removed_tap;
+    let removed_tap_wiring;
     {
         let mut state = proxies.borrow_mut();
         removed_filter = state.filters.remove(&NodeId(id));
         removed_pending = state.pending_filters.remove(&NodeId(id));
+        removed_tap = state.passive_taps.remove(&NodeId(id));
+        removed_tap_wiring = state.passive_tap_wiring.remove(&NodeId(id));
+        for wiring in state.passive_tap_wiring.values_mut() {
+            wiring
+                .links
+                .retain(|&(out, input), _| out.0 != id && input.0 != id);
+        }
         state.insert_wiring.remove(&NodeId(id));
         for wiring in state.insert_wiring.values_mut() {
             wiring
@@ -272,6 +282,8 @@ fn handle_global_remove(
     proxies.borrow().notify_graph_changed();
     drop(removed_filter);
     drop(removed_pending);
+    drop(removed_tap_wiring);
+    drop(removed_tap);
 }
 
 fn handle_core_done(
