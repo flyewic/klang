@@ -117,29 +117,53 @@ pub struct EasyEffectsDirMigration {
     pub warnings: Vec<String>,
 }
 
-/// Returns candidate EasyEffects configuration directories on Linux (native XDG + Flatpak).
+/// Returns candidate EasyEffects configuration directories on Linux (EasyEffects v8+ XDG data,
+/// legacy XDG config, and Flatpak).
 pub fn default_easyeffects_dirs() -> Vec<PathBuf> {
     resolve_easyeffects_dirs(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
 }
 
-fn resolve_easyeffects_dirs(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Vec<PathBuf> {
+fn resolve_easyeffects_dirs(
+    xdg_data_home: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let home_dir = home.filter(|v| !v.is_empty()).map(PathBuf::from);
+
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+
+    // EasyEffects v8+ (Qt6) stores presets and autoloads in $XDG_DATA_HOME/easyeffects.
+    if let Some(xdg) = xdg_data_home
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        push_unique(xdg.join("easyeffects"));
+    } else if let Some(ref home_dir) = home_dir {
+        push_unique(home_dir.join(".local/share/easyeffects"));
+    }
+
+    // Legacy EasyEffects (v7 / GTK4) stores presets in $XDG_CONFIG_HOME/easyeffects.
     if let Some(xdg) = xdg_config_home
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
     {
-        dirs.push(xdg.join("easyeffects"));
-    } else if let Some(home_dir) = home.filter(|v| !v.is_empty()).map(PathBuf::from) {
-        dirs.push(home_dir.join(".config").join("easyeffects"));
+        push_unique(xdg.join("easyeffects"));
+    } else if let Some(ref home_dir) = home_dir {
+        push_unique(home_dir.join(".config").join("easyeffects"));
     }
-    if let Some(home_dir) = home.filter(|v| !v.is_empty()).map(PathBuf::from) {
-        let flatpak = home_dir.join(".var/app/com.github.wwmm.easyeffects/config/easyeffects");
-        if !dirs.contains(&flatpak) {
-            dirs.push(flatpak);
-        }
+
+    if let Some(ref home_dir) = home_dir {
+        push_unique(home_dir.join(".var/app/com.github.wwmm.easyeffects/data/easyeffects"));
+        push_unique(home_dir.join(".var/app/com.github.wwmm.easyeffects/config/easyeffects"));
     }
     dirs
 }
@@ -164,6 +188,16 @@ pub fn discover_easyeffects(dirs: &[PathBuf]) -> EasyEffectsDiscovery {
         scan_autoload_dir(&root, EasyEffectsDirection::Output, &mut discovery);
         scan_autoload_dir(&root, EasyEffectsDirection::Input, &mut discovery);
     }
+
+    // Deduplicate preserving first-seen priority (v8+ data dirs precede legacy v7 config dirs).
+    let mut seen_presets = std::collections::HashSet::new();
+    discovery
+        .presets
+        .retain(|p| seen_presets.insert((p.direction, p.name.clone())));
+    let mut seen_autoloads = std::collections::HashSet::new();
+    discovery
+        .autoloads
+        .retain(|a| seen_autoloads.insert((a.direction, a.device.clone())));
 
     discovery
         .presets
@@ -357,6 +391,14 @@ pub fn convert_easyeffects_preset(
             "compressor" => Some(convert_compressor(plugin_cfg, &slot_id)),
             "limiter" => Some(convert_limiter(plugin_cfg, &slot_id)),
             "gate" => Some(convert_gate(plugin_cfg, &slot_id)),
+            "expander" => convert_expander(plugin_cfg, &slot_id, &mut warnings).or_else(|| {
+                skipped_plugins.push(SkippedEasyEffectsPlugin {
+                    plugin_type: "expander".to_owned(),
+                    plugin_key,
+                    reason: "upward expander mode is not supported (only downward mode maps to noise_gate)".to_owned(),
+                });
+                None
+            }),
             "rnnoise" => Some(convert_rnnoise(plugin_cfg, &slot_id)),
             "deesser" => Some(convert_deesser(plugin_cfg, &slot_id)),
             "level_meter" => {
@@ -827,7 +869,8 @@ fn convert_limiter(cfg: &Map<String, Value>, slot_id: &str) -> DspSlotConfig {
 
 fn convert_gate(cfg: &Map<String, Value>, slot_id: &str) -> DspSlotConfig {
     let threshold_db = cfg
-        .get("curve-threshold")
+        .get("attack-threshold")
+        .or_else(|| cfg.get("curve-threshold"))
         .or_else(|| cfg.get("threshold"))
         .and_then(Value::as_f64)
         .map_or(-40.0_f32, f64_to_f32)
@@ -858,6 +901,24 @@ fn convert_gate(cfg: &Map<String, Value>, slot_id: &str) -> DspSlotConfig {
         bypassed: false,
         params,
     }
+}
+
+fn convert_expander(
+    cfg: &Map<String, Value>,
+    slot_id: &str,
+    warnings: &mut Vec<String>,
+) -> Option<DspSlotConfig> {
+    let mode = cfg
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("Downward");
+    if !mode.eq_ignore_ascii_case("downward") {
+        warnings.push(format!(
+            "skipped {slot_id}: EasyEffects expander in {mode:?} mode has no built-in equivalent"
+        ));
+        return None;
+    }
+    Some(convert_gate(cfg, slot_id))
 }
 
 fn convert_rnnoise(cfg: &Map<String, Value>, slot_id: &str) -> DspSlotConfig {
@@ -1099,5 +1160,67 @@ mod tests {
     fn sanitize_slug_handles_spaces_and_symbols() {
         assert_eq!(sanitize_slug("HD 650 (Harman)"), "hd-650-harman");
         assert_eq!(sanitize_slug("  ---  "), "preset");
+    }
+
+    #[test]
+    fn resolve_easyeffects_dirs_includes_xdg_data_and_config_and_flatpak() {
+        let custom = resolve_easyeffects_dirs(
+            Some(OsStr::new("/data")),
+            Some(OsStr::new("/cfg")),
+            Some(OsStr::new("/home/alice")),
+        );
+        assert_eq!(
+            custom,
+            vec![
+                PathBuf::from("/data/easyeffects"),
+                PathBuf::from("/cfg/easyeffects"),
+                PathBuf::from("/home/alice/.var/app/com.github.wwmm.easyeffects/data/easyeffects"),
+                PathBuf::from(
+                    "/home/alice/.var/app/com.github.wwmm.easyeffects/config/easyeffects"
+                ),
+            ]
+        );
+
+        let fallback = resolve_easyeffects_dirs(None, None, Some(OsStr::new("/home/alice")));
+        assert_eq!(
+            fallback,
+            vec![
+                PathBuf::from("/home/alice/.local/share/easyeffects"),
+                PathBuf::from("/home/alice/.config/easyeffects"),
+                PathBuf::from("/home/alice/.var/app/com.github.wwmm.easyeffects/data/easyeffects"),
+                PathBuf::from(
+                    "/home/alice/.var/app/com.github.wwmm.easyeffects/config/easyeffects"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_downward_expander_and_warns_on_upward() {
+        let raw = r#"{
+            "input": {
+                "plugins_order": ["expander#0", "expander#1"],
+                "expander#0": {
+                    "bypass": false,
+                    "mode": "Downward",
+                    "threshold": -36.0,
+                    "ratio": 3.0,
+                    "attack": 5.0,
+                    "release": 100.0
+                },
+                "expander#1": {
+                    "bypass": false,
+                    "mode": "Upward",
+                    "threshold": -24.0,
+                    "ratio": 2.0
+                }
+            }
+        }"#;
+        let converted = convert_easyeffects_preset(raw, None).unwrap();
+        assert_eq!(converted.dsp_chain.len(), 1);
+        assert_eq!(converted.dsp_chain[0].effect, "noise_gate");
+        assert_eq!(converted.skipped_plugins.len(), 1);
+        assert_eq!(converted.skipped_plugins[0].plugin_type, "expander");
+        assert_eq!(converted.warnings.len(), 1);
     }
 }
