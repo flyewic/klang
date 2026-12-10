@@ -1,0 +1,91 @@
+use std::collections::BTreeMap;
+
+use super::*;
+
+#[test]
+fn global_config_defaults_and_atomic_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+
+    let initial = store.load_global().unwrap();
+    assert_eq!(initial, GlobalConfig::default());
+
+    let updated = GlobalConfig {
+        default_profile: "streaming".to_owned(),
+        max_gain_db: 6.0,
+        undo_limit: 50,
+        telemetry_fps: 30,
+        remember_app_routes: false,
+        auto_save: false,
+        isolate_plugins: true,
+    };
+    store.save_global(&updated).unwrap();
+    assert_eq!(store.load_global().unwrap(), updated);
+}
+
+#[test]
+fn profile_and_preset_crud_with_path_traversal_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+
+    let mut sends = BTreeMap::new();
+    sends.insert("headphones".to_owned(), 0.0);
+
+    let profile = ProfileConfig {
+        virtual_nodes: vec![VirtualNodeConfig {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKindConfig::Sink,
+            channels: 2,
+            color: Some("#5197ed".to_owned()),
+            gain_db: -1.5,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            mono: false,
+            sends,
+            dsp_chain: vec![DspSlotConfig {
+                slot_id: "trim".to_owned(),
+                effect: "gain".to_owned(),
+                bypassed: false,
+                params: toml::Table::new(),
+            }],
+        }],
+        rules: vec![RoutingRuleConfig {
+            id: "rule-1".to_owned(),
+            match_field: RuleMatchFieldConfig::Binary,
+            pattern: "discord*".to_owned(),
+            target: "comms".to_owned(),
+        }],
+        device_fx: Vec::new(),
+    };
+
+    store.save_profile("streaming", &profile).unwrap();
+    assert_eq!(store.list_profiles().unwrap(), vec!["streaming"]);
+    assert_eq!(store.load_profile("streaming").unwrap(), profile);
+
+    // Path traversal must be rejected.
+    assert!(matches!(
+        store.load_profile("../etc/passwd"),
+        Err(ConfigError::InvalidName { .. })
+    ));
+    assert!(matches!(
+        store.save_profile("a/b", &profile),
+        Err(ConfigError::InvalidName { .. })
+    ));
+
+    store.delete_profile("streaming").unwrap();
+    assert!(matches!(
+        store.load_profile("streaming"),
+        Err(ConfigError::NotFound { .. })
+    ));
+
+    let preset = EffectPresetConfig {
+        effect: "gain".to_owned(),
+        description: Some("Gentle -3 dB pad".to_owned()),
+        params: toml::Table::new(),
+    };
+    store.save_preset("gain", "pad-3db", &preset).unwrap();
+    assert_eq!(store.list_presets("gain").unwrap(), vec!["pad-3db"]);
+    assert_eq!(store.load_preset("gain", "pad-3db").unwrap(), preset);
+}
