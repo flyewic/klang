@@ -287,7 +287,8 @@ impl ProfileConfig {
     }
 }
 
-fn is_lowercase_slug(value: &str) -> bool {
+/// Returns `true` if `value` is a non-empty lowercase slug (`[a-z0-9_-]+`).
+pub fn is_lowercase_slug(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()

@@ -11,15 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use klang_protocol::{
     ClientSource, DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS, EventNotification,
-    EventTopic, JSONRPC_VERSION, MAX_SERVICE_REQUEST_TIMEOUT_MS, MAX_SERVICE_TTL_SECS,
+    EventTopic, MAX_SERVICE_REQUEST_TIMEOUT_MS, MAX_SERVICE_TTL_SECS,
     MIN_SERVICE_REQUEST_TIMEOUT_MS, MIN_SERVICE_TTL_SECS, PublishServiceEventParams,
     RESERVED_SERVICE_NAMESPACES, RegisterServiceParams, RegisteredServiceResult, RequestId,
-    Revision, RpcError, RpcErrorCode, RpcOutcome, RpcRequest, RpcResponse, ServiceHeartbeatResult,
-    ServiceInfo, ServiceLeaseParams, WireMessage, methods::method,
+    Revision, RpcError, RpcErrorCode, RpcRequest, RpcResponse, ServiceHeartbeatResult, ServiceInfo,
+    ServiceLeaseParams, WireMessage, methods::method,
 };
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 // Tokio's clock (identical to `std` in production) so lease expiry can be tested with paused time.
 use tokio::time::Instant;
@@ -124,40 +121,40 @@ impl ServiceBroker {
     ) -> RpcResponse {
         match req.method.as_str() {
             method::SERVICES_REGISTER => {
-                let params: RegisterServiceParams = match parse_params(req) {
+                let params: RegisterServiceParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
                 };
                 match self.register(conn_id, source, writer_tx.clone(), params) {
-                    Ok(res) => ok_json(req.id.clone(), &res),
+                    Ok(res) => RpcResponse::from_serializable(req.id.clone(), &res),
                     Err(err) => RpcResponse::err(Some(req.id.clone()), err),
                 }
             }
             method::SERVICES_HEARTBEAT => {
-                let params: ServiceLeaseParams = match parse_params(req) {
+                let params: ServiceLeaseParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
                 };
                 match self.heartbeat(conn_id, &params.lease_id) {
-                    Ok(res) => ok_json(req.id.clone(), &res),
+                    Ok(res) => RpcResponse::from_serializable(req.id.clone(), &res),
                     Err(err) => RpcResponse::err(Some(req.id.clone()), err),
                 }
             }
             method::SERVICES_UNREGISTER => {
-                let params: ServiceLeaseParams = match parse_params(req) {
+                let params: ServiceLeaseParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
                 };
                 match self.unregister(conn_id, &params.lease_id) {
                     Ok(()) => RpcResponse::ok_null(req.id.clone()),
                     Err(err) => RpcResponse::err(Some(req.id.clone()), err),
                 }
             }
-            method::SERVICES_LIST => ok_json(req.id.clone(), &self.list()),
+            method::SERVICES_LIST => RpcResponse::from_serializable(req.id.clone(), &self.list()),
             method::SERVICES_PUBLISH_EVENT => {
-                let params: PublishServiceEventParams = match parse_params(req) {
+                let params: PublishServiceEventParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
                 };
                 match self.publish_event(conn_id, params) {
                     Ok(()) => RpcResponse::ok_null(req.id.clone()),
@@ -271,12 +268,7 @@ impl ServiceBroker {
         };
 
         let (conn_id, service_id, proxy_id, timeout, writer_tx, reply_rx) = prepared;
-        let forwarded = RpcRequest {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id: RequestId::Number(proxy_id),
-            method: req.method.clone(),
-            params: req.params.clone(),
-        };
+        let forwarded = RpcRequest::with_params(proxy_id, req.method.clone(), req.params.clone());
 
         if writer_tx.try_send(WireMessage::Request(forwarded)).is_err() {
             self.cancel_pending(conn_id, proxy_id);
@@ -676,31 +668,6 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or_default();
     u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
 }
-
-fn parse_params<T: DeserializeOwned>(req: &RpcRequest) -> Result<T, RpcResponse> {
-    let raw = req.params.clone().unwrap_or(Value::Null);
-    serde_json::from_value(raw).map_err(|err| {
-        RpcResponse::err(
-            Some(req.id.clone()),
-            RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()),
-        )
-    })
-}
-
-fn ok_json<T: Serialize>(id: RequestId, value: &T) -> RpcResponse {
-    match serde_json::to_value(value) {
-        Ok(val) => RpcResponse {
-            jsonrpc: JSONRPC_VERSION.to_owned(),
-            id: Some(id),
-            outcome: RpcOutcome::Result(val),
-        },
-        Err(err) => RpcResponse::err(
-            Some(id),
-            RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod lease_tests {
     use super::*;

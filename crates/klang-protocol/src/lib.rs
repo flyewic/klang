@@ -50,11 +50,13 @@ pub use schema::{MethodSchema, ProtocolSchema, openrpc_document, protocol_schema
 pub use telemetry::{
     FLAG_HAS_FFT, MAX_FFT_BINS, MAX_TELEMETRY_NODES, METER_RECORD_BYTES, MeterRecord,
     TELEMETRY_HEADER_BYTES, TELEMETRY_MAGIC, TELEMETRY_SUBSCRIBE_BYTES, TELEMETRY_VERSION,
-    TelemetryFrame, TelemetrySubscribe, decode_telemetry_frame, encode_telemetry_frame,
-    read_telemetry_frame, write_telemetry_frame,
+    TelemetryFrame, TelemetryHeader, TelemetrySubscribe, decode_telemetry_frame,
+    decode_telemetry_payload, encode_telemetry_frame, parse_telemetry_header, read_telemetry_frame,
+    write_telemetry_frame,
 };
 pub use types::{
     ClientSource, Decibels, EventTopic, LinkId, NodeId, NodeKind, Pan, PortDirection, PortId,
     Revision, RuleMatchField, ToggleAction, VirtualNodeKind, default_control_socket_path,
-    default_runtime_dir, default_telemetry_socket_path,
+    default_runtime_dir, default_telemetry_socket_path, resolve_control_socket_path,
+    resolve_telemetry_socket_path,
 };

@@ -43,12 +43,13 @@ pub use midi::{
 pub use model::{
     DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig,
     RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
+    is_lowercase_slug,
 };
 pub use plugin::{
     DiscoveredPlugin, PLUGIN_API_VERSION, PluginConfigMeta, PluginManifest, PluginMeta,
     PluginRestartConfig, PluginRuntimeConfig, default_plugin_search_dirs, discover_plugins,
 };
-pub use store::{ConfigStore, default_config_dir};
+pub use store::{ConfigStore, default_config_dir, resolve_config_dir};
 pub use theme::{
     DiscoveredThemeFile, GuiStateConfig, THEMES_DIR, ThemeOrigin, discover_theme_files,
 };

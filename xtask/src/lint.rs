@@ -4,8 +4,8 @@
 //! and `docs/plugins.md` so regressions are caught automatically by `cargo xtask check`:
 //! 1. No em dashes (`\u{2014}`) in Rust source files.
 //! 2. Every RPC method in `klang_protocol::openrpc_document()` is documented in `docs/protocol.md`.
-//! 3. Every `DspEffectParams` variant is listed in `docs/protocol.md` and `klang-engine`'s
-//!    unfiltered `dsp.presets.list` effect table.
+//! 3. Every `DspEffectParams` variant is listed in `docs/protocol.md`, and `klang-engine`'s
+//!    unfiltered `dsp.presets.list` discovers effect directories dynamically via `list_preset_effects`.
 //! 4. `apps/klangd/assets/klang.d.luau` stays in sync with `ClientSource` and hookable `EventTopic`s.
 //! 5. Untrusted fields printed in `apps/klang/src/commands.rs` pass through `sanitize_terminal`.
 //! 6. Key docs do not reintroduce stale or contradicted status/design claims.
@@ -171,18 +171,19 @@ fn check_protocol_docs_and_dsp_effects(violations: &mut Vec<String>) -> Result<(
     }
 
     // Extract every `DspEffectParams` variant `"type"` discriminator from the generated schema
-    // and ensure both `docs/protocol.md` and `klang-engine` unfiltered `dsp.presets.list` include it.
+    // and ensure `docs/protocol.md` includes it and `klang-engine` discovers preset effects dynamically.
     let dispatch_rs = fs::read_to_string("crates/klang-engine/src/engine/dispatch.rs")
         .context("reading crates/klang-engine/src/engine/dispatch.rs")?;
+    if !dispatch_rs.contains("list_preset_effects") {
+        violations.push(
+            "crates/klang-engine/src/engine/dispatch.rs must use ConfigStore::list_preset_effects in dsp.presets.list"
+                .to_owned(),
+        );
+    }
     for effect_tag in extract_dsp_effect_tags(&doc) {
         if !protocol_md.contains(&format!("`{effect_tag}`")) {
             violations.push(format!(
                 "docs/protocol.md is missing DspEffectParams variant `{effect_tag}`"
-            ));
-        }
-        if !dispatch_rs.contains(&format!("\"{effect_tag}\"")) {
-            violations.push(format!(
-                "crates/klang-engine/src/engine/dispatch.rs is missing `{effect_tag}` in dsp.presets.list"
             ));
         }
     }

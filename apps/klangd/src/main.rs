@@ -17,8 +17,8 @@ use engine_actor::EngineHandle;
 use klang_config::ConfigStore;
 use klang_engine::KlangEngine;
 use klang_protocol::{
-    ClientSource, EventNotification, EventTopic, Revision, default_control_socket_path,
-    default_telemetry_socket_path,
+    ClientSource, EventNotification, EventTopic, Revision, resolve_control_socket_path,
+    resolve_telemetry_socket_path,
 };
 use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock};
 use tokio::sync::{broadcast, oneshot, watch};
@@ -66,10 +66,6 @@ struct Args {
     dsp_worker: Option<PathBuf>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "top-level daemon startup and shutdown"
-)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -84,23 +80,15 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let socket_path = resolve_path(
-        args.socket,
-        "KLANG_CONTROL_SOCKET",
-        default_control_socket_path,
-    );
-    let telemetry_socket_path = resolve_path(
-        args.telemetry_socket,
-        "KLANG_TELEMETRY_SOCKET",
-        default_telemetry_socket_path,
-    );
+    let socket_path = resolve_control_socket_path(args.socket);
+    let telemetry_socket_path = resolve_telemetry_socket_path(args.telemetry_socket);
     if socket_path == telemetry_socket_path {
         bail!(
             "control socket and telemetry socket must not point to the same path ({})",
             socket_path.display()
         );
     }
-    let store = resolve_config_store(args.config_dir);
+    let store = ConfigStore::from_env_or_default(args.config_dir);
 
     let backend: Box<dyn PipeWireBackend> = if args.mock {
         Box::new(MockPipeWire::seeded_desktop())
@@ -220,13 +208,6 @@ fn build_engine(
     })
 }
 
-fn resolve_config_store(cli_override: Option<PathBuf>) -> ConfigStore {
-    cli_override
-        .or_else(|| std::env::var_os("KLANG_CONFIG_DIR").map(PathBuf::from))
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(ConfigStore::default_location, ConfigStore::new)
-}
-
 fn spawn_shutdown_channels() -> (
     oneshot::Receiver<()>,
     watch::Sender<bool>,
@@ -243,12 +224,6 @@ fn spawn_shutdown_channels() -> (
         signal_telemetry_tx.send_replace(true);
     });
     (shutdown_rx, telemetry_shutdown_tx, telemetry_shutdown_rx)
-}
-
-fn resolve_path(cli: Option<PathBuf>, env_key: &str, default: fn() -> PathBuf) -> PathBuf {
-    cli.or_else(|| std::env::var_os(env_key).map(PathBuf::from))
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(default)
 }
 
 fn spawn_reconcile_task(

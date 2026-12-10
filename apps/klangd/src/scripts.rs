@@ -42,9 +42,27 @@ const MAX_MUTATIONS_PER_CALLBACK: usize = 32;
 const MAX_HOOKS_PER_SCRIPT: usize = 32;
 const MAX_LOG_MSG_BYTES: usize = 512;
 
-const VALID_EVENTS: &[&str] = &[
-    "graph", "virtual", "route", "mixer", "dsp", "profile", "status",
-];
+const fn is_hookable_topic(topic: EventTopic) -> bool {
+    !matches!(topic, EventTopic::History)
+}
+
+fn is_valid_hook_event(name: &str) -> bool {
+    EventTopic::ALL
+        .iter()
+        .copied()
+        .filter(|&topic| is_hookable_topic(topic))
+        .any(|topic| topic.as_str() == name)
+}
+
+fn valid_hook_events_display() -> String {
+    EventTopic::ALL
+        .iter()
+        .copied()
+        .filter(|&topic| is_hookable_topic(topic))
+        .map(EventTopic::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Debug, Clone)]
 enum ScriptMutation {
@@ -160,50 +178,54 @@ impl ScriptHost {
 
     /// Dispatches a `scripts.*` JSON-RPC request.
     pub(crate) async fn handle_request(&self, req: &RpcRequest) -> RpcResponse {
-        let params = req.params.clone().unwrap_or(JsonValue::Null);
-        let res = match req.method.as_str() {
-            method::SCRIPTS_LIST => to_json(self.list()),
+        match req.method.as_str() {
+            method::SCRIPTS_LIST => RpcResponse::from_serializable(req.id.clone(), &self.list()),
             method::SCRIPTS_RELOAD => {
                 let host = self.clone();
                 match tokio::task::spawn_blocking(move || host.reload()).await {
-                    Ok(infos) => to_json(infos),
-                    Err(err) => Err(RpcError::new(
-                        RpcErrorCode::INTERNAL_ERROR,
-                        format!("script reload task failed: {err}"),
-                    )),
+                    Ok(infos) => RpcResponse::from_serializable(req.id.clone(), &infos),
+                    Err(err) => RpcResponse::err(
+                        Some(req.id.clone()),
+                        RpcError::new(
+                            RpcErrorCode::INTERNAL_ERROR,
+                            format!("script reload task failed: {err}"),
+                        ),
+                    ),
                 }
             }
-            method::SCRIPTS_CHECK => match parse_params::<ScriptCheckParams>(params) {
+            method::SCRIPTS_CHECK => match req.parse_params::<ScriptCheckParams>() {
                 Ok(parsed) => {
                     let host = self.clone();
                     match tokio::task::spawn_blocking(move || host.check(&parsed)).await {
-                        Ok(Ok(check_res)) => to_json(check_res),
-                        Ok(Err(err)) => Err(err),
-                        Err(err) => Err(RpcError::new(
-                            RpcErrorCode::INTERNAL_ERROR,
-                            format!("script check task failed: {err}"),
-                        )),
+                        Ok(Ok(check_res)) => {
+                            RpcResponse::from_serializable(req.id.clone(), &check_res)
+                        }
+                        Ok(Err(err)) => RpcResponse::err(Some(req.id.clone()), err),
+                        Err(err) => RpcResponse::err(
+                            Some(req.id.clone()),
+                            RpcError::new(
+                                RpcErrorCode::INTERNAL_ERROR,
+                                format!("script check task failed: {err}"),
+                            ),
+                        ),
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => RpcResponse::err(Some(req.id.clone()), err),
             },
-            method::SCRIPTS_TYPES => to_json(ScriptTypesResult {
-                filename: "klang.d.luau".to_owned(),
-                content: KLANG_LUAU_TYPES.to_owned(),
-            }),
-            _ => Err(RpcError::new(
-                RpcErrorCode::METHOD_NOT_FOUND,
-                format!("unknown script method {}", req.method),
-            )),
-        };
-
-        match res {
-            Ok(val) => RpcResponse {
-                jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
-                id: Some(req.id.clone()),
-                outcome: RpcOutcome::Result(val),
-            },
-            Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+            method::SCRIPTS_TYPES => RpcResponse::from_serializable(
+                req.id.clone(),
+                &ScriptTypesResult {
+                    filename: "klang.d.luau".to_owned(),
+                    content: KLANG_LUAU_TYPES.to_owned(),
+                },
+            ),
+            _ => RpcResponse::err(
+                Some(req.id.clone()),
+                RpcError::new(
+                    RpcErrorCode::METHOD_NOT_FOUND,
+                    format!("unknown script method {}", req.method),
+                ),
+            ),
         }
     }
 
@@ -634,10 +656,10 @@ fn install_klang_api(
                 "klang.on() must only be called at top-level load time".to_owned(),
             ));
         }
-        if !VALID_EVENTS.contains(&event.as_str()) {
+        if !is_valid_hook_event(&event) {
             return Err(mlua::Error::RuntimeError(format!(
                 "unknown Klang event {event:?}; valid events: {}",
-                VALID_EVENTS.join(", ")
+                valid_hook_events_display()
             )));
         }
         let key = lua.create_registry_value(callback)?;
@@ -724,7 +746,8 @@ fn install_klang_api(
 
 fn build_log_fn(lua: &Lua, log_name: String) -> LuaResult<Function> {
     lua.create_function(move |_, (level, msg): (String, String)| {
-        let truncated = truncate_utf8(&msg, MAX_LOG_MSG_BYTES);
+        let end = msg.floor_char_boundary(MAX_LOG_MSG_BYTES);
+        let truncated = msg.get(..end).unwrap_or("");
         match level.as_str() {
             "debug" => debug!(script = %log_name, "{truncated}"),
             "info" => info!(script = %log_name, "{truncated}"),
@@ -763,87 +786,46 @@ fn push_mutation(
 }
 
 fn parse_toggle_action(raw: &str) -> LuaResult<ToggleAction> {
-    match raw {
-        "enable" => Ok(ToggleAction::Enable),
-        "disable" => Ok(ToggleAction::Disable),
-        "toggle" => Ok(ToggleAction::Toggle),
-        other => Err(mlua::Error::RuntimeError(format!(
-            "invalid toggle action {other:?} (expected enable|disable|toggle)"
-        ))),
-    }
+    serde_json::from_value(JsonValue::String(raw.to_owned())).map_err(|err| {
+        mlua::Error::RuntimeError(format!(
+            "invalid toggle action {raw:?} (expected enable|disable|toggle): {err}"
+        ))
+    })
 }
 
 fn event_matches_hook(event: &EventNotification, hook_name: &str) -> bool {
-    let topic_name = match event.topic {
-        EventTopic::Graph => "graph",
-        EventTopic::Virtual => "virtual",
-        EventTopic::Route => "route",
-        EventTopic::Mixer => "mixer",
-        EventTopic::Dsp => "dsp",
-        EventTopic::Profile => "profile",
-        EventTopic::History => "history",
-        EventTopic::Status => "status",
-        EventTopic::Midi => "midi",
-        EventTopic::Services => "services",
-    };
-    hook_name == topic_name
+    hook_name == event.topic.as_str()
 }
 
 fn mutation_to_request(idx: usize, mutation: ScriptMutation) -> RpcRequest {
     let id = RequestId::String(format!("script-{idx}"));
     match mutation {
-        ScriptMutation::SetGain { target, gain_db } => RpcRequest {
-            jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+        ScriptMutation::SetGain { target, gain_db } => RpcRequest::with_params(
             id,
-            method: method::MIXER_SET_GAIN.to_owned(),
-            params: serde_json::to_value(SetGainParams { target, gain_db }).ok(),
-        },
-        ScriptMutation::SetMute { target, action } => RpcRequest {
-            jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+            method::MIXER_SET_GAIN,
+            serde_json::to_value(SetGainParams { target, gain_db }).ok(),
+        ),
+        ScriptMutation::SetMute { target, action } => RpcRequest::with_params(
             id,
-            method: method::MIXER_SET_MUTE.to_owned(),
-            params: serde_json::to_value(ToggleTargetParams { target, action }).ok(),
-        },
-        ScriptMutation::SetSolo { target, action } => RpcRequest {
-            jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+            method::MIXER_SET_MUTE,
+            serde_json::to_value(ToggleTargetParams { target, action }).ok(),
+        ),
+        ScriptMutation::SetSolo { target, action } => RpcRequest::with_params(
             id,
-            method: method::MIXER_SET_SOLO.to_owned(),
-            params: serde_json::to_value(ToggleTargetParams { target, action }).ok(),
-        },
-        ScriptMutation::SetMono { target, action } => RpcRequest {
-            jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+            method::MIXER_SET_SOLO,
+            serde_json::to_value(ToggleTargetParams { target, action }).ok(),
+        ),
+        ScriptMutation::SetMono { target, action } => RpcRequest::with_params(
             id,
-            method: method::MIXER_SET_MONO.to_owned(),
-            params: serde_json::to_value(ToggleTargetParams { target, action }).ok(),
-        },
-        ScriptMutation::LoadProfile { name } => RpcRequest {
-            jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
+            method::MIXER_SET_MONO,
+            serde_json::to_value(ToggleTargetParams { target, action }).ok(),
+        ),
+        ScriptMutation::LoadProfile { name } => RpcRequest::with_params(
             id,
-            method: method::PROFILE_LOAD.to_owned(),
-            params: serde_json::to_value(ProfileNameParams { name }).ok(),
-        },
+            method::PROFILE_LOAD,
+            serde_json::to_value(ProfileNameParams { name }).ok(),
+        ),
     }
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or("")
-}
-
-fn parse_params<T: serde::de::DeserializeOwned>(params: JsonValue) -> Result<T, RpcError> {
-    serde_json::from_value(params)
-        .map_err(|err| RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()))
-}
-
-fn to_json<T: serde::Serialize>(val: T) -> Result<JsonValue, RpcError> {
-    serde_json::to_value(val)
-        .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))
 }
 
 #[cfg(test)]
@@ -919,11 +901,14 @@ end)
 
     #[test]
     fn klang_d_luau_matches_valid_events_and_client_sources() {
-        for evt in VALID_EVENTS {
-            assert!(
-                KLANG_LUAU_TYPES.contains(&format!("\"{evt}\"")),
-                "klang.d.luau missing event {evt:?}"
-            );
+        for &topic in EventTopic::ALL {
+            if is_hookable_topic(topic) {
+                let evt = topic.as_str();
+                assert!(
+                    KLANG_LUAU_TYPES.contains(&format!("\"{evt}\"")),
+                    "klang.d.luau missing event {evt:?}"
+                );
+            }
         }
         assert!(
             !KLANG_LUAU_TYPES.contains("\"history\""),

@@ -3,9 +3,8 @@
 use std::path::Path;
 
 use klang_protocol::{
-    FLAG_HAS_FFT, MAX_FFT_BINS, MAX_TELEMETRY_NODES, METER_RECORD_BYTES, ProtocolError,
-    TELEMETRY_HEADER_BYTES, TELEMETRY_MAGIC, TELEMETRY_VERSION, TelemetryFrame, TelemetrySubscribe,
-    decode_telemetry_frame, default_telemetry_socket_path,
+    METER_RECORD_BYTES, ProtocolError, TELEMETRY_HEADER_BYTES, TelemetryFrame, TelemetrySubscribe,
+    decode_telemetry_payload, default_telemetry_socket_path, parse_telemetry_header,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -50,8 +49,8 @@ impl TelemetryClient {
     /// Returns [`ClientError::Disconnected`] on clean EOF before a frame,
     /// [`ClientError::Protocol`] on malformed or truncated frames, or [`ClientError::Io`].
     pub async fn next_frame(&mut self) -> Result<TelemetryFrame> {
-        let mut header = [0_u8; TELEMETRY_HEADER_BYTES];
-        let header_read = read_up_to(&mut self.stream, &mut header).await?;
+        let mut header_bytes = [0_u8; TELEMETRY_HEADER_BYTES];
+        let header_read = read_up_to(&mut self.stream, &mut header_bytes).await?;
         if header_read == 0 {
             return Err(ClientError::Disconnected);
         }
@@ -64,70 +63,21 @@ impl TelemetryClient {
             ));
         }
 
-        let magic = u16::from_le_bytes([header[0], header[1]]);
-        if magic != TELEMETRY_MAGIC {
-            return Err(ClientError::Protocol(
-                ProtocolError::InvalidTelemetryMagic {
-                    found: magic,
-                    expected: TELEMETRY_MAGIC,
-                },
-            ));
-        }
-        let version = header[2];
-        if version != TELEMETRY_VERSION {
-            return Err(ClientError::Protocol(
-                ProtocolError::UnsupportedTelemetryVersion {
-                    found: version,
-                    expected: TELEMETRY_VERSION,
-                },
-            ));
-        }
+        let header = parse_telemetry_header(header_bytes)?;
+        let payload_bytes = header.payload_bytes();
+        self.buf.resize(payload_bytes, 0);
 
-        let flags = header[3];
-        let node_count = u16::from_le_bytes([header[8], header[9]]);
-        let fft_bins = u16::from_le_bytes([header[10], header[11]]);
-        if node_count > MAX_TELEMETRY_NODES {
-            return Err(ClientError::Protocol(ProtocolError::InvalidValue {
-                field: "node_count",
-                reason: format!("node count {node_count} exceeds max {MAX_TELEMETRY_NODES}"),
-            }));
-        }
-        if fft_bins > MAX_FFT_BINS {
-            return Err(ClientError::Protocol(ProtocolError::InvalidValue {
-                field: "fft_bins",
-                reason: format!("fft_bins count {fft_bins} exceeds max {MAX_FFT_BINS}"),
-            }));
-        }
-        if (flags & FLAG_HAS_FFT) == 0 && fft_bins > 0 {
-            return Err(ClientError::Protocol(ProtocolError::InvalidValue {
-                field: "flags",
-                reason: "fft_bins > 0 without FLAG_HAS_FFT set".to_owned(),
-            }));
-        }
-
-        let payload_bytes =
-            usize::from(node_count) * METER_RECORD_BYTES + usize::from(fft_bins) * 4;
-        let total_bytes = TELEMETRY_HEADER_BYTES + payload_bytes;
-        self.buf.resize(total_bytes, 0);
-        if let Some(dst) = self.buf.get_mut(..TELEMETRY_HEADER_BYTES) {
-            dst.copy_from_slice(&header);
-        }
-
-        let payload_read = if let Some(payload_dst) = self.buf.get_mut(TELEMETRY_HEADER_BYTES..) {
-            read_up_to(&mut self.stream, payload_dst).await?
-        } else {
-            0
-        };
+        let payload_read = read_up_to(&mut self.stream, &mut self.buf).await?;
         if payload_read < payload_bytes {
             return Err(ClientError::Protocol(
                 ProtocolError::TruncatedTelemetryFrame {
-                    expected: total_bytes,
+                    expected: TELEMETRY_HEADER_BYTES + payload_bytes,
                     actual: TELEMETRY_HEADER_BYTES + payload_read,
                 },
             ));
         }
 
-        Ok(decode_telemetry_frame(&self.buf)?)
+        Ok(decode_telemetry_payload(header, &self.buf)?)
     }
 }
 
@@ -150,7 +100,7 @@ async fn read_up_to(stream: &mut UnixStream, buf: &mut [u8]) -> Result<usize> {
 mod tests {
     use std::time::Duration;
 
-    use klang_protocol::TELEMETRY_SUBSCRIBE_BYTES;
+    use klang_protocol::{TELEMETRY_MAGIC, TELEMETRY_SUBSCRIBE_BYTES, TELEMETRY_VERSION};
     use tokio::net::UnixListener;
     use tokio::sync::oneshot;
 

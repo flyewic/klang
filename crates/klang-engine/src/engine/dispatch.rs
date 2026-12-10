@@ -577,18 +577,9 @@ impl KlangEngine {
                 let presets = if let Some(effect) = p.effect {
                     self.store.list_presets(&effect).map_err(map_cfg_err)?
                 } else {
-                    const SUPPORTED_EFFECTS: &[&str] = &[
-                        "parametric_eq",
-                        "noise_suppression",
-                        "noise_gate",
-                        "compressor",
-                        "limiter",
-                        "de_esser",
-                        "external",
-                    ];
                     let mut all = Vec::new();
-                    for &effect in SUPPORTED_EFFECTS {
-                        for name in self.store.list_presets(effect).map_err(map_cfg_err)? {
+                    for effect in self.store.list_preset_effects().map_err(map_cfg_err)? {
+                        for name in self.store.list_presets(&effect).map_err(map_cfg_err)? {
                             all.push(format!("{effect}/{name}"));
                         }
                     }
@@ -863,7 +854,8 @@ impl KlangEngine {
     }
 }
 
-fn list_external_dsp_plugins(
+/// Lists all external CLAP/LV2 plugins discovered by `plugin_host`, mapped to wire protocol types.
+pub fn list_external_dsp_plugins(
     plugin_host: &dyn klang_dsp::ExternalPluginHost,
 ) -> Vec<klang_protocol::DspPluginInfo> {
     plugin_host
@@ -883,7 +875,13 @@ fn list_external_dsp_plugins(
         .collect()
 }
 
-fn inspect_external_dsp_plugin_params(
+/// Inspects parameters exposed by an external CLAP/LV2 plugin, mapping host errors to JSON-RPC
+/// error codes.
+///
+/// # Errors
+/// Returns [`RpcError`] with `NOT_FOUND`, `INVALID_PARAMS`, or `INTERNAL_ERROR` if inspection
+/// fails.
+pub fn inspect_external_dsp_plugin_params(
     plugin_host: &dyn klang_dsp::ExternalPluginHost,
     req: &klang_protocol::DspPluginParamsRequest,
 ) -> Result<Vec<klang_protocol::DspPluginParamInfo>, RpcError> {
