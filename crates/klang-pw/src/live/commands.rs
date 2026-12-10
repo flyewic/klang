@@ -20,7 +20,7 @@ use tracing::warn;
 
 use super::PwCommand;
 use super::filter::LiveFilter;
-use super::pod::build_volume_pod;
+use super::pod::{build_profile_pod, build_volume_pod};
 use super::state::{
     AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, PendingLinkBatch,
     PendingVirtualNode,
@@ -149,6 +149,13 @@ pub(super) fn handle_pw_command(
             reply,
         } => {
             set_live_clock(core, proxies, sample_rate, quantum, reply);
+        }
+        PwCommand::SetDeviceProfile {
+            device_id,
+            profile_index,
+            reply,
+        } => {
+            set_live_device_profile(core, proxies, graph, device_id, profile_index, reply);
         }
         PwCommand::SetNodeVolume {
             node_id,
@@ -780,6 +787,58 @@ fn set_live_node_volume(
         Err(err) => {
             drop(reply.send(Err(PwError::Backend(format!(
                 "PipeWire sync after set_param failed: {err}"
+            )))));
+        }
+    }
+}
+
+fn set_live_device_profile(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+    device_id: NodeId,
+    profile_index: u32,
+    reply: mpsc::Sender<Result<()>>,
+) {
+    if let Ok(guard) = graph.read()
+        && let Some(dev) = guard.devices.iter().find(|d| d.id == device_id)
+        && !dev.profiles.iter().any(|p| p.index == profile_index)
+    {
+        drop(reply.send(Err(PwError::InvalidSpec(format!(
+            "profile index {profile_index} not found on device {device_id}"
+        )))));
+        return;
+    }
+    let pod_bytes = match build_profile_pod(profile_index) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            drop(reply.send(Err(err)));
+            return;
+        }
+    };
+    let Some(pod) = Pod::from_bytes(&pod_bytes) else {
+        drop(reply.send(Err(PwError::Backend(
+            "failed to construct SPA Profile Pod".to_owned(),
+        ))));
+        return;
+    };
+
+    {
+        let state = proxies.borrow();
+        let Some(bound) = state.bound_devices.get(&device_id) else {
+            drop(reply.send(Err(PwError::UnknownNode(device_id))));
+            return;
+        };
+        bound.device.set_param(ParamType::Profile, 0, pod);
+    }
+
+    match core.sync(0) {
+        Ok(seq) => {
+            proxies.borrow_mut().pending_syncs.push((seq, reply));
+        }
+        Err(err) => {
+            drop(reply.send(Err(PwError::Backend(format!(
+                "PipeWire sync after device set_param failed: {err}"
             )))));
         }
     }

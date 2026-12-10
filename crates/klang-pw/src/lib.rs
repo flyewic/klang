@@ -18,8 +18,8 @@ pub use error::{PwError, Result};
 pub use live::LivePipeWire;
 pub use mock::MockPipeWire;
 pub use model::{
-    GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwLink, PwNode, PwPort,
-    VirtualNodeKind, VirtualNodeSpec,
+    GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwCardProfile, PwDevice,
+    PwLink, PwNode, PwPort, VirtualNodeKind, VirtualNodeSpec,
 };
 pub use reconcile::{DesiredLink, DesiredTopology, ReconcileReport, reconcile_topology};
 pub use routing::{MatchRule, RuleField, glob_matches_ignore_case, match_stream_to_target};
@@ -134,6 +134,18 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
     /// Returns [`PwError::UnknownNode`] if `node_id` does not exist, or [`PwError::InvalidSpec`]
     /// if the node's media class does not match `kind`.
     fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()>;
+
+    /// Switches a PipeWire hardware audio device (`Audio/Device`) to `profile_index`.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::InvalidSpec`] if the device or profile
+    /// index is unknown, or [`PwError::Backend`] if PipeWire rejects the update.
+    fn set_device_profile(&mut self, device_id: NodeId, profile_index: u32) -> Result<()> {
+        let _ = (device_id, profile_index);
+        Err(PwError::Backend(
+            "hardware device profile switching is not supported by this backend".to_owned(),
+        ))
+    }
 
     /// Updates PipeWire's clock sample rate and/or quantum (`Some(0)` resets to auto).
     ///

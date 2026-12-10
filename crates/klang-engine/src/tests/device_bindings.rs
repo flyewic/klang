@@ -498,3 +498,38 @@ fn dual_direction_kind_filter_and_shared_fallback_preserve_sibling_send() {
     );
     assert_eq!(after_replace.len(), 0);
 }
+
+#[test]
+fn devices_profiles_list_and_set_switch_hardware_card_profile() {
+    use klang_protocol::{AudioDeviceProfilesInfo, SetDeviceProfileParams};
+
+    let (_dir, mut engine) = super::test_engine();
+    let devices: Vec<AudioDeviceProfilesInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_PROFILES_LIST,
+        Value::Null,
+    );
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].active_profile_index, Some(1));
+    assert!(devices[0].profiles.iter().any(|p| p.name == "pro-audio"));
+
+    let dev_id = devices[0].device_id;
+    let _res: Value = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_PROFILES_SET,
+        json!(SetDeviceProfileParams {
+            device_id: dev_id,
+            profile_index: 2,
+        }),
+    );
+
+    let updated: Vec<AudioDeviceProfilesInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_PROFILES_LIST,
+        Value::Null,
+    );
+    assert_eq!(updated[0].active_profile_index, Some(2));
+}

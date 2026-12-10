@@ -50,6 +50,7 @@ impl MockPipeWire {
                 nodes: Vec::new(),
                 ports: Vec::new(),
                 links: Vec::new(),
+                devices: Vec::new(),
             },
             processors: HashMap::new(),
         }
@@ -79,6 +80,32 @@ impl MockPipeWire {
         );
         pw.graph.default_sink = Some(headphones);
         pw.graph.default_source = Some(mic);
+        pw.graph.devices.push(crate::model::PwDevice {
+            id: NodeId(900),
+            name: "alsa_card.usb-headphones".to_owned(),
+            description: "USB Audio Interface".to_owned(),
+            active_profile_index: Some(1),
+            profiles: vec![
+                crate::model::PwCardProfile {
+                    index: 0,
+                    name: "off".to_owned(),
+                    description: "Off".to_owned(),
+                    available: true,
+                },
+                crate::model::PwCardProfile {
+                    index: 1,
+                    name: "output:analog-stereo".to_owned(),
+                    description: "Analog Stereo Output".to_owned(),
+                    available: true,
+                },
+                crate::model::PwCardProfile {
+                    index: 2,
+                    name: "pro-audio".to_owned(),
+                    description: "Pro Audio".to_owned(),
+                    available: true,
+                },
+            ],
+        });
 
         let firefox = pw.add_app_stream("Firefox", "firefox", Some("Browser"), 2);
         let discord = pw.add_app_stream("Discord", "Discord", Some("Communication"), 2);
@@ -431,6 +458,19 @@ impl PipeWireBackend for MockPipeWire {
             VirtualNodeKind::Sink => self.graph.default_sink = Some(node_id),
             VirtualNodeKind::Source => self.graph.default_source = Some(node_id),
         }
+        Ok(())
+    }
+
+    fn set_device_profile(&mut self, device_id: NodeId, profile_index: u32) -> Result<()> {
+        let Some(dev) = self.graph.devices.iter_mut().find(|d| d.id == device_id) else {
+            return Err(PwError::UnknownNode(device_id));
+        };
+        if !dev.profiles.iter().any(|p| p.index == profile_index) {
+            return Err(PwError::InvalidSpec(format!(
+                "device {device_id} has no profile index {profile_index}"
+            )));
+        }
+        dev.active_profile_index = Some(profile_index);
         Ok(())
     }
 

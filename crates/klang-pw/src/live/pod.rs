@@ -94,6 +94,94 @@ pub(super) fn parse_props_pod(pod: &Pod) -> (Option<f32>, Option<bool>) {
     (gain_db, muted)
 }
 
+pub(super) fn build_profile_pod(profile_index: u32) -> Result<Vec<u8>> {
+    let idx = i32::try_from(profile_index).map_err(|_err| {
+        PwError::InvalidSpec(format!("profile index {profile_index} out of range"))
+    })?;
+    let obj = Object {
+        type_: SpaTypes::ObjectParamProfile.as_raw(),
+        id: ParamType::Profile.as_raw(),
+        properties: vec![
+            Property::new(pw::spa::sys::SPA_PARAM_PROFILE_index, Value::Int(idx)),
+            Property::new(pw::spa::sys::SPA_PARAM_PROFILE_save, Value::Bool(true)),
+        ],
+    };
+    let (cursor, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(obj))
+        .map_err(|err| PwError::Backend(format!("failed to serialize SPA Profile Pod: {err}")))?;
+    Ok(cursor.into_inner())
+}
+
+pub(super) fn parse_profile_pod(pod: &Pod) -> Option<crate::model::PwCardProfile> {
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return None;
+    };
+    let mut index = None;
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut available = true;
+    for prop in obj.properties {
+        match prop.key {
+            pw::spa::sys::SPA_PARAM_PROFILE_index => {
+                if let Value::Int(i) = prop.value {
+                    index = u32::try_from(i).ok();
+                }
+            }
+            pw::spa::sys::SPA_PARAM_PROFILE_name => {
+                if let Value::String(s) = prop.value {
+                    name = s;
+                }
+            }
+            pw::spa::sys::SPA_PARAM_PROFILE_description => {
+                if let Value::String(s) = prop.value {
+                    description = s;
+                }
+            }
+            pw::spa::sys::SPA_PARAM_PROFILE_available => {
+                if let Value::Id(id) = prop.value {
+                    available = id.0 != pw::spa::sys::SPA_PARAM_AVAILABILITY_no;
+                }
+            }
+            _ => {}
+        }
+    }
+    let index = index?;
+    if description.is_empty() {
+        description.clone_from(&name);
+    }
+    Some(crate::model::PwCardProfile {
+        index,
+        name,
+        description,
+        available,
+    })
+}
+
+/// Result of parsing `SPA_PARAM_PROFILE_index` from a `ParamType::Profile` pod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActiveProfileIndex {
+    /// No active profile (`-1`).
+    None,
+    /// Active profile index (`>= 0`).
+    Index(u32),
+}
+
+/// Parses `SPA_PARAM_PROFILE_index` from a `ParamType::Profile` pod.
+pub(super) fn parse_active_profile_index(pod: &Pod) -> Option<ActiveProfileIndex> {
+    let Ok((_, Value::Object(obj))) = PodDeserializer::deserialize_any_from(pod.as_bytes()) else {
+        return None;
+    };
+    for prop in obj.properties {
+        if prop.key == pw::spa::sys::SPA_PARAM_PROFILE_index
+            && let Value::Int(i) = prop.value
+        {
+            return Some(
+                u32::try_from(i).map_or(ActiveProfileIndex::None, ActiveProfileIndex::Index),
+            );
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

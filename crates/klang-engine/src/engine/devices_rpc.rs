@@ -46,11 +46,64 @@ impl KlangEngine {
                 let p: RemoveDeviceBindingParams = parse_params(params)?;
                 self.handle_devices_remove(source, &p)
             }
+            method::DEVICES_PROFILES_LIST => self.handle_devices_profiles_list(),
+            method::DEVICES_PROFILES_SET => {
+                let p: klang_protocol::SetDeviceProfileParams = parse_params(params)?;
+                self.handle_devices_profiles_set(source, &p)
+            }
             _ => Err(RpcError::new(
                 RpcErrorCode::METHOD_NOT_FOUND,
                 format!("unknown method {method_name:?}"),
             )),
         }
+    }
+
+    fn handle_devices_profiles_list(&self) -> RpcResult {
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let list: Vec<klang_protocol::AudioDeviceProfilesInfo> = snap
+            .devices
+            .iter()
+            .map(|dev| klang_protocol::AudioDeviceProfilesInfo {
+                device_id: NodeId(dev.id.0),
+                name: dev.name.clone(),
+                description: dev.description.clone(),
+                active_profile_index: dev.active_profile_index,
+                profiles: dev
+                    .profiles
+                    .iter()
+                    .map(|p| klang_protocol::CardProfileInfo {
+                        index: p.index,
+                        name: p.name.clone(),
+                        description: p.description.clone(),
+                        available: p.available,
+                    })
+                    .collect(),
+            })
+            .collect();
+        to_ok(&list, Vec::new())
+    }
+
+    fn handle_devices_profiles_set(
+        &mut self,
+        source: ClientSource,
+        p: &klang_protocol::SetDeviceProfileParams,
+    ) -> RpcResult {
+        self.backend
+            .set_device_profile(klang_pw::NodeId(p.device_id.0), p.profile_index)
+            .map_err(map_pw_err)?;
+        let rev = self.bump_revision();
+        let evt = make_event(
+            rev,
+            EventTopic::Graph,
+            source,
+            serde_json::json!({
+                "device_profile": {
+                    "device_id": p.device_id,
+                    "profile_index": p.profile_index,
+                }
+            }),
+        );
+        to_ok(&Value::Null, vec![evt])
     }
 
     fn handle_devices_list(&self) -> RpcResult {

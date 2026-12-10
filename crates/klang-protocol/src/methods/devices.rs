@@ -84,6 +84,45 @@ pub struct RemoveDeviceBindingParams {
     pub alias: String,
 }
 
+/// One selectable hardware card profile reported by PipeWire (`SPA_PARAM_EnumProfile`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardProfileInfo {
+    /// PipeWire profile index passed to `devices.profiles.set`.
+    pub index: u32,
+    /// Stable profile name (e.g. `"output:analog-stereo"`, `"pro-audio"`, `"off"`).
+    pub name: String,
+    /// Human-readable profile description.
+    pub description: String,
+    /// Whether PipeWire reports this profile as available.
+    pub available: bool,
+}
+
+/// Hardware audio card (`Audio/Device`) and its selectable PipeWire profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AudioDeviceProfilesInfo {
+    /// PipeWire global object ID of the audio device.
+    pub device_id: NodeId,
+    /// Stable `device.name` (e.g. `"alsa_card.pci-0000_00_1f.3"`).
+    pub name: String,
+    /// Human-readable device description.
+    pub description: String,
+    /// Currently active profile index, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_index: Option<u32>,
+    /// Available hardware profiles on this device.
+    #[serde(default)]
+    pub profiles: Vec<CardProfileInfo>,
+}
+
+/// Parameters for `devices.profiles.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetDeviceProfileParams {
+    /// PipeWire global object ID of the target audio device.
+    pub device_id: NodeId,
+    /// Profile index to activate.
+    pub profile_index: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

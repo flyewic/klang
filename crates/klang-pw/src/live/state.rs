@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, mpsc};
 
 use pipewire as pw;
+use pw::device::{Device, DeviceListener};
 use pw::link::Link;
 use pw::metadata::{Metadata, MetadataListener};
 use pw::node::{Node, NodeListener};
@@ -18,6 +19,11 @@ use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind};
 pub(super) struct BoundNode {
     pub(super) node: Node,
     pub(super) _listener: NodeListener,
+}
+
+pub(super) struct BoundDevice {
+    pub(super) device: Device,
+    pub(super) _listener: DeviceListener,
 }
 
 pub(super) struct ManagedNode {
@@ -114,6 +120,7 @@ pub(super) struct LiveProxies {
     pub(super) insert_wiring: HashMap<NodeId, InsertWiring>,
     pub(super) awaiting_nodes: Vec<AwaitingNode>,
     pub(super) bound_nodes: HashMap<NodeId, BoundNode>,
+    pub(super) bound_devices: HashMap<NodeId, BoundDevice>,
     /// Bidirectional volume/mute mirror pairs (sink Device FX insert <-> hardware sink).
     pub(super) volume_mirrors: HashMap<NodeId, NodeId>,
     /// Last `(gain_db, muted)` written to each mirrored node so late PipeWire Props echoes are
@@ -153,6 +160,7 @@ impl LiveProxies {
             insert_wiring: HashMap::new(),
             awaiting_nodes: Vec::new(),
             bound_nodes: HashMap::new(),
+            bound_devices: HashMap::new(),
             volume_mirrors: HashMap::new(),
             mirror_echo: HashMap::new(),
             links: HashMap::new(),
@@ -216,6 +224,7 @@ impl LiveProxies {
         self.volume_mirrors.clear();
         self.mirror_echo.clear();
         self.bound_nodes.clear();
+        self.bound_devices.clear();
         self.default_metadata = None;
         self.settings_metadata = None;
 

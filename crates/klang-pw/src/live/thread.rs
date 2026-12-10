@@ -17,7 +17,9 @@ use pw::types::ObjectType;
 use tracing::{info, warn};
 
 use super::PwCommand;
-use super::bindings::{bind_audio_node, bind_default_metadata, bind_settings_metadata};
+use super::bindings::{
+    bind_audio_device, bind_audio_node, bind_default_metadata, bind_settings_metadata,
+};
 use super::commands::{ensure_insert_links, handle_pw_command};
 use super::parse::{parse_link, parse_node, parse_nonzero_u32, parse_port};
 use super::state::{AwaitingNode, LiveProxies, PendingLinkBatch};
@@ -211,12 +213,16 @@ fn handle_global(
                 proxies.borrow().notify_graph_changed();
             }
         }
+        ObjectType::Device => {
+            if props.get("media.class") == Some("Audio/Device") {
+                bind_audio_device(registry, global, props, proxies, graph);
+            }
+        }
         ObjectType::Client
         | ObjectType::ClientEndpoint
         | ObjectType::ClientNode
         | ObjectType::ClientSession
         | ObjectType::Core
-        | ObjectType::Device
         | ObjectType::Endpoint
         | ObjectType::EndpointLink
         | ObjectType::EndpointStream
@@ -249,6 +255,7 @@ fn handle_global_remove(
         }
         state.managed_nodes.remove(&NodeId(id));
         state.bound_nodes.remove(&NodeId(id));
+        state.bound_devices.remove(&NodeId(id));
         if let Some(peer) = state.volume_mirrors.remove(&NodeId(id)) {
             state.volume_mirrors.remove(&peer);
         }
@@ -257,6 +264,7 @@ fn handle_global_remove(
     }
     if let Ok(mut guard) = graph.write() {
         guard.remove_node(NodeId(id));
+        guard.devices.retain(|d| d.id.0 != id);
         guard.ports.retain(|p| p.id.0 != id);
         guard.links.retain(|l| l.id.0 != id);
         proxies.borrow().metadata_state.resolve_defaults(&mut guard);

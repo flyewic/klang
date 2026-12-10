@@ -79,6 +79,11 @@ pub(super) enum PwCommand {
         quantum: Option<u32>,
         reply: mpsc::Sender<Result<()>>,
     },
+    SetDeviceProfile {
+        device_id: NodeId,
+        profile_index: u32,
+        reply: mpsc::Sender<Result<()>>,
+    },
     SetNodeVolume {
         node_id: NodeId,
         gain_db: Option<f32>,
@@ -153,6 +158,7 @@ impl LivePipeWire {
             nodes: Vec::new(),
             ports: Vec::new(),
             links: Vec::new(),
+            devices: Vec::new(),
         }));
         let xruns = Arc::new(XrunTracker::new());
         let observed_rate = Arc::new(AtomicU32::new(0));
@@ -358,6 +364,14 @@ impl PipeWireBackend for LivePipeWire {
         self.send_cmd(|reply| PwCommand::SetClock {
             sample_rate,
             quantum,
+            reply,
+        })
+    }
+
+    fn set_device_profile(&mut self, device_id: NodeId, profile_index: u32) -> Result<()> {
+        self.send_cmd(|reply| PwCommand::SetDeviceProfile {
+            device_id,
+            profile_index,
             reply,
         })
     }

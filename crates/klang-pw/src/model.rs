@@ -220,6 +220,34 @@ pub struct PwLink {
     pub input_port: PortId,
 }
 
+/// One selectable profile on a PipeWire audio hardware device (`SPA_PARAM_EnumProfile` / `SPA_PARAM_Profile`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PwCardProfile {
+    /// PipeWire profile index passed to `SPA_PARAM_Profile`.
+    pub index: u32,
+    /// Stable profile name (e.g. `"output:analog-stereo"`, `"pro-audio"`, `"off"`).
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Whether PipeWire reports the profile as available (`SPA_PARAM_AVAILABILITY_yes` or unknown).
+    pub available: bool,
+}
+
+/// PipeWire audio hardware device (`ObjectType::Device` with `media.class = Audio/Device`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PwDevice {
+    /// PipeWire global object ID of the device.
+    pub id: NodeId,
+    /// Stable `device.name` (e.g. `"alsa_card.pci-0000_00_1f.3"`).
+    pub name: String,
+    /// Human-readable `device.description` or `device.nick`.
+    pub description: String,
+    /// Currently active profile index, if reported.
+    pub active_profile_index: Option<u32>,
+    /// Enumerated selectable card profiles.
+    pub profiles: Vec<PwCardProfile>,
+}
+
 /// Point-in-time snapshot of the PipeWire audio graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphSnapshot {
@@ -237,6 +265,8 @@ pub struct GraphSnapshot {
     pub ports: Vec<PwPort>,
     /// All active audio links.
     pub links: Vec<PwLink>,
+    /// All discovered PipeWire audio hardware devices (cards) and their profiles.
+    pub devices: Vec<PwDevice>,
 }
 
 impl GraphSnapshot {
@@ -455,6 +485,7 @@ mod tests {
                 },
             ],
             links: Vec::new(),
+            devices: Vec::new(),
         };
 
         let pairs = snap.match_port_pairs(out_node, in_node);

@@ -22,7 +22,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`midi.*`](#midi) (9 methods)
 - [`services.*`](#services) (5 methods)
 - [`config.*`](#config) (9 methods)
-- [`devices.*`](#devices) (3 methods)
+- [`devices.*`](#devices) (5 methods)
 - [Shared Types](#shared-types)
 - [Standard Error Codes](#standard-error-codes)
 
@@ -1319,6 +1319,27 @@ Remove a persistent hardware device binding by alias and reconcile sends and dev
 
 **Result:** `null`
 
+### `devices.profiles.list`
+
+List PipeWire hardware audio devices (cards) and their selectable card profiles.
+
+**Parameters:** None
+
+**Result:** array&lt;[`AudioDeviceProfilesInfo`](#type-audiodeviceprofilesinfo)&gt;
+
+### `devices.profiles.set`
+
+Switch a PipeWire hardware audio device to a different card profile index (thin pass-through to SPA_PARAM_Profile).
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `device_id` | [`NodeId`](#type-nodeid) | yes | PipeWire global object ID of the target audio device. |
+| `profile_index` | `uint32` (`>= 0`) | yes | Profile index to activate. |
+
+**Result:** `null`
+
 ---
 
 ## Shared Types
@@ -1341,6 +1362,18 @@ Active application audio stream discovered in PipeWire.
 | `pid` | `uint32` (`>= 0`) \| `null` | no | OS process ID (`application.process.id`), if available. |
 | `target_node_id` | [`NodeId`](#type-nodeid) \| `null` | no | Current target sink/source node ID, if linked. |
 | `target_virtual_id` | `string` \| `null` | no | Current target Klang virtual node logical ID, if routed to one. |
+
+### `AudioDeviceProfilesInfo` <a id="type-audiodeviceprofilesinfo"></a>
+
+Hardware audio card (`Audio/Device`) and its selectable PipeWire profiles.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `active_profile_index` | `uint32` (`>= 0`) \| `null` | no | Currently active profile index, if known. |
+| `description` | `string` | yes | Human-readable device description. |
+| `device_id` | [`NodeId`](#type-nodeid) | yes | PipeWire global object ID of the audio device. |
+| `name` | `string` | yes | Stable `device.name` (e.g. `"alsa_card.pci-0000_00_1f.3"`). |
+| `profiles` | array&lt;[`CardProfileInfo`](#type-cardprofileinfo)&gt; | no | Available hardware profiles on this device. |
 
 ### `AudioStatus` <a id="type-audiostatus"></a>
 
@@ -1365,6 +1398,17 @@ One operation inside a `history.batch` atomic transaction.
 |---|---|---|---|
 | `method` | `string` | yes | RPC method name (e.g. `"mixer.set_gain"`, `"dsp.add_effect"`). |
 | `params` | `any` | no | Method parameters object. |
+
+### `CardProfileInfo` <a id="type-cardprofileinfo"></a>
+
+One selectable hardware card profile reported by PipeWire (`SPA_PARAM_EnumProfile`).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `available` | `boolean` | yes | Whether PipeWire reports this profile as available. |
+| `description` | `string` | yes | Human-readable profile description. |
+| `index` | `uint32` (`>= 0`) | yes | PipeWire profile index passed to `devices.profiles.set`. |
+| `name` | `string` | yes | Stable profile name (e.g. `"output:analog-stereo"`, `"pro-audio"`, `"off"`). |
 
 ### `ChainPresetSummary` <a id="type-chainpresetsummary"></a>
 
