@@ -3,7 +3,11 @@
 //! Owns the ALSA MIDI sequencer transport, `midi.toml` persistence, ADC jitter deadband,
 //! soft-takeover pickup, MIDI Learn, and all `midi.*` RPC methods.
 
+pub(crate) mod capture;
+mod convert;
+mod feedback;
 pub(crate) mod router;
+mod surface;
 pub(crate) mod transport;
 
 use std::collections::HashMap;
@@ -14,11 +18,14 @@ use klang_client::{ClientConfig, KlangClient, ServiceLease};
 use klang_config::{ConfigStore, MAX_MIDI_IDLE_DEADBAND, MidiConfig};
 use klang_protocol::methods::method;
 use klang_protocol::{
-    AddMidiBindingParams, ClientSource, Decibels, EventNotification, EventTopic, ListNodesParams,
-    LoadMidiPresetParams, MidiBinding, MidiBindingIdParams, MidiInputSummary, MidiPortInfo,
-    MidiState, Pan, ProfileNameParams, RegisterServiceParams, RpcError, RpcErrorCode, RpcRequest,
-    RpcResponse, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
-    SetPanParams, StartMidiLearnParams, ToggleTargetParams, UndoRedoParams,
+    AddMidiBindingParams, AssignMidiControlsParams, ClientSource, Decibels, EventNotification,
+    EventTopic, ListNodesParams, LoadMidiPresetParams, MAX_MIDI_LAYER, MidiBinding,
+    MidiBindingIdParams, MidiCaptureEvent, MidiCaptureState, MidiControlRef, MidiInputSummary,
+    MidiMatcher, MidiPortInfo, MidiState, MidiSurface, MidiSurfaceFile, MidiSurfaceIdParams, Pan,
+    ProfileNameParams, RegisterServiceParams, RpcError, RpcErrorCode, RpcRequest, RpcResponse,
+    SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetPanParams,
+    StartMidiCaptureParams, StartMidiLearnParams, ToggleTargetParams, UndoRedoParams,
+    port_glob_matches,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,8 +33,12 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
+use self::capture::CaptureSession;
+use self::convert::{surface_from_toml, surface_to_toml, validate_surface};
+use self::feedback::{MixerSnapshot, feedback_messages};
 use self::router::{
-    MidiDispatch, MidiRouter, available_presets, build_preset, validate_action, validate_binding,
+    MidiDispatch, MidiMessage, MidiRouter, available_presets, build_preset, validate_action,
+    validate_binding,
 };
 use self::transport::{
     MidiTransportCommand, MidiTransportEvent, MidiTransportHandle, RawMidiPort,
@@ -36,6 +47,8 @@ use self::transport::{
 
 /// Idle timeout before the ADC jitter deadband re-engages on continuous controls.
 const IDLE_DEADBAND_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often an observing capture session is polled to close its window.
+const CAPTURE_POLL: Duration = Duration::from_millis(40);
 /// Minimum interval between throttled `EventTopic::Midi` live-monitor broadcasts.
 const MIDI_MONITOR_THROTTLE: Duration = Duration::from_millis(40);
 /// Delay before retrying connection / service registration after `klangd` disconnects.
@@ -109,6 +122,12 @@ async fn run_midi_service_inner(
         transport,
         available,
         last_input: None,
+        capture: None,
+        discovered: Vec::new(),
+        last_capture: None,
+        capture_seq: 0,
+        mixer: MixerSnapshot::default(),
+        sent_feedback: HashMap::new(),
     };
 
     loop {
@@ -216,6 +235,10 @@ async fn run_midi_service_inner(
 
 /// Runs while connected and registered with `klangd`. Returns `true` on clean shutdown,
 /// or `false` if the socket closed and the caller should reconnect.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the select! loop over every event source"
+)]
 async fn run_connected_loop(
     state: &mut MidiServiceState,
     client: &KlangClient,
@@ -228,6 +251,8 @@ async fn run_connected_loop(
     idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut monitor_interval = tokio::time::interval(MIDI_MONITOR_THROTTLE);
     monitor_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut capture_interval = tokio::time::interval(CAPTURE_POLL);
+    capture_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut last_continuous_at: Option<Instant> = None;
     let mut monitor_dirty = false;
@@ -257,12 +282,33 @@ async fn run_connected_loop(
                 match ev {
                     MidiTransportEvent::PortsChanged(ports) => {
                         state.discovered_ports = ports;
+                        state.enable_recognised_ports();
+                        // A replugged controller forgets its LEDs: resend everything.
+                        state.sent_feedback.clear();
+                        state.refresh_feedback(None);
                         monitor_dirty = false;
                         if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "ports_changed" })).await {
                             debug!(error = %err, "failed to publish midi ports_changed event");
                         }
                     }
                     MidiTransportEvent::Message { port_id, port_name, message } => {
+                        if state.capture.is_some() {
+                            state.last_input = Some(MidiRouter::summarize(&port_id, &port_name, message));
+                            monitor_dirty = true;
+                            let captured = state
+                                .capture
+                                .as_mut()
+                                .and_then(|c| c.feed(Instant::now(), &port_name, message));
+                            if let Some(captured) = captured
+                                && state.apply_capture(&captured)
+                            {
+                                monitor_dirty = false;
+                                if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "captured" })).await {
+                                    debug!(error = %err, "failed to publish midi captured event");
+                                }
+                            }
+                            continue;
+                        }
                         let result = state.router.handle_message(&port_id, &port_name, message);
                         state.last_input = Some(result.summary);
                         if !result.suppressed_jitter {
@@ -278,8 +324,24 @@ async fn run_connected_loop(
                                 debug!(error = %err, "failed to publish midi learned event");
                             }
                         }
+                        if result.layer_changed {
+                            state.refresh_feedback(None);
+                            monitor_dirty = false;
+                            if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "layer" })).await {
+                                debug!(error = %err, "failed to publish midi layer event");
+                            }
+                        }
+                        let any = !result.dispatches.is_empty();
+                        let mut toggled = false;
                         for dispatch in result.dispatches {
+                            toggled |= dispatch.is_toggle();
                             state.dispatch_action(client, dispatch).await;
+                        }
+                        if any {
+                            if toggled {
+                                state.refresh_toggle_state(client).await;
+                            }
+                            state.refresh_feedback(Some(message.matcher()));
                         }
                     }
                 }
@@ -317,6 +379,18 @@ async fn run_connected_loop(
                 }
             }
 
+            _ = capture_interval.tick(), if state.capture.as_ref().is_some_and(CaptureSession::observing) => {
+                let captured = state.capture.as_mut().and_then(|c| c.poll(Instant::now()));
+                if let Some(captured) = captured
+                    && state.apply_capture(&captured)
+                {
+                    monitor_dirty = false;
+                    if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "captured" })).await {
+                        debug!(error = %err, "failed to publish midi captured event");
+                    }
+                }
+            }
+
             _ = monitor_interval.tick() => {
                 if monitor_dirty {
                     monitor_dirty = false;
@@ -338,6 +412,16 @@ struct MidiServiceState {
     transport: Option<MidiTransportHandle>,
     available: bool,
     last_input: Option<MidiInputSummary>,
+    /// Active walk-the-board or discover session.
+    capture: Option<CaptureSession>,
+    /// Control IDs added by the current discover session (re-laid out on every addition).
+    discovered: Vec<String>,
+    last_capture: Option<MidiCaptureEvent>,
+    capture_seq: u64,
+    /// Mixer state mirrored to surface feedback outputs.
+    mixer: MixerSnapshot,
+    /// Last feedback value sent per `(port, matcher)`, so only changes go out.
+    sent_feedback: HashMap<(String, MidiMatcher), u8>,
 }
 
 impl MidiServiceState {
@@ -375,6 +459,155 @@ impl MidiServiceState {
             learning: self.router.learning_state(),
             last_input: self.last_input.clone(),
             presets: available_presets(),
+            surfaces: self.router.surfaces().to_vec(),
+            surface_templates: surface::templates(),
+            capture: self.capture.as_ref().map(|c| MidiCaptureState {
+                surface_id: c.surface_id.clone(),
+                control_id: c.control_id.clone(),
+            }),
+            last_capture: self.last_capture.clone(),
+            layer: self.router.layer(),
+        }
+    }
+
+    /// Enables (and remembers) any discovered port a surface recognises by `port_match` or
+    /// `device`, so a known controller works as soon as it is plugged in.
+    fn enable_recognised_ports(&mut self) {
+        let mut added = false;
+        for port in &self.discovered_ports {
+            let known = self.router.surfaces().iter().any(|s| {
+                s.device
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&port.name))
+                    || s.port_match
+                        .as_deref()
+                        .is_some_and(|g| port_glob_matches(g, &port.name))
+            });
+            let enabled = self
+                .enabled_ports
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&port.name));
+            if known && !enabled {
+                info!(port = %port.name, "auto-enabling MIDI port recognised by a surface");
+                self.enabled_ports.push(port.name.clone());
+                added = true;
+            }
+        }
+        if added {
+            if let Err(err) = self.persist_config() {
+                warn!(error = %err, "failed to persist auto-enabled MIDI port");
+            }
+            self.sync_transport_ports();
+        }
+    }
+
+    /// Writes a capture into its surface, persists, and moves the session on. Returns `true`
+    /// when the surface changed.
+    fn apply_capture(&mut self, captured: &capture::Captured) -> bool {
+        let Some(session) = self.capture.as_ref() else {
+            return false;
+        };
+        let surface_id = session.surface_id.clone();
+        let target = session.control_id.clone();
+        let Some(mut surface) = self
+            .router
+            .surfaces()
+            .iter()
+            .find(|s| s.id == surface_id)
+            .cloned()
+        else {
+            self.capture = None;
+            return false;
+        };
+        let prev_surfaces = self.router.surfaces().to_vec();
+        let prev_bindings = self.router.bindings().to_vec();
+        let control_id = if let Some(id) = target {
+            if !surface::apply_capture(&mut surface, &id, &captured.port_name, captured.detected) {
+                self.capture = None;
+                return false;
+            }
+            // Walk mode captures one control; the client starts the next one.
+            self.capture = None;
+            id
+        } else {
+            let id = surface::add_discovered(
+                &mut surface,
+                &mut self.discovered,
+                &captured.port_name,
+                captured.detected,
+            );
+            if let Some(active) = self.capture.as_mut() {
+                active.ignore(captured.detected.matcher);
+            }
+            id
+        };
+        self.router.upsert_surface(&surface);
+        if let Err(err) = self.persist_config() {
+            warn!(error = %err, "failed to persist captured surface control");
+            self.router.replace_surfaces(prev_surfaces);
+            self.router.replace_bindings(prev_bindings);
+            return false;
+        }
+        self.capture_seq = self.capture_seq.wrapping_add(1);
+        self.last_capture = Some(MidiCaptureEvent {
+            seq: self.capture_seq,
+            surface_id,
+            control_id,
+            detected: captured.detected,
+        });
+        true
+    }
+
+    /// Sends feedback values that changed since they were last sent. `source` is the matcher
+    /// of the control that just moved: absolute faders and pots are not echoed back to
+    /// themselves, so a motor never fights the hand moving it.
+    fn refresh_feedback(&mut self, source: Option<MidiMatcher>) {
+        let Some(handle) = self.transport.as_ref() else {
+            return;
+        };
+        let outs = feedback_messages(
+            self.router.surfaces(),
+            self.router.bindings(),
+            self.router.layer(),
+            &self.mixer,
+        );
+        for out in outs {
+            if out.absolute_continuous && source.is_some() && out.input == source {
+                continue;
+            }
+            let value = feedback_value(out.message);
+            let ports: Vec<String> = match out.device {
+                Some(d) => vec![d.to_owned()],
+                None => self.enabled_ports.clone(),
+            };
+            for port_name in ports {
+                let key = (port_name.clone(), out.message.matcher());
+                if self.sent_feedback.get(&key) == Some(&value) {
+                    continue;
+                }
+                self.sent_feedback.insert(key, value);
+                drop(handle.cmd_tx.send(MidiTransportCommand::Send {
+                    port_name,
+                    message: out.message,
+                }));
+            }
+        }
+    }
+
+    /// Re-reads mute/solo/mono after a button toggled one, without disturbing fader pickup.
+    async fn refresh_toggle_state(&mut self, client: &KlangClient) {
+        if let Ok(virtuals) = client.list_virtual().await {
+            for v in virtuals {
+                self.mixer.mutes.insert(v.id.clone(), v.muted);
+                self.mixer.solos.insert(v.id.clone(), v.solo);
+                self.mixer.monos.insert(v.id, v.mono);
+            }
+        }
+        if let Ok(nodes) = client.list_nodes(&ListNodesParams::default()).await {
+            for n in nodes {
+                self.mixer.mutes.insert(n.id.0.to_string(), n.muted);
+                self.mixer.mutes.insert(n.name, n.muted);
+            }
         }
     }
 
@@ -402,20 +635,32 @@ impl MidiServiceState {
     async fn sync_software_state(&mut self, client: &KlangClient) {
         let mut gains = HashMap::new();
         let mut pans = HashMap::new();
+        let mut mixer = MixerSnapshot::default();
 
         if let Ok(virtuals) = client.list_virtual().await {
             for v in virtuals {
                 gains.insert(v.id.clone(), v.gain_db.get());
-                pans.insert(v.id, v.pan.get());
+                pans.insert(v.id.clone(), v.pan.get());
+                mixer.mutes.insert(v.id.clone(), v.muted);
+                mixer.solos.insert(v.id.clone(), v.solo);
+                mixer.monos.insert(v.id, v.mono);
             }
         }
         if let Ok(nodes) = client.list_nodes(&ListNodesParams::default()).await {
             for n in nodes {
                 gains.insert(n.id.0.to_string(), n.gain_db.get());
+                mixer.mutes.insert(n.id.0.to_string(), n.muted);
+                // Bindings may also target a device by `node.name`.
+                gains.insert(n.name.clone(), n.gain_db.get());
+                mixer.mutes.insert(n.name, n.muted);
             }
         }
 
+        mixer.gains.clone_from(&gains);
+        mixer.pans.clone_from(&pans);
+        self.mixer = mixer;
         self.router.sync_software_state(gains, pans);
+        self.refresh_feedback(None);
     }
 
     async fn dispatch_action(&mut self, client: &KlangClient, dispatch: MidiDispatch) {
@@ -591,6 +836,9 @@ impl MidiServiceState {
                     device: params.device,
                     matcher: params.matcher,
                     action: params.action,
+                    control: None,
+                    layer: 0,
+                    input: klang_protocol::MidiInputMode::Absolute,
                 };
                 if let Err(err) = validate_binding(&binding) {
                     return (
@@ -798,6 +1046,16 @@ impl MidiServiceState {
                 (ok_resp(id, &self.snapshot()), true)
             }
 
+            method::MIDI_SAVE_SURFACE
+            | method::MIDI_REMOVE_SURFACE
+            | method::MIDI_CAPTURE_START
+            | method::MIDI_CAPTURE_CANCEL
+            | method::MIDI_ASSIGN_CONTROLS
+            | method::MIDI_EXPORT_SURFACE
+            | method::MIDI_IMPORT_SURFACE => {
+                self.handle_surface_rpc(req.method.as_str(), req.params, id)
+            }
+
             other => (
                 RpcResponse::err(
                     Some(id),
@@ -810,6 +1068,240 @@ impl MidiServiceState {
             ),
         }
     }
+
+    /// Persists after a surface/binding mutation, rolling both back if saving fails.
+    fn commit_or_rollback(
+        &mut self,
+        id: klang_protocol::RequestId,
+        prev_surfaces: Vec<MidiSurface>,
+        prev_bindings: Vec<MidiBinding>,
+    ) -> (RpcResponse, bool) {
+        if let Err(err) = self.persist_config() {
+            self.router.replace_surfaces(prev_surfaces);
+            self.router.replace_bindings(prev_bindings);
+            return internal(id, err);
+        }
+        self.enable_recognised_ports();
+        self.refresh_feedback(None);
+        (ok_resp(id, &self.snapshot()), true)
+    }
+
+    /// `midi.*` surface methods: surfaces, capture sessions, control assignment, import/export.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dispatch table for the seven surface methods"
+    )]
+    fn handle_surface_rpc(
+        &mut self,
+        name: &str,
+        params: Option<Value>,
+        id: klang_protocol::RequestId,
+    ) -> (RpcResponse, bool) {
+        let prev_surfaces = self.router.surfaces().to_vec();
+        let prev_bindings = self.router.bindings().to_vec();
+        match name {
+            method::MIDI_SAVE_SURFACE => {
+                let surface: MidiSurface = match parse_params(params) {
+                    Ok(p) => p,
+                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                };
+                if let Err(err) = validate_surface(&surface) {
+                    return invalid(id, err);
+                }
+                if let Some(c) = &self.capture
+                    && c.surface_id == surface.id
+                    && c.control_id
+                        .as_deref()
+                        .is_some_and(|cid| surface.control(cid).is_none())
+                {
+                    self.capture = None;
+                }
+                self.router.upsert_surface(&surface);
+                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+            }
+
+            method::MIDI_REMOVE_SURFACE => {
+                let params: MidiSurfaceIdParams = match parse_params(params) {
+                    Ok(p) => p,
+                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                };
+                if !self.router.remove_surface(&params.id) {
+                    return not_found(id, format!("unknown MIDI surface {:?}", params.id));
+                }
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|c| c.surface_id == params.id)
+                {
+                    self.capture = None;
+                    self.discovered.clear();
+                }
+                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+            }
+
+            method::MIDI_CAPTURE_START => {
+                let params: StartMidiCaptureParams = match parse_params(params) {
+                    Ok(p) => p,
+                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                };
+                let Some(surface) = self
+                    .router
+                    .surfaces()
+                    .iter()
+                    .find(|s| s.id == params.surface_id)
+                else {
+                    return not_found(id, format!("unknown MIDI surface {:?}", params.surface_id));
+                };
+                if let Some(cid) = &params.control_id
+                    && surface.control(cid).is_none()
+                {
+                    return not_found(id, format!("unknown control {cid:?} on {:?}", surface.id));
+                }
+                let ignore = surface::confirmed_matchers(surface, params.control_id.as_deref());
+                self.router.cancel_learn();
+                if params.control_id.is_none() {
+                    self.discovered.clear();
+                }
+                self.capture = Some(CaptureSession::new(
+                    params.surface_id,
+                    params.control_id,
+                    ignore,
+                ));
+                (ok_resp(id, &self.snapshot()), true)
+            }
+
+            method::MIDI_CAPTURE_CANCEL => {
+                self.capture = None;
+                self.discovered.clear();
+                (ok_resp(id, &self.snapshot()), true)
+            }
+
+            method::MIDI_ASSIGN_CONTROLS => {
+                let params: AssignMidiControlsParams = match parse_params(params) {
+                    Ok(p) => p,
+                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                };
+                for a in &params.assignments {
+                    if a.layer > MAX_MIDI_LAYER {
+                        return invalid(
+                            id,
+                            format!(
+                                "layer {} out of range (expected 0..={MAX_MIDI_LAYER})",
+                                a.layer
+                            ),
+                        );
+                    }
+                    if let Some(action) = &a.action
+                        && let Err(err) = validate_action(action)
+                    {
+                        return invalid(id, err);
+                    }
+                    let Some(surface) =
+                        self.router.surfaces().iter().find(|s| s.id == a.surface_id)
+                    else {
+                        return not_found(id, format!("unknown MIDI surface {:?}", a.surface_id));
+                    };
+                    let Some(control) = surface.control(&a.control_id) else {
+                        return not_found(
+                            id,
+                            format!("unknown control {:?} on {:?}", a.control_id, a.surface_id),
+                        );
+                    };
+                    if control.matcher.is_none() && a.action.is_some() {
+                        return invalid(
+                            id,
+                            format!("control {:?} has not been learned yet", a.control_id),
+                        );
+                    }
+                }
+                for a in params.assignments {
+                    self.router.assign_control(
+                        &MidiControlRef {
+                            surface: a.surface_id,
+                            control: a.control_id,
+                        },
+                        a.layer,
+                        a.action,
+                    );
+                }
+                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+            }
+
+            method::MIDI_EXPORT_SURFACE => {
+                let params: MidiSurfaceIdParams = match parse_params(params) {
+                    Ok(p) => p,
+                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                };
+                let Some(surface) = self.router.surfaces().iter().find(|s| s.id == params.id)
+                else {
+                    return not_found(id, format!("unknown MIDI surface {:?}", params.id));
+                };
+                match surface_to_toml(surface) {
+                    Ok(toml) => (ok_resp(id, &MidiSurfaceFile { toml }), false),
+                    Err(err) => internal(id, err),
+                }
+            }
+
+            method::MIDI_IMPORT_SURFACE => {
+                let params: MidiSurfaceFile = match parse_params(params) {
+                    Ok(p) => p,
+                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                };
+                let mut surface = match surface_from_toml(&params.toml) {
+                    Ok(s) => s,
+                    Err(err) => return invalid(id, err),
+                };
+                // Never overwrite an existing surface on import: pick a free ID.
+                let base = surface.id.clone();
+                let mut n = 2;
+                while self.router.surfaces().iter().any(|s| s.id == surface.id) {
+                    surface.id = format!("{base}-{n}");
+                    n += 1;
+                }
+                self.router.upsert_surface(&surface);
+                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+            }
+
+            _ => not_found(id, format!("unknown method: {name}")),
+        }
+    }
+}
+
+const fn feedback_value(message: MidiMessage) -> u8 {
+    match message {
+        MidiMessage::ControlChange { value, .. } => value,
+        MidiMessage::NoteOn { velocity, .. } => velocity,
+        MidiMessage::NoteOff { .. }
+        | MidiMessage::ProgramChange { .. }
+        | MidiMessage::PitchBend { .. } => 0,
+    }
+}
+
+fn invalid(id: klang_protocol::RequestId, msg: impl Into<String>) -> (RpcResponse, bool) {
+    (
+        RpcResponse::err(
+            Some(id),
+            RpcError::new(RpcErrorCode::INVALID_PARAMS, msg.into()),
+        ),
+        false,
+    )
+}
+
+fn not_found(id: klang_protocol::RequestId, msg: impl Into<String>) -> (RpcResponse, bool) {
+    (
+        RpcResponse::err(Some(id), RpcError::new(RpcErrorCode::NOT_FOUND, msg.into())),
+        false,
+    )
+}
+
+fn internal(id: klang_protocol::RequestId, msg: impl Into<String>) -> (RpcResponse, bool) {
+    (
+        RpcResponse::err(
+            Some(id),
+            RpcError::new(RpcErrorCode::INTERNAL_ERROR, msg.into()),
+        ),
+        false,
+    )
 }
 
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {

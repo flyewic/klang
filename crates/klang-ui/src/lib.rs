@@ -3,6 +3,7 @@
 mod dsp_drawer;
 mod headless;
 mod midi;
+mod midi_surface;
 mod mixer;
 mod patchbay;
 mod plugins;
@@ -10,6 +11,7 @@ mod settings;
 mod settings_transfer;
 mod shell;
 mod state;
+mod story;
 mod theme;
 mod theme_file;
 mod transfer;
@@ -24,6 +26,7 @@ pub use state::{
     ActiveView, Fetch, FormatFilter, LocalRequest, PatchbayState, PluginKey, PluginLibrary,
     PluginUsage, PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
 };
+pub use story::{RecordOptions, STORIES, record_story};
 pub use theme::{
     DEFAULT_THEME_ID, KlangTheme, SignalPalette, ThemeCatalog, ThemeDiagnostic, ThemeSource,
     ThemeSourceFile, builtin_theme_toml, dark_theme, light_theme, theme_alias, theme_by_name,

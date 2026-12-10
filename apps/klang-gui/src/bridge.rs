@@ -9,16 +9,17 @@ use std::time::Duration;
 use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
-    AddEffectParams, AssignAppParams, ClientSource, CreateVirtualParams, DaemonSnapshot, Decibels,
-    DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
-    DspPluginParamsRequest, EventNotification, EventTopic, GlobalSettings, HistoryEntry,
-    ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams,
-    ListPortsParams, LoadMidiPresetParams, MidiBindingIdParams, MidiState, NodeId, Pan, PortInfo,
-    ProfileNameParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams,
-    SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
-    StartMidiLearnParams, TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateGlobalSettingsParams, UpdateVirtualParams,
+    AddEffectParams, AssignAppParams, AssignMidiControlsParams, ClientSource, CreateVirtualParams,
+    DaemonSnapshot, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo,
+    DspPluginParamInfo, DspPluginParamsRequest, EventNotification, EventTopic, GlobalSettings,
+    HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
+    LinkParams, ListPortsParams, LoadMidiPresetParams, MidiBindingIdParams, MidiState,
+    MidiSurfaceFile, MidiSurfaceIdParams, NodeId, Pan, PortInfo, ProfileNameParams,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
+    SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
+    StartMidiCaptureParams, StartMidiLearnParams, TargetNodeParams, TelemetryFrame,
+    TelemetrySubscribe, ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
 };
 use klang_ui::{PluginKey, TransferCommand, TransferResult, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
@@ -758,6 +759,47 @@ async fn dispatch_command(
                 .load_midi_preset(&LoadMidiPresetParams { preset })
                 .await,
         ),
+        UiCommand::SaveMidiSurface(surface) => midi(client.save_midi_surface(&surface).await),
+        UiCommand::RemoveMidiSurface { id } => midi(
+            client
+                .remove_midi_surface(&MidiSurfaceIdParams { id })
+                .await,
+        ),
+        UiCommand::StartMidiCapture {
+            surface_id,
+            control_id,
+        } => midi(
+            client
+                .start_midi_capture(&StartMidiCaptureParams {
+                    surface_id,
+                    control_id,
+                })
+                .await,
+        ),
+        UiCommand::CancelMidiCapture => midi(client.cancel_midi_capture().await),
+        UiCommand::AssignMidiControls(assignments) => midi(
+            client
+                .assign_midi_controls(&AssignMidiControlsParams { assignments })
+                .await,
+        ),
+        // File errors are reported as a toast, not as a lost connection.
+        UiCommand::ExportMidiSurface { id, path } => {
+            let file = client
+                .export_midi_surface(&MidiSurfaceIdParams { id })
+                .await?;
+            match std::fs::write(&path, file.toml) {
+                Ok(()) => push_error(mailbox, format!("Saved {}", path.display())),
+                Err(err) => push_error(mailbox, format!("Writing {}: {err}", path.display())),
+            }
+            Ok(())
+        }
+        UiCommand::ImportMidiSurface { path } => match std::fs::read_to_string(&path) {
+            Ok(toml) => midi(client.import_midi_surface(&MidiSurfaceFile { toml }).await),
+            Err(err) => {
+                push_error(mailbox, format!("Reading {}: {err}", path.display()));
+                Ok(())
+            }
+        },
         // Plugin queries run in the background: scanning bundles can take seconds, and fader
         // drags queued behind them must not wait.
         UiCommand::ScanPlugins => {

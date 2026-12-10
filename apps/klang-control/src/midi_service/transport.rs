@@ -34,6 +34,11 @@ pub(crate) enum MidiTransportEvent {
 pub(crate) enum MidiTransportCommand {
     /// Reconcile subscribed ALSA ports against `enabled_names`.
     SyncEnabledPorts(Vec<String>),
+    /// Send a message to the named port (surface LED/ring/motor feedback).
+    Send {
+        port_name: String,
+        message: MidiMessage,
+    },
     /// Stop the transport thread cleanly.
     Shutdown,
 }
@@ -107,7 +112,8 @@ fn run_alsa_loop(
     use alsa::seq::{Addr, EventType, PortCap, PortSubscribe, PortType, Seq};
     use tracing::{debug, info, warn};
 
-    let seq = match Seq::open(None, Some(alsa::Direction::Capture), true) {
+    // Duplex: capture for controller input, playback for surface feedback output.
+    let seq = match Seq::open(None, None, true) {
         Ok(s) => s,
         Err(err) => {
             drop(ready_tx.send(Err(format!("ALSA sequencer unavailable: {err}"))));
@@ -128,6 +134,17 @@ fn run_alsa_loop(
         Err(err) => {
             drop(ready_tx.send(Err(format!("creating ALSA MIDI port: {err}"))));
             return;
+        }
+    };
+    let out_port = match seq.create_simple_port(
+        &CString::new("feedback-out").unwrap_or_default(),
+        PortCap::READ | PortCap::SUBS_READ,
+        PortType::MIDI_GENERIC | PortType::APPLICATION,
+    ) {
+        Ok(p) => Some(p),
+        Err(err) => {
+            debug!(error = %err, "creating ALSA MIDI feedback port failed; feedback disabled");
+            None
         }
     };
     let my_client = seq.client_id().unwrap_or(-1);
@@ -192,6 +209,24 @@ fn run_alsa_loop(
                     {
                         should_exit = true;
                         break;
+                    }
+                }
+                MidiTransportCommand::Send { port_name, message } => {
+                    if let Some(out) = out_port
+                        && let Some(addr) = ports
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(&port_name))
+                            .and_then(|p| parse_port_addr(&p.id))
+                    {
+                        send_alsa_event(
+                            &seq,
+                            out,
+                            Addr {
+                                client: addr.0,
+                                port: addr.1,
+                            },
+                            message,
+                        );
                     }
                 }
                 MidiTransportCommand::Shutdown => {
@@ -400,6 +435,67 @@ fn reconcile_subscriptions(
 fn parse_port_addr(id: &str) -> Option<(i32, i32)> {
     let (c, p) = id.split_once(':')?;
     Some((c.parse().ok()?, p.parse().ok()?))
+}
+
+/// Sends one channel voice message directly (unqueued) from `out_port` to `dest`.
+#[cfg(feature = "alsa-midi")]
+fn send_alsa_event(
+    seq: &alsa::seq::Seq,
+    out_port: i32,
+    dest: alsa::seq::Addr,
+    message: MidiMessage,
+) {
+    use alsa::seq::{EvCtrl, EvNote, Event, EventType};
+
+    let mut ev = match message {
+        MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } => Event::new(
+            EventType::Controller,
+            &EvCtrl {
+                channel,
+                param: u32::from(controller),
+                value: i32::from(value),
+            },
+        ),
+        MidiMessage::NoteOn {
+            channel,
+            note,
+            velocity,
+        } => Event::new(
+            EventType::Noteon,
+            &EvNote {
+                channel,
+                note,
+                velocity,
+                off_velocity: 0,
+                duration: 0,
+            },
+        ),
+        MidiMessage::NoteOff {
+            channel,
+            note,
+            velocity,
+        } => Event::new(
+            EventType::Noteoff,
+            &EvNote {
+                channel,
+                note,
+                velocity,
+                off_velocity: 0,
+                duration: 0,
+            },
+        ),
+        MidiMessage::ProgramChange { .. } | MidiMessage::PitchBend { .. } => return,
+    };
+    ev.set_source(out_port);
+    ev.set_dest(dest);
+    ev.set_direct();
+    if let Err(err) = seq.event_output_direct(&mut ev) {
+        tracing::debug!(error = %err, "sending MIDI feedback failed");
+    }
 }
 
 #[cfg(feature = "alsa-midi")]

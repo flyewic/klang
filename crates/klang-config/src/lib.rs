@@ -37,8 +37,10 @@ pub use easyeffects::{
 pub use error::{ConfigError, Result};
 pub use fs::validate_slug;
 pub use midi::{
-    DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MidiActionConfig, MidiBindingConfig,
-    MidiButtonModeConfig, MidiConfig, MidiMatcherConfig, MidiTakeoverConfig, MidiTaperConfig,
+    DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MAX_MIDI_LAYER, MidiActionConfig,
+    MidiBindingConfig, MidiButtonModeConfig, MidiConfig, MidiControlConfig, MidiControlKindConfig,
+    MidiControlRefConfig, MidiFeedbackConfig, MidiInputModeConfig, MidiMatcherConfig,
+    MidiRelativeEncodingConfig, MidiSurfaceConfig, MidiTakeoverConfig, MidiTaperConfig,
 };
 pub use model::{
     DeviceFxConfig, DspSlotConfig, EffectPresetConfig, GlobalConfig, ProfileConfig,
