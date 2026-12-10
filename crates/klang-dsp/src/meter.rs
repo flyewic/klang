@@ -126,15 +126,28 @@ impl StereoMeter {
         let mut rms_l = self.rms_l_sq;
         let mut rms_r = self.rms_r_sq;
 
-        for (&raw_l, &raw_r) in buffer.left().iter().zip(buffer.right().iter()) {
-            let l = crate::sanitize_sample(raw_l);
-            let r = crate::sanitize_sample(raw_r);
-            let abs_l = l.abs();
-            let abs_r = r.abs();
-            pk_l = if abs_l > pk_l { abs_l } else { pk_l * rel };
-            pk_r = if abs_r > pk_r { abs_r } else { pk_r * rel };
-            rms_l += (l * l - rms_l) * rms_c;
-            rms_r += (r * r - rms_r) * rms_c;
+        let left = buffer.left();
+        let right = buffer.right();
+        if right.is_empty() {
+            for &raw_l in left {
+                let l = crate::sanitize_sample(raw_l);
+                let abs_l = l.abs();
+                pk_l = if abs_l > pk_l { abs_l } else { pk_l * rel };
+                rms_l += (l * l - rms_l) * rms_c;
+            }
+            pk_r = pk_l;
+            rms_r = rms_l;
+        } else {
+            for (&raw_l, &raw_r) in left.iter().zip(right.iter()) {
+                let l = crate::sanitize_sample(raw_l);
+                let r = crate::sanitize_sample(raw_r);
+                let abs_l = l.abs();
+                let abs_r = r.abs();
+                pk_l = if abs_l > pk_l { abs_l } else { pk_l * rel };
+                pk_r = if abs_r > pk_r { abs_r } else { pk_r * rel };
+                rms_l += (l * l - rms_l) * rms_c;
+                rms_r += (r * r - rms_r) * rms_c;
+            }
         }
 
         self.peak_l = if pk_l < 1e-12 { 0.0 } else { pk_l };

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock, mpsc};
 
 use pipewire as pw;
@@ -22,10 +23,15 @@ use super::state::{AwaitingNode, LiveProxies, PendingLinkBatch};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId};
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "initializes PipeWire MainLoop, core, registry, and event callbacks"
+)]
 pub(super) fn run_pw_thread(
     pw_rx: pw::channel::Receiver<PwCommand>,
     graph: &Arc<RwLock<GraphSnapshot>>,
     ready_tx: mpsc::Sender<Result<()>>,
+    observed_rate: Arc<AtomicU32>,
 ) {
     pw::init();
 
@@ -54,7 +60,7 @@ pub(super) fn run_pw_thread(
         return;
     };
 
-    let proxies = Rc::new(RefCell::new(LiveProxies::new(ready_tx)));
+    let proxies = Rc::new(RefCell::new(LiveProxies::new(ready_tx, observed_rate)));
 
     let graph_core_info = Arc::clone(graph);
     let graph_core_done = Arc::clone(graph);

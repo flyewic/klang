@@ -24,7 +24,7 @@ pub const DEFAULT_SAMPLE_RATE_F32: f32 = 48_000.0;
 pub const DEFAULT_MAX_BLOCK_SIZE: usize = 256;
 
 pub use biquad::{BiquadCoeffs, BiquadFilter, BiquadKind};
-pub use buffer::AudioBuffer;
+pub use buffer::{AudioBuffer, MAX_AUDIO_CHANNELS};
 pub use chain::{BypassState, ChainError, DspChain, EffectSlot};
 pub use descriptor::{EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit};
 pub use effect::AudioEffect;

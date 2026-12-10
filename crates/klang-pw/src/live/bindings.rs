@@ -101,19 +101,54 @@ pub(super) fn bind_settings_metadata(
     };
     debug!(id = global.id, "bound PipeWire settings metadata");
     let graph_meta = Arc::clone(graph);
+    let base_rate = std::cell::Cell::new(None);
+    let force_rate = std::cell::Cell::new(None);
+    let base_quantum = std::cell::Cell::new(None);
+    let force_quantum = std::cell::Cell::new(None);
     let listener = meta
         .add_listener_local()
         .property(move |subject, key, _type_, value| {
             if subject != 0 {
                 return 0;
             }
-            if let Some(raw) = value
-                && let Some(parsed) = parse_nonzero_u32(raw)
-                && let Ok(mut guard) = graph_meta.write()
-            {
+            let parsed = value.and_then(parse_nonzero_u32);
+            if let Ok(mut guard) = graph_meta.write() {
                 match key {
-                    Some("clock.rate" | "clock.force-rate") => guard.sample_rate = parsed,
-                    Some("clock.quantum" | "clock.force-quantum") => guard.quantum = parsed,
+                    Some("clock.rate") => {
+                        if let Some(rate) = parsed {
+                            base_rate.set(Some(rate));
+                            if force_rate.get().is_none() {
+                                guard.sample_rate = rate;
+                            }
+                        }
+                    }
+                    Some("clock.force-rate") => {
+                        if base_rate.get().is_none() {
+                            base_rate.set(Some(guard.sample_rate));
+                        }
+                        force_rate.set(parsed);
+                        if let Some(effective) = force_rate.get().or_else(|| base_rate.get()) {
+                            guard.sample_rate = effective;
+                        }
+                    }
+                    Some("clock.quantum") => {
+                        if let Some(quantum) = parsed {
+                            base_quantum.set(Some(quantum));
+                            if force_quantum.get().is_none() {
+                                guard.quantum = quantum;
+                            }
+                        }
+                    }
+                    Some("clock.force-quantum") => {
+                        if base_quantum.get().is_none() {
+                            base_quantum.set(Some(guard.quantum));
+                        }
+                        force_quantum.set(parsed);
+                        if let Some(effective) = force_quantum.get().or_else(|| base_quantum.get())
+                        {
+                            guard.quantum = effective;
+                        }
+                    }
                     _ => {}
                 }
             }

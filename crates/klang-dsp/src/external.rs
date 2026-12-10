@@ -291,7 +291,9 @@ impl AudioEffect for ExternalPluginBridge {
         if self.faulted.load(Ordering::Acquire) {
             return;
         }
-        let (left, right) = buffer.channels_mut();
+        let Some((left, right)) = buffer.stereo_mut() else {
+            return;
+        };
         if !self.backend.process_stereo(left, right) {
             self.faulted.store(true, Ordering::Release);
         }

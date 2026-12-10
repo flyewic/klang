@@ -756,3 +756,151 @@ fn external_plugin_host_discovery_params_and_in_place_updates() {
         left2[63]
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies both in-place param updates and ReplaceSlot preserve sibling plugins"
+)]
+fn editing_builtin_eq_in_place_or_structurally_preserves_sibling_external_plugin() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use klang_config::ConfigStore;
+    use klang_protocol::{
+        AddEffectParams, DspPluginFormat, EqBand, EqFilterKind, UpdateEffectParams, VirtualNodeInfo,
+    };
+    use klang_pw::MockPipeWire;
+
+    use crate::KlangEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let instantiations = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(MockPluginHost {
+        instantiations: Arc::clone(&instantiations),
+    });
+    let mut engine = KlangEngine::with_plugin_host(
+        Box::new(MockPipeWire::seeded_desktop()),
+        ConfigStore::new(dir.path()),
+        host,
+    );
+
+    let vnode: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "mix".to_owned(),
+            label: "Mix".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let node_id = vnode.node_id.unwrap();
+
+    // Add an external plugin slot and a built-in parametric EQ slot.
+    drop(call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "mix".to_owned(),
+            effect: DspEffectParams::External {
+                plugin_id: "com.klang.test.gain".to_owned(),
+                format: DspPluginFormat::Clap,
+                parameters: BTreeMap::from([("gain".to_owned(), 0.5)]),
+                state_blob_b64: None,
+            },
+            index: None,
+        })
+        .unwrap(),
+    ));
+    let eq_slot: DspSlot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "mix".to_owned(),
+            effect: DspEffectParams::ParametricEq {
+                preamp_db: Decibels::ZERO,
+                bands: vec![EqBand {
+                    enabled: true,
+                    kind: EqFilterKind::Peaking,
+                    freq_hz: 1_000.0,
+                    gain_db: Decibels::ZERO,
+                    q: 1.0,
+                }],
+            },
+            index: None,
+        })
+        .unwrap(),
+    );
+    let before_edits = instantiations.load(Ordering::SeqCst);
+
+    // 1. In-place parameter update on the EQ (preamp + band gain): sibling plugin not rebuilt.
+    drop(call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_UPDATE_EFFECT,
+        serde_json::to_value(UpdateEffectParams {
+            target: "mix".to_owned(),
+            slot_id: eq_slot.slot_id.clone(),
+            effect: DspEffectParams::ParametricEq {
+                preamp_db: Decibels::new(-6.0).unwrap(),
+                bands: vec![EqBand {
+                    enabled: true,
+                    kind: EqFilterKind::Peaking,
+                    freq_hz: 1_200.0,
+                    gain_db: Decibels::new(-3.0).unwrap(),
+                    q: 1.4,
+                }],
+            },
+        })
+        .unwrap(),
+    ));
+    assert_eq!(instantiations.load(Ordering::SeqCst), before_edits);
+
+    // 2. Structural EQ edit (adding a second band): uses ReplaceSlot, sibling plugin still intact.
+    drop(call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_UPDATE_EFFECT,
+        serde_json::to_value(UpdateEffectParams {
+            target: "mix".to_owned(),
+            slot_id: eq_slot.slot_id,
+            effect: DspEffectParams::ParametricEq {
+                preamp_db: Decibels::new(-6.0).unwrap(),
+                bands: vec![
+                    EqBand {
+                        enabled: true,
+                        kind: EqFilterKind::Peaking,
+                        freq_hz: 1_200.0,
+                        gain_db: Decibels::new(-3.0).unwrap(),
+                        q: 1.4,
+                    },
+                    EqBand {
+                        enabled: true,
+                        kind: EqFilterKind::HighShelf,
+                        freq_hz: 8_000.0,
+                        gain_db: Decibels::new(2.0).unwrap(),
+                        q: 0.71,
+                    },
+                ],
+            },
+        })
+        .unwrap(),
+    ));
+    assert_eq!(instantiations.load(Ordering::SeqCst), before_edits);
+
+    // Audio still processes cleanly through both slots.
+    let (mut left, mut right) = ([1.0_f32; 64], [1.0_f32; 64]);
+    engine
+        .pump_mock_audio(node_id, &mut left, &mut right)
+        .unwrap();
+    assert!(left[63].is_finite());
+    assert!(left[63] > 0.1 && left[63] < 0.45);
+}

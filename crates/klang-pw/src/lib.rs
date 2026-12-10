@@ -36,15 +36,15 @@ pub fn connect_or_mock() -> Box<dyn PipeWireBackend> {
     }
 }
 
-/// Real-time stereo audio processor attached to a Klang-managed virtual node.
+/// Real-time planar audio processor attached to a Klang-managed virtual node.
 ///
 /// Implementations run inside PipeWire's RT `process` callback and must never allocate,
 /// acquire blocking locks, perform syscalls, or panic.
 pub trait AudioProcessor: Send {
-    /// Processes planar stereo audio in-place (`left.len() == right.len()`).
-    fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]);
+    /// Processes planar audio in-place across 1 or more equal-length channel slices.
+    fn process_planar(&mut self, channels: &mut [&mut [f32]]);
 
-    /// Largest block [`process_stereo`](Self::process_stereo) accepts in one call; longer
+    /// Largest block [`process_planar`](Self::process_planar) accepts in one call; longer
     /// PipeWire cycles are split into chunks of at most this many frames.
     fn max_block_frames(&self) -> usize {
         usize::MAX
