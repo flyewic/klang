@@ -14,7 +14,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 - [`route.*`](#route) (5 methods)
 - [`mixer.*`](#mixer) (6 methods)
 - [`dsp.*`](#dsp) (17 methods)
-- [`profile.*`](#profile) (5 methods)
+- [`profile.*`](#profile) (9 methods)
 - [`history.*`](#history) (4 methods)
 - [`events.*`](#events) (2 methods)
 - [`plugins.*`](#plugins) (6 methods)
@@ -658,6 +658,55 @@ Delete a saved topology profile.
 | `name` | `string` | yes | Profile name. |
 
 **Result:** `null`
+
+### `profile.leases.acquire`
+
+Acquire a tokenized TTL profile override lease (highest priority wins).
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `owner` | `string` | yes | Human-readable lease owner identifier (e.g. `"gamemode"`, `"mpris"`). |
+| `priority` | `int32` | no | Priority for resolving overlapping leases (higher wins; ties broken by newest). |
+| `profile` | `string` | yes | Target saved profile name to activate while this lease is held. |
+| `ttl_secs` | `uint64` (`>= 0`) \| `null` | no | Lease TTL in seconds (`5..=3600`, defaults to `60`). Must be renewed via heartbeat. |
+
+**Result:** [`ProfileLeaseInfo`](#type-profileleaseinfo)
+
+### `profile.leases.heartbeat`
+
+Renew an active profile override lease TTL.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `token` | `string` | yes | Opaque lease token returned by `profile.leases.acquire`. |
+| `ttl_secs` | `uint64` (`>= 0`) \| `null` | no | Optional replacement TTL in seconds when renewing via `profile.leases.heartbeat`. |
+
+**Result:** [`ProfileLeaseInfo`](#type-profileleaseinfo)
+
+### `profile.leases.release`
+
+Release a profile override lease and restore the next active lease or base profile.
+
+**Parameters:**
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `token` | `string` | yes | Opaque lease token returned by `profile.leases.acquire`. |
+| `ttl_secs` | `uint64` (`>= 0`) \| `null` | no | Optional replacement TTL in seconds when renewing via `profile.leases.heartbeat`. |
+
+**Result:** `null`
+
+### `profile.leases.list`
+
+List all active (non-expired) profile override leases.
+
+**Parameters:** None
+
+**Result:** array&lt;[`ProfileLeaseInfo`](#type-profileleaseinfo)&gt;
 
 ---
 
@@ -2014,6 +2063,19 @@ Explicit port-to-port pair for `graph.link`.
 |---|---|---|---|
 | `input_port` | [`PortId`](#type-portid) | yes | Input port ID. |
 | `output_port` | [`PortId`](#type-portid) | yes | Output port ID. |
+
+### `ProfileLeaseInfo` <a id="type-profileleaseinfo"></a>
+
+Active profile override lease returned by `profile.leases.*`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `active` | `boolean` | yes | Whether this lease is currently the winning (active) profile override. |
+| `owner` | `string` | yes | Owner identifier that acquired this lease. |
+| `priority` | `int32` | yes | Priority used to resolve overlapping leases. |
+| `profile` | `string` | yes | Profile name requested by this lease. |
+| `token` | `string` | yes | Opaque lease token used for `heartbeat` and `release`. |
+| `ttl_secs` | `uint64` (`>= 0`) | yes | Configured TTL in seconds. |
 
 ### `ProfileSummary` <a id="type-profilesummary"></a>
 

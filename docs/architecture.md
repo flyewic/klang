@@ -24,6 +24,7 @@ apps/
   klang/             (App)    CLI (`--json`, `--skill` agent manual; thin client over klang-client)
   klang-gui/         (App)    Native CPUI desktop frontend (thin client over klang-client + klang-ui; klang-config for local themes and `gui.toml`)
   klang-control/     (App)    Optional external control-surface daemon (MIDI/OSC/hotkeys) talking over the socket
+  klang-desktop/     (App)    Optional Tier 1 desktop session bridge (active-app rules & --hold wrapper over profile.leases.*)
 
 crates/
   klang-protocol/    (Core)   Wire types, JSON-RPC 2.0 NDJSON framing, binary telemetry frames, JSON Schema export

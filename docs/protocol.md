@@ -139,6 +139,7 @@ Built cleanly on top of virtual/hardware nodes:
 | `profile.load` | Switch active profile and reconcile PipeWire nodes, links, and DSP chains. |
 | `profile.save` | Save current live topology to a named profile (atomic TOML write). |
 | `profile.delete` | Delete a saved profile. |
+| `profile.leases.acquire` / `profile.leases.heartbeat` / `profile.leases.release` / `profile.leases.list` | Manage tokenized TTL profile override leases (highest priority wins; restores base profile on release/expiry; cleared by manual `profile.load`). |
 
 ### 8. `history.*` — Unified Transactions & Undo/Redo
 

@@ -205,6 +205,12 @@
             description = "Klang optional MIDI, OSC, and hotkey control-surface daemon";
           };
 
+          klang-desktop = mkKlangBin {
+            pname = "klang-desktop";
+            cargoPackage = "klang-desktop";
+            description = "Klang optional desktop session and app-triggered profile lease daemon";
+          };
+
           default = pkgs.symlinkJoin {
             name = "klang-${workspaceVersion}";
             paths = [
@@ -223,6 +229,7 @@
             klang
             klang-gui
             klang-control
+            klang-desktop
             default
             ;
         };

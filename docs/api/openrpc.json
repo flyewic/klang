@@ -2362,6 +2362,47 @@
         ],
         "type": "object"
       },
+      "ProfileLeaseInfo": {
+        "description": "Active profile override lease returned by `profile.leases.*`.",
+        "properties": {
+          "active": {
+            "description": "Whether this lease is currently the winning (active) profile override.",
+            "type": "boolean"
+          },
+          "owner": {
+            "description": "Owner identifier that acquired this lease.",
+            "type": "string"
+          },
+          "priority": {
+            "description": "Priority used to resolve overlapping leases.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "profile": {
+            "description": "Profile name requested by this lease.",
+            "type": "string"
+          },
+          "token": {
+            "description": "Opaque lease token used for `heartbeat` and `release`.",
+            "type": "string"
+          },
+          "ttl_secs": {
+            "description": "Configured TTL in seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "token",
+          "profile",
+          "owner",
+          "priority",
+          "ttl_secs",
+          "active"
+        ],
+        "type": "object"
+      },
       "ProfileSummary": {
         "description": "Summary of a saved topology profile.",
         "properties": {
@@ -4652,6 +4693,162 @@
         }
       },
       "summary": "Delete a saved topology profile.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.leases.acquire",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Human-readable lease owner identifier (e.g. `\"gamemode\"`, `\"mpris\"`).",
+          "name": "owner",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Priority for resolving overlapping leases (higher wins; ties broken by newest).",
+          "name": "priority",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Target saved profile name to activate while this lease is held.",
+          "name": "profile",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Lease TTL in seconds (`5..=3600`, defaults to `60`). Must be renewed via heartbeat.",
+          "name": "ttl_secs",
+          "required": false,
+          "schema": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProfileLeaseInfo"
+        }
+      },
+      "summary": "Acquire a tokenized TTL profile override lease (highest priority wins).",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.leases.heartbeat",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Opaque lease token returned by `profile.leases.acquire`.",
+          "name": "token",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional replacement TTL in seconds when renewing via `profile.leases.heartbeat`.",
+          "name": "ttl_secs",
+          "required": false,
+          "schema": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ProfileLeaseInfo"
+        }
+      },
+      "summary": "Renew an active profile override lease TTL.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.leases.release",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Opaque lease token returned by `profile.leases.acquire`.",
+          "name": "token",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "description": "Optional replacement TTL in seconds when renewing via `profile.leases.heartbeat`.",
+          "name": "ttl_secs",
+          "required": false,
+          "schema": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Release a profile override lease and restore the next active lease or base profile.",
+      "tags": [
+        {
+          "name": "profile"
+        }
+      ]
+    },
+    {
+      "name": "profile.leases.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/ProfileLeaseInfo"
+          },
+          "title": "Array_of_ProfileLeaseInfo",
+          "type": "array"
+        }
+      },
+      "summary": "List all active (non-expired) profile override leases.",
       "tags": [
         {
           "name": "profile"

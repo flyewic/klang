@@ -339,3 +339,138 @@ fn profile_load_rejects_gain_above_ceiling_and_startup_clamps() {
         RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
     ));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end profile lease priority, heartbeat, release, and manual-load clear test"
+)]
+fn profile_leases_arbitrate_priority_restore_base_and_clear_on_manual_load() {
+    use klang_protocol::{AcquireProfileLeaseParams, ProfileLeaseInfo, ProfileLeaseTokenParams};
+
+    let (_dir, mut engine) = test_engine();
+    for name in ["base", "music", "gaming"] {
+        call_ok::<serde_json::Value>(
+            &mut engine,
+            ClientSource::Cli,
+            method::PROFILE_SAVE,
+            serde_json::to_value(ProfileNameParams {
+                name: name.to_owned(),
+            })
+            .unwrap(),
+        );
+    }
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "base".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(engine.active_profile(), Some("base"));
+
+    // Acquire low-priority lease ("music", priority 10).
+    let music_lease: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "music".to_owned(),
+            owner: "mpris".to_owned(),
+            priority: 10,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    assert!(music_lease.active);
+    assert_eq!(engine.active_profile(), Some("music"));
+
+    // Acquire higher-priority lease ("gaming", priority 50) -> overrides "music".
+    let gaming_lease: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "gaming".to_owned(),
+            owner: "gamemode".to_owned(),
+            priority: 50,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    assert!(gaming_lease.active);
+    assert_eq!(engine.active_profile(), Some("gaming"));
+
+    // Heartbeat renews the gaming lease.
+    let renewed: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_HEARTBEAT,
+        serde_json::to_value(ProfileLeaseTokenParams {
+            token: gaming_lease.token.clone(),
+            ttl_secs: Some(60),
+        })
+        .unwrap(),
+    );
+    assert_eq!(renewed.ttl_secs, 60);
+    assert!(renewed.active);
+
+    // Releasing gaming reverts to the next active lease ("music").
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_RELEASE,
+        serde_json::to_value(ProfileLeaseTokenParams {
+            token: gaming_lease.token,
+            ttl_secs: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(engine.active_profile(), Some("music"));
+
+    // Releasing music restores the user's base profile ("base").
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_RELEASE,
+        serde_json::to_value(ProfileLeaseTokenParams {
+            token: music_lease.token,
+            ttl_secs: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(engine.active_profile(), Some("base"));
+
+    // Manual profile.load clears any active leases.
+    let _held: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "gaming".to_owned(),
+            owner: "gamemode".to_owned(),
+            priority: 50,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "music".to_owned(),
+        })
+        .unwrap(),
+    );
+    let remaining: Vec<ProfileLeaseInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LEASES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(remaining, []);
+    assert_eq!(engine.active_profile(), Some("music"));
+}

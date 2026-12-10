@@ -1,17 +1,18 @@
 //! Typed RPC convenience wrappers on [`KlangClient`] for all protocol namespaces.
 
 use klang_protocol::{
-    AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo, AssignAppParams,
-    AudioStatus, BatchParams, ChainPresetNameParams, ChainPresetSummary, CreateProfileParams,
-    CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams, DeviceBindingInfo,
-    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, DspSlot,
-    EasyEffectsDiscoveryResult, EventTopic, GlobalSettings, HistoryEntry, ImportAutoEqParams,
-    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams, LinkInfo,
-    LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadChainPresetParams,
-    LoadMidiPresetParams, LoadPresetParams, MidiBinding, MidiBindingIdParams, MidiState,
-    MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo, PluginIdParams, PluginInfo,
-    PluginLogsParams, PluginLogsResult, PortInfo, ProfileNameParams, ProfileSummary,
-    ProtocolSchema, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
+    AcquireProfileLeaseParams, AddEffectParams, AddMidiBindingParams, AddRuleParams, AppStreamInfo,
+    AssignAppParams, AudioStatus, BatchParams, ChainPresetNameParams, ChainPresetSummary,
+    CreateProfileParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
+    DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
+    DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic, GlobalSettings,
+    HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
+    ImportProfileParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadChainPresetParams, LoadMidiPresetParams, LoadPresetParams, MidiBinding,
+    MidiBindingIdParams, MidiState, MigrateEasyEffectsParams, MigrateEasyEffectsResult, NodeInfo,
+    PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PortInfo, ProfileLeaseInfo,
+    ProfileLeaseTokenParams, ProfileNameParams, ProfileSummary, ProtocolSchema,
+    PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
     RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
     RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
     ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
@@ -127,9 +128,15 @@ impl KlangClient {
         pub async fn list_devices(&self) -> Result<Vec<DeviceBindingInfo>> => method::DEVICES_LIST;
         /// Queries `dsp.chains.list`.
         pub async fn list_chain_presets(&self) -> Result<Vec<ChainPresetSummary>> => method::DSP_CHAINS_LIST;
+        /// Queries `profile.leases.list`.
+        pub async fn list_profile_leases(&self) -> Result<Vec<ProfileLeaseInfo>> => method::PROFILE_LEASES_LIST;
     }
 
     rpc_param_methods! {
+        /// Invokes `profile.leases.acquire`.
+        pub async fn acquire_profile_lease(&self, params: &AcquireProfileLeaseParams) -> Result<ProfileLeaseInfo> => method::PROFILE_LEASES_ACQUIRE;
+        /// Invokes `profile.leases.heartbeat`.
+        pub async fn heartbeat_profile_lease(&self, params: &ProfileLeaseTokenParams) -> Result<ProfileLeaseInfo> => method::PROFILE_LEASES_HEARTBEAT;
         /// Invokes `dsp.chains.save`.
         pub async fn save_chain_preset(&self, params: &SaveChainPresetParams) -> Result<ChainPresetSummary> => method::DSP_CHAINS_SAVE;
         /// Invokes `dsp.chains.load`.
@@ -217,6 +224,8 @@ impl KlangClient {
     }
 
     rpc_void_methods! {
+        /// Invokes `profile.leases.release`.
+        pub async fn release_profile_lease(&self, params: &ProfileLeaseTokenParams) -> Result<()> => method::PROFILE_LEASES_RELEASE;
         /// Invokes `dsp.chains.delete`.
         pub async fn delete_chain_preset(&self, params: &ChainPresetNameParams) -> Result<()> => method::DSP_CHAINS_DELETE;
         /// Invokes `graph.unlink`.

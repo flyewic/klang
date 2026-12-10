@@ -2,16 +2,19 @@
 
 use klang_config::{ChainPresetConfig, EffectPresetConfig, ProfileConfig, validate_slug};
 use klang_protocol::{
-    AddEffectParams, AddRuleParams, AssignAppParams, BatchParams, ChainPresetNameParams,
-    ChainPresetSummary, ClientSource, CreateProfileParams, CreateVirtualParams, Decibels,
-    DeleteVirtualParams, DspEffectParams, EventNotification, EventTopic, HelloParams, HelloResult,
-    ImportAutoEqParams, LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
-    LoadChainPresetParams, LoadPresetParams, NodeId, NodeInfo, PROTOCOL_VERSION, PortDirection,
-    PortInfo, ProfileNameParams, ProfileSummary, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, RpcError, RpcErrorCode, SaveChainPresetParams, SavePresetParams,
-    SetBypassParams, SetClockParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams,
-    SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, methods::method, protocol_schema,
+    AcquireProfileLeaseParams, AddEffectParams, AddRuleParams, AssignAppParams, BatchParams,
+    ChainPresetNameParams, ChainPresetSummary, ClientSource, CreateProfileParams,
+    CreateVirtualParams, DEFAULT_PROFILE_LEASE_TTL_SECS, Decibels, DeleteVirtualParams,
+    DspEffectParams, EventNotification, EventTopic, HelloParams, HelloResult, ImportAutoEqParams,
+    LinkInfo, LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams,
+    LoadChainPresetParams, LoadPresetParams, MAX_PROFILE_LEASE_TTL_SECS,
+    MIN_PROFILE_LEASE_TTL_SECS, NodeId, NodeInfo, PROTOCOL_VERSION, PortDirection, PortInfo,
+    ProfileLeaseInfo, ProfileLeaseTokenParams, ProfileNameParams, ProfileSummary,
+    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RpcError, RpcErrorCode,
+    SaveChainPresetParams, SavePresetParams, SetBypassParams, SetClockParams, SetDefaultParams,
+    SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams, TargetNodeParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
+    methods::method, protocol_schema,
 };
 use klang_pw::{
     LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection, PortId as PwPortId,
@@ -24,7 +27,7 @@ use super::convert::{
     dsp_slot_from_config, dsp_slot_to_config, make_event, map_cfg_err, map_pw_err,
     parse_optional_params, parse_params, to_ok, validate_dsp_effect,
 };
-use super::{GainCeilingPolicy, KlangEngine};
+use super::{GainCeilingPolicy, KlangEngine, ProfileLease};
 use crate::state::ProfileDiskOp;
 
 type RpcResult = Result<(Value, Vec<EventNotification>), RpcError>;
@@ -758,7 +761,10 @@ impl KlangEngine {
         )
     }
 
-    fn op_load_chain_preset(&mut self, p: &LoadChainPresetParams) -> Result<Value, RpcError> {
+    pub(super) fn op_load_chain_preset(
+        &mut self,
+        p: &LoadChainPresetParams,
+    ) -> Result<Value, RpcError> {
         let preset = self.store.load_chain_preset(&p.name).map_err(map_cfg_err)?;
         let mut converted = Vec::with_capacity(preset.slots.len());
         for slot_cfg in &preset.slots {
@@ -779,6 +785,10 @@ impl KlangEngine {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches all profile.* and profile.leases.* RPC methods"
+    )]
     fn dispatch_profile(
         &mut self,
         source: ClientSource,
@@ -823,7 +833,27 @@ impl KlangEngine {
             }
             method::PROFILE_LOAD => {
                 let p: ProfileNameParams = parse_params(params)?;
-                self.handle_profile_load(source, &p)
+                let res = self.handle_profile_load(source, &p)?;
+                self.profile_leases.clear();
+                self.lease_base_state = None;
+                Ok(res)
+            }
+            method::PROFILE_LEASES_ACQUIRE => {
+                let p: AcquireProfileLeaseParams = parse_params(params)?;
+                self.handle_profile_lease_acquire(source, &p)
+            }
+            method::PROFILE_LEASES_HEARTBEAT => {
+                let p: ProfileLeaseTokenParams = parse_params(params)?;
+                self.handle_profile_lease_heartbeat(source, &p)
+            }
+            method::PROFILE_LEASES_RELEASE => {
+                let p: ProfileLeaseTokenParams = parse_params(params)?;
+                self.handle_profile_lease_release(source, &p)
+            }
+            method::PROFILE_LEASES_LIST => {
+                drop(self.reconcile_profile_leases(ClientSource::Internal));
+                let list = self.list_profile_lease_infos();
+                to_ok(&list, Vec::new())
             }
             method::PROFILE_DELETE => {
                 let p: ProfileNameParams = parse_params(params)?;
@@ -832,6 +862,12 @@ impl KlangEngine {
                 self.store.delete_profile(&p.name).map_err(map_cfg_err)?;
                 if self.state.active_profile.as_deref() == Some(p.name.as_str()) {
                     self.state.active_profile = None;
+                }
+                self.profile_leases.retain(|l| l.profile != p.name);
+                if let Some(ref mut base) = self.lease_base_state
+                    && base.active_profile.as_deref() == Some(p.name.as_str())
+                {
+                    base.active_profile = None;
                 }
                 let after = self.state.clone();
                 let rev = self.bump_revision();
@@ -894,6 +930,231 @@ impl KlangEngine {
         self.dirty_profile = false;
         self.remember_active_profile(&p.name);
         Ok(outcome)
+    }
+
+    fn validate_lease_ttl(ttl_secs: Option<u64>) -> Result<u64, RpcError> {
+        let ttl = ttl_secs.unwrap_or(DEFAULT_PROFILE_LEASE_TTL_SECS);
+        if !(MIN_PROFILE_LEASE_TTL_SECS..=MAX_PROFILE_LEASE_TTL_SECS).contains(&ttl) {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!(
+                    "ttl_secs must be in {MIN_PROFILE_LEASE_TTL_SECS}..={MAX_PROFILE_LEASE_TTL_SECS}, got {ttl}"
+                ),
+            ));
+        }
+        Ok(ttl)
+    }
+
+    fn winning_lease_token(&self) -> Option<&str> {
+        self.profile_leases
+            .iter()
+            .max_by_key(|l| (l.priority, l.seq))
+            .map(|l| l.token.as_str())
+    }
+
+    pub(super) fn list_profile_lease_infos(&self) -> Vec<ProfileLeaseInfo> {
+        let winner = self.winning_lease_token();
+        self.profile_leases
+            .iter()
+            .map(|l| ProfileLeaseInfo {
+                token: l.token.clone(),
+                profile: l.profile.clone(),
+                owner: l.owner.clone(),
+                priority: l.priority,
+                ttl_secs: l.ttl_secs,
+                active: winner == Some(l.token.as_str()),
+            })
+            .collect()
+    }
+
+    pub(super) fn reconcile_profile_leases(
+        &mut self,
+        source: ClientSource,
+    ) -> Result<Vec<EventNotification>, RpcError> {
+        let now = std::time::Instant::now();
+        self.profile_leases.retain(|l| l.expires_at > now);
+
+        if let Some(winner) = self
+            .profile_leases
+            .iter()
+            .max_by_key(|l| (l.priority, l.seq))
+        {
+            let target_profile = winner.profile.clone();
+            if self.state.active_profile.as_deref() == Some(target_profile.as_str()) {
+                return Ok(Vec::new());
+            }
+            self.flush_autosave();
+            let cfg = self
+                .store
+                .load_profile(&target_profile)
+                .map_err(map_cfg_err)?;
+            let (_val, mut events) = self.mutate(
+                source,
+                format!("Apply leased profile {target_profile:?}"),
+                None,
+                EventTopic::Profile,
+                |engine| {
+                    engine.apply_profile_config(
+                        Some(target_profile.clone()),
+                        &cfg,
+                        GainCeilingPolicy::Reject,
+                    )?;
+                    Ok(serde_json::json!({ "leased_profile": target_profile }))
+                },
+            )?;
+            self.dirty_profile = false;
+            let rev = self.revision();
+            events.push(make_event(
+                rev,
+                EventTopic::Profile,
+                source,
+                serde_json::json!({ "leased_profile": target_profile }),
+            ));
+            return Ok(events);
+        }
+
+        // No active leases remain: restore the exact pre-lease live state (including any unsaved
+        // edits and whether or not a named profile was active).
+        if let Some(base_state) = self.lease_base_state.clone() {
+            let restored_profile = base_state.active_profile.clone();
+            let (_val, mut events) = self.mutate(
+                source,
+                "Restore pre-lease state".to_owned(),
+                None,
+                EventTopic::Profile,
+                |engine| {
+                    let current = engine.state.clone();
+                    engine.reconcile_transition(
+                        &current,
+                        &base_state,
+                        super::ReconcileErrorMode::BestEffort,
+                    )?;
+                    engine
+                        .state
+                        .active_profile
+                        .clone_from(&base_state.active_profile);
+                    Ok(serde_json::json!({ "leased_profile": restored_profile }))
+                },
+            )?;
+            self.dirty_profile = false;
+            self.lease_base_state = None;
+            let rev = self.revision();
+            events.push(make_event(
+                rev,
+                EventTopic::Profile,
+                source,
+                serde_json::json!({ "leased_profile": restored_profile }),
+            ));
+            return Ok(events);
+        }
+
+        Ok(Vec::new())
+    }
+
+    fn handle_profile_lease_acquire(
+        &mut self,
+        source: ClientSource,
+        p: &AcquireProfileLeaseParams,
+    ) -> RpcResult {
+        if p.owner.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "profile lease owner must not be empty",
+            ));
+        }
+        let ttl_secs = Self::validate_lease_ttl(p.ttl_secs)?;
+        // Validate that the requested profile exists before acquiring the lease.
+        drop(self.store.load_profile(&p.profile).map_err(map_cfg_err)?);
+
+        let had_leases = !self.profile_leases.is_empty();
+        let prev_base_state = self.lease_base_state.clone();
+        if !had_leases {
+            self.lease_base_state = Some(self.snapshot_engine_state());
+        }
+        let seq = self.next_lease_seq;
+        self.next_lease_seq += 1;
+        let token = format!("lease-{seq}");
+        let expires_at = std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs);
+        self.profile_leases.push(ProfileLease {
+            token: token.clone(),
+            profile: p.profile.clone(),
+            owner: p.owner.clone(),
+            priority: p.priority,
+            ttl_secs,
+            expires_at,
+            seq,
+        });
+        let events = match self.reconcile_profile_leases(source) {
+            Ok(evts) => evts,
+            Err(err) => {
+                self.profile_leases.retain(|l| l.token != token);
+                if !had_leases {
+                    self.lease_base_state = prev_base_state;
+                }
+                return Err(err);
+            }
+        };
+        let info = self
+            .list_profile_lease_infos()
+            .into_iter()
+            .find(|l| l.token == token)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::INTERNAL_ERROR,
+                    "newly acquired profile lease missing",
+                )
+            })?;
+        to_ok(&info, events)
+    }
+
+    fn handle_profile_lease_heartbeat(
+        &mut self,
+        source: ClientSource,
+        p: &ProfileLeaseTokenParams,
+    ) -> RpcResult {
+        let now = std::time::Instant::now();
+        self.profile_leases.retain(|l| l.expires_at > now);
+        let Some(lease) = self.profile_leases.iter_mut().find(|l| l.token == p.token) else {
+            return Err(RpcError::new(
+                RpcErrorCode::NOT_FOUND,
+                format!("profile lease {:?} not found or expired", p.token),
+            ));
+        };
+        let ttl_secs = match p.ttl_secs {
+            Some(custom) => Self::validate_lease_ttl(Some(custom))?,
+            None => lease.ttl_secs,
+        };
+        lease.ttl_secs = ttl_secs;
+        lease.expires_at = now + std::time::Duration::from_secs(ttl_secs);
+        let events = self.reconcile_profile_leases(source)?;
+        let info = self
+            .list_profile_lease_infos()
+            .into_iter()
+            .find(|l| l.token == p.token)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::NOT_FOUND,
+                    format!("profile lease {:?} not found", p.token),
+                )
+            })?;
+        to_ok(&info, events)
+    }
+
+    fn handle_profile_lease_release(
+        &mut self,
+        source: ClientSource,
+        p: &ProfileLeaseTokenParams,
+    ) -> RpcResult {
+        let before = self.profile_leases.len();
+        self.profile_leases.retain(|l| l.token != p.token);
+        if self.profile_leases.len() == before {
+            return Err(RpcError::new(
+                RpcErrorCode::NOT_FOUND,
+                format!("profile lease {:?} not found", p.token),
+            ));
+        }
+        let events = self.reconcile_profile_leases(source)?;
+        to_ok(&Value::Null, events)
     }
 
     fn handle_profile_create(&mut self, source: ClientSource, p: CreateProfileParams) -> RpcResult {

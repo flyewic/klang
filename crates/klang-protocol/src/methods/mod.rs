@@ -47,8 +47,10 @@ pub use plugins::{
     PluginRuntimeState,
 };
 pub use profile_history::{
-    BatchOperation, BatchParams, CreateProfileParams, EventNotification, HistoryEntry,
-    ProfileNameParams, ProfileSummary, SubscribeParams, UndoRedoParams,
+    AcquireProfileLeaseParams, BatchOperation, BatchParams, CreateProfileParams,
+    DEFAULT_PROFILE_LEASE_TTL_SECS, EventNotification, HistoryEntry, MAX_PROFILE_LEASE_TTL_SECS,
+    MIN_PROFILE_LEASE_TTL_SECS, ProfileLeaseInfo, ProfileLeaseTokenParams, ProfileNameParams,
+    ProfileSummary, SubscribeParams, UndoRedoParams,
 };
 pub use routing::{
     AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule, StreamDirection,
@@ -171,6 +173,14 @@ pub mod method {
     pub const PROFILE_SAVE: &str = "profile.save";
     /// `profile.delete`
     pub const PROFILE_DELETE: &str = "profile.delete";
+    /// `profile.leases.acquire`
+    pub const PROFILE_LEASES_ACQUIRE: &str = "profile.leases.acquire";
+    /// `profile.leases.heartbeat`
+    pub const PROFILE_LEASES_HEARTBEAT: &str = "profile.leases.heartbeat";
+    /// `profile.leases.release`
+    pub const PROFILE_LEASES_RELEASE: &str = "profile.leases.release";
+    /// `profile.leases.list`
+    pub const PROFILE_LEASES_LIST: &str = "profile.leases.list";
 
     /// `history.batch`
     pub const HISTORY_BATCH: &str = "history.batch";
