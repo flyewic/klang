@@ -17,6 +17,10 @@ default = [
   "de-esser",
   "crossfeed",
   "stereo-tools",
+  "signal-generator",
+  "loudness",
+  "multiband-compressor",
+  "convolver",
 ]
 gain = []
 parametric-eq = []
@@ -27,10 +31,15 @@ limiter = []
 de-esser = []
 crossfeed = []
 stereo-tools = []
+signal-generator = []
+loudness = []
+multiband-compressor = []
+convolver = ["dep:realfft"]
 
 [dependencies]
 klang-dsp.workspace = true
 nnnoiseless = { workspace = true, optional = true }
+realfft = { workspace = true, optional = true }
 
 [lints]
 workspace = true

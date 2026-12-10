@@ -254,6 +254,11 @@ fn effect_detail(effect: &DspEffectParams) -> String {
             threshold_db,
             ratio,
             ..
+        }
+        | DspEffectParams::MultibandCompressor {
+            threshold_db,
+            ratio,
+            ..
         } => format!("{:.0} dB · {ratio:.1}:1", threshold_db.get()),
         DspEffectParams::Limiter { ceiling_db, .. } => format!("{:+.1} dB", ceiling_db.get()),
         DspEffectParams::DeEsser { freq_hz, .. } => format!("{:.1} kHz", freq_hz / 1_000.0),
@@ -261,6 +266,9 @@ fn effect_detail(effect: &DspEffectParams) -> String {
             format!("{fcut_hz:.0} Hz · {feed_db:.1} dB")
         }
         DspEffectParams::StereoTools { width, .. } => format!("{:.0}%", width * 100.0),
+        DspEffectParams::SignalGenerator { level_db, .. } => format!("{:+.0} dB", level_db.get()),
+        DspEffectParams::Loudness { target_lufs, .. } => format!("{target_lufs:.0} LUFS"),
+        DspEffectParams::Convolver { mix, .. } => format!("{:.0}%", mix * 100.0),
         DspEffectParams::External {
             format, parameters, ..
         } => match parameters.len() {
@@ -673,7 +681,11 @@ fn add_chain(
                 | DspEffectParams::Limiter { .. }
                 | DspEffectParams::DeEsser { .. }
                 | DspEffectParams::Crossfeed { .. }
-                | DspEffectParams::StereoTools { .. }) => effect_title(other).to_owned(),
+                | DspEffectParams::StereoTools { .. }
+                | DspEffectParams::SignalGenerator { .. }
+                | DspEffectParams::Loudness { .. }
+                | DspEffectParams::MultibandCompressor { .. }
+                | DspEffectParams::Convolver { .. }) => effect_title(other).to_owned(),
             },
             kind_label: "",
             color,

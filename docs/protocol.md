@@ -110,7 +110,7 @@ Built cleanly on top of virtual/hardware nodes:
 | Method | Description |
 |---|---|
 | `dsp.get_chain` | Inspect the ordered DSP chain on a virtual node or hardware device (device FX). |
-| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `crossfeed`, `stereo_tools`, `external`). |
+| `dsp.add_effect` | Append or insert an effect (`parametric_eq`, `noise_suppression`, `noise_gate`, `compressor`, `limiter`, `de_esser`, `crossfeed`, `stereo_tools`, `signal_generator`, `loudness`, `multiband_compressor`, `convolver`, `external`). |
 | `dsp.update_effect` | Update parameters of a specific effect slot (live lock-free RT update). |
 | `dsp.set_bypass` | Bypass/enable a single effect slot or the entire node chain. |
 | `dsp.reorder` | Reorder effect slots in a node's DSP chain. |
@@ -119,6 +119,7 @@ Built cleanly on top of virtual/hardware nodes:
 | `dsp.export_autoeq` | Export a node's Parametric EQ to AutoEQ `.txt` format. |
 | `dsp.presets.list` / `dsp.presets.load` / `dsp.presets.save` | Manage reusable per-effect TOML presets. |
 | `dsp.chains.list` / `dsp.chains.save` / `dsp.chains.load` / `dsp.chains.delete` | Manage reusable whole-chain DSP presets under `$XDG_CONFIG_HOME/klang/chains/` (`dsp.chains.load` is undoable and applies to virtual nodes or hardware devices). |
+| `dsp.ab.store` / `dsp.ab.swap` / `dsp.ab.clear` | Store, undoably A/B swap, or clear an ephemeral comparison snapshot of a target node's DSP chain. |
 | `dsp.plugins.list` | Discover installed native CLAP and LV2 DSP plugins (`DspPluginInfo[]`). |
 | `dsp.plugins.params` | Inspect exposed parameter metadata for a discovered CLAP or LV2 plugin (`DspPluginParamInfo[]`). |
 

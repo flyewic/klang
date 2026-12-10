@@ -9,11 +9,14 @@ use klang_dsp::{
     ExternalPluginState, InitialNodeGain, ParamKey, dsp_node_channel,
 };
 use klang_effects::{
-    CompressorEffect, CrossfeedEffect, DeEsserEffect, EqBandConfig, EqChannelTarget, LimiterEffect,
-    NoiseGateEffect, NoiseSuppressionEffect, ParametricEqEffect, StereoToolsEffect,
+    CompressorEffect, ConvolverEffect, CrossfeedEffect, DeEsserEffect, EqBandConfig,
+    EqChannelTarget, LimiterEffect, LoudnessEffect, MultibandCompressorEffect, NoiseGateEffect,
+    NoiseSuppressionEffect, ParametricEqEffect, SignalGeneratorEffect, SignalKind,
+    StereoToolsEffect,
 };
 use klang_protocol::{
-    Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, NodeId, VirtualNodeKind,
+    Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, NodeId, TestSignalKind,
+    VirtualNodeKind,
 };
 use klang_pw::{AudioProcessor, MediaClass, NodeId as PwNodeId};
 use tracing::warn;
@@ -390,6 +393,79 @@ fn plan_slot_param_updates(
             )
         }
         (
+            DspEffectParams::SignalGenerator {
+                kind: old_sig,
+                freq_hz: old_freq,
+                level_db: old_lvl,
+                channel: old_ch,
+            },
+            DspEffectParams::SignalGenerator {
+                kind: new_sig,
+                freq_hz: new_freq,
+                level_db: new_lvl,
+                channel: new_ch,
+            },
+        ) if old_sig == new_sig && old_ch == new_ch => {
+            push_param_if_changed(cmds, slot_index, "freq_hz", *old_freq, *new_freq)?;
+            push_param_if_changed(cmds, slot_index, "level_db", old_lvl.get(), new_lvl.get())
+        }
+        (
+            DspEffectParams::Loudness {
+                target_lufs: old_tgt,
+                max_boost_db: old_max,
+            },
+            DspEffectParams::Loudness {
+                target_lufs: new_tgt,
+                max_boost_db: new_max,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "target_lufs", *old_tgt, *new_tgt)?;
+            push_param_if_changed(cmds, slot_index, "max_boost_db", *old_max, *new_max)
+        }
+        (
+            DspEffectParams::MultibandCompressor {
+                low_crossover_hz: old_lo,
+                high_crossover_hz: old_hi,
+                threshold_db: old_thr,
+                ratio: old_ratio,
+                makeup_db: old_mk,
+            },
+            DspEffectParams::MultibandCompressor {
+                low_crossover_hz: new_lo,
+                high_crossover_hz: new_hi,
+                threshold_db: new_thr,
+                ratio: new_ratio,
+                makeup_db: new_mk,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "low_crossover_hz", *old_lo, *new_lo)?;
+            push_param_if_changed(cmds, slot_index, "high_crossover_hz", *old_hi, *new_hi)?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "threshold_db",
+                old_thr.get(),
+                new_thr.get(),
+            )?;
+            push_param_if_changed(cmds, slot_index, "ratio", *old_ratio, *new_ratio)?;
+            push_param_if_changed(cmds, slot_index, "makeup_db", old_mk.get(), new_mk.get())
+        }
+        (
+            DspEffectParams::Convolver {
+                ir_path: old_path,
+                gain_db: old_gain,
+                mix: old_mix,
+            },
+            DspEffectParams::Convolver {
+                ir_path: new_path,
+                gain_db: new_gain,
+                mix: new_mix,
+            },
+        ) if old_path == new_path => {
+            push_param_if_changed(cmds, slot_index, "gain_db", old_gain.get(), new_gain.get())?;
+            push_param_if_changed(cmds, slot_index, "mix", *old_mix, *new_mix)
+        }
+        (
             DspEffectParams::External {
                 plugin_id: old_id,
                 format: old_fmt,
@@ -563,6 +639,51 @@ fn instantiate_effect(
             *invert_left,
             *invert_right,
         )),
+        DspEffectParams::SignalGenerator {
+            kind,
+            freq_hz,
+            level_db,
+            channel,
+        } => {
+            let sig_kind = match kind {
+                TestSignalKind::PinkNoise => SignalKind::PinkNoise,
+                TestSignalKind::WhiteNoise => SignalKind::WhiteNoise,
+                TestSignalKind::Sine => SignalKind::Sine,
+            };
+            let ch = match channel {
+                EqChannel::Both => EqChannelTarget::Both,
+                EqChannel::Left => EqChannelTarget::Left,
+                EqChannel::Right => EqChannelTarget::Right,
+            };
+            Box::new(SignalGeneratorEffect::new(
+                sig_kind,
+                *freq_hz,
+                level_db.get(),
+                ch,
+            ))
+        }
+        DspEffectParams::Loudness {
+            target_lufs,
+            max_boost_db,
+        } => Box::new(LoudnessEffect::new(*target_lufs, *max_boost_db)),
+        DspEffectParams::MultibandCompressor {
+            low_crossover_hz,
+            high_crossover_hz,
+            threshold_db,
+            ratio,
+            makeup_db,
+        } => Box::new(MultibandCompressorEffect::new(
+            *low_crossover_hz,
+            *high_crossover_hz,
+            threshold_db.get(),
+            *ratio,
+            makeup_db.get(),
+        )),
+        DspEffectParams::Convolver {
+            ir_path,
+            gain_db,
+            mix,
+        } => Box::new(ConvolverEffect::from_file(ir_path, gain_db.get(), *mix)),
         DspEffectParams::External {
             plugin_id,
             format,

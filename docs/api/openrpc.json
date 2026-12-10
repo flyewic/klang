@@ -734,6 +734,135 @@
             "type": "object"
           },
           {
+            "description": "Built-in test signal generator (pink noise, white noise, or sine wave).",
+            "properties": {
+              "channel": {
+                "$ref": "#/components/schemas/EqChannel",
+                "default": "both",
+                "description": "Channel target (`both`, `left`, or `right`)."
+              },
+              "freq_hz": {
+                "description": "Sine frequency in Hz (`20.0..=20000.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TestSignalKind",
+                "default": "pink_noise",
+                "description": "Waveform kind (`pink_noise`, `white_noise`, `sine`)."
+              },
+              "level_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Output level in dBFS (`-60.0..=-3.0`)."
+              },
+              "type": {
+                "const": "signal_generator",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "freq_hz",
+              "level_db"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "ITU-R BS.1770 / EBU R128 K-weighted automatic loudness normalizer.",
+            "properties": {
+              "max_boost_db": {
+                "description": "Maximum positive boost in dB (`0.0..=18.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "target_lufs": {
+                "description": "Target loudness in LUFS (`-36.0..=-6.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "type": {
+                "const": "loudness",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target_lufs",
+              "max_boost_db"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "3-band Linkwitz-Riley (LR4) multiband compressor.",
+            "properties": {
+              "high_crossover_hz": {
+                "description": "Mid/high crossover frequency in Hz (`1000.0..=12000.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "low_crossover_hz": {
+                "description": "Low/mid crossover frequency in Hz (`60.0..=1000.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "makeup_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Output makeup gain in dB (`-12.0..=24.0`)."
+              },
+              "ratio": {
+                "description": "Compression ratio (`1.0..=20.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "threshold_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Compression threshold in dBFS (`-60.0..=0.0`)."
+              },
+              "type": {
+                "const": "multiband_compressor",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "low_crossover_hz",
+              "high_crossover_hz",
+              "threshold_db",
+              "ratio",
+              "makeup_db"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Uniform partitioned FFT convolver loading a `.wav` or `.irs` impulse response.",
+            "properties": {
+              "gain_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Wet IR gain trim in dB (`-24.0..=24.0`)."
+              },
+              "ir_path": {
+                "description": "Filesystem path to the `.wav` or `.irs` impulse response file.",
+                "type": "string"
+              },
+              "mix": {
+                "description": "Wet/dry mix (`0.0..=1.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "type": {
+                "const": "convolver",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "ir_path",
+              "gain_db",
+              "mix"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.",
             "properties": {
               "format": {
@@ -2812,6 +2941,26 @@
           }
         ]
       },
+      "TestSignalKind": {
+        "description": "Waveform type for [`DspEffectParams::SignalGenerator`].",
+        "oneOf": [
+          {
+            "const": "pink_noise",
+            "description": "-3 dB/oct pink noise.",
+            "type": "string"
+          },
+          {
+            "const": "white_noise",
+            "description": "Uniform-spectrum white noise.",
+            "type": "string"
+          },
+          {
+            "const": "sine",
+            "description": "Pure sine wave at `freq_hz`.",
+            "type": "string"
+          }
+        ]
+      },
       "ToggleAction": {
         "description": "Explicit state action for mute/solo/mono/bypass controls (avoids bare `bool` params).",
         "oneOf": [
@@ -4491,6 +4640,88 @@
         }
       },
       "summary": "Delete a saved whole-chain DSP preset from $XDG_CONFIG_HOME/klang/chains/.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.ab.store",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Snapshot a node's current DSP chain into its per-node B slot for A/B comparison.",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.ab.swap",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/DspSlot"
+          },
+          "title": "Array_of_DspSlot",
+          "type": "array"
+        }
+      },
+      "summary": "Swap a node's live DSP chain (A) with its stored B snapshot (undoable).",
+      "tags": [
+        {
+          "name": "dsp"
+        }
+      ]
+    },
+    {
+      "name": "dsp.ab.clear",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Klang virtual node logical ID, or a hardware sink/source (device FX) by PipeWire\n`node.name` or numeric node ID.",
+          "name": "target",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "type": "null"
+        }
+      },
+      "summary": "Clear a node's stored B comparison snapshot.",
       "tags": [
         {
           "name": "dsp"

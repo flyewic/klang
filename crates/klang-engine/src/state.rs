@@ -39,6 +39,8 @@ pub struct EngineState {
     /// Inline DSP chains on hardware sinks and sources (device FX), keyed by `node.name`.
     /// Entries are never empty; a device without effects has no entry.
     pub device_chains: BTreeMap<String, Vec<DspSlot>>,
+    /// Per-node stored B chain snapshots for `dsp.ab.{store,swap,clear}`, keyed by target string.
+    pub ab_chains: BTreeMap<String, Vec<DspSlot>>,
 }
 
 /// Optional profile file mutation paired with an [`UndoRecord`] so `profile.delete` is undoable.

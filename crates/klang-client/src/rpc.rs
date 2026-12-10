@@ -219,6 +219,8 @@ impl KlangClient {
         pub async fn import_easyeffects_preset(&self, params: &ImportEasyEffectsPresetParams) -> Result<ImportEasyEffectsPresetResult> => method::CONFIG_EASYEFFECTS_IMPORT_PRESET;
         /// Invokes `config.easyeffects.migrate`.
         pub async fn migrate_easyeffects(&self, params: &MigrateEasyEffectsParams) -> Result<MigrateEasyEffectsResult> => method::CONFIG_EASYEFFECTS_MIGRATE;
+        /// Invokes `dsp.ab.swap`.
+        pub async fn ab_swap(&self, params: &TargetNodeParams) -> Result<Vec<DspSlot>> => method::DSP_AB_SWAP;
         /// Invokes `devices.set`.
         pub async fn set_device_binding(&self, params: &SetDeviceBindingParams) -> Result<DeviceBindingInfo> => method::DEVICES_SET;
     }
@@ -226,6 +228,10 @@ impl KlangClient {
     rpc_void_methods! {
         /// Invokes `profile.leases.release`.
         pub async fn release_profile_lease(&self, params: &ProfileLeaseTokenParams) -> Result<()> => method::PROFILE_LEASES_RELEASE;
+        /// Invokes `dsp.ab.store`.
+        pub async fn ab_store(&self, params: &TargetNodeParams) -> Result<()> => method::DSP_AB_STORE;
+        /// Invokes `dsp.ab.clear`.
+        pub async fn ab_clear(&self, params: &TargetNodeParams) -> Result<()> => method::DSP_AB_CLEAR;
         /// Invokes `dsp.chains.delete`.
         pub async fn delete_chain_preset(&self, params: &ChainPresetNameParams) -> Result<()> => method::DSP_CHAINS_DELETE;
         /// Invokes `graph.unlink`.

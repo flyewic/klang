@@ -374,6 +374,7 @@ impl KlangEngine {
             hardware_volumes: BTreeMap::new(),
             virtual_links: Vec::new(),
             device_chains: BTreeMap::new(),
+            ab_chains: BTreeMap::new(),
         };
         for device in &profile.device_fx {
             let mut chain = Vec::with_capacity(device.dsp_chain.len());

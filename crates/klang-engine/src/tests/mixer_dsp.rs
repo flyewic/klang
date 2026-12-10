@@ -1162,3 +1162,111 @@ fn dsp_chain_presets_save_list_load_undo_and_delete() {
     );
     assert_eq!(listed_after, []);
 }
+
+#[test]
+fn dsp_ab_store_swap_clear_and_undo() {
+    use klang_protocol::{AddEffectParams, TargetNodeParams};
+
+    let (_dir, mut engine) = test_engine();
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "ab_node".to_owned(),
+            label: "A/B Node".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    // Add effect A (limiter), store A/B snapshot, then add effect B (loudness).
+    call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "ab_node".to_owned(),
+            index: None,
+            effect: DspEffectParams::Limiter {
+                ceiling_db: Decibels::new(-1.0).unwrap(),
+                release_ms: 40.0,
+            },
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_AB_STORE,
+        serde_json::to_value(TargetNodeParams {
+            target: "ab_node".to_owned(),
+        })
+        .unwrap(),
+    );
+    call_ok::<DspSlot>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "ab_node".to_owned(),
+            index: None,
+            effect: DspEffectParams::Loudness {
+                target_lufs: -16.0,
+                max_boost_db: 9.0,
+            },
+        })
+        .unwrap(),
+    );
+
+    // Swap switches active chain from 2 slots back to 1 slot.
+    let swapped: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_AB_SWAP,
+        serde_json::to_value(TargetNodeParams {
+            target: "ab_node".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(swapped.len(), 1);
+
+    // Second swap toggles back to 2 slots.
+    let swapped_back: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_AB_SWAP,
+        serde_json::to_value(TargetNodeParams {
+            target: "ab_node".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(swapped_back.len(), 2);
+
+    // Clear removes snapshot, subsequent swap returns NOT_FOUND.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_AB_CLEAR,
+        serde_json::to_value(TargetNodeParams {
+            target: "ab_node".to_owned(),
+        })
+        .unwrap(),
+    );
+    let missing = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_AB_SWAP,
+        serde_json::to_value(TargetNodeParams {
+            target: "ab_node".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        missing.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::NOT_FOUND
+    ));
+}

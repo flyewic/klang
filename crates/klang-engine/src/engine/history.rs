@@ -147,6 +147,10 @@ impl KlangEngine {
             method::DSP_IMPORT_AUTOEQ => self.op_import_autoeq(&parse_params(params)?),
             method::DSP_PRESETS_LOAD => self.op_load_preset(&parse_params(params)?),
             method::DSP_CHAINS_LOAD => self.op_load_chain_preset(&parse_params(params)?),
+            method::DSP_AB_SWAP => {
+                let p: klang_protocol::TargetNodeParams = parse_params(params)?;
+                self.op_ab_swap(&p.target)
+            }
             _ => Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
                 format!("method {method_name:?} is not supported inside history.batch"),
