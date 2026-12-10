@@ -342,51 +342,192 @@ impl KlangEngine {
         effective
     }
 
-    /// Reconciles PipeWire links for all virtual-node `sends` (resolving logical device aliases,
-    /// fallbacks, virtual nodes, and hardware `node.name`s).
+    /// Reconciles PipeWire links and per-send trim nodes for all virtual-node `sends`
+    /// (resolving logical device aliases, fallbacks, virtual nodes, and hardware `node.name`s).
+    ///
+    /// Unity (`0.0 dB`) sends link directly (`src -> dest`); non-unity sends insert a lightweight
+    /// hidden trim node (`klang.send.<src>.<dest>`) applying smoothed RT `gain_db` in-place.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reconciles direct links and hidden trim nodes for all virtual sends"
+    )]
     pub(super) fn sync_virtual_sends(&mut self) {
         let Ok(snap) = self.backend.snapshot() else {
             return;
         };
 
-        let mut desired: BTreeMap<(String, String), (PwNodeId, PwNodeId)> = BTreeMap::new();
+        let mut desired: BTreeMap<(String, String), (PwNodeId, PwNodeId, f32, u16)> =
+            BTreeMap::new();
         for v in &self.state.virtual_nodes {
             let Some(src_id) = v.node_id else {
                 continue;
             };
             let src_pw_id = PwNodeId(src_id.0);
-            for dest in v.sends.keys() {
+            for (dest, gain) in &v.sends {
                 if let Some((pw_name, _)) = self.resolve_target_pw_info_opt(dest, &snap)
                     && let Some(dest_node) = snap.node_by_name(&pw_name)
                     && dest_node.id != src_pw_id
                     && !self.is_node_pair_blocked_by_patchbay(&snap, src_pw_id, dest_node.id)
                 {
-                    desired.insert((v.id.clone(), dest.clone()), (src_pw_id, dest_node.id));
+                    desired.insert(
+                        (v.id.clone(), dest.clone()),
+                        (src_pw_id, dest_node.id, gain.get(), v.channels),
+                    );
                 }
             }
         }
 
-        // Unlink sends that were removed or whose resolved destination changed (e.g. fallback).
-        let stale: Vec<((String, String), PwNodeId, PwNodeId)> = self
+        // Remove trim nodes for sends that were removed, changed endpoints, lost their PipeWire
+        // node, or returned to unity.
+        let stale_trims: Vec<(String, String)> = self
+            .managed_send_trims
+            .iter()
+            .filter_map(|(key, trim)| {
+                let keep = snap.node(trim.node_id).is_some()
+                    && desired.get(key).is_some_and(|&(src, dest, gain_db, _)| {
+                        src == trim.src_id && dest == trim.dest_id && gain_db.abs() > 1e-4
+                    });
+                (!keep).then(|| key.clone())
+            })
+            .collect();
+        for key in stale_trims {
+            if let Some(trim) = self.managed_send_trims.remove(&key) {
+                drop(self.backend.destroy_virtual_node(trim.node_id));
+            }
+        }
+
+        // Unlink direct sends that were removed, changed destination, or promoted to a trim node.
+        let stale_direct: Vec<((String, String), PwNodeId, PwNodeId)> = self
             .managed_send_links
             .iter()
             .filter_map(|(key, &(old_src, old_dest))| {
-                let keep = desired
-                    .get(key)
-                    .is_some_and(|&(new_src, new_dest)| new_src == old_src && new_dest == old_dest);
+                let keep = desired.get(key).is_some_and(|&(new_src, new_dest, db, _)| {
+                    new_src == old_src && new_dest == old_dest && db.abs() <= 1e-4
+                });
                 (!keep).then(|| (key.clone(), old_src, old_dest))
             })
             .collect();
-        for (key, old_src, old_dest) in stale {
+        for (key, old_src, old_dest) in stale_direct {
             self.managed_send_links.remove(&key);
-            let still_wanted = desired.values().any(|&pair| pair == (old_src, old_dest));
-            if !still_wanted && snap.node(old_src).is_some() && snap.node(old_dest).is_some() {
+            let still_wanted_direct = desired
+                .values()
+                .any(|&(s, d, db, _)| s == old_src && d == old_dest && db.abs() <= 1e-4);
+            if !still_wanted_direct && snap.node(old_src).is_some() && snap.node(old_dest).is_some()
+            {
                 drop(self.backend.unlink_nodes(old_src, old_dest));
             }
         }
 
-        // Ensure every desired send has an active PipeWire link.
-        for (key, (src_id, dest_id)) in desired {
+        let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
+
+        // Reconcile every desired send (trim node for non-unity gain, direct link for unity).
+        for (key, (src_id, dest_id, gain_db, channels)) in desired {
+            if gain_db.abs() > 1e-4 {
+                if let Some(trim) = self.managed_send_trims.get_mut(&key) {
+                    trim.controller.drain_trash();
+                    if (trim.last_sample_rate_hz - sample_rate_hz).abs() > 1e-3
+                        && trim
+                            .controller
+                            .send(klang_dsp::DspCommand::SetSampleRate(sample_rate_hz))
+                    {
+                        trim.last_sample_rate_hz = sample_rate_hz;
+                    }
+                    if (trim.last_gain_db - gain_db).abs() > 1e-6
+                        && trim
+                            .controller
+                            .send(klang_dsp::DspCommand::SetGainDb(gain_db))
+                    {
+                        trim.last_gain_db = gain_db;
+                    }
+                    let trim_id = trim.node_id;
+                    if !snap
+                        .links
+                        .iter()
+                        .any(|l| l.output_node == src_id && l.input_node == trim_id)
+                    {
+                        drop(self.backend.link_nodes(src_id, trim_id));
+                    }
+                    if !snap
+                        .links
+                        .iter()
+                        .any(|l| l.output_node == trim_id && l.input_node == dest_id)
+                    {
+                        drop(self.backend.link_nodes(trim_id, dest_id));
+                    }
+                    continue;
+                }
+                if self.failed_send_trims.contains(&key) {
+                    continue;
+                }
+                let dest_slug: String = key
+                    .1
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let mut hash: u32 = 0x811c_9dc5;
+                for &b in key.1.as_bytes() {
+                    hash ^= u32::from(b);
+                    hash = hash.wrapping_mul(0x0100_0193);
+                }
+                let trim_name = format!("klang.send.{}.{dest_slug}_{hash:08x}", key.0);
+                let spec = klang_pw::VirtualNodeSpec {
+                    node_name: trim_name,
+                    description: format!("Send {} -> {}", key.0, key.1),
+                    kind: klang_pw::VirtualNodeKind::Sink,
+                    channels,
+                };
+                match self.backend.create_filter_node(&spec) {
+                    Ok(trim_id) => {
+                        let (proc, ctrl, _tap) = klang_dsp::dsp_node_channel(
+                            sample_rate_hz,
+                            max_block_size,
+                            klang_dsp::InitialNodeGain {
+                                gain_db,
+                                muted: false,
+                            },
+                        );
+                        if self
+                            .backend
+                            .attach_audio_processor(
+                                trim_id,
+                                Some(Box::new(super::dsp_runtime::PwDspAdapter::new(
+                                    proc,
+                                    max_block_size,
+                                ))),
+                            )
+                            .is_ok()
+                            && self.backend.link_nodes(src_id, trim_id).is_ok()
+                            && self.backend.link_nodes(trim_id, dest_id).is_ok()
+                        {
+                            self.managed_send_trims.insert(
+                                key,
+                                super::SendTrimNode {
+                                    node_id: trim_id,
+                                    src_id,
+                                    dest_id,
+                                    controller: ctrl,
+                                    last_gain_db: gain_db,
+                                    last_sample_rate_hz: sample_rate_hz,
+                                },
+                            );
+                        } else {
+                            drop(self.backend.destroy_virtual_node(trim_id));
+                            self.failed_send_trims.insert(key);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            src = src_id.0,
+                            dest = dest_id.0,
+                            error = %err,
+                            "failed to create send trim node"
+                        );
+                        self.failed_send_trims.insert(key);
+                    }
+                }
+                continue;
+            }
+
             let already_linked = snap
                 .links
                 .iter()

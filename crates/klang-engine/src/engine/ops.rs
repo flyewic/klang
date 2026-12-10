@@ -368,7 +368,10 @@ impl KlangEngine {
         let currently_on = node.sends.contains_key(&p.destination);
         let enable = apply_toggle(currently_on, p.action);
         if enable {
-            let gain = p.gain_db.unwrap_or(Decibels::ZERO);
+            let gain = p
+                .gain_db
+                .or_else(|| node.sends.get(&p.destination).copied())
+                .unwrap_or(Decibels::ZERO);
             node.sends.insert(p.destination.clone(), gain);
         } else {
             node.sends.remove(&p.destination);

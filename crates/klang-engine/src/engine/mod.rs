@@ -89,6 +89,17 @@ pub(super) struct ProfileLease {
     pub(super) seq: u64,
 }
 
+/// Active hidden per-send trim node applying non-unity `gain_db` on a virtual send.
+#[derive(Debug)]
+pub(super) struct SendTrimNode {
+    pub(super) node_id: PwNodeId,
+    pub(super) src_id: PwNodeId,
+    pub(super) dest_id: PwNodeId,
+    pub(super) controller: klang_dsp::DspNodeController,
+    pub(super) last_gain_db: f32,
+    pub(super) last_sample_rate_hz: f32,
+}
+
 /// Output of handling a single JSON-RPC 2.0 request.
 #[derive(Debug)]
 pub struct DispatchOutcome {
@@ -117,6 +128,10 @@ pub struct KlangEngine {
     /// Active PipeWire links maintained for virtual-node `sends`, keyed by
     /// `(virtual_node_id, destination_key)` -> `(src_pw_id, dest_pw_id)`.
     pub(super) managed_send_links: HashMap<(String, String), (PwNodeId, PwNodeId)>,
+    /// Active hidden per-send trim nodes for non-unity `gain_db` sends.
+    pub(super) managed_send_trims: HashMap<(String, String), SendTrimNode>,
+    /// Sends whose trim node creation/linking failed, retried only after the next committed change.
+    pub(super) failed_send_trims: HashSet<(String, String)>,
     /// `(node.name, node ID)` device inserts that failed to attach; retried only after the next
     /// committed change or when the device reappears under a new ID.
     failed_device_inserts: HashSet<(String, NodeId)>,
@@ -237,6 +252,8 @@ impl KlangEngine {
             device_dsp: HashMap::new(),
             passive_taps: HashMap::new(),
             managed_send_links: HashMap::new(),
+            managed_send_trims: HashMap::new(),
+            failed_send_trims: HashSet::new(),
             failed_device_inserts: HashSet::new(),
             dsp_block_frames: 0,
             plugin_host,
@@ -426,6 +443,15 @@ impl KlangEngine {
             {
                 warn!(device = %name, error = %err, "failed to remove device FX on shutdown");
             }
+        }
+        for (_, trim) in self.managed_send_trims.drain() {
+            if let Err(err) = self.backend.destroy_virtual_node(trim.node_id) {
+                warn!(node_id = trim.node_id.0, error = %err, "failed to destroy send trim node on shutdown");
+            }
+        }
+        for (id, _) in self.passive_taps.drain() {
+            self.telemetry.unregister_node(id);
+            drop(self.backend.attach_passive_tap(PwNodeId(id.0), None));
         }
         for vnode in &mut self.state.virtual_nodes {
             if let Some(node_id) = vnode.node_id.take() {

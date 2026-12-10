@@ -77,6 +77,18 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
     /// Returns [`PwError`] if the spec is invalid, duplicate, or rejected by PipeWire.
     fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId>;
 
+    /// Creates a hidden standalone `pw_filter` DSP node with no `media.class` (invisible to
+    /// desktop device pickers and WirePlumber, e.g. for per-send gain trim nodes).
+    ///
+    /// Backends that do not distinguish filter nodes from virtual nodes fall back to
+    /// [`Self::create_virtual_node`].
+    ///
+    /// # Errors
+    /// Returns [`PwError`] if the spec is invalid or rejected by PipeWire.
+    fn create_filter_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
+        self.create_virtual_node(spec)
+    }
+
     /// Destroys a previously created Klang-managed virtual node and its links.
     ///
     /// # Errors
