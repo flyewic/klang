@@ -183,6 +183,8 @@ fn device_fx_drawer_targets_the_device_and_returns_to_channels() {
         apps: Vec::new(),
         rules: Vec::new(),
         profiles: Vec::new(),
+        default_sink: None,
+        default_source: None,
     };
     state.apply_snapshot(snap);
     assert_eq!(state.fx_device, None);

@@ -7,7 +7,7 @@ use super::graph::{LinkInfo, NodeInfo};
 use super::profile_history::ProfileSummary;
 use super::routing::{AppStreamInfo, RoutingRule};
 use super::virtual_node::VirtualNodeInfo;
-use crate::types::{ClientSource, Revision};
+use crate::types::{ClientSource, NodeId, Revision};
 
 /// Parameters for `system.hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -74,4 +74,10 @@ pub struct DaemonSnapshot {
     pub rules: Vec<RoutingRule>,
     /// Saved profile summaries.
     pub profiles: Vec<ProfileSummary>,
+    /// Current default audio sink node ID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_sink: Option<NodeId>,
+    /// Current default audio source node ID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_source: Option<NodeId>,
 }

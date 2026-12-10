@@ -58,7 +58,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 | `system.hello` | Negotiate protocol version, register client metadata, return capabilities and current `revision`. |
 | `system.status` | Audio engine health: PipeWire connection state, sample rate, quantum, latency, xruns, DSP CPU %, active profile. |
 | `system.schema` | Returns machine-readable JSON Schema for all RPC methods, params, and return types (used by CLI completions, API doc generation, and third-party SDKs). |
-| `system.snapshot` | Full authoritative state snapshot at the current `revision` (PipeWire graph, virtual nodes, routes, mixer strips/buses, DSP chains, profiles). |
+| `system.snapshot` | Full authoritative state snapshot at the current `revision` (PipeWire graph, `default_sink`/`default_source`, virtual nodes, routes, mixer strips/buses, DSP chains, profiles). |
 
 ### 2. `graph.*` — PipeWire-Native Graph Inspection & Control
 

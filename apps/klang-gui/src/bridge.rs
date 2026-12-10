@@ -971,6 +971,8 @@ mod tests {
             apps: Vec::new(),
             rules: Vec::new(),
             profiles: Vec::new(),
+            default_sink: None,
+            default_source: None,
         }
     }
 
