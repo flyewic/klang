@@ -52,6 +52,8 @@ impl KlangEngine {
             apps: self.collect_apps(&snap),
             rules: self.state.rules.clone(),
             profiles,
+            default_sink: snap.default_sink.map(|id| NodeId(id.0)),
+            default_source: snap.default_source.map(|id| NodeId(id.0)),
         })
     }
 

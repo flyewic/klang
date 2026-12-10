@@ -1198,6 +1198,8 @@ Full point-in-time daemon state returned by `system.snapshot`.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `apps` | array&lt;[`AppStreamInfo`](#type-appstreaminfo)&gt; | yes | Active application audio streams and their current routing target. |
+| `default_sink` | [`NodeId`](#type-nodeid) \| `null` | no | Current default audio sink node ID, if known. |
+| `default_source` | [`NodeId`](#type-nodeid) \| `null` | no | Current default audio source node ID, if known. |
 | `links` | array&lt;[`LinkInfo`](#type-linkinfo)&gt; | yes | Active PipeWire links. |
 | `nodes` | array&lt;[`NodeInfo`](#type-nodeinfo)&gt; | yes | All known PipeWire nodes (hardware, streams, and Klang virtual nodes). |
 | `profiles` | array&lt;[`ProfileSummary`](#type-profilesummary)&gt; | yes | Saved profile summaries. |
@@ -2082,7 +2084,7 @@ Metadata and live state of a Klang-managed virtual sink or source.
 | `muted` | `boolean` | yes | Mute flag. |
 | `node_id` | [`NodeId`](#type-nodeid) \| `null` | no | Live PipeWire node ID when active. |
 | `pan` | [`Pan`](#type-pan) | yes | Stereo balance pan. |
-| `sends` | map&lt;`string`, [`Decibels`](#type-decibels)&gt; | no | Per-destination send gains (`target_id -> gain_db`). |
+| `sends` | map&lt;`string`, [`Decibels`](#type-decibels)&gt; | no | Per-destination send gains (`target_id -> gain_db`). Persisted and validated; currently linked at unity gain in RT DSP until multi-tap per-send gain staging is wired. |
 | `solo` | `boolean` | yes | Solo flag. |
 
 ### `VirtualNodeKind` <a id="type-virtualnodekind"></a>

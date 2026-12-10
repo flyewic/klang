@@ -213,6 +213,28 @@
             },
             "type": "array"
           },
+          "default_sink": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current default audio sink node ID, if known."
+          },
+          "default_source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NodeId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Current default audio source node ID, if known."
+          },
           "links": {
             "description": "Active PipeWire links.",
             "items": {
@@ -2673,7 +2695,7 @@
               "$ref": "#/components/schemas/Decibels"
             },
             "default": {},
-            "description": "Per-destination send gains (`target_id -> gain_db`).",
+            "description": "Per-destination send gains (`target_id -> gain_db`). Persisted and validated; currently\nlinked at unity gain in RT DSP until multi-tap per-send gain staging is wired.",
             "type": "object"
           },
           "solo": {

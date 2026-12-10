@@ -4,10 +4,10 @@ use crate::KlangEngine;
 use klang_config::ConfigStore;
 use klang_protocol::{
     AddRuleParams, AppStreamInfo, AssignAppParams, BatchOperation, BatchParams, ClientSource,
-    CreateVirtualParams, Decibels, EventTopic, LinkInfo, LinkParams, NodeId, NodeInfo, PortId,
-    PortPair, RoutingRule, RpcErrorCode, RpcOutcome, RuleMatchField, SetGainParams,
-    SetNodeVolumeParams, ToggleAction, UndoRedoParams, VirtualNodeInfo, VirtualNodeKind,
-    methods::method,
+    CreateVirtualParams, DaemonSnapshot, Decibels, EventTopic, LinkInfo, LinkParams, NodeId,
+    NodeInfo, PortId, PortPair, RoutingRule, RpcErrorCode, RpcOutcome, RuleMatchField,
+    SetDefaultParams, SetGainParams, SetNodeVolumeParams, ToggleAction, UndoRedoParams,
+    VirtualNodeInfo, VirtualNodeKind, methods::method,
 };
 use klang_pw::{MediaClass, MockPipeWire, PipeWireBackend as _};
 
@@ -478,4 +478,54 @@ fn routing_rule_for_sink_does_not_reroute_capture_stream() {
         .unwrap();
     assert_eq!(capture.target_node_id, Some(NodeId(mic_id.0)));
     assert_eq!(capture.target_virtual_id, None);
+}
+
+#[test]
+fn snapshot_reports_default_sink_and_source() {
+    let (_dir, mut engine) = test_engine();
+    let snap: DaemonSnapshot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SNAPSHOT,
+        serde_json::Value::Null,
+    );
+    let headphones_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+    let speakers_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.pci-speakers")
+        .unwrap()
+        .id;
+    let mic_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.name == "alsa_input.usb-mic")
+        .unwrap()
+        .id;
+    assert_eq!(snap.default_sink, Some(headphones_id));
+    assert_eq!(snap.default_source, Some(mic_id));
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_SET_DEFAULT,
+        serde_json::to_value(SetDefaultParams {
+            node_id: speakers_id,
+            kind: VirtualNodeKind::Sink,
+        })
+        .unwrap(),
+    );
+    let updated: DaemonSnapshot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SNAPSHOT,
+        serde_json::Value::Null,
+    );
+    assert_eq!(updated.default_sink, Some(speakers_id));
+    assert_eq!(updated.default_source, Some(mic_id));
 }

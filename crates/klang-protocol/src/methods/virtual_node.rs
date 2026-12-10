@@ -35,7 +35,8 @@ pub struct VirtualNodeInfo {
     pub solo: bool,
     /// Mono sum flag.
     pub mono: bool,
-    /// Per-destination send gains (`target_id -> gain_db`).
+    /// Per-destination send gains (`target_id -> gain_db`). Persisted and validated; currently
+    /// linked at unity gain in RT DSP until multi-tap per-send gain staging is wired.
     #[serde(default)]
     pub sends: BTreeMap<String, Decibels>,
     /// Ordered inline DSP chain attached to this virtual node.
