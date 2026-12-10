@@ -180,12 +180,20 @@ impl AudioEffect for CompressorEffect {
         let mut env = self.envelope;
         let mut min_gr_db = 0.0_f32;
 
-        for (left, right) in buffer.iter_frames_mut() {
-            let l = sanitize_sample(*left);
-            let r = sanitize_sample(*right);
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        for frame_idx in 0..frames {
+            let mut peak = 0.0_f32;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    let s = sanitize_sample(*sample);
+                    *sample = s;
+                    peak = peak.max(s.abs());
+                }
+            }
             // Smooth the linear peak envelope before converting to dB so waveform zero-crossings
             // do not cause 2x-frequency gain ripple.
-            let env_lin = env.process_sample(l.abs().max(r.abs()));
+            let env_lin = env.process_sample(peak);
 
             let gr_db = if env_lin > 1e-6 {
                 self.compute_gain_reduction_db(linear_to_db(env_lin))
@@ -200,8 +208,11 @@ impl AudioEffect for CompressorEffect {
             } else {
                 1.0
             } * self.makeup_smoother.next_sample();
-            *left = l * gain;
-            *right = r * gain;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample *= gain;
+                }
+            }
         }
 
         env.flush_denormals();

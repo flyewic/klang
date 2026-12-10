@@ -246,6 +246,24 @@ pub(super) fn validate_dsp_effect(effect: &DspEffectParams) -> Result<(), RpcErr
                 ));
             }
         }
+        DspEffectParams::Crossover {
+            crossover_hz,
+            low_gain_db,
+            high_gain_db,
+            ..
+        } => {
+            if !crossover_hz.is_finite() || !(40.0..=16_000.0).contains(crossover_hz) {
+                return Err(bad(
+                    "crossover crossover_hz must be finite and in 40.0..=16000.0",
+                ));
+            }
+            if !(-24.0..=12.0).contains(&low_gain_db.get()) {
+                return Err(bad("crossover low_gain_db must be in -24.0..=12.0"));
+            }
+            if !(-24.0..=12.0).contains(&high_gain_db.get()) {
+                return Err(bad("crossover high_gain_db must be in -24.0..=12.0"));
+            }
+        }
         DspEffectParams::External {
             plugin_id,
             format,

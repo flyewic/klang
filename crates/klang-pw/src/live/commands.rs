@@ -29,8 +29,8 @@ use super::thread::try_complete_awaiting_nodes;
 use crate::AudioProcessor;
 use crate::error::{PwError, Result};
 use crate::model::{
-    GraphSnapshot, LinkId, MONO_CHANNELS, NodeId, PortDirection, PortId, STEREO_CHANNELS,
-    VirtualNodeKind, VirtualNodeSpec,
+    GraphSnapshot, LinkId, NodeId, PortDirection, PortId, VirtualNodeKind, VirtualNodeSpec,
+    channel_labels,
 };
 use crate::{MANAGED_PROPERTY, TARGET_OBJECT_METADATA_KEY};
 
@@ -190,12 +190,8 @@ fn create_live_virtual_node(
         VirtualNodeKind::Sink => "Audio/Sink",
         VirtualNodeKind::Source => "Audio/Source/Virtual",
     };
-    let channel_labels = if spec.channels == 1 {
-        MONO_CHANNELS
-    } else {
-        STEREO_CHANNELS
-    };
-    let positions = format!("[ {} ]", channel_labels.join(" "));
+    let labels = channel_labels(spec.channels);
+    let positions = format!("[ {} ]", labels.join(" "));
     let channels_str = spec.channels.to_string();
     let props = properties! {
         "factory.name" => "support.null-audio-sink",

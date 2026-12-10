@@ -204,9 +204,9 @@ impl ProfileConfig {
                     node.id
                 )));
             }
-            if node.channels == 0 || node.channels > 2 {
+            if node.channels == 0 || node.channels > 8 {
                 return Err(ConfigError::Validation(format!(
-                    "virtual node {:?} has unsupported channel count {}",
+                    "virtual node {:?} has unsupported channel count {} (expected 1..=8)",
                     node.id, node.channels
                 )));
             }

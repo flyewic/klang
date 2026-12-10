@@ -22,6 +22,7 @@ default = [
   "multiband-compressor",
   "convolver",
   "sidechain-ducker",
+  "crossover",
 ]
 gain = []
 parametric-eq = []
@@ -37,6 +38,7 @@ loudness = []
 multiband-compressor = []
 convolver = ["dep:realfft"]
 sidechain-ducker = []
+crossover = []
 
 [dependencies]
 klang-dsp.workspace = true

@@ -273,6 +273,19 @@ pub enum DspEffectParams {
         /// Release time in ms (`20.0..=2000.0`).
         release_ms: f32,
     },
+    /// Linkwitz-Riley 4th-order (LR4, 24 dB/oct) 2-way active crossover (splits ch 0..2 into
+    /// low ch 0..2 and high ch 2..4 on 4..=8 channel nodes; re-sums with trims on stereo nodes).
+    Crossover {
+        /// Crossover frequency in Hz (`40.0..=16000.0`).
+        crossover_hz: f32,
+        /// Low-band output gain in dB (`-24.0..=12.0`).
+        low_gain_db: Decibels,
+        /// High-band output gain in dB (`-24.0..=12.0`).
+        high_gain_db: Decibels,
+        /// Invert high-band polarity.
+        #[serde(default)]
+        invert_high: bool,
+    },
     /// Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.
     External {
         /// Stable plugin identifier (CLAP ID or LV2 URI).

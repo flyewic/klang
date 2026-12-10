@@ -201,7 +201,7 @@ fn virtual_create_validates_slug_label_and_channels() {
         ("", "Valid", 2),
         ("valid", "   ", 2),
         ("valid", "Valid", 0),
-        ("valid", "Valid", 4),
+        ("valid", "Valid", 9),
     ] {
         let res = call(
             &mut engine,
@@ -225,6 +225,22 @@ fn virtual_create_validates_slug_label_and_channels() {
             "expected INVALID_PARAMS for id={id:?}, label={label:?}, channels={channels}"
         );
     }
+
+    // Quad (4ch) virtual sink is supported.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "quad_bus".to_owned(),
+            label: "Quad Bus".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 4,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
 }
 
 #[test]

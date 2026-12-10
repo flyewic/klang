@@ -185,14 +185,12 @@ impl BiquadCoeffs {
     }
 }
 
-/// Stereo Direct Form II Transposed biquad filter (zero allocations).
+/// Multi-channel Direct Form II Transposed biquad filter (zero allocations, up to [`crate::MAX_AUDIO_CHANNELS`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BiquadFilter {
     coeffs: BiquadCoeffs,
-    z1_l: f32,
-    z2_l: f32,
-    z1_r: f32,
-    z2_r: f32,
+    z1: [f32; crate::MAX_AUDIO_CHANNELS],
+    z2: [f32; crate::MAX_AUDIO_CHANNELS],
 }
 
 impl BiquadFilter {
@@ -200,10 +198,8 @@ impl BiquadFilter {
     pub const fn new(coeffs: BiquadCoeffs) -> Self {
         Self {
             coeffs,
-            z1_l: 0.0,
-            z2_l: 0.0,
-            z1_r: 0.0,
-            z2_r: 0.0,
+            z1: [0.0; crate::MAX_AUDIO_CHANNELS],
+            z2: [0.0; crate::MAX_AUDIO_CHANNELS],
         }
     }
 
@@ -217,63 +213,54 @@ impl BiquadFilter {
         self.coeffs
     }
 
-    /// Clears internal filter delay state.
+    /// Clears internal filter delay state across all channels.
     pub const fn reset(&mut self) {
-        self.z1_l = 0.0;
-        self.z2_l = 0.0;
-        self.z1_r = 0.0;
-        self.z2_r = 0.0;
+        self.z1 = [0.0; crate::MAX_AUDIO_CHANNELS];
+        self.z2 = [0.0; crate::MAX_AUDIO_CHANNELS];
+    }
+
+    /// Processes a single sample on channel `ch` (`0..MAX_CHANNELS`) in place.
+    #[inline]
+    pub fn process_channel(&mut self, ch: usize, sample: &mut f32) {
+        let Some(z1) = self.z1.get_mut(ch) else {
+            return;
+        };
+        let Some(z2) = self.z2.get_mut(ch) else {
+            return;
+        };
+        let c = self.coeffs;
+        let x = crate::sanitize_sample(*sample);
+        let y = c.b0 * x + *z1;
+        *z1 = flush_denormal(c.b1 * x - c.a1 * y + *z2);
+        *z2 = flush_denormal(c.b2 * x - c.a2 * y);
+        *sample = y;
     }
 
     /// Processes a single stereo sample pair in place.
     #[inline]
     pub fn process_stereo(&mut self, left: &mut f32, right: &mut f32) {
-        let c = self.coeffs;
-
-        let x_l = crate::sanitize_sample(*left);
-        let y_l = c.b0 * x_l + self.z1_l;
-        self.z1_l = flush_denormal(c.b1 * x_l - c.a1 * y_l + self.z2_l);
-        self.z2_l = flush_denormal(c.b2 * x_l - c.a2 * y_l);
-        *left = y_l;
-
-        let x_r = crate::sanitize_sample(*right);
-        let y_r = c.b0 * x_r + self.z1_r;
-        self.z1_r = flush_denormal(c.b1 * x_r - c.a1 * y_r + self.z2_r);
-        self.z2_r = flush_denormal(c.b2 * x_r - c.a2 * y_r);
-        *right = y_r;
+        self.process_channel(0, left);
+        self.process_channel(1, right);
     }
 
     /// Processes only the left channel in place.
     #[inline]
     pub fn process_left(&mut self, left: &mut f32) {
-        let c = self.coeffs;
-        let x_l = crate::sanitize_sample(*left);
-        let y_l = c.b0 * x_l + self.z1_l;
-        self.z1_l = flush_denormal(c.b1 * x_l - c.a1 * y_l + self.z2_l);
-        self.z2_l = flush_denormal(c.b2 * x_l - c.a2 * y_l);
-        *left = y_l;
+        self.process_channel(0, left);
     }
 
     /// Processes only the right channel in place.
     #[inline]
     pub fn process_right(&mut self, right: &mut f32) {
-        let c = self.coeffs;
-        let x_r = crate::sanitize_sample(*right);
-        let y_r = c.b0 * x_r + self.z1_r;
-        self.z1_r = flush_denormal(c.b1 * x_r - c.a1 * y_r + self.z2_r);
-        self.z2_r = flush_denormal(c.b2 * x_r - c.a2 * y_r);
-        *right = y_r;
+        self.process_channel(1, right);
     }
 
-    /// Processes a mono sample using the left-channel state (useful for sidechain detectors).
+    /// Processes a mono sample using channel 0 state (useful for sidechain detectors).
     #[inline]
     pub fn process_mono(&mut self, x: f32) -> f32 {
-        let x = crate::sanitize_sample(x);
-        let c = self.coeffs;
-        let y = c.b0 * x + self.z1_l;
-        self.z1_l = flush_denormal(c.b1 * x - c.a1 * y + self.z2_l);
-        self.z2_l = flush_denormal(c.b2 * x - c.a2 * y);
-        y
+        let mut s = x;
+        self.process_channel(0, &mut s);
+        s
     }
 }
 

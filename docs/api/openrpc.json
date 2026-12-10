@@ -903,6 +903,40 @@
             "type": "object"
           },
           {
+            "description": "Linkwitz-Riley 4th-order (LR4, 24 dB/oct) 2-way active crossover (splits ch 0..2 into\nlow ch 0..2 and high ch 2..4 on 4..=8 channel nodes; re-sums with trims on stereo nodes).",
+            "properties": {
+              "crossover_hz": {
+                "description": "Crossover frequency in Hz (`40.0..=16000.0`).",
+                "format": "float",
+                "type": "number"
+              },
+              "high_gain_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "High-band output gain in dB (`-24.0..=12.0`)."
+              },
+              "invert_high": {
+                "default": false,
+                "description": "Invert high-band polarity.",
+                "type": "boolean"
+              },
+              "low_gain_db": {
+                "$ref": "#/components/schemas/Decibels",
+                "description": "Low-band output gain in dB (`-24.0..=12.0`)."
+              },
+              "type": {
+                "const": "crossover",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "crossover_hz",
+              "low_gain_db",
+              "high_gain_db"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Tier 3 external native DSP plugin (CLAP or LV2) with serializable state.",
             "properties": {
               "format": {
