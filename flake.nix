@@ -171,6 +171,7 @@
             genericName = "Audio Router & DSP Console";
             comment = "PipeWire audio router, virtual device manager, and real-time DSP console";
             exec = "klang-gui";
+            icon = "dev.klang.Klang";
             terminal = false;
             categories = [
               "AudioVideo"
@@ -191,8 +192,9 @@
             postFixup = ''
               wrapProgram $out/bin/klang-gui \
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath guiRuntimeLibs}"
-              mkdir -p $out/share/applications
+              mkdir -p $out/share/applications $out/share/icons/hicolor
               cp ${klangGuiDesktopItem}/share/applications/*.desktop $out/share/applications/
+              cp -r ${./assets/icons/hicolor}/. $out/share/icons/hicolor/
             '';
             description = "Klang native CPUI desktop frontend";
           };
