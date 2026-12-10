@@ -2,43 +2,48 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-    EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit, db_to_linear,
-    linear_to_db, sanitize_param, sanitize_sample, sanitize_sample_rate,
+    EffectCategory, EffectDescriptor, EnvelopeFollower, ParameterDescriptor, ParameterUnit,
+    db_to_linear, linear_to_db, sanitize_sample, sanitize_sample_rate,
+};
+
+const PARAM_FREQ_HZ: ParameterDescriptor = ParameterDescriptor {
+    id: "freq_hz",
+    name: "Frequency",
+    min: 2_000.0,
+    max: 12_000.0,
+    default: 6_500.0,
+    unit: ParameterUnit::Hertz,
+};
+const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "threshold_db",
+    name: "Threshold",
+    min: -60.0,
+    max: 0.0,
+    default: -24.0,
+    unit: ParameterUnit::Decibels,
+};
+const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
+    id: "ratio",
+    name: "Ratio",
+    min: 1.0,
+    max: 12.0,
+    default: 4.0,
+    unit: ParameterUnit::Ratio,
+};
+const PARAM_MAX_REDUCTION_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "max_reduction_db",
+    name: "Max Reduction",
+    min: 0.0,
+    max: 24.0,
+    default: 10.0,
+    unit: ParameterUnit::Decibels,
 };
 
 const PARAMETERS: &[ParameterDescriptor] = &[
-    ParameterDescriptor {
-        id: "freq_hz",
-        name: "Frequency",
-        min: 2_000.0,
-        max: 12_000.0,
-        default: 6_500.0,
-        unit: ParameterUnit::Hertz,
-    },
-    ParameterDescriptor {
-        id: "threshold_db",
-        name: "Threshold",
-        min: -60.0,
-        max: 0.0,
-        default: -24.0,
-        unit: ParameterUnit::Decibels,
-    },
-    ParameterDescriptor {
-        id: "ratio",
-        name: "Ratio",
-        min: 1.0,
-        max: 12.0,
-        default: 4.0,
-        unit: ParameterUnit::Ratio,
-    },
-    ParameterDescriptor {
-        id: "max_reduction_db",
-        name: "Max Reduction",
-        min: 0.0,
-        max: 24.0,
-        default: 10.0,
-        unit: ParameterUnit::Decibels,
-    },
+    PARAM_FREQ_HZ,
+    PARAM_THRESHOLD_DB,
+    PARAM_RATIO,
+    PARAM_MAX_REDUCTION_DB,
 ];
 
 /// Static descriptor for [`DeEsserEffect`].
@@ -63,35 +68,36 @@ pub struct DeEsserEffect {
     detector_bp: BiquadFilter,
     split_lp: BiquadFilter,
     split_hp: BiquadFilter,
-    attack_coeff: f32,
-    release_coeff: f32,
-    env_linear: f32,
+    envelope: EnvelopeFollower,
     last_gr_db: f32,
 }
 
 impl Default for DeEsserEffect {
     fn default() -> Self {
-        Self::new(6_500.0, -24.0, 4.0, 10.0)
+        Self::new(
+            PARAM_FREQ_HZ.default,
+            PARAM_THRESHOLD_DB.default,
+            PARAM_RATIO.default,
+            PARAM_MAX_REDUCTION_DB.default,
+        )
     }
 }
 
 impl DeEsserEffect {
     /// Creates a [`DeEsserEffect`] tuned to `freq_hz`, `threshold_db`, `ratio`, and `max_reduction_db`.
     pub fn new(freq_hz: f32, threshold_db: f32, ratio: f32, max_reduction_db: f32) -> Self {
-        let ratio = sanitize_param(ratio, 4.0, 1.0, 12.0);
+        let ratio = PARAM_RATIO.sanitize(ratio);
         let mut de = Self {
-            freq_hz: sanitize_param(freq_hz, 6_500.0, 2_000.0, 12_000.0),
-            threshold_db: sanitize_param(threshold_db, -24.0, -60.0, 0.0),
+            freq_hz: PARAM_FREQ_HZ.sanitize(freq_hz),
+            threshold_db: PARAM_THRESHOLD_DB.sanitize(threshold_db),
             ratio,
             inv_ratio: 1.0 / ratio,
-            max_reduction_db: sanitize_param(max_reduction_db, 10.0, 0.0, 24.0),
+            max_reduction_db: PARAM_MAX_REDUCTION_DB.sanitize(max_reduction_db),
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             detector_bp: BiquadFilter::default(),
             split_lp: BiquadFilter::default(),
             split_hp: BiquadFilter::default(),
-            attack_coeff: 0.0,
-            release_coeff: 0.0,
-            env_linear: 0.0,
+            envelope: EnvelopeFollower::default(),
             last_gr_db: 0.0,
         };
         de.update_filters();
@@ -100,8 +106,7 @@ impl DeEsserEffect {
 
     fn update_filters(&mut self) {
         let sr = sanitize_sample_rate(self.sample_rate_hz);
-        self.attack_coeff = (-1.0 / (0.001 * sr)).exp();
-        self.release_coeff = (-1.0 / (0.040 * sr)).exp();
+        self.envelope.set_times(1.0, 40.0, sr);
         self.detector_bp.set_coeffs(BiquadCoeffs::design(
             BiquadKind::BandPass,
             sr,
@@ -141,7 +146,7 @@ impl AudioEffect for DeEsserEffect {
         self.detector_bp.reset();
         self.split_lp.reset();
         self.split_hp.reset();
-        self.env_linear = 0.0;
+        self.envelope.reset();
         self.last_gr_db = 0.0;
     }
 
@@ -152,9 +157,7 @@ impl AudioEffect for DeEsserEffect {
         let thresh = self.threshold_db;
         let slope = self.inv_ratio - 1.0;
         let max_red = -self.max_reduction_db;
-        let att = self.attack_coeff;
-        let rel = self.release_coeff;
-        let mut env_lin = self.env_linear;
+        let mut env = self.envelope;
         let mut min_gr = 0.0_f32;
 
         for (left, right) in buffer.iter_frames_mut() {
@@ -165,9 +168,7 @@ impl AudioEffect for DeEsserEffect {
             let mut sib_l = l;
             let mut sib_r = r;
             self.detector_bp.process_stereo(&mut sib_l, &mut sib_r);
-            let sib_peak = sib_l.abs().max(sib_r.abs());
-            let coeff = if sib_peak > env_lin { att } else { rel };
-            env_lin = coeff * env_lin + (1.0 - coeff) * sib_peak;
+            let env_lin = env.process_sample(sib_l.abs().max(sib_r.abs()));
 
             let gr_db = if env_lin > 1e-6 {
                 let sib_db = linear_to_db(env_lin);
@@ -200,7 +201,8 @@ impl AudioEffect for DeEsserEffect {
             *right = lo_r - hi_r * hi_gain;
         }
 
-        self.env_linear = if env_lin < 1e-12 { 0.0 } else { env_lin };
+        env.flush_denormals();
+        self.envelope = env;
         self.last_gr_db = min_gr.min(0.0);
     }
 
@@ -210,15 +212,15 @@ impl AudioEffect for DeEsserEffect {
         }
         match id {
             "freq_hz" => {
-                self.freq_hz = value.clamp(2_000.0, 12_000.0);
+                self.freq_hz = PARAM_FREQ_HZ.clamp(value);
                 self.update_filters();
             }
-            "threshold_db" => self.threshold_db = value.clamp(-60.0, 0.0),
+            "threshold_db" => self.threshold_db = PARAM_THRESHOLD_DB.clamp(value),
             "ratio" => {
-                self.ratio = value.clamp(1.0, 12.0);
+                self.ratio = PARAM_RATIO.clamp(value);
                 self.inv_ratio = 1.0 / self.ratio;
             }
-            "max_reduction_db" => self.max_reduction_db = value.clamp(0.0, 24.0),
+            "max_reduction_db" => self.max_reduction_db = PARAM_MAX_REDUCTION_DB.clamp(value),
             _ => return false,
         }
         true

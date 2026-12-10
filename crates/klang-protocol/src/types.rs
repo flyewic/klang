@@ -298,6 +298,38 @@ pub enum EventTopic {
     Services,
 }
 
+impl EventTopic {
+    /// All defined event subscription topics in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Graph,
+        Self::Virtual,
+        Self::Route,
+        Self::Mixer,
+        Self::Dsp,
+        Self::Profile,
+        Self::History,
+        Self::Status,
+        Self::Midi,
+        Self::Services,
+    ];
+
+    /// Returns the canonical wire-format `snake_case` name for this topic.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graph => "graph",
+            Self::Virtual => "virtual",
+            Self::Route => "route",
+            Self::Mixer => "mixer",
+            Self::Dsp => "dsp",
+            Self::Profile => "profile",
+            Self::History => "history",
+            Self::Status => "status",
+            Self::Midi => "midi",
+            Self::Services => "services",
+        }
+    }
+}
+
 /// Returns the default runtime directory for Klang sockets (`$XDG_RUNTIME_DIR/klang`).
 ///
 /// When `XDG_RUNTIME_DIR` is unset, falls back to a per-user directory under `/tmp`
@@ -331,6 +363,28 @@ pub fn default_telemetry_socket_path() -> PathBuf {
     default_runtime_dir().join("telemetry.sock")
 }
 
+fn resolve_socket_path(cli: Option<PathBuf>, env_key: &str, default: fn() -> PathBuf) -> PathBuf {
+    cli.filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os(env_key)
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .unwrap_or_else(default)
+}
+
+/// Resolves the `control.sock` path from an explicit CLI override, `$KLANG_CONTROL_SOCKET`,
+/// or [`default_control_socket_path`].
+pub fn resolve_control_socket_path(cli: Option<PathBuf>) -> PathBuf {
+    resolve_socket_path(cli, "KLANG_CONTROL_SOCKET", default_control_socket_path)
+}
+
+/// Resolves the `telemetry.sock` path from an explicit CLI override, `$KLANG_TELEMETRY_SOCKET`,
+/// or [`default_telemetry_socket_path`].
+pub fn resolve_telemetry_socket_path(cli: Option<PathBuf>) -> PathBuf {
+    resolve_socket_path(cli, "KLANG_TELEMETRY_SOCKET", default_telemetry_socket_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +412,27 @@ mod tests {
         let rev = Revision::default();
         assert_eq!(rev, Revision(0));
         assert_eq!(rev.next(), Revision(1));
+    }
+
+    #[test]
+    fn event_topic_all_matches_serde_wire_names() {
+        for &topic in EventTopic::ALL {
+            let encoded = serde_json::to_string(&topic).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", topic.as_str()));
+        }
+    }
+
+    #[test]
+    fn resolve_socket_path_prefers_cli_over_default() {
+        let explicit = PathBuf::from("/tmp/custom-control.sock");
+        assert_eq!(
+            resolve_control_socket_path(Some(explicit.clone())),
+            explicit
+        );
+        let explicit_tel = PathBuf::from("/tmp/custom-telemetry.sock");
+        assert_eq!(
+            resolve_telemetry_socket_path(Some(explicit_tel.clone())),
+            explicit_tel
+        );
     }
 }

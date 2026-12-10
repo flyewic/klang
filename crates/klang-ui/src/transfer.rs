@@ -433,24 +433,24 @@ impl UiState {
         self.transfer.pending = None;
         match result {
             TransferResult::SettingsExported { path } => {
-                self.toast = Some(format!("Exported settings to {}", display_path(&path)));
+                self.set_toast(format!("Exported settings to {}", display_path(&path)));
             }
             TransferResult::SettingsImported(r) => {
                 let report = settings_report(&r, self.transfer.import_mode);
                 self.transfer.show_report(report);
             }
             TransferResult::ProfileExported { name, path } => {
-                self.toast = Some(format!("Exported “{name}” to {}", display_path(&path)));
+                self.set_toast(format!("Exported “{name}” to {}", display_path(&path)));
             }
             TransferResult::ProfileImported { profile, loaded } => {
-                self.toast = Some(if loaded {
+                self.set_toast(if loaded {
                     format!("Imported and activated profile “{}”", profile.name)
                 } else {
                     format!("Imported profile “{}”", profile.name)
                 });
             }
             TransferResult::ProfileCreated { profile, loaded } => {
-                self.toast = Some(if loaded {
+                self.set_toast(if loaded {
                     format!("Created and activated profile “{}”", profile.name)
                 } else {
                     format!("Created profile “{}”", profile.name)
@@ -462,16 +462,21 @@ impl UiState {
                 } else {
                     0
                 };
-                let label = self.target_label(&target);
-                self.toast = Some(format!(
-                    "Applied AutoEQ to {label}: {bands} band{}",
+                let msg = format!(
+                    "Applied AutoEQ to {}: {bands} band{}",
+                    self.target_label(&target),
                     plural(bands)
-                ));
+                );
+                self.set_toast(msg);
                 self.select_slot_by_id(&target, &slot.slot_id);
             }
             TransferResult::AutoEqExported { target, path } => {
-                let label = self.target_label(&target);
-                self.toast = Some(format!("Exported {label}'s EQ to {}", display_path(&path)));
+                let msg = format!(
+                    "Exported {}'s EQ to {}",
+                    self.target_label(&target),
+                    display_path(&path)
+                );
+                self.set_toast(msg);
             }
             TransferResult::EasyEffectsPresetImported {
                 target,
@@ -479,10 +484,9 @@ impl UiState {
                 edit,
                 result,
             } => {
-                let label = self.target_label(&target);
-                let report = preset_report(&label, &file, edit, &result);
+                let report = preset_report(self.target_label(&target), &file, edit, &result);
                 if report.tone == ReportTone::Success {
-                    self.toast = Some(report.summary);
+                    self.set_toast(report.summary);
                 } else {
                     self.transfer.show_report(report);
                 }
@@ -506,21 +510,6 @@ impl UiState {
                 }
             }
         }
-    }
-
-    /// Display label of a `dsp.*` target (virtual ID or device `node.name`).
-    pub(crate) fn target_label(&self, target: &str) -> String {
-        self.virtual_nodes
-            .iter()
-            .find(|v| v.id == target)
-            .map(|v| v.label.clone())
-            .or_else(|| {
-                self.nodes
-                    .iter()
-                    .find(|n| n.name == target)
-                    .map(|n| n.label.clone())
-            })
-            .unwrap_or_else(|| target.to_owned())
     }
 
     fn select_slot_by_id(&mut self, target: &str, slot_id: &str) {

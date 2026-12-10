@@ -4,21 +4,18 @@
 
 mod config;
 mod dispatch;
-mod midi;
 mod midi_service;
 mod osc;
 
-use std::collections::HashMap;
 #[cfg(feature = "alsa-midi")]
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use clap::Parser;
 use klang_client::{ClientConfig, KlangClient};
 use klang_config::ConfigStore;
-use klang_protocol::{ClientSource, default_control_socket_path};
+use klang_protocol::{ClientSource, resolve_control_socket_path};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -26,8 +23,7 @@ use tracing_subscriber::EnvFilter;
 const ACTION_CHANNEL_CAPACITY: usize = 256;
 
 use crate::config::{ConfigPresence, default_control_config_path, load_config};
-use crate::dispatch::{ControlAction, GainCache, run_dispatcher, send_action};
-use crate::midi::{PickupTracker, resolve_action};
+use crate::dispatch::{ControlAction, run_dispatcher, send_action};
 use crate::midi_service::{MidiBackendMode, run_midi_service};
 
 /// External MIDI, OSC, and hotkey control-surface bridge for `klangd`.
@@ -87,7 +83,7 @@ async fn main() -> Result<()> {
     };
     let config_path = args.config.unwrap_or_else(default_control_config_path);
     let cfg = load_config(&config_path, presence)?;
-    let socket_path = resolve_socket_path(args.socket);
+    let socket_path = resolve_control_socket_path(args.socket);
 
     if let Some(combo) = args.trigger.as_deref() {
         return fire_hotkey(&socket_path, &cfg.hotkeys, combo).await;
@@ -102,21 +98,35 @@ async fn main() -> Result<()> {
     }
 
     let (action_tx, action_rx) = mpsc::channel::<ControlAction>(ACTION_CHANNEL_CAPACITY);
-    let gain_cache = Arc::new(GainCache::default());
 
     if args.learn {
         #[cfg(feature = "alsa-midi")]
         {
+            use crate::midi_service::transport::{
+                MidiTransportCommand, MidiTransportEvent, PortFilter, spawn_alsa_transport,
+            };
+
             let (midi_tx, mut midi_rx) = mpsc::unbounded_channel();
-            let _handle = midi::spawn_alsa_midi_listener(midi_tx)?;
-            tokio::spawn(async move {
+            let (mut handle, _ports) = spawn_alsa_transport(PortFilter::All, midi_tx)
+                .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            let printer = tokio::spawn(async move {
                 while let Some(ev) = midi_rx.recv().await {
-                    let mut out = std::io::stdout().lock();
-                    drop(writeln!(out, "{}", ev.describe()));
+                    if let MidiTransportEvent::Message {
+                        port_name, message, ..
+                    } = ev
+                    {
+                        let mut out = std::io::stdout().lock();
+                        drop(writeln!(out, "[{port_name}] {}", message.describe()));
+                    }
                 }
             });
             info!("MIDI Learn active: move a fader or press a pad (Ctrl+C to exit)");
             drop(tokio::signal::ctrl_c().await);
+            drop(handle.cmd_tx.send(MidiTransportCommand::Shutdown));
+            if let Some(join) = handle.join.take() {
+                drop(join.join());
+            }
+            printer.abort();
             return Ok(());
         }
         #[cfg(not(feature = "alsa-midi"))]
@@ -128,7 +138,7 @@ async fn main() -> Result<()> {
         drop(midi_shutdown_rx);
         None
     } else {
-        let store = resolve_config_store(args.config_dir);
+        let store = ConfigStore::from_env_or_default(args.config_dir);
         let midi_sock = socket_path.clone();
         Some(tokio::spawn(async move {
             run_midi_service(midi_sock, store, MidiBackendMode::Live, midi_shutdown_rx).await;
@@ -152,9 +162,8 @@ async fn main() -> Result<()> {
         );
     }
 
-    let dispatch_cache = Arc::clone(&gain_cache);
     tokio::select! {
-        () = run_dispatcher(socket_path, action_rx, dispatch_cache) => {}
+        () = run_dispatcher(socket_path, action_rx) => {}
         _ = tokio::signal::ctrl_c() => {
             info!("klang-control shutting down");
         }
@@ -166,29 +175,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn resolve_config_store(cli_dir: Option<PathBuf>) -> ConfigStore {
-    let dir = cli_dir.filter(|p| !p.as_os_str().is_empty()).or_else(|| {
-        std::env::var_os("KLANG_CONFIG_DIR")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-    });
-    match dir {
-        Some(path) => ConfigStore::new(path),
-        None => ConfigStore::default_location(),
-    }
-}
-
-fn resolve_socket_path(cli_socket: Option<PathBuf>) -> PathBuf {
-    cli_socket
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("KLANG_CONTROL_SOCKET")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-        })
-        .unwrap_or_else(default_control_socket_path)
-}
-
 async fn fire_hotkey(
     socket_path: &std::path::Path,
     hotkeys: &[config::HotkeyBinding],
@@ -197,11 +183,7 @@ async fn fire_hotkey(
     let Some(binding) = hotkeys.iter().find(|h| h.combo.eq_ignore_ascii_case(combo)) else {
         bail!("no hotkey binding found for {combo:?}");
     };
-    let mut pickup = PickupTracker::default();
-    let Some(action) = resolve_action(&binding.action, 1.0, None, &mut pickup, &HashMap::new())
-    else {
-        bail!("hotkey {combo:?} did not resolve to an executable action");
-    };
+    let action = binding.action.to_action();
     let cfg = ClientConfig::new(
         format!("klang-control/{}", env!("CARGO_PKG_VERSION")),
         ClientSource::Control,

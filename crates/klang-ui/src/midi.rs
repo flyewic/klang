@@ -2,8 +2,7 @@
 //! and the idle deadband) and a Voicemeeter-style mappings table on the right, where each row
 //! binds one MIDI control to a mixer action and can be re-learned in place.
 
-use cpui::accesskit::Role;
-use cpui::{Color, Font, FontWeight, IconName, Rect, Sizing, Theme, Ui};
+use cpui::{IconName, Sizing, Theme, Tone, Ui};
 use klang_protocol::{
     AddMidiBindingParams, MidiAction, MidiBinding, MidiButtonMode, MidiInputSummary, MidiMatcher,
     MidiState, MidiTakeover, MidiTaper,
@@ -11,7 +10,7 @@ use klang_protocol::{
 
 use crate::dsp_drawer::effect_title;
 use crate::state::{RenameDraft, UiCommand, UiState};
-use crate::widgets::{caption, fit_text, hline, label_button, vline};
+use crate::widgets::{RenameEvent, caption, inline_rename_editor, label_button, well};
 
 /// Width of the device panel.
 const PANEL_W: f32 = 300.0;
@@ -39,7 +38,7 @@ const MAX_DEADBAND: u8 = 16;
 enum MidiAct {
     Command(UiCommand),
     BeginRename(String),
-    UpdateRename { draft: String, focused: bool },
+    UpdateRename(String),
     CommitRename,
     CancelRename,
 }
@@ -162,26 +161,13 @@ const fn action_mode(action: &MidiAction) -> Option<MidiButtonMode> {
 
 /// Selectable targets for `set` as `(id, label)` pairs.
 fn target_options(state: &UiState, set: TargetSet) -> Vec<(String, String)> {
-    let channels = state
-        .virtual_nodes
-        .iter()
-        .map(|v| (v.id.clone(), v.label.clone()));
     match set {
-        TargetSet::Channels => channels.collect(),
-        TargetSet::ChannelsAndDevices => channels
-            .chain(
-                state
-                    .hardware_outputs()
-                    .into_iter()
-                    .chain(state.hardware_inputs())
-                    .map(|d| {
-                        (
-                            d.node.name.clone(),
-                            format!("{} · {}", d.short, d.node.label),
-                        )
-                    }),
-            )
+        TargetSet::Channels => state
+            .virtual_nodes
+            .iter()
+            .map(|v| (v.id.clone(), v.label.clone()))
             .collect(),
+        TargetSet::ChannelsAndDevices => state.channel_and_device_options(),
         TargetSet::Profiles => state
             .profiles
             .iter()
@@ -189,17 +175,6 @@ fn target_options(state: &UiState, set: TargetSet) -> Vec<(String, String)> {
             .collect(),
         TargetSet::None => Vec::new(),
     }
-}
-
-/// Display name of a target ID, falling back to the raw ID when it no longer exists.
-fn target_label(state: &UiState, target: &str) -> String {
-    if let Some(v) = state.virtual_nodes.iter().find(|v| v.id == target) {
-        return v.label.clone();
-    }
-    if let Some(n) = state.nodes.iter().find(|n| n.name == target) {
-        return n.label.clone();
-    }
-    target.to_owned()
 }
 
 /// Human description of what a mapping does (`"Mic · Gain"`), used for unnamed rows.
@@ -214,7 +189,7 @@ fn describe_action(state: &UiState, action: &MidiAction) -> String {
         | MidiAction::Solo { target, .. }
         | MidiAction::Mono { target, .. }
         | MidiAction::DspBypass { target, .. } => {
-            format!("{} · {kind}", target_label(state, target))
+            format!("{} · {kind}", state.target_label(target))
         }
     }
 }
@@ -337,7 +312,7 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
             return;
         }
         render_device_panel(state, &theme, &mut acts, ui);
-        vline(&theme, ui);
+        ui.vertical_separator();
         render_mappings(state, &theme, &mut acts, ui);
     });
 
@@ -345,10 +320,9 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
         match act {
             MidiAct::Command(cmd) => state.push_command(cmd),
             MidiAct::BeginRename(id) => state.begin_midi_rename(&id),
-            MidiAct::UpdateRename { draft, focused } => {
+            MidiAct::UpdateRename(draft) => {
                 if let Some(r) = &mut state.midi_renaming {
                     r.draft = draft;
-                    r.had_focus |= focused;
                 }
             }
             MidiAct::CommitRename => state.commit_midi_rename(),
@@ -417,7 +391,7 @@ fn render_device_panel(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, 
                         .text_size(11)
                         .text_color(theme.muted_foreground);
                 });
-            hline(theme, ui);
+            ui.separator();
             ui.scroll().w_fill().h_fill().children(|ui| {
                 ui.column().w_fill().px(14).py(10).gap(14).children(|ui| {
                     render_ports(state, theme, acts, ui);
@@ -429,44 +403,20 @@ fn render_device_panel(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, 
         });
 }
 
-/// Subtle rounded panel used for every device-panel group.
-fn well(theme: &Theme, ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
-    ui.column()
-        .w_fill()
-        .bg(theme.background.mix(theme.foreground, 0.03))
-        .border(1, theme.border)
-        .rounded(8)
-        .children(body);
-}
-
 fn render_ports(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
     ui.column().w_fill().children(|ui| {
         section_header(theme, ui, "DEVICES", |_| {});
         well(theme, ui, |ui| {
             if state.midi.ports.is_empty() {
-                ui.column()
-                    .w_fill()
-                    .px(14)
-                    .py(16)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(IconName::Usb)
-                            .size(18)
-                            .text_color(theme.muted_foreground);
-                        ui.text("No MIDI devices found")
-                            .text_size(12)
-                            .text_color(theme.foreground);
-                        ui.text("Plug one in and it appears here.")
-                            .text_size(11)
-                            .text_color(theme.muted_foreground);
-                    });
+                ui.empty("No MIDI devices found")
+                    .icon(IconName::Usb)
+                    .description("Plug one in and it appears here.");
                 return;
             }
             let live_port = state.midi.last_input.as_ref().map(|i| i.port_id.as_str());
             for (idx, port) in state.midi.ports.iter().enumerate() {
                 if idx > 0 {
-                    hline(theme, ui);
+                    ui.separator();
                 }
                 ui.key(("midi-port", &port.id), |ui| {
                     ui.row()
@@ -566,7 +516,9 @@ fn render_activity(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: 
                         .text_color(theme.accent)
                         .tooltip(&input.summary);
                 });
-                activity_meter(ui, activity_level(input));
+                ui.progress(f64::from(activity_level(input)))
+                    .w_fill()
+                    .aria_label("Last MIDI value");
                 ui.text(&input.port_name)
                     .text_size(10)
                     .truncate()
@@ -617,26 +569,6 @@ fn render_activity(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: 
     });
 }
 
-/// A thin horizontal bar showing the last value received.
-fn activity_meter(ui: &mut Ui<'_>, level: f32) {
-    let theme = ui.theme();
-    ui.canvas(Sizing::FILL, 6)
-        .aria_role(Role::Meter)
-        .aria_label("Last MIDI value")
-        .aria_value(format!("{:.0} %", level * 100.0))
-        .paint(|p| {
-            let (w, h) = p.size();
-            p.rounded(Rect::new(0.0, 0.0, w, h), h / 2.0, theme.muted);
-            if level > 0.0 {
-                p.rounded(
-                    Rect::new(0.0, 0.0, (w * level).max(h), h),
-                    h / 2.0,
-                    theme.accent,
-                );
-            }
-        });
-}
-
 fn render_presets(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
     if state.midi.presets.is_empty() {
         return;
@@ -646,7 +578,7 @@ fn render_presets(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &
         well(theme, ui, |ui| {
             for (idx, preset) in state.midi.presets.iter().enumerate() {
                 if idx > 0 {
-                    hline(theme, ui);
+                    ui.separator();
                 }
                 ui.key(("midi-preset", &preset.id), |ui| {
                     ui.row()
@@ -750,9 +682,9 @@ fn render_deadband(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: 
 fn render_mappings(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
     ui.column().fill().min_w(0).children(|ui| {
         render_mappings_toolbar(state, theme, acts, ui);
-        hline(theme, ui);
+        ui.separator();
         if let Some(subject) = learn_subject(state) {
-            render_learn_banner(theme, &subject, acts, ui);
+            render_learn_banner(&subject, acts, ui);
         }
         if state.midi.bindings.is_empty() {
             render_no_mappings(state, acts, ui);
@@ -908,29 +840,18 @@ fn learn_new_button(state: &UiState, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
     }
 }
 
-fn render_learn_banner(theme: &Theme, subject: &str, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
+fn render_learn_banner(subject: &str, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
     ui.row()
         .w_fill()
         .px(16)
         .py(8)
-        .bg(theme.accent.alpha(0.12))
         .items_center()
         .gap(10)
         .children(|ui| {
-            ui.spinner().size(14);
-            ui.text("MIDI Learn")
-                .text_size(12)
-                .font_semibold()
-                .text_color(theme.accent);
-            ui.text(format!("Move a fader, knob, or button to bind {subject}."))
-                .text_size(12)
-                .truncate()
-                .text_color(theme.foreground);
-            ui.spacer();
-            ui.text("Esc")
-                .mono()
-                .text_size(10)
-                .text_color(theme.muted_foreground);
+            ui.alert(format!("Move a fader, knob, or button to bind {subject}."))
+                .title("MIDI Learn")
+                .primary();
+            ui.kbd("Esc");
             if ui
                 .button("Cancel")
                 .icon(IconName::Close)
@@ -941,7 +862,7 @@ fn render_learn_banner(theme: &Theme, subject: &str, acts: &mut Vec<MidiAct>, ui
                 acts.push(MidiAct::Command(UiCommand::CancelMidiLearn));
             }
         });
-    hline(theme, ui);
+    ui.separator();
 }
 
 fn render_no_mappings(state: &UiState, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
@@ -1008,34 +929,13 @@ enum ChipTone {
 }
 
 fn trigger_chip(ui: &mut Ui<'_>, text: &str, tone: ChipTone) {
-    let theme = ui.theme();
-    let (bg, border, fg) = match tone {
-        ChipTone::Idle => (theme.muted, theme.border_strong, theme.foreground),
-        ChipTone::Disabled => (theme.muted.alpha(0.5), theme.border, theme.muted_foreground),
-        ChipTone::Active => (theme.accent.alpha(0.18), theme.accent, theme.accent),
-        ChipTone::Listening => (theme.warning.alpha(0.14), theme.warning, theme.warning),
+    let badge_tone = match tone {
+        ChipTone::Idle | ChipTone::Disabled => Tone::Neutral,
+        ChipTone::Active => Tone::Accent,
+        ChipTone::Listening => Tone::Warning,
     };
-    ui.canvas(Sizing::FILL, 24)
-        .aria_role(Role::Label)
-        .aria_label("MIDI trigger")
-        .aria_value(text)
-        .paint(|p| {
-            let (w, h) = p.size();
-            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, border);
-            p.rounded(
-                Rect::new(1.0, 1.0, w - 2.0, h - 2.0),
-                4.0,
-                blend(theme.background, bg),
-            );
-            let font = Font::mono(11.0).weight(FontWeight::MEDIUM);
-            let shown = fit_text(text, w - 12.0, |t| p.measure(font, t));
-            p.text(font, (7.0, (h - 14.0) / 2.0), shown, fg);
-        });
-}
-
-/// `over` composited onto an opaque `base` (keeps chip borders crisp on translucent fills).
-fn blend(base: Color, over: Color) -> Color {
-    base.mix(over.alpha(1.0), over.a)
+    ui.badge(text).tone(badge_tone).aria_label("MIDI trigger");
+    ui.spacer();
 }
 
 #[expect(clippy::too_many_lines, reason = "one table row of related cells")]
@@ -1295,25 +1195,15 @@ fn render_name_cell(
 
 /// Inline label field: Enter or clicking away saves, Esc cancels.
 fn name_editor(r: &RenameDraft, acts: &mut Vec<MidiAct>, ui: &mut Ui<'_>) {
-    let mut draft = r.draft.clone();
-    let resp = ui
-        .text_input(&mut draft)
-        .small()
-        .w_fill()
-        .autofocus()
-        .max_length(48)
-        .placeholder("Mapping name")
-        .aria_label("Mapping name")
-        .response();
-    let focused = resp.focused();
-    if focused && ui.key_pressed(cpui::Key::Escape) {
-        acts.push(MidiAct::CancelRename);
-        return;
-    }
-    let done = resp.submitted() || (r.had_focus && !focused);
-    acts.push(MidiAct::UpdateRename { draft, focused });
-    if done {
-        acts.push(MidiAct::CommitRename);
+    match inline_rename_editor(ui, r, "Mapping name", Some("Mapping name")) {
+        RenameEvent::Cancel => acts.push(MidiAct::CancelRename),
+        RenameEvent::Editing(draft) => {
+            acts.push(MidiAct::UpdateRename(draft));
+        }
+        RenameEvent::Commit(draft) => {
+            acts.push(MidiAct::UpdateRename(draft));
+            acts.push(MidiAct::CommitRename);
+        }
     }
 }
 
@@ -1410,19 +1300,7 @@ fn render_params(
                 mode,
             } => {
                 mode_control(theme, mode, &mut changed, ui);
-                let chain = state
-                    .virtual_nodes
-                    .iter()
-                    .find(|v| v.id == *target)
-                    .map(|v| v.dsp_chain.as_slice())
-                    .or_else(|| {
-                        state
-                            .nodes
-                            .iter()
-                            .find(|n| n.name == *target)
-                            .map(|n| n.dsp_chain.as_slice())
-                    })
-                    .unwrap_or_default();
+                let chain = state.chain_slots(target).unwrap_or_default();
                 let mut options: Vec<(Option<String>, String)> =
                     vec![(None, "Whole chain".to_owned())];
                 options.extend(chain.iter().enumerate().map(|(i, s)| {

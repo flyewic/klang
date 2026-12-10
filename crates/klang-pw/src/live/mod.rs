@@ -35,7 +35,9 @@ use tracing::{debug, warn};
 use self::device::DeviceInsert;
 use self::view::{InsertMap, fold_devices, fold_inserts};
 use crate::error::{PwError, Result};
-use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind, VirtualNodeSpec};
+use crate::model::{
+    GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind, VirtualNodeSpec, validate_gain_db,
+};
 use crate::{AudioProcessor, PipeWireBackend};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -227,17 +229,7 @@ impl PipeWireBackend for LivePipeWire {
     }
 
     fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
-        if spec.node_name.trim().is_empty() {
-            return Err(PwError::InvalidSpec(
-                "node_name must not be empty".to_owned(),
-            ));
-        }
-        if spec.channels == 0 || spec.channels > 2 {
-            return Err(PwError::InvalidSpec(format!(
-                "unsupported channel count {}; expected 1 or 2",
-                spec.channels
-            )));
-        }
+        spec.validate()?;
         let spec_owned = spec.clone();
         let id = self.send_cmd(|reply| PwCommand::CreateVirtualNode {
             spec: spec_owned,
@@ -257,19 +249,7 @@ impl PipeWireBackend for LivePipeWire {
 
     fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>> {
         let snap = self.snapshot()?;
-        if snap.node(output_node).is_none() {
-            return Err(PwError::UnknownNode(output_node));
-        }
-        if snap.node(input_node).is_none() {
-            return Err(PwError::UnknownNode(input_node));
-        }
-        let pairs = snap.match_port_pairs(output_node, input_node);
-        if pairs.is_empty() {
-            return Err(PwError::IncompatiblePorts {
-                output: output_node,
-                input: input_node,
-            });
-        }
+        let pairs = snap.validated_link_pairs(output_node, input_node)?;
         let mut existing_ids = Vec::new();
         let mut missing_pairs = Vec::new();
         for (output_port, input_port) in pairs {
@@ -343,13 +323,7 @@ impl PipeWireBackend for LivePipeWire {
 
     fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()> {
         let snap = self.snapshot()?;
-        let node = snap.node(node_id).ok_or(PwError::UnknownNode(node_id))?;
-        if !kind.matches_media_class(node.media_class) {
-            return Err(PwError::InvalidSpec(format!(
-                "node {node_id} with media class {:?} cannot be set as default {kind:?}",
-                node.media_class
-            )));
-        }
+        let node = snap.validate_default_node(kind, node_id)?;
         let node_name = self
             .insert_name_of(node_id)
             .map_or_else(|| node.name.clone(), ToOwned::to_owned);
@@ -366,11 +340,7 @@ impl PipeWireBackend for LivePipeWire {
         gain_db: Option<f32>,
         muted: Option<bool>,
     ) -> Result<()> {
-        if let Some(db) = gain_db
-            && !db.is_finite()
-        {
-            return Err(PwError::InvalidSpec("gain_db must be finite".to_owned()));
-        }
+        validate_gain_db(gain_db)?;
         self.send_cmd(|reply| PwCommand::SetNodeVolume {
             node_id,
             gain_db,

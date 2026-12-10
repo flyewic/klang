@@ -3,6 +3,7 @@
 //! Uses safe Rust wrappers (`clack-host` + `clack-extensions` for CLAP, `livi` for LV2)
 //! behind [`klang_dsp::ExternalPluginHost`] and [`klang_dsp::ExternalAudioProcessor`].
 
+mod audio;
 mod clap_host;
 mod isolated;
 mod lv2_host;

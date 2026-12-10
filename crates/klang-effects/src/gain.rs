@@ -5,18 +5,19 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear, sanitize_param,
-    sanitize_sample,
+    OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear, sanitize_sample,
 };
 
-const PARAMETERS: &[ParameterDescriptor] = &[ParameterDescriptor {
+const PARAM_GAIN_DB: ParameterDescriptor = ParameterDescriptor {
     id: "gain_db",
     name: "Gain",
     min: -60.0,
     max: 18.0,
     default: 0.0,
     unit: ParameterUnit::Decibels,
-}];
+};
+
+const PARAMETERS: &[ParameterDescriptor] = &[PARAM_GAIN_DB];
 
 /// Static descriptor for [`GainEffect`].
 pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
@@ -35,7 +36,7 @@ pub struct GainEffect {
 
 impl Default for GainEffect {
     fn default() -> Self {
-        Self::new(0.0)
+        Self::new(PARAM_GAIN_DB.default)
     }
 }
 
@@ -43,7 +44,7 @@ impl GainEffect {
     /// Creates a [`GainEffect`] initialized to `gain_db` (clamped to `[-60.0, 18.0] dB`,
     /// defaulting to `0.0 dB` if `gain_db` is non-finite).
     pub fn new(gain_db: f32) -> Self {
-        let clamped = sanitize_param(gain_db, 0.0, -60.0, 18.0);
+        let clamped = PARAM_GAIN_DB.sanitize(gain_db);
         let mut smoother = OnePoleSmoother::new(db_to_linear(clamped), 5.0);
         smoother.prepare(DEFAULT_SAMPLE_RATE_F32);
         Self {
@@ -55,7 +56,7 @@ impl GainEffect {
     /// Updates the target gain in dB (smoothed sample-by-sample in [`Self::process`]).
     pub fn set_gain_db(&mut self, gain_db: f32) {
         if gain_db.is_finite() {
-            let clamped = gain_db.clamp(-60.0, 18.0);
+            let clamped = PARAM_GAIN_DB.clamp(gain_db);
             self.gain_db = clamped;
             self.smoother.set_target(db_to_linear(clamped));
         }

@@ -5,8 +5,8 @@ use std::fmt;
 
 use crate::error::{PwError, Result};
 use crate::model::{
-    GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwLink, PwNode, PwPort,
-    VirtualNodeKind, VirtualNodeSpec,
+    GraphSnapshot, LinkId, MONO_CHANNELS, MediaClass, NodeId, PortDirection, PortId, PwLink,
+    PwNode, PwPort, STEREO_CHANNELS, VirtualNodeKind, VirtualNodeSpec, validate_gain_db,
 };
 use crate::{AudioProcessor, PipeWireBackend};
 
@@ -198,16 +198,14 @@ impl MockPipeWire {
     }
 
     fn channel_labels(channels: u16) -> Vec<String> {
-        const MONO: &[&str] = &["MONO"];
-        const STEREO: &[&str] = &["FL", "FR"];
         const QUAD: &[&str] = &["FL", "FR", "RL", "RR"];
         const SURROUND_5_1: &[&str] = &["FL", "FR", "FC", "LFE", "RL", "RR"];
         const SURROUND_7_1: &[&str] = &["FL", "FR", "FC", "LFE", "RL", "RR", "SL", "SR"];
 
         match channels {
             0 => Vec::new(),
-            1 => MONO.iter().map(|&s| s.to_owned()).collect(),
-            2 => STEREO.iter().map(|&s| s.to_owned()).collect(),
+            1 => MONO_CHANNELS.iter().map(|&s| s.to_owned()).collect(),
+            2 => STEREO_CHANNELS.iter().map(|&s| s.to_owned()).collect(),
             4 => QUAD.iter().map(|&s| s.to_owned()).collect(),
             6 => SURROUND_5_1.iter().map(|&s| s.to_owned()).collect(),
             8 => SURROUND_7_1.iter().map(|&s| s.to_owned()).collect(),
@@ -245,17 +243,7 @@ impl PipeWireBackend for MockPipeWire {
     }
 
     fn create_virtual_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
-        if spec.node_name.trim().is_empty() {
-            return Err(PwError::InvalidSpec(
-                "node_name must not be empty".to_owned(),
-            ));
-        }
-        if spec.channels == 0 || spec.channels > 2 {
-            return Err(PwError::InvalidSpec(format!(
-                "unsupported channel count {}; expected 1 or 2",
-                spec.channels
-            )));
-        }
+        spec.validate()?;
         if self.graph.nodes.iter().any(|n| n.name == spec.node_name) {
             return Err(PwError::DuplicateVirtualNode(spec.node_name.clone()));
         }
@@ -295,41 +283,19 @@ impl PipeWireBackend for MockPipeWire {
     }
 
     fn destroy_virtual_node(&mut self, id: NodeId) -> Result<()> {
-        let Some(pos) = self.graph.nodes.iter().position(|n| n.id == id) else {
+        let Some(node) = self.graph.node(id) else {
             return Err(PwError::UnknownNode(id));
         };
-        if !self.graph.nodes.get(pos).is_some_and(|n| n.klang_managed) {
+        if !node.klang_managed {
             return Err(PwError::NotKlangManaged(id));
         }
-        self.graph.nodes.remove(pos);
+        self.graph.remove_node(id);
         self.processors.remove(&id);
-        self.graph.ports.retain(|p| p.node_id != id);
-        self.graph
-            .links
-            .retain(|l| l.output_node != id && l.input_node != id);
-        if self.graph.default_sink == Some(id) {
-            self.graph.default_sink = None;
-        }
-        if self.graph.default_source == Some(id) {
-            self.graph.default_source = None;
-        }
         Ok(())
     }
 
     fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>> {
-        if self.graph.node(output_node).is_none() {
-            return Err(PwError::UnknownNode(output_node));
-        }
-        if self.graph.node(input_node).is_none() {
-            return Err(PwError::UnknownNode(input_node));
-        }
-        let pairs = self.graph.match_port_pairs(output_node, input_node);
-        if pairs.is_empty() {
-            return Err(PwError::IncompatiblePorts {
-                output: output_node,
-                input: input_node,
-            });
-        }
+        let pairs = self.graph.validated_link_pairs(output_node, input_node)?;
         let mut created = Vec::with_capacity(pairs.len());
         for (output_port, input_port) in pairs {
             if let Some(existing) = self
@@ -420,15 +386,7 @@ impl PipeWireBackend for MockPipeWire {
     }
 
     fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()> {
-        let Some(node) = self.graph.node(node_id) else {
-            return Err(PwError::UnknownNode(node_id));
-        };
-        if !kind.matches_media_class(node.media_class) {
-            return Err(PwError::InvalidSpec(format!(
-                "node {node_id} with media class {:?} cannot be set as default {kind:?}",
-                node.media_class
-            )));
-        }
+        let _node = self.graph.validate_default_node(kind, node_id)?;
         match kind {
             VirtualNodeKind::Sink => self.graph.default_sink = Some(node_id),
             VirtualNodeKind::Source => self.graph.default_source = Some(node_id),
@@ -442,13 +400,11 @@ impl PipeWireBackend for MockPipeWire {
         gain_db: Option<f32>,
         muted: Option<bool>,
     ) -> Result<()> {
+        validate_gain_db(gain_db)?;
         let Some(node) = self.graph.nodes.iter_mut().find(|n| n.id == node_id) else {
             return Err(PwError::UnknownNode(node_id));
         };
         if let Some(db) = gain_db {
-            if !db.is_finite() {
-                return Err(PwError::InvalidSpec("gain_db must be finite".to_owned()));
-            }
             node.gain_db = db;
         }
         if let Some(m) = muted {

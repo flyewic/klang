@@ -25,13 +25,25 @@ use crate::{CONFIG_DIR_NAME, SYSTEM_CONFIG_DIR};
 ///
 /// Relative `XDG_CONFIG_HOME` values are ignored per the XDG Base Directory Specification.
 pub fn default_config_dir() -> PathBuf {
-    resolve_config_dir(
+    resolve_default_config_dir(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
     )
 }
 
-fn resolve_config_dir(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
+/// Resolves the Klang configuration root from an explicit CLI override, `$KLANG_CONFIG_DIR`,
+/// or [`default_config_dir`].
+pub fn resolve_config_dir(cli: Option<PathBuf>) -> PathBuf {
+    cli.filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("KLANG_CONFIG_DIR")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .unwrap_or_else(default_config_dir)
+}
+
+fn resolve_default_config_dir(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
     if let Some(xdg) = xdg_config_home
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -73,6 +85,18 @@ impl ConfigStore {
     /// as read-only fallback.
     pub fn default_location() -> Self {
         Self::with_fallback(default_config_dir(), SYSTEM_CONFIG_DIR)
+    }
+
+    /// Creates a [`ConfigStore`] from an explicit CLI override or `$KLANG_CONFIG_DIR` (without
+    /// system fallback), or [`Self::default_location`] when neither is set.
+    pub fn from_env_or_default(cli: Option<PathBuf>) -> Self {
+        cli.filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                std::env::var_os("KLANG_CONFIG_DIR")
+                    .map(PathBuf::from)
+                    .filter(|p| !p.as_os_str().is_empty())
+            })
+            .map_or_else(Self::default_location, Self::new)
     }
 
     /// Returns the primary root directory of this store.
@@ -587,21 +611,21 @@ mod tests {
     #[test]
     fn resolve_config_dir_ignores_relative_xdg_config_home() {
         assert_eq!(
-            resolve_config_dir(
+            resolve_default_config_dir(
                 Some(OsStr::new("/custom/xdg")),
                 Some(OsStr::new("/home/alice")),
             ),
             PathBuf::from("/custom/xdg/klang")
         );
         assert_eq!(
-            resolve_config_dir(
+            resolve_default_config_dir(
                 Some(OsStr::new("relative/xdg")),
                 Some(OsStr::new("/home/alice")),
             ),
             PathBuf::from("/home/alice/.config/klang")
         );
         assert_eq!(
-            resolve_config_dir(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
+            resolve_default_config_dir(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))),
             PathBuf::from("/home/alice/.config/klang")
         );
     }

@@ -10,7 +10,7 @@ mod skill;
 use anyhow::{Context as _, Result, bail};
 use clap::{CommandFactory as _, Parser as _};
 use klang_client::{ClientConfig, KlangClient};
-use klang_protocol::ClientSource;
+use klang_protocol::{ClientSource, resolve_control_socket_path};
 
 use crate::args::{SourceArg, parse_source_env};
 use crate::cli::{Cli, Command};
@@ -48,18 +48,8 @@ async fn main() -> Result<()> {
     };
 
     let source = resolve_source(cli.source)?;
-    let mut config = ClientConfig::new("klang-cli", source);
-    let socket = cli
-        .socket
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("KLANG_CONTROL_SOCKET")
-                .map(std::path::PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-        });
-    if let Some(socket) = socket {
-        config = config.with_socket_path(socket);
-    }
+    let config = ClientConfig::new("klang-cli", source)
+        .with_socket_path(resolve_control_socket_path(cli.socket));
     let client = KlangClient::connect(config)
         .await
         .context("connecting to klangd (is klangd running?)")?;

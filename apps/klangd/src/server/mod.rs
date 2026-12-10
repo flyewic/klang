@@ -482,7 +482,7 @@ async fn dispatch_builtin_request(
         return handle_dsp_plugins_list(req.id, Arc::clone(&ctx.dsp_host)).await;
     }
     if req.method == method::DSP_PLUGINS_PARAMS {
-        return handle_dsp_plugins_params(req.id, req.params, Arc::clone(&ctx.dsp_host)).await;
+        return handle_dsp_plugins_params(&req, Arc::clone(&ctx.dsp_host)).await;
     }
 
     let outcome = ctx.engine.handle_request(*client_source, req).await;
@@ -497,38 +497,12 @@ async fn handle_dsp_plugins_list(
     id: klang_protocol::RequestId,
     dsp_host: Arc<dyn ExternalPluginHost>,
 ) -> RpcResponse {
-    match tokio::task::spawn_blocking(move || dsp_host.discover()).await {
-        Ok(discovered) => {
-            let list: Vec<klang_protocol::DspPluginInfo> = discovered
-                .into_iter()
-                .map(|d| klang_protocol::DspPluginInfo {
-                    id: d.id,
-                    name: d.name,
-                    format: match d.format {
-                        klang_dsp::ExternalPluginFormat::Clap => {
-                            klang_protocol::DspPluginFormat::Clap
-                        }
-                        klang_dsp::ExternalPluginFormat::Lv2 => {
-                            klang_protocol::DspPluginFormat::Lv2
-                        }
-                    },
-                    bundle_path: d.bundle_path.display().to_string(),
-                    vendor: d.vendor,
-                    version: d.version,
-                })
-                .collect();
-            match serde_json::to_value(list) {
-                Ok(val) => RpcResponse {
-                    jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
-                    id: Some(id),
-                    outcome: RpcOutcome::Result(val),
-                },
-                Err(err) => RpcResponse::err(
-                    Some(id),
-                    RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
-                ),
-            }
-        }
+    match tokio::task::spawn_blocking(move || {
+        klang_engine::list_external_dsp_plugins(dsp_host.as_ref())
+    })
+    .await
+    {
+        Ok(list) => RpcResponse::from_serializable(id, &list),
         Err(err) => RpcResponse::err(
             Some(id),
             RpcError::new(
@@ -540,62 +514,21 @@ async fn handle_dsp_plugins_list(
 }
 
 async fn handle_dsp_plugins_params(
-    id: klang_protocol::RequestId,
-    params: Option<Value>,
+    req: &RpcRequest,
     dsp_host: Arc<dyn ExternalPluginHost>,
 ) -> RpcResponse {
-    let req: klang_protocol::DspPluginParamsRequest = match params
-        .ok_or_else(|| "missing params".to_owned())
-        .and_then(|v| serde_json::from_value(v).map_err(|err| err.to_string()))
+    let parsed: klang_protocol::DspPluginParamsRequest = match req.parse_params() {
+        Ok(parsed) => parsed,
+        Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
+    };
+    let id = req.id.clone();
+    match tokio::task::spawn_blocking(move || {
+        klang_engine::inspect_external_dsp_plugin_params(dsp_host.as_ref(), &parsed)
+    })
+    .await
     {
-        Ok(req) => req,
-        Err(msg) => {
-            return RpcResponse::err(Some(id), RpcError::new(RpcErrorCode::INVALID_PARAMS, msg));
-        }
-    };
-    let fmt = match req.format {
-        klang_protocol::DspPluginFormat::Clap => klang_dsp::ExternalPluginFormat::Clap,
-        klang_protocol::DspPluginFormat::Lv2 => klang_dsp::ExternalPluginFormat::Lv2,
-    };
-    match tokio::task::spawn_blocking(move || dsp_host.inspect_params(fmt, &req.plugin_id)).await {
-        Ok(Ok(discovered)) => {
-            let list: Vec<klang_protocol::DspPluginParamInfo> = discovered
-                .into_iter()
-                .map(|d| klang_protocol::DspPluginParamInfo {
-                    id: d.id,
-                    name: d.name,
-                    min: d.min,
-                    max: d.max,
-                    default: d.default,
-                    current: d.current,
-                    is_toggle: d.is_toggle,
-                    is_stepped: d.is_stepped,
-                    unit: d.unit,
-                })
-                .collect();
-            match serde_json::to_value(list) {
-                Ok(val) => RpcResponse {
-                    jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
-                    id: Some(id),
-                    outcome: RpcOutcome::Result(val),
-                },
-                Err(err) => RpcResponse::err(
-                    Some(id),
-                    RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
-                ),
-            }
-        }
-        Ok(Err(err)) => {
-            let code = match err {
-                klang_dsp::ExternalPluginError::NotFound(_) => RpcErrorCode::NOT_FOUND,
-                klang_dsp::ExternalPluginError::InvalidId(_) => RpcErrorCode::INVALID_PARAMS,
-                klang_dsp::ExternalPluginError::LoadFailed(_)
-                | klang_dsp::ExternalPluginError::HostUnavailable(_) => {
-                    RpcErrorCode::INTERNAL_ERROR
-                }
-            };
-            RpcResponse::err(Some(id), RpcError::new(code, err.to_string()))
-        }
+        Ok(Ok(list)) => RpcResponse::from_serializable(id, &list),
+        Ok(Err(err)) => RpcResponse::err(Some(id), err),
         Err(err) => RpcResponse::err(
             Some(id),
             RpcError::new(
@@ -617,15 +550,9 @@ fn handle_subscription(
     subscribed: &mut HashSet<EventTopic>,
     op: SubscriptionOp,
 ) -> RpcResponse {
-    let params = req.params.clone().unwrap_or(Value::Null);
-    let parsed: SubscribeParams = match serde_json::from_value(params) {
+    let parsed: SubscribeParams = match req.parse_params() {
         Ok(p) => p,
-        Err(err) => {
-            return RpcResponse::err(
-                Some(req.id.clone()),
-                RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()),
-            );
-        }
+        Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
     };
     for topic in parsed.topics {
         match op {

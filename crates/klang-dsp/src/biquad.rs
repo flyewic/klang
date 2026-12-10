@@ -70,7 +70,7 @@ impl BiquadCoeffs {
         {
             return Self::IDENTITY;
         }
-        let sr = sample_rate_hz.max(8_000.0);
+        let sr = crate::sanitize_sample_rate(sample_rate_hz);
         let nyquist = sr * 0.49;
         let f0 = freq_hz.clamp(10.0, nyquist);
         let q = q.clamp(0.05, 30.0);
@@ -168,7 +168,7 @@ impl BiquadCoeffs {
 
     /// Evaluates the filter's magnitude response in dB at `freq_hz`.
     pub fn magnitude_db(&self, freq_hz: f32, sample_rate_hz: f32) -> f32 {
-        let sr = sample_rate_hz.max(8_000.0);
+        let sr = crate::sanitize_sample_rate(sample_rate_hz);
         let w = 2.0 * PI * freq_hz.clamp(1.0, sr * 0.499) / sr;
         let (sin_w, cos_w) = w.sin_cos();
         let cos_double = 2.0 * cos_w * cos_w - 1.0;

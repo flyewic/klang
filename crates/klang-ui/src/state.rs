@@ -521,6 +521,7 @@ pub struct UiState {
     pub patchbay: PatchbayState,
     /// Optional status/error toast banner.
     pub toast: Option<String>,
+    toast_seq: u64,
     /// Queued outbound commands awaiting dispatch to `klangd`.
     pub pending_commands: Vec<UiCommand>,
     /// Channel whose name is being edited inline, if any.
@@ -543,8 +544,6 @@ pub struct RenameDraft {
     pub id: String,
     /// Text currently in the name field.
     pub draft: String,
-    /// Whether the name field has held focus, so losing it later commits the edit.
-    pub had_focus: bool,
 }
 
 impl Default for UiState {
@@ -582,6 +581,7 @@ impl Default for UiState {
             selected_eq_band: 0,
             patchbay: PatchbayState::default(),
             toast: None,
+            toast_seq: 0,
             pending_commands: Vec::new(),
             renaming: None,
             midi: MidiState::default(),
@@ -642,7 +642,7 @@ impl UiState {
         self.themes = catalog;
         if !self.set_theme(&id) {
             self.theme = self.themes.default_theme();
-            self.toast = Some(format!(
+            self.set_toast(format!(
                 "Theme {id:?} is no longer available; using {}.",
                 self.theme.name
             ));
@@ -659,12 +659,31 @@ impl UiState {
         if !self.set_theme(id) {
             self.theme = self.themes.default_theme();
             if id != DEFAULT_THEME_ID {
-                self.toast = Some(format!(
+                self.set_toast(format!(
                     "Theme {id:?} could not be loaded; using {}. See Settings → Appearance.",
                     self.theme.name
                 ));
             }
         }
+    }
+
+    /// Sets the active status/error toast banner and bumps its revision so re-emitting
+    /// the same message re-opens a toast the user dismissed.
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(msg.into());
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+    }
+
+    /// Clears the active status/error toast banner, if any.
+    pub fn clear_toast(&mut self) {
+        if self.toast.take().is_some() {
+            self.toast_seq = self.toast_seq.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic counter bumped on every [`Self::set_toast`] or [`Self::clear_toast`] change.
+    pub(crate) const fn toast_seq(&self) -> u64 {
+        self.toast_seq
     }
 
     #[expect(
@@ -841,10 +860,8 @@ impl UiState {
         if let Some(device) = self.fx_device.clone() {
             if let Some(node) = self.nodes.iter().find(|n| n.name == device) {
                 let (node_id, chain_len) = (node.id, node.dsp_chain.len());
-                if self.dsp_drawer_open && self.fft_node_id != Some(node_id) {
-                    self.fft_node_id = Some(node_id);
-                    self.fft_bins.clear();
-                    self.push_command(UiCommand::InspectFft(Some(node_id)));
+                if self.dsp_drawer_open {
+                    self.sync_fft_subscription(Some(node_id));
                 }
                 if self.selected_dsp_slot >= chain_len {
                     self.selected_dsp_slot = chain_len.saturating_sub(1);
@@ -855,11 +872,9 @@ impl UiState {
             }
         } else if let Some(selected_id) = self.selected_virtual_id.clone() {
             if let Some(node) = self.virtual_nodes.iter().find(|n| n.id == selected_id) {
-                let chain_len = node.dsp_chain.len();
-                if self.dsp_drawer_open && self.fft_node_id != node.node_id {
-                    self.fft_node_id = node.node_id;
-                    self.fft_bins.clear();
-                    self.push_command(UiCommand::InspectFft(node.node_id));
+                let (node_id, chain_len) = (node.node_id, node.dsp_chain.len());
+                if self.dsp_drawer_open {
+                    self.sync_fft_subscription(node_id);
                 }
                 if self.selected_dsp_slot >= chain_len {
                     self.selected_dsp_slot = chain_len.saturating_sub(1);
@@ -885,7 +900,6 @@ impl UiState {
         self.renaming = Some(RenameDraft {
             id: virtual_id.to_owned(),
             draft,
-            had_focus: false,
         });
     }
 
@@ -938,7 +952,7 @@ impl UiState {
             }
             Err(err) => {
                 if self.plugins.scan.ready().is_some() {
-                    self.toast = Some(format!("Plugin rescan failed: {err}"));
+                    self.set_toast(format!("Plugin rescan failed: {err}"));
                 } else {
                     self.plugins.scan = Fetch::Failed(err);
                 }
@@ -1069,7 +1083,6 @@ impl UiState {
         self.midi_renaming = Some(RenameDraft {
             id: binding_id.to_owned(),
             draft,
-            had_focus: false,
         });
     }
 
@@ -1100,20 +1113,67 @@ impl UiState {
             || self.transfer.create_draft.is_some()
     }
 
+    /// Updates the active FFT subscription target when it changes, clearing stale bins.
+    fn sync_fft_subscription(&mut self, node_id: Option<NodeId>) {
+        if self.fft_node_id != node_id {
+            self.fft_node_id = node_id;
+            self.fft_bins.clear();
+            self.push_command(UiCommand::InspectFft(node_id));
+        }
+    }
+
     /// Closes the effects drawer, keeps the strip selected, and stops any FFT subscription.
     pub fn close_dsp_drawer(&mut self) {
         self.dsp_drawer_open = false;
         self.fft_bins.clear();
-        if self.fft_node_id.is_some() {
-            self.fft_node_id = None;
-            self.push_command(UiCommand::InspectFft(None));
-        }
+        self.sync_fft_subscription(None);
     }
 
     /// Returns the currently selected [`VirtualNodeInfo`], if any.
     pub fn selected_virtual(&self) -> Option<&VirtualNodeInfo> {
         let id = self.selected_virtual_id.as_deref()?;
         self.virtual_nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Display name of a target ID (virtual channel or hardware device), falling back to `target`.
+    pub(crate) fn target_label<'a>(&'a self, target: &'a str) -> &'a str {
+        if let Some(v) = self.virtual_nodes.iter().find(|v| v.id == target) {
+            return &v.label;
+        }
+        if let Some(n) = self.nodes.iter().find(|n| n.name == target) {
+            return &n.label;
+        }
+        target
+    }
+
+    /// The effect chain behind a `dsp.*` target: a virtual node ID or a device `node.name`.
+    pub(crate) fn chain_slots(&self, target: &str) -> Option<&[DspSlot]> {
+        if let Some(v) = self.virtual_nodes.iter().find(|v| v.id == target) {
+            return Some(&v.dsp_chain);
+        }
+        self.nodes
+            .iter()
+            .find(|n| n.name == target)
+            .map(|n| n.dsp_chain.as_slice())
+    }
+
+    /// Channels and hardware devices as `(target_id, display_label)` select options.
+    pub(crate) fn channel_and_device_options(&self) -> Vec<(String, String)> {
+        self.virtual_nodes
+            .iter()
+            .map(|v| (v.id.clone(), v.label.clone()))
+            .chain(
+                self.hardware_outputs()
+                    .into_iter()
+                    .chain(self.hardware_inputs())
+                    .map(|d| {
+                        (
+                            d.node.name.clone(),
+                            format!("{} · {}", d.short, d.node.label),
+                        )
+                    }),
+            )
+            .collect()
     }
 
     /// The effect chain behind a `dsp.*` target: a virtual node ID or a device `node.name`.
@@ -1173,11 +1233,7 @@ impl UiState {
         self.fx_device = Some(device.to_owned());
         self.dsp_drawer_open = true;
         let node_id = self.nodes.iter().find(|n| n.name == device).map(|n| n.id);
-        if self.fft_node_id != node_id {
-            self.fft_node_id = node_id;
-            self.fft_bins.clear();
-            self.push_command(UiCommand::InspectFft(node_id));
-        }
+        self.sync_fft_subscription(node_id);
     }
 
     /// Selects a strip without opening the effects drawer.
@@ -1212,11 +1268,7 @@ impl UiState {
             .iter()
             .find(|n| n.id == virtual_id)
             .and_then(|n| n.node_id);
-        if self.fft_node_id != node_id {
-            self.fft_node_id = node_id;
-            self.fft_bins.clear();
-            self.push_command(UiCommand::InspectFft(node_id));
-        }
+        self.sync_fft_subscription(node_id);
     }
 
     /// Hardware playback devices (not Klang-managed) with `A1`, `A2`, ... labels.
@@ -2348,5 +2400,28 @@ mod tests {
         assert_eq!(state.selected_dsp_slot, 0);
         assert!(state.dsp_drawer_open);
         assert_eq!(state.fft_node_id, Some(NodeId(101)));
+    }
+
+    #[test]
+    fn toast_seq_bumps_on_repeated_message_and_clear() {
+        let mut state = UiState::default();
+        assert_eq!(state.toast_seq(), 0);
+        state.clear_toast();
+        assert_eq!(state.toast_seq(), 0);
+
+        state.set_toast("Disconnected");
+        assert_eq!(state.toast.as_deref(), Some("Disconnected"));
+        assert_eq!(state.toast_seq(), 1);
+
+        // Re-emitting the same message still bumps toast_seq so a dismissed toast re-opens.
+        state.set_toast("Disconnected");
+        assert_eq!(state.toast_seq(), 2);
+
+        state.clear_toast();
+        assert_eq!(state.toast, None);
+        assert_eq!(state.toast_seq(), 3);
+
+        state.clear_toast();
+        assert_eq!(state.toast_seq(), 3);
     }
 }

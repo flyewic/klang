@@ -11,11 +11,14 @@ use klang_dsp::{BiquadCoeffs, BiquadKind};
 use std::collections::BTreeMap;
 
 use klang_protocol::{
-    Decibels, DspEffectParams, DspPluginInfo, DspPluginParamInfo, DspSlot, EqBand, EqFilterKind,
+    Decibels, DspEffectParams, DspPluginParamInfo, DspSlot, EqBand, EqFilterKind,
 };
 
 use crate::mixer::MixerAction;
-use crate::plugins::{format_chip, format_param_value};
+use crate::plugins::{
+    ParamFetchOutcome, ParamStatusPadding, format_chip, format_param_value, group_by_vendor,
+    render_param_fetch_status,
+};
 use crate::state::{Fetch, FxTarget, PluginKey, UiCommand, UiState, format_label};
 use crate::transfer::{ChainEdit, TransferCommand, autoeq_file_name};
 use crate::widgets::{PillTone, idx_f32, pill, round_tenth};
@@ -503,15 +506,7 @@ pub(crate) fn add_effect_items(
         };
         ui.menu_item(note).disabled(true);
     } else {
-        let mut vendors: BTreeMap<String, Vec<&DspPluginInfo>> = BTreeMap::new();
-        for p in plugins {
-            let vendor = p.vendor.as_deref().filter(|v| !v.trim().is_empty());
-            vendors
-                .entry(vendor.unwrap_or("Other").to_owned())
-                .or_default()
-                .push(p);
-        }
-        for (vendor, list) in &vendors {
+        for (vendor, list) in &group_by_vendor(plugins) {
             ui.submenu(vendor).children(|ui| {
                 for p in list {
                     let label = format!("{}  ·  {}", p.name, format_label(p.format));
@@ -1460,10 +1455,10 @@ fn render_external_editor(
                     ui,
                 );
                 if info.is_none() && state.plugins.scan.ready().is_some() {
-                    render_missing_plugin_banner(plugin_id, theme, ui);
+                    render_missing_plugin_banner(plugin_id, ui);
                 }
-                match fetch {
-                    Some(Fetch::Ready(list)) if !list.is_empty() => {
+                match render_param_fetch_status(fetch, theme, ParamStatusPadding::None, ui) {
+                    ParamFetchOutcome::Ready(list) => {
                         ui.scroll().w_fill().h_fill().children(|ui| {
                             ui.flow().w_fill().gap(14).pb(4).children(|ui| {
                                 for p in list {
@@ -1480,36 +1475,12 @@ fn render_external_editor(
                             });
                         });
                     }
-                    Some(Fetch::Ready(_)) => {
-                        ui.text("This plugin exposes no automatable parameters.")
-                            .text_size(11)
-                            .text_color(theme.muted_foreground);
+                    ParamFetchOutcome::Retry => {
+                        actions.push(MixerAction::Command(UiCommand::FetchPluginParams(
+                            key.clone(),
+                        )));
                     }
-                    Some(Fetch::Failed(err)) => {
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
-                            ui.icon(IconName::Warning)
-                                .size(12)
-                                .text_color(theme.warning);
-                            ui.text(format!("Could not read parameters: {err}"))
-                                .text_size(11)
-                                .truncate()
-                                .text_color(theme.foreground);
-                            ui.spacer();
-                            if ui.button("Retry").small().ghost().clicked() {
-                                actions.push(MixerAction::Command(UiCommand::FetchPluginParams(
-                                    key.clone(),
-                                )));
-                            }
-                        });
-                    }
-                    None | Some(Fetch::Idle | Fetch::Loading) => {
-                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            ui.spinner().size(12);
-                            ui.text("Reading parameters…")
-                                .text_size(11)
-                                .text_color(theme.muted_foreground);
-                        });
-                    }
+                    ParamFetchOutcome::Handled => {}
                 }
             });
         },
@@ -1533,18 +1504,11 @@ fn external_changed_count(
     }
 }
 
-fn render_missing_plugin_banner(plugin_id: &str, theme: &Theme, ui: &mut Ui<'_>) {
-    ui.row().w_fill().items_center().gap(6).children(|ui| {
-        ui.icon(IconName::Warning)
-            .size(12)
-            .text_color(theme.warning);
-        ui.text(format!(
-            "{plugin_id} is not installed here; klangd passes audio through this slot."
-        ))
-        .text_size(11)
-        .truncate()
-        .text_color(theme.warning);
-    });
+fn render_missing_plugin_banner(plugin_id: &str, ui: &mut Ui<'_>) {
+    ui.alert(format!(
+        "{plugin_id} is not installed here; klangd passes audio through this slot."
+    ))
+    .warning();
 }
 
 #[expect(

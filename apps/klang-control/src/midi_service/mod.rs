@@ -20,9 +20,7 @@ use klang_protocol::{
     RpcResponse, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetPanParams, StartMidiLearnParams, ToggleTargetParams, UndoRedoParams,
 };
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
@@ -30,7 +28,7 @@ use self::router::{
     MidiDispatch, MidiRouter, available_presets, build_preset, validate_action, validate_binding,
 };
 use self::transport::{
-    MidiTransportCommand, MidiTransportEvent, MidiTransportHandle, RawMidiPort,
+    MidiTransportCommand, MidiTransportEvent, MidiTransportHandle, PortFilter, RawMidiPort,
     spawn_alsa_transport,
 };
 
@@ -91,13 +89,15 @@ async fn run_midi_service_inner(
 
     let enabled_ports = initial_cfg.enabled_ports.clone();
     let (transport, discovered_ports, available) = match mode {
-        MidiBackendMode::Live => match spawn_alsa_transport(enabled_ports.clone(), transport_tx) {
-            Ok((handle, ports)) => (Some(handle), ports, true),
-            Err(reason) => {
-                warn!(reason = %reason, "ALSA MIDI unavailable; MIDI service running in unavailable mode");
-                (None, Vec::new(), false)
+        MidiBackendMode::Live => {
+            match spawn_alsa_transport(PortFilter::Enabled(enabled_ports.clone()), transport_tx) {
+                Ok((handle, ports)) => (Some(handle), ports, true),
+                Err(reason) => {
+                    warn!(reason = %reason, "ALSA MIDI unavailable; MIDI service running in unavailable mode");
+                    (None, Vec::new(), false)
+                }
             }
-        },
+        }
     };
 
     let mut state = MidiServiceState {
@@ -524,19 +524,21 @@ impl MidiServiceState {
         reason = "single dispatch table for all 9 midi.* RPC methods"
     )]
     async fn handle_rpc(&mut self, req: RpcRequest, client: &KlangClient) -> (RpcResponse, bool) {
-        let id = req.id;
         match req.method.as_str() {
-            method::MIDI_STATE => (ok_resp(id, &self.snapshot()), false),
+            method::MIDI_STATE => (
+                RpcResponse::from_serializable(req.id, &self.snapshot()),
+                false,
+            ),
 
             method::MIDI_SET_PORT_ENABLED => {
-                let params: SetMidiPortParams = match parse_params(req.params) {
+                let params: SetMidiPortParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 if params.port_id.trim().is_empty() {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(
                                 RpcErrorCode::INVALID_PARAMS,
                                 "port_id must not be empty",
@@ -569,20 +571,23 @@ impl MidiServiceState {
                     self.enabled_ports = prev;
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err),
                         ),
                         false,
                     );
                 }
                 self.sync_transport_ports();
-                (ok_resp(id, &self.snapshot()), true)
+                (
+                    RpcResponse::from_serializable(req.id, &self.snapshot()),
+                    true,
+                )
             }
 
             method::MIDI_ADD_BINDING => {
-                let params: AddMidiBindingParams = match parse_params(req.params) {
+                let params: AddMidiBindingParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 let binding = MidiBinding {
                     id: self.router.next_binding_id(),
@@ -595,7 +600,7 @@ impl MidiServiceState {
                 if let Err(err) = validate_binding(&binding) {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INVALID_PARAMS, err),
                         ),
                         false,
@@ -606,24 +611,24 @@ impl MidiServiceState {
                     let _ = self.router.remove_binding(&added.id);
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err),
                         ),
                         false,
                     );
                 }
-                (ok_resp(id, &added), true)
+                (RpcResponse::from_serializable(req.id, &added), true)
             }
 
             method::MIDI_UPDATE_BINDING => {
-                let binding: MidiBinding = match parse_params(req.params) {
+                let binding: MidiBinding = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 if let Err(err) = validate_binding(&binding) {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INVALID_PARAMS, err),
                         ),
                         false,
@@ -638,7 +643,7 @@ impl MidiServiceState {
                 let Some(updated) = self.router.update_binding(binding) else {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::NOT_FOUND, "unknown MIDI binding id"),
                         ),
                         false,
@@ -650,25 +655,25 @@ impl MidiServiceState {
                     }
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err),
                         ),
                         false,
                     );
                 }
-                (ok_resp(id, &updated), true)
+                (RpcResponse::from_serializable(req.id, &updated), true)
             }
 
             method::MIDI_REMOVE_BINDING => {
-                let params: MidiBindingIdParams = match parse_params(req.params) {
+                let params: MidiBindingIdParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 let prev = self.router.bindings().to_vec();
                 if !self.router.remove_binding(&params.id) {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(
                                 RpcErrorCode::NOT_FOUND,
                                 format!("unknown MIDI binding id {:?}", params.id),
@@ -681,26 +686,26 @@ impl MidiServiceState {
                     self.router.replace_bindings(prev);
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err),
                         ),
                         false,
                     );
                 }
-                (ok_resp(id, &json!({ "ok": true })), true)
+                (RpcResponse::ok_value(req.id, json!({ "ok": true })), true)
             }
 
             method::MIDI_LEARN_START => {
-                let params: StartMidiLearnParams = match parse_params(req.params) {
+                let params: StartMidiLearnParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 if let Some(ref action) = params.action
                     && let Err(err) = validate_action(action)
                 {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INVALID_PARAMS, err),
                         ),
                         false,
@@ -709,31 +714,37 @@ impl MidiServiceState {
                 if let Err(err) = self.router.start_learn(params.binding_id, params.action) {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INVALID_PARAMS, err),
                         ),
                         false,
                     );
                 }
-                (ok_resp(id, &self.snapshot()), true)
+                (
+                    RpcResponse::from_serializable(req.id, &self.snapshot()),
+                    true,
+                )
             }
 
             method::MIDI_LEARN_CANCEL => {
                 self.router.cancel_learn();
-                (ok_resp(id, &self.snapshot()), true)
+                (
+                    RpcResponse::from_serializable(req.id, &self.snapshot()),
+                    true,
+                )
             }
 
             method::MIDI_SET_CONFIG => {
-                let params: SetMidiConfigParams = match parse_params(req.params) {
+                let params: SetMidiConfigParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 let prev_deadband = self.router.idle_deadband();
                 if let Some(deadband) = params.idle_deadband {
                     if deadband > MAX_MIDI_IDLE_DEADBAND {
                         return (
                             RpcResponse::err(
-                                Some(id),
+                                Some(req.id),
                                 RpcError::new(
                                     RpcErrorCode::INVALID_PARAMS,
                                     format!(
@@ -750,19 +761,22 @@ impl MidiServiceState {
                     self.router.set_idle_deadband(prev_deadband);
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err),
                         ),
                         false,
                     );
                 }
-                (ok_resp(id, &self.snapshot()), true)
+                (
+                    RpcResponse::from_serializable(req.id, &self.snapshot()),
+                    true,
+                )
             }
 
             method::MIDI_LOAD_PRESET => {
-                let params: LoadMidiPresetParams = match parse_params(req.params) {
+                let params: LoadMidiPresetParams = match req.parse_params() {
                     Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
+                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
                 };
                 let virtual_channels: Vec<(String, String)> = client
                     .list_virtual()
@@ -774,7 +788,7 @@ impl MidiServiceState {
                 let Some(bindings) = build_preset(&params.preset, &virtual_channels) else {
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(
                                 RpcErrorCode::NOT_FOUND,
                                 format!("unknown MIDI preset {:?}", params.preset),
@@ -789,18 +803,21 @@ impl MidiServiceState {
                     self.router.replace_bindings(prev);
                     return (
                         RpcResponse::err(
-                            Some(id),
+                            Some(req.id),
                             RpcError::new(RpcErrorCode::INTERNAL_ERROR, err),
                         ),
                         false,
                     );
                 }
-                (ok_resp(id, &self.snapshot()), true)
+                (
+                    RpcResponse::from_serializable(req.id, &self.snapshot()),
+                    true,
+                )
             }
 
             other => (
                 RpcResponse::err(
-                    Some(id),
+                    Some(req.id),
                     RpcError::new(
                         RpcErrorCode::METHOD_NOT_FOUND,
                         format!("unknown method: {other}"),
@@ -809,28 +826,5 @@ impl MidiServiceState {
                 false,
             ),
         }
-    }
-}
-
-fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
-    let value = params.unwrap_or_else(|| json!({}));
-    serde_json::from_value(value).map_err(|err| {
-        RpcError::new(
-            RpcErrorCode::INVALID_PARAMS,
-            format!("invalid params: {err}"),
-        )
-    })
-}
-
-fn ok_resp<T: Serialize>(id: klang_protocol::RequestId, value: &T) -> RpcResponse {
-    match RpcResponse::ok(id.clone(), value) {
-        Ok(resp) => resp,
-        Err(err) => RpcResponse::err(
-            Some(id),
-            RpcError::new(
-                RpcErrorCode::INTERNAL_ERROR,
-                format!("encoding response: {err}"),
-            ),
-        ),
     }
 }

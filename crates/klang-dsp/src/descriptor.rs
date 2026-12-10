@@ -52,6 +52,21 @@ pub struct ParameterDescriptor {
     pub unit: ParameterUnit,
 }
 
+impl ParameterDescriptor {
+    /// Clamps a finite parameter `value` to `[self.min, self.max]`.
+    #[inline]
+    pub const fn clamp(&self, value: f32) -> f32 {
+        value.clamp(self.min, self.max)
+    }
+
+    /// Clamps a finite parameter `value` to `[self.min, self.max]`, falling back to
+    /// `self.default` if `value` is non-finite.
+    #[inline]
+    pub fn sanitize(&self, value: f32) -> f32 {
+        crate::sanitize_param(value, self.default, self.min, self.max)
+    }
+}
+
 /// Static descriptor identifying an [`crate::AudioEffect`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EffectDescriptor {
@@ -63,4 +78,27 @@ pub struct EffectDescriptor {
     pub category: EffectCategory,
     /// Ordered list of controllable parameters.
     pub parameters: &'static [ParameterDescriptor],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_descriptor_clamp_and_sanitize() {
+        const PARAM: ParameterDescriptor = ParameterDescriptor {
+            id: "gain_db",
+            name: "Gain",
+            min: -60.0,
+            max: 18.0,
+            default: 0.0,
+            unit: ParameterUnit::Decibels,
+        };
+        assert_eq!(PARAM.clamp(-100.0), -60.0);
+        assert_eq!(PARAM.clamp(30.0), 18.0);
+        assert_eq!(PARAM.clamp(3.0), 3.0);
+        assert_eq!(PARAM.sanitize(f32::NAN), 0.0);
+        assert_eq!(PARAM.sanitize(f32::INFINITY), 0.0);
+        assert_eq!(PARAM.sanitize(50.0), 18.0);
+    }
 }

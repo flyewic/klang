@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{ProtocolError, Result, RpcError};
+use crate::error::{ProtocolError, Result, RpcError, RpcErrorCode};
 
 /// JSON-RPC protocol version tag (`"2.0"`).
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -90,6 +90,34 @@ impl RpcRequest {
         }
     }
 
+    /// Builds a JSON-RPC 2.0 request with an optional pre-serialized JSON `params` value.
+    pub fn with_params(
+        id: impl Into<RequestId>,
+        method: impl Into<String>,
+        params: Option<Value>,
+    ) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// Deserializes `self.params` (defaulting an omitted field to `{}`) into `T`, mapping any
+    /// serde failure to [`RpcErrorCode::INVALID_PARAMS`].
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] with [`RpcErrorCode::INVALID_PARAMS`] if deserialization fails.
+    pub fn parse_params<T: DeserializeOwned>(&self) -> std::result::Result<T, RpcError> {
+        let raw = self
+            .params
+            .clone()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        serde_json::from_value(raw)
+            .map_err(|err| RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()))
+    }
+
     /// Validates that the `jsonrpc` version field equals `"2.0"`.
     ///
     /// # Errors
@@ -140,13 +168,31 @@ impl RpcResponse {
         })
     }
 
-    /// Builds a successful void JSON-RPC 2.0 response (`"result": null`).
-    pub fn ok_null(id: impl Into<RequestId>) -> Self {
+    /// Builds a successful JSON-RPC 2.0 response from a pre-serialized JSON [`Value`].
+    pub fn ok_value(id: impl Into<RequestId>, result: Value) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
             id: Some(id.into()),
-            outcome: RpcOutcome::Result(Value::Null),
+            outcome: RpcOutcome::Result(result),
         }
+    }
+
+    /// Serializes `result` into a successful JSON-RPC 2.0 response, falling back to an
+    /// [`RpcErrorCode::INTERNAL_ERROR`] error response if serialization fails.
+    pub fn from_serializable<R: Serialize>(id: impl Into<RequestId>, result: &R) -> Self {
+        let id = id.into();
+        match serde_json::to_value(result) {
+            Ok(val) => Self::ok_value(id, val),
+            Err(err) => Self::err(
+                Some(id),
+                RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()),
+            ),
+        }
+    }
+
+    /// Builds a successful void JSON-RPC 2.0 response (`"result": null`).
+    pub fn ok_null(id: impl Into<RequestId>) -> Self {
+        Self::ok_value(id, Value::Null)
     }
 
     /// Builds an error JSON-RPC 2.0 response.

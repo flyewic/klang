@@ -116,6 +116,24 @@ pub struct MeterRecord {
     pub gr_db: f32,
 }
 
+/// Parsed and validated 12-byte binary telemetry frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetryHeader {
+    /// Monotonic frame sequence number.
+    pub seq: u32,
+    /// Number of [`MeterRecord`] entries following the header.
+    pub node_count: u16,
+    /// Number of `f32` FFT magnitude bins following the meter records.
+    pub fft_bins: u16,
+}
+
+impl TelemetryHeader {
+    /// Returns the exact payload length in bytes (meter records + FFT bins).
+    pub fn payload_bytes(self) -> usize {
+        usize::from(self.node_count) * METER_RECORD_BYTES + usize::from(self.fft_bins) * 4
+    }
+}
+
 /// One binary telemetry frame streamed from `klangd` over `telemetry.sock`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TelemetryFrame {
@@ -200,10 +218,8 @@ pub fn decode_telemetry_frame(bytes: &[u8]) -> Result<TelemetryFrame> {
             actual: bytes.len(),
         })?;
 
-    let (seq, node_count, fft_bins) = parse_header(header)?;
-    let expected = TELEMETRY_HEADER_BYTES
-        + usize::from(node_count) * METER_RECORD_BYTES
-        + usize::from(fft_bins) * 4;
+    let header = parse_telemetry_header(header)?;
+    let expected = TELEMETRY_HEADER_BYTES + header.payload_bytes();
     if bytes.len() < expected {
         return Err(ProtocolError::TruncatedTelemetryFrame {
             expected,
@@ -217,7 +233,7 @@ pub fn decode_telemetry_frame(bytes: &[u8]) -> Result<TelemetryFrame> {
             actual: bytes.len(),
         },
     )?;
-    parse_payload(seq, node_count, fft_bins, payload)
+    decode_telemetry_payload(header, payload)
 }
 
 /// Writes one binary [`TelemetryFrame`] to `writer` and flushes.
@@ -238,8 +254,8 @@ pub fn write_telemetry_frame<W: Write>(writer: &mut W, frame: &TelemetryFrame) -
 /// Returns [`ProtocolError::UnexpectedEof`] on clean EOF before the header, or
 /// [`ProtocolError`] on malformed headers, truncation, or I/O failure.
 pub fn read_telemetry_frame<R: Read>(reader: &mut R) -> Result<TelemetryFrame> {
-    let mut header = [0_u8; TELEMETRY_HEADER_BYTES];
-    let header_read = read_up_to(reader, &mut header)?;
+    let mut header_bytes = [0_u8; TELEMETRY_HEADER_BYTES];
+    let header_read = read_up_to(reader, &mut header_bytes)?;
     if header_read == 0 {
         return Err(ProtocolError::UnexpectedEof);
     }
@@ -250,8 +266,8 @@ pub fn read_telemetry_frame<R: Read>(reader: &mut R) -> Result<TelemetryFrame> {
         });
     }
 
-    let (seq, node_count, fft_bins) = parse_header(header)?;
-    let payload_bytes = usize::from(node_count) * METER_RECORD_BYTES + usize::from(fft_bins) * 4;
+    let header = parse_telemetry_header(header_bytes)?;
+    let payload_bytes = header.payload_bytes();
     let mut payload = vec![0_u8; payload_bytes];
     let payload_read = read_up_to(reader, &mut payload)?;
     if payload_read < payload_bytes {
@@ -260,7 +276,7 @@ pub fn read_telemetry_frame<R: Read>(reader: &mut R) -> Result<TelemetryFrame> {
             actual: TELEMETRY_HEADER_BYTES + payload_read,
         });
     }
-    parse_payload(seq, node_count, fft_bins, &payload)
+    decode_telemetry_payload(header, &payload)
 }
 
 fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
@@ -279,7 +295,13 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
     Ok(total)
 }
 
-fn parse_header(header: [u8; TELEMETRY_HEADER_BYTES]) -> Result<(u32, u16, u16)> {
+/// Parses and validates a 12-byte binary telemetry frame header.
+///
+/// # Errors
+/// Returns [`ProtocolError::InvalidTelemetryMagic`],
+/// [`ProtocolError::UnsupportedTelemetryVersion`], or [`ProtocolError::InvalidValue`] if the
+/// header fails validation.
+pub fn parse_telemetry_header(header: [u8; TELEMETRY_HEADER_BYTES]) -> Result<TelemetryHeader> {
     let magic = u16::from_le_bytes([header[0], header[1]]);
     if magic != TELEMETRY_MAGIC {
         return Err(ProtocolError::InvalidTelemetryMagic {
@@ -317,23 +339,34 @@ fn parse_header(header: [u8; TELEMETRY_HEADER_BYTES]) -> Result<(u32, u16, u16)>
             reason: "fft_bins > 0 without FLAG_HAS_FFT set".to_owned(),
         });
     }
-    Ok((seq, node_count, fft_bins))
+    Ok(TelemetryHeader {
+        seq,
+        node_count,
+        fft_bins,
+    })
 }
 
-fn parse_payload(
-    seq: u32,
-    node_count: u16,
-    fft_bins: u16,
-    payload: &[u8],
-) -> Result<TelemetryFrame> {
-    let meters_bytes = usize::from(node_count) * METER_RECORD_BYTES;
-    let mut meters = Vec::with_capacity(usize::from(node_count));
+/// Decodes a telemetry frame payload matching a previously validated [`TelemetryHeader`].
+///
+/// # Errors
+/// Returns [`ProtocolError::TruncatedTelemetryFrame`] if `payload` has fewer than
+/// `header.payload_bytes()` bytes.
+pub fn decode_telemetry_payload(header: TelemetryHeader, payload: &[u8]) -> Result<TelemetryFrame> {
+    let expected_payload = header.payload_bytes();
+    if payload.len() < expected_payload {
+        return Err(ProtocolError::TruncatedTelemetryFrame {
+            expected: TELEMETRY_HEADER_BYTES + expected_payload,
+            actual: TELEMETRY_HEADER_BYTES + payload.len(),
+        });
+    }
+    let meters_bytes = usize::from(header.node_count) * METER_RECORD_BYTES;
+    let mut meters = Vec::with_capacity(usize::from(header.node_count));
     let meters_slice =
         payload
             .get(..meters_bytes)
             .ok_or(ProtocolError::TruncatedTelemetryFrame {
-                expected: meters_bytes,
-                actual: payload.len(),
+                expected: TELEMETRY_HEADER_BYTES + expected_payload,
+                actual: TELEMETRY_HEADER_BYTES + payload.len(),
             })?;
 
     for chunk in meters_slice.as_chunks::<METER_RECORD_BYTES>().0 {
@@ -347,19 +380,19 @@ fn parse_payload(
         });
     }
 
-    let fft_slice = payload
-        .get(meters_bytes..)
-        .ok_or(ProtocolError::TruncatedTelemetryFrame {
-            expected: meters_bytes + usize::from(fft_bins) * 4,
-            actual: payload.len(),
-        })?;
-    let mut bins = Vec::with_capacity(usize::from(fft_bins));
+    let fft_slice = payload.get(meters_bytes..expected_payload).ok_or(
+        ProtocolError::TruncatedTelemetryFrame {
+            expected: TELEMETRY_HEADER_BYTES + expected_payload,
+            actual: TELEMETRY_HEADER_BYTES + payload.len(),
+        },
+    )?;
+    let mut bins = Vec::with_capacity(usize::from(header.fft_bins));
     for &chunk in fft_slice.as_chunks::<4>().0 {
         bins.push(f32::from_le_bytes(chunk));
     }
 
     Ok(TelemetryFrame {
-        seq,
+        seq: header.seq,
         meters,
         fft_bins: bins,
     })

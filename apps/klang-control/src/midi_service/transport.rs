@@ -45,13 +45,31 @@ pub(crate) struct MidiTransportHandle {
     pub join: Option<JoinHandle<()>>,
 }
 
+/// Which discovered ALSA MIDI ports the transport subscribes to.
+#[derive(Debug, Clone)]
+pub(crate) enum PortFilter {
+    /// Subscribe to all readable MIDI ports (used by `--learn`).
+    All,
+    /// Subscribe only to ports whose display name matches an entry in this list.
+    Enabled(Vec<String>),
+}
+
+impl PortFilter {
+    fn includes(&self, port_name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Enabled(names) => names.iter().any(|n| n == port_name),
+        }
+    }
+}
+
 /// Starts the ALSA sequencer MIDI transport thread if available.
 ///
 /// Returns `Ok((handle, initial_ports))` when ALSA sequencer opened cleanly, or `Err(reason)` if
 /// ALSA sequencer is unavailable on this host (e.g. headless CI or no `snd-seq` kernel module).
 #[cfg(feature = "alsa-midi")]
 pub(crate) fn spawn_alsa_transport(
-    initial_enabled: Vec<String>,
+    initial_filter: PortFilter,
     event_tx: tokio_mpsc::UnboundedSender<MidiTransportEvent>,
 ) -> Result<(MidiTransportHandle, Vec<RawMidiPort>), String> {
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<MidiTransportCommand>();
@@ -59,7 +77,7 @@ pub(crate) fn spawn_alsa_transport(
 
     let join = std::thread::Builder::new()
         .name("klang-control-midi".to_owned())
-        .spawn(move || run_alsa_loop(initial_enabled, &event_tx, &cmd_rx, &ready_tx))
+        .spawn(move || run_alsa_loop(initial_filter, &event_tx, &cmd_rx, &ready_tx))
         .map_err(|err| format!("spawning ALSA MIDI thread: {err}"))?;
 
     match ready_rx.recv() {
@@ -83,7 +101,7 @@ pub(crate) fn spawn_alsa_transport(
 
 #[cfg(not(feature = "alsa-midi"))]
 pub(crate) fn spawn_alsa_transport(
-    _initial_enabled: Vec<String>,
+    _initial_filter: PortFilter,
     _event_tx: tokio_mpsc::UnboundedSender<MidiTransportEvent>,
 ) -> Result<(MidiTransportHandle, Vec<RawMidiPort>), String> {
     Err("klang-control built without `alsa-midi` feature".to_owned())
@@ -95,7 +113,7 @@ pub(crate) fn spawn_alsa_transport(
     reason = "single blocking ALSA sequencer event loop"
 )]
 fn run_alsa_loop(
-    mut enabled_names: Vec<String>,
+    mut filter: PortFilter,
     event_tx: &tokio_mpsc::UnboundedSender<MidiTransportEvent>,
     cmd_rx: &std_mpsc::Receiver<MidiTransportCommand>,
     ready_tx: &std_mpsc::SyncSender<Result<Vec<RawMidiPort>, String>>,
@@ -157,7 +175,7 @@ fn run_alsa_loop(
         my_client,
         my_port,
         &ports,
-        &enabled_names,
+        &filter,
         &mut subscribed,
         &mut id_to_name,
     );
@@ -175,14 +193,14 @@ fn run_alsa_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 MidiTransportCommand::SyncEnabledPorts(next) => {
-                    enabled_names = next;
+                    filter = PortFilter::Enabled(next);
                     ports = discover_ports(&seq, my_client);
                     reconcile_subscriptions(
                         &seq,
                         my_client,
                         my_port,
                         &ports,
-                        &enabled_names,
+                        &filter,
                         &mut subscribed,
                         &mut id_to_name,
                     );
@@ -229,7 +247,7 @@ fn run_alsa_loop(
                             my_client,
                             my_port,
                             &ports,
-                            &enabled_names,
+                            &filter,
                             &mut subscribed,
                             &mut id_to_name,
                         );
@@ -327,7 +345,7 @@ fn reconcile_subscriptions(
     my_client: i32,
     my_port: i32,
     ports: &[RawMidiPort],
-    enabled_names: &[String],
+    filter: &PortFilter,
     subscribed: &mut std::collections::HashSet<String>,
     id_to_name: &mut std::collections::HashMap<String, String>,
 ) {
@@ -338,7 +356,7 @@ fn reconcile_subscriptions(
     let mut desired: std::collections::HashSet<String> = std::collections::HashSet::new();
     for port in ports {
         id_to_name.insert(port.id.clone(), port.name.clone());
-        if enabled_names.iter().any(|n| n == &port.name) {
+        if filter.includes(&port.name) {
             desired.insert(port.id.clone());
         }
     }

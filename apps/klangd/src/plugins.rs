@@ -17,10 +17,8 @@ use std::time::{Duration, Instant};
 use klang_config::{DiscoveredPlugin, PluginRestartConfig, discover_plugins};
 use klang_protocol::{
     PluginIdParams, PluginInfo, PluginLogsParams, PluginLogsResult, PluginRestartPolicy,
-    PluginRuntimeState, RpcError, RpcErrorCode, RpcOutcome, RpcRequest, RpcResponse,
-    methods::method,
+    PluginRuntimeState, RpcError, RpcErrorCode, RpcRequest, RpcResponse, methods::method,
 };
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -151,39 +149,50 @@ impl PluginSupervisor {
 
     /// Dispatches a `plugins.*` JSON-RPC request.
     pub(crate) async fn handle_request(&self, req: &RpcRequest) -> RpcResponse {
-        let params = req.params.clone().unwrap_or(Value::Null);
-        let res = match req.method.as_str() {
-            method::PLUGINS_LIST => serde_json::to_value(self.list())
-                .map_err(|e| RpcError::new(RpcErrorCode::INTERNAL_ERROR, e.to_string())),
-            method::PLUGINS_STATUS => parse_params::<PluginIdParams>(params)
+        match req.method.as_str() {
+            method::PLUGINS_LIST => RpcResponse::from_serializable(req.id.clone(), &self.list()),
+            method::PLUGINS_STATUS => match req
+                .parse_params::<PluginIdParams>()
                 .and_then(|p| self.status(&p.id))
-                .and_then(to_json),
-            method::PLUGINS_ENABLE => parse_params::<PluginIdParams>(params)
+            {
+                Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+                Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+            },
+            method::PLUGINS_ENABLE => match req
+                .parse_params::<PluginIdParams>()
                 .and_then(|p| self.enable(&p.id))
-                .and_then(to_json),
-            method::PLUGINS_DISABLE => parse_params::<PluginIdParams>(params)
+            {
+                Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+                Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+            },
+            method::PLUGINS_DISABLE => match req
+                .parse_params::<PluginIdParams>()
                 .and_then(|p| self.disable(&p.id))
-                .and_then(to_json),
-            method::PLUGINS_RELOAD => match parse_params::<PluginIdParams>(params) {
-                Ok(p) => self.reload(&p.id).await.and_then(to_json),
-                Err(err) => Err(err),
+            {
+                Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+                Err(err) => RpcResponse::err(Some(req.id.clone()), err),
             },
-            method::PLUGINS_LOGS => parse_params::<PluginLogsParams>(params)
+            method::PLUGINS_RELOAD => match req.parse_params::<PluginIdParams>() {
+                Ok(p) => match self.reload(&p.id).await {
+                    Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+                    Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+                },
+                Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+            },
+            method::PLUGINS_LOGS => match req
+                .parse_params::<PluginLogsParams>()
                 .and_then(|p| self.logs(&p.id, p.lines.unwrap_or(DEFAULT_LOG_LINES)))
-                .and_then(to_json),
-            _ => Err(RpcError::new(
-                RpcErrorCode::METHOD_NOT_FOUND,
-                format!("unknown plugin method {}", req.method),
-            )),
-        };
-
-        match res {
-            Ok(val) => RpcResponse {
-                jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
-                id: Some(req.id.clone()),
-                outcome: RpcOutcome::Result(val),
+            {
+                Ok(logs) => RpcResponse::from_serializable(req.id.clone(), &logs),
+                Err(err) => RpcResponse::err(Some(req.id.clone()), err),
             },
-            Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+            _ => RpcResponse::err(
+                Some(req.id.clone()),
+                RpcError::new(
+                    RpcErrorCode::METHOD_NOT_FOUND,
+                    format!("unknown plugin method {}", req.method),
+                ),
+            ),
         }
     }
 
@@ -622,18 +631,11 @@ async fn signal_process_group(pgid: u32, sig: &str) {
     );
 }
 
-fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
-    serde_json::from_value(params)
-        .map_err(|err| RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()))
-}
-
-fn to_json<T: serde::Serialize>(val: T) -> Result<Value, RpcError> {
-    serde_json::to_value(val)
-        .map_err(|err| RpcError::new(RpcErrorCode::INTERNAL_ERROR, err.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
+    use klang_protocol::RpcOutcome;
+    use serde_json::Value;
+
     use super::*;
 
     fn write_test_plugin(root: &std::path::Path, id: &str, cmd_body: &str) {

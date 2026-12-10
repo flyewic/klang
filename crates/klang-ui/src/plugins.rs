@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 
 use cpui::accesskit::Role;
-use cpui::{Color, Font, FontWeight, IconName, Rect, Sizing, Theme, Ui};
+use cpui::{Color, Font, FontWeight, IconName, Rect, Sizing, TableColumn, Theme, Tone, Ui};
 use klang_protocol::{DspEffectParams, DspPluginFormat, DspPluginInfo, DspPluginParamInfo};
 
 use crate::state::{
     ActiveView, Fetch, FormatFilter, PluginKey, PluginUsage, UiCommand, UiState, format_label,
 };
-use crate::widgets::{caption, fit_text, hline, vline};
+use crate::widgets::{caption, fit_text, well};
 
 /// Width of the library panel.
 const PANEL_W: f32 = 320.0;
@@ -20,9 +20,114 @@ const COL_RANGE: f32 = 150.0;
 const COL_DEFAULT: f32 = 96.0;
 const COL_BAR: f32 = 120.0;
 const COL_KIND: f32 = 84.0;
-const COL_GAP: f32 = 12.0;
 /// Vendor heading for plugins that do not report one.
 const NO_VENDOR: &str = "Other";
+
+/// Groups plugins by vendor name, sorted alphabetically with `"Other"` last.
+pub(crate) fn group_by_vendor<'a>(
+    plugins: impl IntoIterator<Item = &'a DspPluginInfo>,
+) -> Vec<(String, Vec<&'a DspPluginInfo>)> {
+    let mut groups: BTreeMap<String, Vec<&DspPluginInfo>> = BTreeMap::new();
+    for p in plugins {
+        let vendor = p.vendor.as_deref().filter(|v| !v.trim().is_empty());
+        groups
+            .entry(vendor.unwrap_or(NO_VENDOR).to_owned())
+            .or_default()
+            .push(p);
+    }
+    let mut ordered: Vec<_> = groups.into_iter().collect();
+    ordered.sort_by_key(|(vendor, _)| (vendor == NO_VENDOR, vendor.to_lowercase()));
+    ordered
+}
+
+/// Padding style for [`render_param_fetch_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParamStatusPadding {
+    /// Inline inside an already-padded container (effects drawer).
+    None,
+    /// Inside a bordered card well (plugin detail pane).
+    Card,
+}
+
+/// Outcome of rendering the non-ready states of a plugin's parameter fetch.
+pub(crate) enum ParamFetchOutcome<'a> {
+    /// Parameters are loaded and non-empty; caller renders the list.
+    Ready(&'a [DspPluginParamInfo]),
+    /// The user clicked Retry on a failed fetch.
+    Retry,
+    /// Loading, empty, or failed (status UI already rendered).
+    Handled,
+}
+
+/// Renders loading, error, and empty states for a plugin's `Fetch<Vec<DspPluginParamInfo>>`.
+pub(crate) fn render_param_fetch_status<'a>(
+    params: Option<&'a Fetch<Vec<DspPluginParamInfo>>>,
+    theme: &Theme,
+    padding: ParamStatusPadding,
+    ui: &mut Ui<'_>,
+) -> ParamFetchOutcome<'a> {
+    let (px, py) = match padding {
+        ParamStatusPadding::None => (0, 0),
+        ParamStatusPadding::Card => (12, 12),
+    };
+    match params {
+        None | Some(Fetch::Idle | Fetch::Loading) => {
+            ui.row()
+                .w_fill()
+                .px(px)
+                .py(py)
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.spinner().size(12);
+                    ui.text("Reading parameters…")
+                        .text_size(11)
+                        .text_color(theme.muted_foreground);
+                });
+            ParamFetchOutcome::Handled
+        }
+        Some(Fetch::Failed(err)) => {
+            let mut retry = false;
+            ui.row()
+                .w_fill()
+                .px(px)
+                .py(if padding == ParamStatusPadding::Card {
+                    10
+                } else {
+                    0
+                })
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.icon(IconName::Warning)
+                        .size(13)
+                        .text_color(theme.warning);
+                    ui.text(format!("Could not read parameters: {err}"))
+                        .text_size(11)
+                        .truncate()
+                        .text_color(theme.foreground);
+                    ui.spacer();
+                    if ui.button("Retry").small().ghost().clicked() {
+                        retry = true;
+                    }
+                });
+            if retry {
+                ParamFetchOutcome::Retry
+            } else {
+                ParamFetchOutcome::Handled
+            }
+        }
+        Some(Fetch::Ready(list)) if list.is_empty() => {
+            ui.row().w_fill().px(px).py(py).children(|ui| {
+                ui.text("This plugin exposes no automatable parameters.")
+                    .text_size(11)
+                    .text_color(theme.muted_foreground);
+            });
+            ParamFetchOutcome::Handled
+        }
+        Some(Fetch::Ready(list)) => ParamFetchOutcome::Ready(list),
+    }
+}
 
 /// Deferred Plugins view intent, applied after the frame's widgets have been laid out.
 #[derive(Debug)]
@@ -60,7 +165,7 @@ pub(crate) fn view_plugins(state: &mut UiState, ui: &mut Ui<'_>) {
             Fetch::Ready(list) if list.is_empty() => render_no_plugins(state, &mut acts, ui),
             Fetch::Ready(_) => {
                 render_library(state, &theme, &mut acts, ui);
-                vline(&theme, ui);
+                ui.vertical_separator();
                 render_detail(state, &theme, &mut acts, ui);
             }
         }
@@ -202,23 +307,20 @@ fn render_library(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>, ui:
                         .font_semibold()
                         .text_color(theme.foreground);
                     ui.spacer();
-                    if lib.scanning {
-                        ui.spinner().size(12);
-                    }
                     if ui
                         .button("Rescan plugins")
                         .icon(IconName::Refresh)
                         .ghost()
                         .small()
                         .icon_only()
-                        .disabled(lib.scanning)
+                        .loading(lib.scanning)
                         .tooltip("Rescan plugin folders")
                         .clicked()
                     {
                         acts.push(PluginAct::Command(UiCommand::ScanPlugins));
                     }
                 });
-            hline(theme, ui);
+            ui.separator();
             ui.column().w_fill().px(12).py(10).gap(8).children(|ui| {
                 let mut query = lib.query.clone();
                 let resp = ui
@@ -250,44 +352,20 @@ fn render_library(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>, ui:
                     acts.push(PluginAct::Filter(filter));
                 }
             });
-            hline(theme, ui);
+            ui.separator();
             render_plugin_list(state, theme, acts, ui);
         });
 }
 
 fn render_plugin_list(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>, ui: &mut Ui<'_>) {
     let lib = &state.plugins;
-    let mut groups: BTreeMap<String, Vec<&DspPluginInfo>> = BTreeMap::new();
-    for p in lib.visible() {
-        let vendor = p.vendor.as_deref().filter(|v| !v.trim().is_empty());
-        groups
-            .entry(vendor.unwrap_or(NO_VENDOR).to_owned())
-            .or_default()
-            .push(p);
-    }
-    if groups.is_empty() {
-        ui.column()
-            .w_fill()
-            .px(14)
-            .py(24)
-            .gap(6)
-            .items_center()
-            .children(|ui| {
-                ui.icon(IconName::Search)
-                    .size(18)
-                    .text_color(theme.muted_foreground);
-                ui.text("No plugins match")
-                    .text_size(12)
-                    .text_color(theme.foreground);
-                ui.text("Try another name or format.")
-                    .text_size(11)
-                    .text_color(theme.muted_foreground);
-            });
+    let ordered = group_by_vendor(lib.visible());
+    if ordered.is_empty() {
+        ui.empty("No plugins match")
+            .icon(IconName::Search)
+            .description("Try another name or format.");
         return;
     }
-    // "Other" last, everything else alphabetically.
-    let mut ordered: Vec<_> = groups.into_iter().collect();
-    ordered.sort_by_key(|(vendor, _)| (vendor == NO_VENDOR, vendor.to_lowercase()));
     let usage = usage_counts(state);
 
     ui.scroll().w_fill().h_fill().children(|ui| {
@@ -431,27 +509,15 @@ pub(crate) fn format_colors(theme: &Theme, format: DspPluginFormat) -> (Color, C
     }
 }
 
-/// A small mono `CLAP` / `LV2` chip.
+/// A small `CLAP` / `LV2` badge.
 pub(crate) fn format_chip(ui: &mut Ui<'_>, format: DspPluginFormat) {
-    let theme = ui.theme();
-    let (bg, fg) = format_colors(&theme, format);
-    let label = format_label(format);
-    let chip_width = if matches!(format, DspPluginFormat::Clap) {
-        38
-    } else {
-        30
+    let tone = match format {
+        DspPluginFormat::Clap => Tone::Accent,
+        DspPluginFormat::Lv2 => Tone::Success,
     };
-    ui.canvas(chip_width, 18)
-        .aria_role(Role::Label)
-        .aria_label("Plugin format")
-        .aria_value(label)
-        .paint(|p| {
-            let (w, h) = p.size();
-            p.rounded(Rect::new(0.0, 0.0, w, h), 4.0, bg);
-            let font = Font::mono(9.5).weight(FontWeight::SEMIBOLD);
-            let tw = p.measure(font, label);
-            p.text(font, ((w - tw) / 2.0, (h - 12.0) / 2.0), label, fg);
-        });
+    ui.badge(format_label(format))
+        .tone(tone)
+        .aria_label("Plugin format");
 }
 
 // Detail pane ----------------------------------------------------------------------------------
@@ -473,9 +539,9 @@ fn render_detail(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>, ui: 
     let key = PluginKey::of(plugin);
     ui.column().fill().min_w(0).children(|ui| {
         render_identity(plugin, theme, ui);
-        hline(theme, ui);
+        ui.separator();
         render_insert_bar(state, plugin, theme, acts, ui);
-        hline(theme, ui);
+        ui.separator();
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.column().w_fill().px(16).py(12).gap(16).children(|ui| {
                 render_usages(&state.plugin_usages(&key), theme, acts, ui);
@@ -554,27 +620,6 @@ fn render_identity(plugin: &DspPluginInfo, theme: &Theme, ui: &mut Ui<'_>) {
         });
 }
 
-/// Channels and devices a plugin can be inserted on, as `(target, label)`.
-fn insert_targets(state: &UiState) -> Vec<(String, String)> {
-    state
-        .virtual_nodes
-        .iter()
-        .map(|v| (v.id.clone(), v.label.clone()))
-        .chain(
-            state
-                .hardware_outputs()
-                .into_iter()
-                .chain(state.hardware_inputs())
-                .map(|d| {
-                    (
-                        d.node.name.clone(),
-                        format!("{} · {}", d.short, d.node.label),
-                    )
-                }),
-        )
-        .collect()
-}
-
 /// The chain "Add to chain" aims at: the remembered one if it still exists, else the selected
 /// channel, else the first.
 fn current_target(state: &UiState, options: &[(String, String)]) -> Option<String> {
@@ -595,7 +640,7 @@ fn render_insert_bar(
     acts: &mut Vec<PluginAct>,
     ui: &mut Ui<'_>,
 ) {
-    let options = insert_targets(state);
+    let options = state.channel_and_device_options();
     ui.row()
         .w_fill()
         .h(48)
@@ -664,16 +709,6 @@ fn section_header(theme: &Theme, ui: &mut Ui<'_>, title: &str, count: Option<usi
         });
 }
 
-/// Subtle rounded panel used for detail groups.
-fn well(theme: &Theme, ui: &mut Ui<'_>, body: impl FnOnce(&mut Ui<'_>)) {
-    ui.column()
-        .w_fill()
-        .bg(theme.background.mix(theme.foreground, 0.03))
-        .border(1, theme.border)
-        .rounded(8)
-        .children(body);
-}
-
 fn render_usages(
     usages: &[PluginUsage],
     theme: &Theme,
@@ -702,7 +737,7 @@ fn render_usages(
             }
             for (idx, u) in usages.iter().enumerate() {
                 if idx > 0 {
-                    hline(theme, ui);
+                    ui.separator();
                 }
                 ui.key(("usage", u.target.as_str(), u.slot), |ui| {
                     ui.row()
@@ -797,129 +832,68 @@ fn render_params(
     let count = params.and_then(Fetch::ready).map(Vec::len);
     ui.column().w_fill().gap(6).children(|ui| {
         section_header(theme, ui, "PARAMETERS", count);
-        well(theme, ui, |ui| match params {
-            None | Some(Fetch::Idle | Fetch::Loading) => {
-                ui.row()
-                    .w_fill()
-                    .px(12)
-                    .py(12)
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.spinner().size(12);
-                        ui.text("Reading parameters…")
-                            .text_size(11)
-                            .text_color(theme.muted_foreground);
-                    });
-            }
-            Some(Fetch::Failed(err)) => {
-                ui.row()
-                    .w_fill()
-                    .px(12)
-                    .py(10)
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.icon(IconName::Warning)
-                            .size(13)
-                            .text_color(theme.warning);
-                        ui.text(err)
-                            .text_size(11)
-                            .truncate()
-                            .text_color(theme.foreground);
-                        ui.spacer();
-                        if ui.button("Retry").small().ghost().clicked() {
-                            acts.push(PluginAct::Command(UiCommand::FetchPluginParams(
-                                key.clone(),
-                            )));
-                        }
-                    });
-            }
-            Some(Fetch::Ready(list)) if list.is_empty() => {
-                ui.row().w_fill().px(12).py(12).children(|ui| {
-                    ui.text("This plugin exposes no automatable parameters.")
+        if let Some(list) = params
+            .and_then(Fetch::ready)
+            .filter(|list| !list.is_empty())
+        {
+            let columns = [
+                TableColumn::new("Name").w_fill(),
+                TableColumn::new("Range").w(COL_RANGE),
+                TableColumn::new("Default").w(COL_DEFAULT),
+                TableColumn::new("").w(COL_BAR),
+                TableColumn::new("Type").w(COL_KIND),
+            ];
+            let rows = u16::try_from(list.len().saturating_add(1)).unwrap_or(u16::MAX);
+            let full_height = f32::from(rows) * 30.0 + 3.0;
+            ui.table(&columns, list.len())
+                .row_height(30)
+                .h(full_height)
+                .show(|row, idx| {
+                    let Some(p) = list.get(idx) else {
+                        return;
+                    };
+                    row.text(&p.name)
+                        .text_size(12)
+                        .truncate()
+                        .text_color(theme.foreground)
+                        .tooltip(format!("ID {}", p.id));
+                    let range = if p.is_toggle {
+                        "Off / On".to_owned()
+                    } else {
+                        format!(
+                            "{} … {}",
+                            format_param_value(p, p.min),
+                            format_param_value(p, p.max)
+                        )
+                    };
+                    row.text(range)
+                        .mono()
+                        .text_size(11)
+                        .truncate()
+                        .text_color(theme.muted_foreground);
+                    row.text(format_param_value(p, p.default))
+                        .mono()
+                        .text_size(11)
+                        .truncate()
+                        .text_color(theme.foreground);
+                    row.cell(|cell| default_bar(theme, p, cell));
+                    row.text(param_kind(p))
                         .text_size(11)
                         .text_color(theme.muted_foreground);
                 });
-            }
-            Some(Fetch::Ready(list)) => {
-                param_header(theme, ui);
-                for (idx, p) in list.iter().enumerate() {
-                    hline(theme, ui);
-                    ui.key(("param", idx), |ui| param_line(theme, p, ui));
+        } else {
+            well(theme, ui, |ui| {
+                if matches!(
+                    render_param_fetch_status(params, theme, ParamStatusPadding::Card, ui),
+                    ParamFetchOutcome::Retry
+                ) {
+                    acts.push(PluginAct::Command(UiCommand::FetchPluginParams(
+                        key.clone(),
+                    )));
                 }
-            }
-        });
+            });
+        }
     });
-}
-
-fn param_header(theme: &Theme, ui: &mut Ui<'_>) {
-    ui.row()
-        .w_fill()
-        .h(28)
-        .px(12)
-        .items_center()
-        .gap(COL_GAP)
-        .children(|ui| {
-            let head = |row: &mut Ui<'_>, w: Sizing, text: &str| {
-                row.row()
-                    .w(w)
-                    .min_w(0)
-                    .children(|cell| caption(theme, cell, text));
-            };
-            head(ui, Sizing::FILL, "NAME");
-            head(ui, COL_RANGE.into(), "RANGE");
-            head(ui, COL_DEFAULT.into(), "DEFAULT");
-            head(ui, COL_BAR.into(), "");
-            head(ui, COL_KIND.into(), "TYPE");
-        });
-}
-
-fn param_line(theme: &Theme, p: &DspPluginParamInfo, ui: &mut Ui<'_>) {
-    ui.row()
-        .w_fill()
-        .h(30)
-        .px(12)
-        .items_center()
-        .gap(COL_GAP)
-        .children(|ui| {
-            ui.column().w_fill().min_w(0).children(|ui| {
-                ui.text(&p.name)
-                    .text_size(12)
-                    .truncate()
-                    .text_color(theme.foreground)
-                    .tooltip(format!("ID {}", p.id));
-            });
-            ui.row().w(COL_RANGE).min_w(0).children(|ui| {
-                let range = if p.is_toggle {
-                    "Off / On".to_owned()
-                } else {
-                    format!(
-                        "{} … {}",
-                        format_param_value(p, p.min),
-                        format_param_value(p, p.max)
-                    )
-                };
-                ui.text(range)
-                    .mono()
-                    .text_size(11)
-                    .truncate()
-                    .text_color(theme.muted_foreground);
-            });
-            ui.row().w(COL_DEFAULT).min_w(0).children(|ui| {
-                ui.text(format_param_value(p, p.default))
-                    .mono()
-                    .text_size(11)
-                    .truncate()
-                    .text_color(theme.foreground);
-            });
-            ui.row().w(COL_BAR).children(|ui| default_bar(theme, p, ui));
-            ui.row().w(COL_KIND).children(|ui| {
-                ui.text(param_kind(p))
-                    .text_size(11)
-                    .text_color(theme.muted_foreground);
-            });
-        });
 }
 
 /// Normalised position of `v` within a parameter's range.

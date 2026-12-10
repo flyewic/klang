@@ -140,7 +140,7 @@ impl GuiBridge {
         }
         if let Some(bundle) = guard.latest_snapshot.take() {
             state.daemon_version = bundle.version;
-            state.toast = None;
+            state.clear_toast();
             state.history = bundle.history;
             state.apply_snapshot(*bundle.snapshot);
             state.apply_ports(bundle.ports);
@@ -176,10 +176,10 @@ impl GuiBridge {
             state.connected = false;
             state.meters.clear();
             state.fft_bins.clear();
-            state.toast = Some("Disconnected from klangd, reconnecting...".to_owned());
+            state.set_toast("Disconnected from klangd, reconnecting...");
         }
         if let Some(err) = guard.last_error.take() {
-            state.toast = Some(err);
+            state.set_toast(err);
         }
     }
 
@@ -239,21 +239,7 @@ async fn run_bridge(
 
         let daemon_version = client.hello().daemon_version.clone();
 
-        if let Err(err) = client
-            .subscribe(vec![
-                EventTopic::Graph,
-                EventTopic::Virtual,
-                EventTopic::Mixer,
-                EventTopic::Dsp,
-                EventTopic::Route,
-                EventTopic::Profile,
-                EventTopic::History,
-                EventTopic::Status,
-                EventTopic::Midi,
-                EventTopic::Services,
-            ])
-            .await
-        {
+        if let Err(err) = client.subscribe(EventTopic::ALL.to_vec()).await {
             warn!(error = %err, "events.subscribe failed; reconnecting");
             push_disconnected(&mailbox);
             tokio::time::sleep(RECONNECT_DELAY).await;

@@ -29,7 +29,8 @@ use super::thread::try_complete_awaiting_nodes;
 use crate::AudioProcessor;
 use crate::error::{PwError, Result};
 use crate::model::{
-    GraphSnapshot, LinkId, NodeId, PortDirection, PortId, VirtualNodeKind, VirtualNodeSpec,
+    GraphSnapshot, LinkId, MONO_CHANNELS, NodeId, PortDirection, PortId, STEREO_CHANNELS,
+    VirtualNodeKind, VirtualNodeSpec,
 };
 use crate::{MANAGED_PROPERTY, TARGET_OBJECT_METADATA_KEY};
 
@@ -77,11 +78,7 @@ pub(super) fn handle_pw_command(
             let res = if proxies.borrow_mut().managed_nodes.remove(&id).is_some() {
                 proxies.borrow_mut().bound_nodes.remove(&id);
                 if let Ok(mut guard) = graph.write() {
-                    guard.nodes.retain(|n| n.id != id);
-                    guard.ports.retain(|p| p.node_id != id);
-                    guard
-                        .links
-                        .retain(|l| l.output_node != id && l.input_node != id);
+                    guard.remove_node(id);
                 }
                 Ok(())
             } else {
@@ -170,11 +167,12 @@ fn create_live_virtual_node(
         VirtualNodeKind::Sink => "Audio/Sink",
         VirtualNodeKind::Source => "Audio/Source/Virtual",
     };
-    let positions = if spec.channels == 1 {
-        "[ MONO ]"
+    let channel_labels = if spec.channels == 1 {
+        MONO_CHANNELS
     } else {
-        "[ FL FR ]"
+        STEREO_CHANNELS
     };
+    let positions = format!("[ {} ]", channel_labels.join(" "));
     let channels_str = spec.channels.to_string();
     let props = properties! {
         "factory.name" => "support.null-audio-sink",
@@ -182,7 +180,7 @@ fn create_live_virtual_node(
         "node.description" => spec.description.as_str(),
         "media.class" => media_class,
         "audio.channels" => channels_str.as_str(),
-        "audio.position" => positions,
+        "audio.position" => positions.as_str(),
         "node.passive" => "true",
         // Sinks feed downstream (via their DSP insert) from monitor ports, which are
         // pre-volume by default: carry the native volume and mute so Klang gain is audible.
@@ -353,6 +351,27 @@ fn create_dsp_insert(
     }
 }
 
+fn create_link_object(
+    core: &CoreRc,
+    output_node: NodeId,
+    output_port: PortId,
+    input_node: NodeId,
+    input_port: PortId,
+) -> std::result::Result<Link, pw::Error> {
+    let out_node_str = output_node.0.to_string();
+    let out_port_str = output_port.0.to_string();
+    let in_node_str = input_node.0.to_string();
+    let in_port_str = input_port.0.to_string();
+    let props = properties! {
+        "link.output.node" => out_node_str.as_str(),
+        "link.output.port" => out_port_str.as_str(),
+        "link.input.node" => in_node_str.as_str(),
+        "link.input.port" => in_port_str.as_str(),
+        "object.linger" => "false",
+    };
+    core.create_object::<Link>("link-factory", &props)
+}
+
 /// Creates every missing internal link between registered inserts and their virtual nodes.
 ///
 /// Runs whenever a port or insert registers, so wiring completes however late the virtual
@@ -403,16 +422,7 @@ pub(super) fn ensure_insert_links(
     };
 
     for (virtual_id, from, to, out_port, in_port) in missing {
-        let (out_node_str, in_node_str) = (from.0.to_string(), to.0.to_string());
-        let (out_port_str, in_port_str) = (out_port.0.to_string(), in_port.0.to_string());
-        let props = properties! {
-            "link.output.node" => out_node_str.as_str(),
-            "link.output.port" => out_port_str.as_str(),
-            "link.input.node" => in_node_str.as_str(),
-            "link.input.port" => in_port_str.as_str(),
-            "object.linger" => "false",
-        };
-        let link = match core.create_object::<Link>("link-factory", &props) {
+        let link = match create_link_object(core, from, out_port, to, in_port) {
             Ok(link) => link,
             Err(err) => {
                 warn!(node = virtual_id.0, error = %err, "failed to link DSP insert");
@@ -447,21 +457,11 @@ fn create_live_links(
     pairs: &[(PortId, PortId)],
     reply: mpsc::Sender<Result<Vec<LinkId>>>,
 ) {
-    let out_node_str = output_node.0.to_string();
-    let in_node_str = input_node.0.to_string();
     let mut proxy_ids = Vec::with_capacity(pairs.len());
 
     for &(output_port, input_port) in pairs {
-        let out_port_str = output_port.0.to_string();
-        let in_port_str = input_port.0.to_string();
-        let props = properties! {
-            "link.output.node" => out_node_str.as_str(),
-            "link.output.port" => out_port_str.as_str(),
-            "link.input.node" => in_node_str.as_str(),
-            "link.input.port" => in_port_str.as_str(),
-            "object.linger" => "false",
-        };
-        let link = match core.create_object::<Link>("link-factory", &props) {
+        let link = match create_link_object(core, output_node, output_port, input_node, input_port)
+        {
             Ok(link) => link,
             Err(err) => {
                 let mut state = proxies.borrow_mut();

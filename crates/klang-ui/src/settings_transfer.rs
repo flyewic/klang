@@ -14,7 +14,6 @@ use crate::transfer::{
     ReportTone, TransferCommand, TransferOp, count, direction_label, display_path,
     new_profile_name, profile_name_from_path, slug,
 };
-use crate::widgets::hline;
 
 const SETTINGS_EXPORT: &str = "settings-export";
 const SETTINGS_IMPORT: &str = "settings-import";
@@ -293,7 +292,7 @@ pub(crate) fn render_backup(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>)
                 }
             },
         );
-        hline(theme, ui);
+        ui.separator();
         let mode = state.transfer.import_mode;
         let desc = match mode {
             SettingsImportMode::Merge => {
@@ -509,7 +508,7 @@ fn render_discovery(
     render_warnings(found, ui);
 
     if !found.autoloads.is_empty() {
-        hline(theme, ui);
+        ui.separator();
         sub_heading(
             theme,
             ui,
@@ -538,7 +537,7 @@ fn render_discovery(
     }
 
     render_presets(state, found, theme, ui);
-    hline(theme, ui);
+    ui.separator();
     render_migrate_options(state, theme, ui);
 }
 
@@ -549,7 +548,7 @@ fn render_presets(
     ui: &mut Ui<'_>,
 ) {
     if !found.presets.is_empty() {
-        hline(theme, ui);
+        ui.separator();
         sub_heading(
             theme,
             ui,
@@ -675,7 +674,7 @@ fn render_migrate_options(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
             state.transfer.migrate.profile = name;
         },
     );
-    hline(theme, ui);
+    ui.separator();
     setting_row(
         theme,
         ui,
@@ -692,7 +691,7 @@ fn render_migrate_options(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
             }
         },
     );
-    hline(theme, ui);
+    ui.separator();
     setting_row(
         theme,
         ui,
@@ -709,7 +708,7 @@ fn render_migrate_options(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
             }
         },
     );
-    hline(theme, ui);
+    ui.separator();
     let name = slug(&state.transfer.migrate.profile);
     let clash = !name.is_empty() && state.profiles.iter().any(|p| p.name == name);
     let desc = if clash {

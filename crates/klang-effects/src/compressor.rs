@@ -2,59 +2,66 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear, linear_to_db,
-    sanitize_param, sanitize_sample, sanitize_sample_rate,
+    EnvelopeFollower, OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear,
+    linear_to_db, sanitize_sample, sanitize_sample_rate,
+};
+
+const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "threshold_db",
+    name: "Threshold",
+    min: -60.0,
+    max: 0.0,
+    default: -18.0,
+    unit: ParameterUnit::Decibels,
+};
+const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
+    id: "ratio",
+    name: "Ratio",
+    min: 1.0,
+    max: 20.0,
+    default: 4.0,
+    unit: ParameterUnit::Ratio,
+};
+const PARAM_KNEE_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "knee_db",
+    name: "Knee",
+    min: 0.0,
+    max: 24.0,
+    default: 6.0,
+    unit: ParameterUnit::Decibels,
+};
+const PARAM_ATTACK_MS: ParameterDescriptor = ParameterDescriptor {
+    id: "attack_ms",
+    name: "Attack",
+    min: 0.1,
+    max: 200.0,
+    default: 10.0,
+    unit: ParameterUnit::Milliseconds,
+};
+const PARAM_RELEASE_MS: ParameterDescriptor = ParameterDescriptor {
+    id: "release_ms",
+    name: "Release",
+    min: 5.0,
+    max: 2_000.0,
+    default: 100.0,
+    unit: ParameterUnit::Milliseconds,
+};
+const PARAM_MAKEUP_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "makeup_db",
+    name: "Makeup Gain",
+    min: -12.0,
+    max: 24.0,
+    default: 0.0,
+    unit: ParameterUnit::Decibels,
 };
 
 const PARAMETERS: &[ParameterDescriptor] = &[
-    ParameterDescriptor {
-        id: "threshold_db",
-        name: "Threshold",
-        min: -60.0,
-        max: 0.0,
-        default: -18.0,
-        unit: ParameterUnit::Decibels,
-    },
-    ParameterDescriptor {
-        id: "ratio",
-        name: "Ratio",
-        min: 1.0,
-        max: 20.0,
-        default: 4.0,
-        unit: ParameterUnit::Ratio,
-    },
-    ParameterDescriptor {
-        id: "knee_db",
-        name: "Knee",
-        min: 0.0,
-        max: 24.0,
-        default: 6.0,
-        unit: ParameterUnit::Decibels,
-    },
-    ParameterDescriptor {
-        id: "attack_ms",
-        name: "Attack",
-        min: 0.1,
-        max: 200.0,
-        default: 10.0,
-        unit: ParameterUnit::Milliseconds,
-    },
-    ParameterDescriptor {
-        id: "release_ms",
-        name: "Release",
-        min: 5.0,
-        max: 2_000.0,
-        default: 100.0,
-        unit: ParameterUnit::Milliseconds,
-    },
-    ParameterDescriptor {
-        id: "makeup_db",
-        name: "Makeup Gain",
-        min: -12.0,
-        max: 24.0,
-        default: 0.0,
-        unit: ParameterUnit::Decibels,
-    },
+    PARAM_THRESHOLD_DB,
+    PARAM_RATIO,
+    PARAM_KNEE_DB,
+    PARAM_ATTACK_MS,
+    PARAM_RELEASE_MS,
+    PARAM_MAKEUP_DB,
 ];
 
 /// Static descriptor for [`CompressorEffect`].
@@ -78,15 +85,20 @@ pub struct CompressorEffect {
     makeup_db: f32,
     makeup_smoother: OnePoleSmoother,
     sample_rate_hz: f32,
-    attack_coeff: f32,
-    release_coeff: f32,
-    env_linear: f32,
+    envelope: EnvelopeFollower,
     last_gr_db: f32,
 }
 
 impl Default for CompressorEffect {
     fn default() -> Self {
-        Self::new(-18.0, 4.0, 6.0, 10.0, 100.0, 0.0)
+        Self::new(
+            PARAM_THRESHOLD_DB.default,
+            PARAM_RATIO.default,
+            PARAM_KNEE_DB.default,
+            PARAM_ATTACK_MS.default,
+            PARAM_RELEASE_MS.default,
+            PARAM_MAKEUP_DB.default,
+        )
     }
 }
 
@@ -100,21 +112,19 @@ impl CompressorEffect {
         release_ms: f32,
         makeup_db: f32,
     ) -> Self {
-        let makeup = sanitize_param(makeup_db, 0.0, -12.0, 24.0);
-        let ratio = sanitize_param(ratio, 4.0, 1.0, 20.0);
+        let makeup = PARAM_MAKEUP_DB.sanitize(makeup_db);
+        let ratio = PARAM_RATIO.sanitize(ratio);
         let mut comp = Self {
-            threshold_db: sanitize_param(threshold_db, -18.0, -60.0, 0.0),
+            threshold_db: PARAM_THRESHOLD_DB.sanitize(threshold_db),
             ratio,
             inv_ratio: 1.0 / ratio,
-            knee_db: sanitize_param(knee_db, 6.0, 0.0, 24.0),
-            attack_ms: sanitize_param(attack_ms, 10.0, 0.1, 200.0),
-            release_ms: sanitize_param(release_ms, 100.0, 5.0, 2_000.0),
+            knee_db: PARAM_KNEE_DB.sanitize(knee_db),
+            attack_ms: PARAM_ATTACK_MS.sanitize(attack_ms),
+            release_ms: PARAM_RELEASE_MS.sanitize(release_ms),
             makeup_db: makeup,
             makeup_smoother: OnePoleSmoother::new(db_to_linear(makeup), 5.0),
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
-            attack_coeff: 0.0,
-            release_coeff: 0.0,
-            env_linear: 0.0,
+            envelope: EnvelopeFollower::default(),
             last_gr_db: 0.0,
         };
         comp.makeup_smoother.prepare(DEFAULT_SAMPLE_RATE_F32);
@@ -123,9 +133,8 @@ impl CompressorEffect {
     }
 
     fn update_coeffs(&mut self) {
-        let sr = sanitize_sample_rate(self.sample_rate_hz);
-        self.attack_coeff = (-1.0 / ((self.attack_ms * 0.001).max(1e-4) * sr)).exp();
-        self.release_coeff = (-1.0 / ((self.release_ms * 0.001).max(1e-4) * sr)).exp();
+        self.envelope
+            .set_times(self.attack_ms, self.release_ms, self.sample_rate_hz);
     }
 
     #[inline]
@@ -159,7 +168,7 @@ impl AudioEffect for CompressorEffect {
     }
 
     fn reset(&mut self) {
-        self.env_linear = 0.0;
+        self.envelope.reset();
         self.last_gr_db = 0.0;
         self.makeup_smoother.reset();
     }
@@ -168,9 +177,7 @@ impl AudioEffect for CompressorEffect {
         if buffer.is_empty() {
             return;
         }
-        let att = self.attack_coeff;
-        let rel = self.release_coeff;
-        let mut env_lin = self.env_linear;
+        let mut env = self.envelope;
         let mut min_gr_db = 0.0_f32;
 
         for (left, right) in buffer.iter_frames_mut() {
@@ -178,9 +185,7 @@ impl AudioEffect for CompressorEffect {
             let r = sanitize_sample(*right);
             // Smooth the linear peak envelope before converting to dB so waveform zero-crossings
             // do not cause 2x-frequency gain ripple.
-            let peak = l.abs().max(r.abs());
-            let coeff = if peak > env_lin { att } else { rel };
-            env_lin = coeff * env_lin + (1.0 - coeff) * peak;
+            let env_lin = env.process_sample(l.abs().max(r.abs()));
 
             let gr_db = if env_lin > 1e-6 {
                 self.compute_gain_reduction_db(linear_to_db(env_lin))
@@ -199,7 +204,8 @@ impl AudioEffect for CompressorEffect {
             *right = r * gain;
         }
 
-        self.env_linear = if env_lin < 1e-12 { 0.0 } else { env_lin };
+        env.flush_denormals();
+        self.envelope = env;
         self.last_gr_db = min_gr_db.min(0.0);
     }
 
@@ -208,22 +214,22 @@ impl AudioEffect for CompressorEffect {
             return false;
         }
         match id {
-            "threshold_db" => self.threshold_db = value.clamp(-60.0, 0.0),
+            "threshold_db" => self.threshold_db = PARAM_THRESHOLD_DB.clamp(value),
             "ratio" => {
-                self.ratio = value.clamp(1.0, 20.0);
+                self.ratio = PARAM_RATIO.clamp(value);
                 self.inv_ratio = 1.0 / self.ratio;
             }
-            "knee_db" => self.knee_db = value.clamp(0.0, 24.0),
+            "knee_db" => self.knee_db = PARAM_KNEE_DB.clamp(value),
             "attack_ms" => {
-                self.attack_ms = value.clamp(0.1, 200.0);
+                self.attack_ms = PARAM_ATTACK_MS.clamp(value);
                 self.update_coeffs();
             }
             "release_ms" => {
-                self.release_ms = value.clamp(5.0, 2_000.0);
+                self.release_ms = PARAM_RELEASE_MS.clamp(value);
                 self.update_coeffs();
             }
             "makeup_db" => {
-                self.makeup_db = value.clamp(-12.0, 24.0);
+                self.makeup_db = PARAM_MAKEUP_DB.clamp(value);
                 self.makeup_smoother
                     .set_target(db_to_linear(self.makeup_db));
             }

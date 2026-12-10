@@ -44,73 +44,47 @@ pub fn match_stream_to_target<'a>(stream: &PwNode, rules: &'a [MatchRule]) -> Op
 /// Case-insensitive ASCII/Unicode wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
 pub fn glob_matches_ignore_case(pattern: &str, text: &str) -> bool {
     if pattern.is_ascii() && text.is_ascii() {
-        return glob_matches_ascii_ignore_case(pattern.as_bytes(), text.as_bytes());
+        return glob_matches(pattern.as_bytes(), text.as_bytes(), b'*', b'?', |a, b| {
+            a.eq_ignore_ascii_case(&b)
+        });
     }
 
     let pat: Vec<char> = pattern.chars().collect();
     let chars: Vec<char> = text.chars().collect();
-
-    let (mut p_idx, mut t_idx) = (0_usize, 0_usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0_usize;
-
-    while let Some(&tc) = chars.get(t_idx) {
-        match pat.get(p_idx).copied() {
-            Some('*') => {
-                star_idx = Some(p_idx);
-                match_idx = t_idx;
-                p_idx += 1;
-            }
-            Some('?') => {
-                p_idx += 1;
-                t_idx += 1;
-            }
-            Some(pc) if pc.to_lowercase().eq(tc.to_lowercase()) => {
-                p_idx += 1;
-                t_idx += 1;
-            }
-            _ => {
-                if let Some(star) = star_idx {
-                    p_idx = star + 1;
-                    match_idx += 1;
-                    t_idx = match_idx;
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-
-    while pat.get(p_idx).copied() == Some('*') {
-        p_idx += 1;
-    }
-
-    p_idx == pat.len()
+    glob_matches(&pat, &chars, '*', '?', |a, b| {
+        a.to_lowercase().eq(b.to_lowercase())
+    })
 }
 
-fn glob_matches_ascii_ignore_case(pat: &[u8], text: &[u8]) -> bool {
+fn glob_matches<T: Copy + PartialEq>(
+    pat: &[T],
+    text: &[T],
+    star: T,
+    question: T,
+    eq: impl Fn(T, T) -> bool,
+) -> bool {
     let (mut p_idx, mut t_idx) = (0_usize, 0_usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0_usize;
 
     while let Some(&tc) = text.get(t_idx) {
         match pat.get(p_idx).copied() {
-            Some(b'*') => {
+            Some(pc) if pc == star => {
                 star_idx = Some(p_idx);
                 match_idx = t_idx;
                 p_idx += 1;
             }
-            Some(b'?') => {
+            Some(pc) if pc == question => {
                 p_idx += 1;
                 t_idx += 1;
             }
-            Some(pc) if pc.eq_ignore_ascii_case(&tc) => {
+            Some(pc) if eq(pc, tc) => {
                 p_idx += 1;
                 t_idx += 1;
             }
             _ => {
-                if let Some(star) = star_idx {
-                    p_idx = star + 1;
+                if let Some(s) = star_idx {
+                    p_idx = s + 1;
                     match_idx += 1;
                     t_idx = match_idx;
                 } else {
@@ -120,7 +94,7 @@ fn glob_matches_ascii_ignore_case(pat: &[u8], text: &[u8]) -> bool {
         }
     }
 
-    while pat.get(p_idx).copied() == Some(b'*') {
+    while pat.get(p_idx).copied() == Some(star) {
         p_idx += 1;
     }
 

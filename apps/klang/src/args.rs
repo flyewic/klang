@@ -29,16 +29,14 @@ impl From<SourceArg> for ClientSource {
 
 /// Parses a `KLANG_SOURCE` environment variable string into a [`ClientSource`].
 pub(crate) fn parse_source_env(raw: &str) -> anyhow::Result<ClientSource> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "cli" => Ok(ClientSource::Cli),
-        "agent" => Ok(ClientSource::Agent),
-        "gui" => Ok(ClientSource::Gui),
-        "control" => Ok(ClientSource::Control),
-        "script" => Ok(ClientSource::Script),
-        other => anyhow::bail!(
-            "invalid KLANG_SOURCE {other:?}; expected one of: cli, agent, gui, control, script"
-        ),
-    }
+    let trimmed = raw.trim();
+    SourceArg::from_str(trimmed, true)
+        .map(ClientSource::from)
+        .map_err(|_err| {
+            anyhow::anyhow!(
+                "invalid KLANG_SOURCE {trimmed:?}; expected one of: cli, agent, gui, control, script"
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -191,16 +189,5 @@ impl From<TopicArg> for EventTopic {
 
 /// Returns all [`EventTopic`] variants for `klang watch` with no explicit filter.
 pub(crate) fn all_topics() -> Vec<EventTopic> {
-    vec![
-        EventTopic::Graph,
-        EventTopic::Virtual,
-        EventTopic::Route,
-        EventTopic::Mixer,
-        EventTopic::Dsp,
-        EventTopic::Profile,
-        EventTopic::History,
-        EventTopic::Status,
-        EventTopic::Midi,
-        EventTopic::Services,
-    ]
+    EventTopic::ALL.to_vec()
 }

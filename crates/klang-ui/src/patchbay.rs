@@ -32,7 +32,7 @@ use crate::dsp_drawer::{add_effect_items, effect_title, render_dsp_drawer};
 use crate::mixer::{MixerAction, apply_actions};
 use crate::state::{PluginLibrary, PortGrouping, UiCommand, UiState, format_label};
 use crate::theme::SignalPalette;
-use crate::widgets::{PillTone, fit_text, hline, idx_f32, pill};
+use crate::widgets::{fit_text, idx_f32};
 
 const NODE_W: f32 = 196.0;
 /// Width of an effect node.
@@ -392,7 +392,7 @@ impl Graph {
                 .get(oi)
                 .and_then(|n| n.chain.as_ref())
                 .map(|c| c.target.as_str());
-            if let Some(slots) = target.and_then(|t| chain_slots(state, t)) {
+            if let Some(slots) = target.and_then(|t| state.chain_slots(t)) {
                 add_chain(&mut nodes, oi, slots, &state.plugins, drag);
             }
         }
@@ -612,18 +612,6 @@ fn node_ports(
         outs = bundle(outs, "out");
     }
     (ins, outs)
-}
-
-/// The effect chain behind a `dsp.*` target: virtual node ID or device `node.name`.
-fn chain_slots<'s>(state: &'s UiState, target: &str) -> Option<&'s [DspSlot]> {
-    if let Some(v) = state.virtual_nodes.iter().find(|v| v.id == target) {
-        return Some(&v.dsp_chain);
-    }
-    state
-        .nodes
-        .iter()
-        .find(|n| n.name == target)
-        .map(|n| n.dsp_chain.as_slice())
 }
 
 /// Appends one effect node per slot of `nodes[oi]`'s chain, and moves the owner's ports on the
@@ -997,12 +985,12 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
 
     ui.column().fill().bg(theme.background).children(|ui| {
         render_toolbar(state, &graph, &theme, &it, &mut actions, ui);
-        hline(&theme, ui);
+        ui.separator();
         render_canvas(state, &graph, &theme, pointer, &mut it, &mut actions, ui);
         if state.dsp_drawer_open
             && let Some(target) = state.fx_target()
         {
-            hline(&theme, ui);
+            ui.separator();
             render_dsp_drawer(state, &target, &theme, &mut actions, ui);
         }
     });
@@ -1330,13 +1318,12 @@ fn render_unlink_button(graph: &Graph, it: &Interaction, ui: &mut Ui<'_>) -> boo
     };
     let mut clicked = false;
     ui.row().offset(mid.0 - 32.0, mid.1 - 11.0).children(|ui| {
-        clicked = pill(
-            ui,
-            "Unlink",
-            "Disconnect selected link",
-            PillTone::Danger,
-            64,
-        );
+        clicked = ui
+            .button("Unlink")
+            .danger()
+            .small()
+            .aria_label("Disconnect selected link")
+            .clicked();
     });
     clicked
 }

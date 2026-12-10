@@ -4,8 +4,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
+use klang_protocol::ToggleAction;
 use serde::{Deserialize, Serialize};
+
+use crate::dispatch::ControlAction;
 
 /// Top-level `control.toml` configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -13,9 +16,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct ControlConfig {
     /// OSC UDP listener settings.
     pub(crate) osc: OscConfig,
-    /// MIDI CC/Note bindings.
-    #[serde(default)]
-    pub(crate) midi: Vec<MidiBinding>,
     /// Global hotkey bindings (`combo` -> action).
     #[serde(default)]
     pub(crate) hotkeys: Vec<HotkeyBinding>,
@@ -40,29 +40,6 @@ impl Default for OscConfig {
     }
 }
 
-/// One MIDI CC or Note binding.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct MidiBinding {
-    /// MIDI channel (`0..=15`).
-    #[serde(default)]
-    pub(crate) channel: u8,
-    /// Trigger kind (`cc` or `note`).
-    #[serde(flatten)]
-    pub(crate) trigger: MidiTrigger,
-    /// Action to execute on `klangd`.
-    pub(crate) action: ControlActionSpec,
-}
-
-/// MIDI message selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum MidiTrigger {
-    /// Control Change controller number (`0..=127`).
-    Cc(u8),
-    /// Note On key number (`0..=127`).
-    Note(u8),
-}
-
 /// Global hotkey binding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HotkeyBinding {
@@ -76,7 +53,7 @@ pub(crate) struct HotkeyBinding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ControlActionSpec {
-    /// Map a continuous `0.0..=1.0` control to `[min_db, max_db]` on `target`.
+    /// Set gain on `target` (using `max_db` when triggered as a hotkey).
     Gain {
         /// Target virtual ID or node ID.
         target: String,
@@ -86,9 +63,6 @@ pub(crate) enum ControlActionSpec {
         /// Maximum gain in dB (default `0.0`).
         #[serde(default)]
         max_db: f32,
-        /// Enable soft-takeover pickup so physical faders don't jump volume abruptly.
-        #[serde(default = "default_true")]
-        pickup: bool,
     },
     /// Toggle mute on `target`.
     Mute {
@@ -116,57 +90,44 @@ pub(crate) enum ControlActionSpec {
     Redo,
 }
 
+impl ControlActionSpec {
+    /// Resolves this declarative hotkey action into a [`ControlAction`] for `klangd`.
+    pub(crate) fn to_action(&self) -> ControlAction {
+        match self {
+            Self::Gain {
+                target,
+                min_db,
+                max_db,
+            } => ControlAction::SetGain {
+                target: target.clone(),
+                gain_db: min_db.max(*max_db).clamp(-96.0, 18.0),
+            },
+            Self::Mute { target } => ControlAction::SetMute {
+                target: target.clone(),
+                action: ToggleAction::Toggle,
+            },
+            Self::Solo { target } => ControlAction::SetSolo {
+                target: target.clone(),
+                action: ToggleAction::Toggle,
+            },
+            Self::Mono { target } => ControlAction::SetMono {
+                target: target.clone(),
+                action: ToggleAction::Toggle,
+            },
+            Self::Profile { name } => ControlAction::LoadProfile { name: name.clone() },
+            Self::Undo => ControlAction::Undo,
+            Self::Redo => ControlAction::Redo,
+        }
+    }
+}
+
 const fn default_min_db() -> f32 {
     -60.0
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 /// Resolves the default `control.toml` path (`$XDG_CONFIG_HOME/klang/control.toml`).
 pub(crate) fn default_control_config_path() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        let p = PathBuf::from(xdg);
-        if p.is_absolute() {
-            return p.join("klang").join("control.toml");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("klang")
-            .join("control.toml");
-    }
-    PathBuf::from("control.toml")
-}
-
-impl ControlConfig {
-    /// Validates MIDI channel (`0..=15`) and CC/Note (`0..=127`) ranges.
-    pub(crate) fn validate(&self) -> Result<()> {
-        for (idx, binding) in self.midi.iter().enumerate() {
-            if binding.channel > 15 {
-                bail!(
-                    "midi[{idx}]: channel {} out of range (expected 0..=15)",
-                    binding.channel
-                );
-            }
-            match binding.trigger {
-                MidiTrigger::Cc(cc) if cc > 127 => {
-                    bail!("midi[{idx}]: cc {cc} out of range (expected 0..=127)");
-                }
-                MidiTrigger::Note(note) if note > 127 => {
-                    bail!("midi[{idx}]: note {note} out of range (expected 0..=127)");
-                }
-                MidiTrigger::Cc(_) | MidiTrigger::Note(_) => {}
-            }
-        }
-        Ok(())
-    }
+    klang_config::default_config_dir().join("control.toml")
 }
 
 /// Whether a missing config file is an error or falls back to defaults.
@@ -193,7 +154,6 @@ pub(crate) fn load_config(path: &Path, presence: ConfigPresence) -> Result<Contr
     };
     let cfg: ControlConfig = toml::from_str(&raw)
         .with_context(|| format!("parsing control config {}", path.display()))?;
-    cfg.validate()?;
     Ok(cfg)
 }
 
@@ -202,58 +162,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_midi_osc_and_hotkey_config() {
+    fn parses_osc_and_hotkey_config() {
         let sample = r#"
 [osc]
 enabled = true
 bind = "127.0.0.1:9100"
-
-[[midi]]
-channel = 0
-cc = 7
-action = { type = "gain", target = "music", min_db = -48.0, max_db = 0.0, pickup = true }
-
-[[midi]]
-channel = 0
-note = 36
-action = { type = "mute", target = "mic" }
 
 [[hotkeys]]
 combo = "Super+Shift+M"
 action = { type = "mute", target = "mic" }
 "#;
         let cfg: ControlConfig = toml::from_str(sample).unwrap();
-        cfg.validate().unwrap();
         assert_eq!(cfg.osc.bind, "127.0.0.1:9100");
-        assert_eq!(cfg.midi.len(), 2);
-        assert_eq!(cfg.midi[0].trigger, MidiTrigger::Cc(7));
-        assert_eq!(cfg.midi[1].trigger, MidiTrigger::Note(36));
         assert_eq!(cfg.hotkeys.len(), 1);
-    }
-
-    #[test]
-    fn rejects_out_of_range_midi_bindings() {
-        let bad_channel: ControlConfig = toml::from_str(
-            r#"
-[[midi]]
-channel = 16
-cc = 7
-action = { type = "mute", target = "mic" }
-"#,
-        )
-        .unwrap();
-        assert!(bad_channel.validate().is_err());
-
-        let bad_controller: ControlConfig = toml::from_str(
-            r#"
-[[midi]]
-channel = 0
-cc = 128
-action = { type = "mute", target = "mic" }
-"#,
-        )
-        .unwrap();
-        assert!(bad_controller.validate().is_err());
+        assert_eq!(
+            cfg.hotkeys[0].action.to_action(),
+            ControlAction::SetMute {
+                target: "mic".to_owned(),
+                action: ToggleAction::Toggle,
+            }
+        );
     }
 
     #[test]

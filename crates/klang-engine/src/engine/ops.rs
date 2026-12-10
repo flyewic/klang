@@ -19,16 +19,9 @@ use super::convert::{
 };
 use super::{KlangEngine, MixerTarget};
 
-fn is_lowercase_slug(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-}
-
 impl KlangEngine {
     pub(super) fn op_create_virtual(&mut self, p: CreateVirtualParams) -> Result<Value, RpcError> {
-        if !is_lowercase_slug(&p.id) {
+        if !klang_config::is_lowercase_slug(&p.id) {
             return Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
                 format!(

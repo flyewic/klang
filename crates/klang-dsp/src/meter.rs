@@ -103,10 +103,9 @@ impl Default for StereoMeter {
 impl StereoMeter {
     /// Updates ballistic time constants for `sample_rate_hz` (call off-RT in `prepare`).
     pub fn prepare(&mut self, sample_rate_hz: f32) {
-        let sr = crate::sanitize_sample_rate(sample_rate_hz);
         // ~300 ms peak release, ~100 ms RMS integration window.
-        self.release_coeff = (-1.0 / (0.300 * sr)).exp();
-        self.rms_coeff = 1.0 - (-1.0 / (0.100 * sr)).exp();
+        self.release_coeff = crate::exp_decay_coeff(300.0, sample_rate_hz);
+        self.rms_coeff = 1.0 - crate::exp_decay_coeff(100.0, sample_rate_hz);
     }
 
     /// Resets meter levels to silence.

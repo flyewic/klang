@@ -28,6 +28,7 @@ use tracing::warn;
 use crate::state::{EngineState, HistoryStack, StreamTargetRecord};
 use crate::telemetry::TelemetryHub;
 use convert::map_cfg_err;
+pub use dispatch::{inspect_external_dsp_plugin_params, list_external_dsp_plugins};
 use dsp_runtime::{DeviceDsp, ManagedNodeDsp};
 
 /// Per-transaction touch log capturing only the PipeWire streams and hardware devices
@@ -404,11 +405,7 @@ impl KlangEngine {
         let params = req.params.clone().unwrap_or(Value::Null);
         let outcome = match self.dispatch_method(source, req.method.as_str(), params) {
             Ok((value, events)) => DispatchOutcome {
-                response: RpcResponse {
-                    jsonrpc: klang_protocol::JSONRPC_VERSION.to_owned(),
-                    id: Some(req.id.clone()),
-                    outcome: klang_protocol::RpcOutcome::Result(value),
-                },
+                response: RpcResponse::ok_value(req.id.clone(), value),
                 events,
             },
             Err(err) => DispatchOutcome {
