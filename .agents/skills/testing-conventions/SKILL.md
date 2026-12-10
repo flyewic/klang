@@ -21,7 +21,16 @@ integration tests, and protocol/DSP roundtrip tests. This skill is the how-to.
 | `klangd` RPCs and sockets | `apps/klangd/src/server/tests.rs`, `telemetry_server.rs` | real Unix sockets in a `tempfile::tempdir()`, `#[tokio::test]` |
 | GUI views | `crates/klang-ui` | `cpui::Offscreen` + `Context::frame`; assert pixels or the AccessKit tree (`dump_tree`) |
 | GUI local I/O (themes, `gui.toml`) | `apps/klang-gui/src/local.rs` | `tempfile` config dir |
-| Cross-process plugin isolation | `crates/klang-plugin-host/src/isolated.rs` | re-exec the test binary as the worker (`current_exe()` + `--exact <helper>`) |
+| Cross-process plugin isolation | `crates/klang-plugin-host/src/isolated/tests.rs` | re-exec the test binary as the worker (`current_exe()` + `--exact <helper>`) |
+
+**Inline vs separate file:** keep unit tests inline in `#[cfg(test)] mod tests` by default. Extract
+them to `#[cfg(test)] mod tests;` in a sibling `tests.rs` (using `<mod>/mod.rs` + `<mod>/tests.rs`,
+since `clippy::self_named_module_files` is enabled) when:
+- the file is a crate/module entrypoint (`lib.rs`, `mod.rs`), or
+- the test block grows past ~250 lines or the file grows past ~1,000 lines.
+
+Put multi-module integration suites in `src/tests/` (shared unit-test binary) or `tests/` (public
+API only).
 
 Never require a running `klangd`, PipeWire, an ALSA device, or a window. If you need one, mock
 the boundary: `MockPipeWire`, `MockControl` (MIDI stories, #74), or a fake socket peer.
