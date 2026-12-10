@@ -26,23 +26,52 @@ use tracing::{debug, warn};
 
 const TELEMETRY_FPS: u8 = 60;
 const RECONNECT_DELAY: Duration = Duration::from_millis(750);
-/// Settle time before refreshing `midi.state` after `midi` events (caps it near 30 Hz).
-const MIDI_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Coalesced latest-only mailbox shared between the background Tokio thread and the UI thread.
 ///
 /// Overwriting `latest_telemetry` and `latest_snapshot` guarantees bounded O(1) memory usage
 /// even when the desktop window is minimized or hidden for hours.
-/// One coherent daemon state fetch: snapshot plus the side lists the snapshot omits.
+/// One coherent daemon state fetch: snapshot plus optional side lists when those changed.
 struct SnapshotBundle {
     version: String,
     snapshot: Box<DaemonSnapshot>,
     history: Vec<HistoryEntry>,
-    ports: Vec<PortInfo>,
-    /// `None` when `midi.state` is unavailable (e.g. `klang-control` is not running).
-    midi: Option<MidiState>,
-    /// `None` when `klangd` does not answer `config.get` (older daemon).
-    settings: Option<GlobalSettings>,
+    /// Left `Unchanged` by mixer/DSP refreshes, which cannot alter PipeWire ports.
+    ports: Side<Vec<PortInfo>>,
+    /// `Set(None)` when `midi.state` is unavailable (e.g. `klang-control` is not running).
+    midi: Side<Option<MidiState>>,
+    /// `Set(None)` when `klangd` does not answer `config.get` (older daemon).
+    settings: Side<Option<GlobalSettings>>,
+}
+
+/// A side list a refresh either fetched or left alone.
+#[derive(Debug)]
+enum Side<T> {
+    /// Not fetched; keep what the UI already shows.
+    Unchanged,
+    /// Fetched value.
+    Set(T),
+}
+
+impl<T> Side<T> {
+    const fn is_set(&self) -> bool {
+        matches!(self, Self::Set(_))
+    }
+
+    /// `self` if it was fetched, else `older`.
+    fn or(self, older: Self) -> Self {
+        match self {
+            Self::Set(_) => self,
+            Self::Unchanged => older,
+        }
+    }
+}
+
+/// Whether a refresh also asks `klang-control` for `midi.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidiFetch {
+    Include,
+    Skip,
 }
 
 #[derive(Default)]
@@ -143,9 +172,15 @@ impl GuiBridge {
             state.clear_toast();
             state.history = bundle.history;
             state.apply_snapshot(*bundle.snapshot);
-            state.apply_ports(bundle.ports);
-            state.apply_midi(bundle.midi.unwrap_or_default());
-            state.settings = bundle.settings;
+            if let Side::Set(ports) = bundle.ports {
+                state.apply_ports(ports);
+            }
+            if let Side::Set(midi) = bundle.midi {
+                state.apply_midi(midi.unwrap_or_default());
+            }
+            if let Side::Set(settings) = bundle.settings {
+                state.settings = settings;
+            }
         }
         if let Some(midi) = guard.latest_midi.take() {
             state.apply_midi(midi);
@@ -246,7 +281,9 @@ async fn run_bridge(
             continue;
         }
 
-        if let Err(err) = fetch_and_push_snapshot(&client, &daemon_version, &mailbox).await {
+        if let Err(err) =
+            fetch_and_push_snapshot(&client, &daemon_version, &mailbox, MidiFetch::Include).await
+        {
             warn!(error = %err, "initial system.snapshot failed; reconnecting");
             push_disconnected(&mailbox);
             tokio::time::sleep(RECONNECT_DELAY).await;
@@ -276,6 +313,44 @@ async fn run_bridge(
     }
 }
 
+/// Which state a burst of daemon events invalidated.
+#[derive(Debug, Default)]
+struct RefreshNeed {
+    /// Graph, routing, profile, or status changed: refetch everything.
+    full: bool,
+    /// Mixer, DSP, or history changed: refetch the snapshot and history only.
+    state: bool,
+    /// MIDI service state changed.
+    midi: bool,
+}
+
+impl RefreshNeed {
+    const fn add(&mut self, topic: EventTopic) {
+        match topic {
+            EventTopic::Midi | EventTopic::Services => self.midi = true,
+            EventTopic::Mixer | EventTopic::Dsp | EventTopic::History => self.state = true,
+            EventTopic::Graph
+            | EventTopic::Virtual
+            | EventTopic::Route
+            | EventTopic::Profile
+            | EventTopic::Status => self.full = true,
+        }
+    }
+
+    const fn midi_fetch(&self) -> MidiFetch {
+        if self.midi {
+            MidiFetch::Include
+        } else {
+            MidiFetch::Skip
+        }
+    }
+
+    const fn everything(&mut self) {
+        self.full = true;
+        self.midi = true;
+    }
+}
+
 /// Refreshes state after a daemon event; returns `false` when the connection must be rebuilt.
 async fn handle_event(
     client: &KlangClient,
@@ -284,33 +359,37 @@ async fn handle_event(
     events: &mut broadcast::Receiver<EventNotification>,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> bool {
-    let result = match ev {
-        Ok(first) if first.topic == EventTopic::Midi || first.topic == EventTopic::Services => {
-            // MIDI activity is frequent (one event per fader tick): let a burst settle so the
-            // refresh rate stays near the display rate, then refresh only MIDI state unless the
-            // burst also touched the graph.
-            if first.topic == EventTopic::Midi {
-                tokio::time::sleep(MIDI_REFRESH_INTERVAL).await;
-            }
-            let mut graph_changed = false;
-            while let Ok(next) = events.try_recv() {
-                graph_changed |=
-                    next.topic != EventTopic::Midi && next.topic != EventTopic::Services;
-            }
-            if graph_changed {
-                fetch_and_push_snapshot(client, daemon_version, mailbox).await
-            } else {
-                refresh_midi(client, mailbox).await
-            }
-        }
-        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-            while events.try_recv().is_ok() {}
-            fetch_and_push_snapshot(client, daemon_version, mailbox).await
-        }
+    let mut need = RefreshNeed::default();
+
+    match ev {
+        Ok(first) => need.add(first.topic),
+        Err(broadcast::error::RecvError::Lagged(_)) => need.everything(),
         Err(broadcast::error::RecvError::Closed) => {
             push_disconnected(mailbox);
             return false;
         }
+    }
+
+    loop {
+        match events.try_recv() {
+            Ok(next) => need.add(next.topic),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => need.everything(),
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Closed) => {
+                push_disconnected(mailbox);
+                return false;
+            }
+        }
+    }
+
+    let result = if need.full {
+        fetch_and_push_snapshot(client, daemon_version, mailbox, need.midi_fetch()).await
+    } else if need.state {
+        fetch_and_push_state_update(client, daemon_version, mailbox, need.midi_fetch()).await
+    } else if need.midi {
+        refresh_midi(client, mailbox).await
+    } else {
+        Ok(())
     };
     if let Err(err) = result {
         warn!(error = %err, "state refresh after event failed; reconnecting");
@@ -362,7 +441,8 @@ async fn handle_client_command(
         warn!(error = %err, "GUI command failed");
         push_error(mailbox, err.to_string());
     } else if force_refresh
-        && let Err(err) = fetch_and_push_snapshot(client, daemon_version, mailbox).await
+        && let Err(err) =
+            fetch_and_push_snapshot(client, daemon_version, mailbox, MidiFetch::Include).await
     {
         warn!(error = %err, "snapshot refresh failed; reconnecting");
         push_disconnected(mailbox);
@@ -445,24 +525,61 @@ async fn fetch_and_push_snapshot(
     client: &KlangClient,
     daemon_version: &str,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
+    midi_fetch: MidiFetch,
 ) -> Result<(), ClientError> {
-    let snap = client.snapshot().await?;
-    let history = client.history().await.unwrap_or_default();
-    let ports = client
-        .list_ports(&ListPortsParams::default())
-        .await
-        .unwrap_or_default();
-    let midi = client.midi_state().await.ok();
-    let settings = client.get_config().await.ok();
+    let ports_params = ListPortsParams::default();
+    let (snap, history, ports, midi, settings) = tokio::join!(
+        client.snapshot(),
+        client.history(),
+        client.list_ports(&ports_params),
+        async {
+            match midi_fetch {
+                MidiFetch::Include => Side::Set(client.midi_state().await.ok()),
+                MidiFetch::Skip => Side::Unchanged,
+            }
+        },
+        client.get_config(),
+    );
+    let snap = snap?;
     push_snapshot(
         mailbox,
         SnapshotBundle {
             version: daemon_version.to_owned(),
             snapshot: Box::new(snap),
-            history,
-            ports,
+            history: history.unwrap_or_default(),
+            ports: Side::Set(ports.unwrap_or_default()),
             midi,
-            settings,
+            settings: Side::Set(settings.ok()),
+        },
+    );
+    Ok(())
+}
+
+/// Lightweight refresh for `mixer`, `dsp`, and `history` events: skips `graph.list_ports`,
+/// `config.get`, and (unless `midi_fetch` includes it) the proxied `midi.state` round-trip to
+/// `klang-control`.
+async fn fetch_and_push_state_update(
+    client: &KlangClient,
+    daemon_version: &str,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+    midi_fetch: MidiFetch,
+) -> Result<(), ClientError> {
+    let (snap, history, midi) = tokio::join!(client.snapshot(), client.history(), async {
+        match midi_fetch {
+            MidiFetch::Include => Side::Set(client.midi_state().await.ok()),
+            MidiFetch::Skip => Side::Unchanged,
+        }
+    });
+    let snap = snap?;
+    push_snapshot(
+        mailbox,
+        SnapshotBundle {
+            version: daemon_version.to_owned(),
+            snapshot: Box::new(snap),
+            history: history.unwrap_or_default(),
+            ports: Side::Unchanged,
+            midi,
+            settings: Side::Unchanged,
         },
     );
     Ok(())
@@ -507,12 +624,21 @@ fn push_settings(mailbox: &Arc<Mutex<BridgeMailbox>>, settings: GlobalSettings) 
     }
 }
 
-fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, bundle: SnapshotBundle) {
+fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
-        // The bridge fetches and dispatches on one task, so this bundle's MIDI state and
-        // settings are newer than any pushed before it.
-        guard.latest_midi = None;
-        guard.latest_settings = None;
+        if let Some(prev) = guard.latest_snapshot.take() {
+            bundle.ports = bundle.ports.or(prev.ports);
+            bundle.midi = bundle.midi.or(prev.midi);
+            bundle.settings = bundle.settings.or(prev.settings);
+        }
+        // The bridge fetches and dispatches on one task, so fields included in this bundle are
+        // newer than any pushed before it.
+        if bundle.midi.is_set() {
+            guard.latest_midi = None;
+        }
+        if bundle.settings.is_set() {
+            guard.latest_settings = None;
+        }
         guard.latest_snapshot = Some(bundle);
         guard.disconnected = false;
         guard.wake();
@@ -992,19 +1118,22 @@ mod tests {
                 version: "test".to_owned(),
                 snapshot: Box::new(empty_snapshot()),
                 history: Vec::new(),
-                ports: Vec::new(),
-                midi: Some(MidiState {
+                ports: Side::Unchanged,
+                midi: Side::Set(Some(MidiState {
                     idle_deadband: 2,
                     ..MidiState::default()
-                }),
-                settings: None,
+                })),
+                settings: Side::Unchanged,
             },
         );
         let mut state = UiState::default();
         let mut guard = mailbox.lock().unwrap();
         assert!(guard.latest_midi.is_none());
         let bundle = guard.latest_snapshot.take().unwrap();
-        state.apply_midi(bundle.midi.unwrap_or_default());
+        let Side::Set(midi) = bundle.midi else {
+            panic!("snapshot dropped its MIDI state");
+        };
+        state.apply_midi(midi.unwrap_or_default());
         assert_eq!(state.midi.idle_deadband, 2);
     }
 
@@ -1030,18 +1159,46 @@ mod tests {
                 version: "test".to_owned(),
                 snapshot: Box::new(empty_snapshot()),
                 history: Vec::new(),
-                ports: Vec::new(),
-                midi: None,
-                settings: Some(GlobalSettings {
+                ports: Side::Unchanged,
+                midi: Side::Unchanged,
+                settings: Side::Set(Some(GlobalSettings {
                     auto_save: false,
                     ..settings
-                }),
+                })),
             },
         );
         let mut guard = mailbox.lock().unwrap();
         assert!(guard.latest_settings.is_none());
         let bundle = guard.latest_snapshot.take().unwrap();
-        assert_eq!(bundle.settings.map(|s| s.auto_save), Some(false));
+        assert!(matches!(bundle.settings, Side::Set(Some(ref s)) if !s.auto_save));
+    }
+
+    #[test]
+    fn light_update_keeps_side_lists_from_unapplied_full_snapshot() {
+        let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
+        let full = |ports, midi| SnapshotBundle {
+            version: "test".to_owned(),
+            snapshot: Box::new(empty_snapshot()),
+            history: Vec::new(),
+            ports,
+            midi,
+            settings: Side::Unchanged,
+        };
+        push_snapshot(
+            &mailbox,
+            full(
+                Side::Set(Vec::new()),
+                Side::Set(Some(MidiState {
+                    idle_deadband: 3,
+                    ..MidiState::default()
+                })),
+            ),
+        );
+        // A mixer-only refresh lands before the UI thread applied the full one.
+        push_snapshot(&mailbox, full(Side::Unchanged, Side::Unchanged));
+        let bundle = mailbox.lock().unwrap().latest_snapshot.take().unwrap();
+        assert!(matches!(bundle.ports, Side::Set(ref p) if p.is_empty()));
+        assert!(matches!(bundle.midi, Side::Set(Some(ref m)) if m.idle_deadband == 3));
     }
 
     #[test]
