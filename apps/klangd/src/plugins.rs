@@ -682,7 +682,7 @@ restart = "never"
         assert!(enabled.enabled);
 
         let mut saw_log = false;
-        for _ in 0..40 {
+        for _ in 0..250 {
             let logs = sup.logs("echo-test", 50).unwrap();
             if logs.lines.iter().any(|l| l == "plugin-ready-echo-test") {
                 saw_log = true;
@@ -715,7 +715,7 @@ restart = "never"
         );
 
         sup.enable("oneshot").unwrap();
-        for _ in 0..40 {
+        for _ in 0..250 {
             if sup.status("oneshot").unwrap().state == PluginRuntimeState::Stopped {
                 break;
             }
@@ -729,7 +729,7 @@ restart = "never"
         // Re-enabling after natural exit must spawn a fresh run.
         sup.enable("oneshot").unwrap();
         let mut ticks = 0;
-        for _ in 0..40 {
+        for _ in 0..250 {
             ticks = sup
                 .logs("oneshot", 50)
                 .unwrap()
@@ -795,7 +795,7 @@ max_restarts = 0
         ));
 
         sup.enable("crasher").unwrap();
-        for _ in 0..40 {
+        for _ in 0..250 {
             let st = sup.status("crasher").unwrap();
             if st.state == PluginRuntimeState::Failed {
                 assert!(!st.enabled, "failed plugin must clear enabled flag");
@@ -824,7 +824,7 @@ max_restarts = 0
         );
 
         sup.enable("spammer").unwrap();
-        for _ in 0..60 {
+        for _ in 0..200 {
             let logs = sup.logs("spammer", 600).unwrap();
             if logs.lines.iter().any(|l| l == "line-519") {
                 assert_eq!(logs.lines.len(), MAX_LOG_LINES);

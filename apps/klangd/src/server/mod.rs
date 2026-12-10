@@ -197,7 +197,16 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
                 socket_path.display()
             );
         }
-        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+        // A reset or abort means the listener went away while we connected (e.g. a copy of
+        // its fd lingered in a forked child until `exec`): nobody is serving, so it is stale.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
             match fs::remove_file(socket_path) {
                 Ok(()) => Ok(()),
                 Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -281,12 +281,13 @@ mod tests {
                 .unwrap();
         });
 
-        for _ in 0..40 {
+        for _ in 0..500 {
             if sock.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(sock.exists(), "telemetry socket never appeared");
 
         let mut client = TelemetryClient::connect(
             &sock,
@@ -298,11 +299,11 @@ mod tests {
         .await
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        pump_sine_blocks(&mut engine, node_id, 1_000.0, 12);
-
+        // The server enables the FFT tap only once it has handled the subscription, which may
+        // be after audio was pumped: keep feeding audio until an active frame arrives.
         let mut got_active = false;
-        for _ in 0..10 {
+        for _ in 0..50 {
+            pump_sine_blocks(&mut engine, node_id, 1_000.0, 12);
             let frame = timeout(Duration::from_secs(1), client.next_frame())
                 .await
                 .unwrap()

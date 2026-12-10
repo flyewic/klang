@@ -1064,7 +1064,9 @@ mod tests {
             ],
         )
         .with_env(WORKER_ENV_MODE, mode)
-        .with_process_timeout(Duration::from_millis(120))
+        // Generous: a loaded CI machine can stall a cross-process round trip well past 100 ms.
+        // The hang test overrides this with a short timeout (its worker sleeps for 5 s).
+        .with_process_timeout(Duration::from_secs(2))
         .with_control_timeout(Duration::from_secs(5))
     }
 
