@@ -27,7 +27,15 @@ pub use routing::{MatchRule, RuleField, glob_matches_ignore_case, match_stream_t
 /// Connects to the live PipeWire daemon, falling back to [`MockPipeWire::seeded_desktop`]
 /// when no PipeWire server is reachable (e.g. headless CI).
 pub fn connect_or_mock() -> Box<dyn PipeWireBackend> {
-    match LivePipeWire::connect() {
+    connect_or_mock_with_wake(None)
+}
+
+/// Connects to the live PipeWire daemon with an optional external-graph wake callback, falling
+/// back to [`MockPipeWire::seeded_desktop`] when no PipeWire server is reachable.
+pub fn connect_or_mock_with_wake(
+    graph_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> Box<dyn PipeWireBackend> {
+    match LivePipeWire::connect_with_wake(graph_wake) {
         Ok(live) => Box::new(live),
         Err(err) => {
             tracing::warn!(error = %err, "PipeWire unavailable; falling back to MockPipeWire");
@@ -81,6 +89,22 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
     /// Returns [`PwError::UnknownNode`] or [`PwError::IncompatiblePorts`].
     fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>>;
 
+    /// Links explicit `(output_port, input_port)` pairs between `output_node` and `input_node`.
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::IncompatiblePorts`].
+    fn link_ports(
+        &mut self,
+        output_node: NodeId,
+        input_node: NodeId,
+        pairs: &[(PortId, PortId)],
+    ) -> Result<Vec<LinkId>> {
+        let _ = (output_node, input_node, pairs);
+        Err(PwError::Backend(
+            "explicit port_pairs linking is not supported by this backend".to_owned(),
+        ))
+    }
+
     /// Removes all PipeWire links between `output_node` and `input_node`.
     ///
     /// # Errors
@@ -110,6 +134,20 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
     /// Returns [`PwError::UnknownNode`] if `node_id` does not exist, or [`PwError::InvalidSpec`]
     /// if the node's media class does not match `kind`.
     fn set_default_node(&mut self, kind: VirtualNodeKind, node_id: NodeId) -> Result<()>;
+
+    /// Updates PipeWire's clock sample rate and/or quantum (`Some(0)` resets to auto).
+    ///
+    /// # Errors
+    /// Returns [`PwError::Backend`] if the settings metadata cannot be updated.
+    fn set_clock(&mut self, sample_rate: Option<u32>, quantum: Option<u32>) -> Result<()> {
+        let _ = (sample_rate, quantum);
+        Ok(())
+    }
+
+    /// Cumulative xrun event count observed on live RT callbacks (0 in mock mode).
+    fn xrun_count(&self) -> u64 {
+        0
+    }
 
     /// Updates gain (dB) and/or mute state on any PipeWire node.
     ///

@@ -28,7 +28,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use pipewire as pw;
 use pw::core::CoreRc;
@@ -54,6 +54,63 @@ const TO_RT_CAPACITY: usize = 4;
 /// Replaced processors awaiting drop (data thread to main loop).
 const FROM_RT_CAPACITY: usize = 8;
 
+/// Shared wait-free xrun counter deduplicating `spa_io_clock.xrun` across all filters on the
+/// same PipeWire graph clock.
+#[derive(Debug)]
+pub(super) struct XrunTracker {
+    total: AtomicU64,
+    high_water: AtomicU64,
+}
+
+impl XrunTracker {
+    const UNINITIALIZED: u64 = u64::MAX;
+
+    pub(super) const fn new() -> Self {
+        Self {
+            total: AtomicU64::new(0),
+            high_water: AtomicU64::new(Self::UNINITIALIZED),
+        }
+    }
+
+    /// Records the latest observed `spa_io_clock.xrun` value on the RT thread (wait-free CAS).
+    #[inline]
+    pub(super) fn record(&self, clock_xrun: u64) {
+        let mut prev = self.high_water.load(Ordering::Relaxed);
+        loop {
+            if prev == Self::UNINITIALIZED {
+                match self.high_water.compare_exchange_weak(
+                    prev,
+                    clock_xrun,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => prev = actual,
+                }
+            } else if clock_xrun <= prev {
+                return;
+            } else {
+                match self.high_water.compare_exchange_weak(
+                    prev,
+                    clock_xrun,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        self.total.fetch_add(clock_xrun - prev, Ordering::Relaxed);
+                        return;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
+        }
+    }
+
+    pub(super) fn count(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+}
+
 /// State used only by the `process` callback on PipeWire's data thread.
 struct RtState {
     channels: usize,
@@ -63,6 +120,7 @@ struct RtState {
     retired: Producer<Slot>,
     current: Slot,
     scratch: Box<[f32]>,
+    xruns: Arc<XrunTracker>,
     observed_rate: Arc<AtomicU32>,
 }
 
@@ -124,6 +182,7 @@ impl LiveFilter {
     pub(super) fn create(
         core: &CoreRc,
         spec: &VirtualNodeSpec,
+        xruns: Arc<XrunTracker>,
         observed_rate: Arc<AtomicU32>,
         on_ready: Box<dyn FnOnce(NodeId)>,
         on_error: Box<dyn FnOnce(String)>,
@@ -158,6 +217,7 @@ impl LiveFilter {
                 retired,
                 current: None,
                 scratch: vec![0.0; SCRATCH_FRAMES * MAX_FILTER_CHANNELS].into_boxed_slice(),
+                xruns,
                 observed_rate,
             }),
             ctl: UnsafeCell::new(CtlState {
@@ -381,7 +441,9 @@ unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_i
     let rt = unsafe { &mut *(*data.cast::<Shared>()).rt.get() };
     // SAFETY: PipeWire passes a valid position for the current cycle.
     let duration = unsafe { (*position).clock.duration };
-    // SAFETY: `position` was checked non-null above; `clock.rate` is a plain struct field.
+    // SAFETY: `position` was checked non-null above; `clock.xrun` and `clock.rate` are plain fields.
+    let clock_xrun = unsafe { (*position).clock.xrun };
+    rt.xruns.record(clock_xrun);
     let clock_rate = unsafe { (*position).clock.rate };
     if clock_rate.num > 0 && clock_rate.denom > 0 {
         let hz = clock_rate.denom / clock_rate.num;

@@ -8,11 +8,14 @@ use klang_protocol::{
     LinkParams, ListNodesParams, ListPortsParams, ListPresetsParams, LoadPresetParams, NodeId,
     NodeInfo, PROTOCOL_VERSION, PortDirection, PortInfo, ProfileNameParams, ProfileSummary,
     RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, RpcError, RpcErrorCode,
-    SavePresetParams, SetBypassParams, SetDefaultParams, SetGainParams, SetNodeVolumeParams,
-    SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
-    UnlinkParams, UpdateEffectParams, UpdateVirtualParams, methods::method, protocol_schema,
+    SavePresetParams, SetBypassParams, SetClockParams, SetDefaultParams, SetGainParams,
+    SetNodeVolumeParams, SetPanParams, SetSendParams, TargetNodeParams, ToggleTargetParams,
+    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams, methods::method,
+    protocol_schema,
 };
-use klang_pw::{LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection};
+use klang_pw::{
+    LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection, PortId as PwPortId,
+};
 use serde_json::Value;
 
 use super::autoeq::format_autoeq;
@@ -35,7 +38,7 @@ impl KlangEngine {
     ) -> RpcResult {
         if let Some(prefix) = method_name.split('.').next() {
             match prefix {
-                "system" => return self.dispatch_system(method_name, params),
+                "system" => return self.dispatch_system(source, method_name, params),
                 "graph" => return self.dispatch_graph(source, method_name, params),
                 "virtual" => return self.dispatch_virtual(source, method_name, params),
                 "route" => return self.dispatch_route(source, method_name, params),
@@ -51,7 +54,12 @@ impl KlangEngine {
         unknown_method(method_name)
     }
 
-    fn dispatch_system(&self, method_name: &str, params: Value) -> RpcResult {
+    fn dispatch_system(
+        &mut self,
+        source: ClientSource,
+        method_name: &str,
+        params: Value,
+    ) -> RpcResult {
         match method_name {
             method::SYSTEM_HELLO => {
                 let _hello: HelloParams = parse_params(params)?;
@@ -72,8 +80,53 @@ impl KlangEngine {
             method::SYSTEM_STATUS => to_ok(&self.build_status()?, Vec::new()),
             method::SYSTEM_SCHEMA => to_ok(&protocol_schema(), Vec::new()),
             method::SYSTEM_SNAPSHOT => to_ok(&self.build_snapshot()?, Vec::new()),
+            method::SYSTEM_SET_CLOCK => {
+                let p: SetClockParams = parse_params(params)?;
+                self.handle_system_set_clock(source, &p)
+            }
             _ => unknown_method(method_name),
         }
+    }
+
+    fn handle_system_set_clock(&mut self, source: ClientSource, p: &SetClockParams) -> RpcResult {
+        if p.sample_rate.is_none() && p.quantum.is_none() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "system.set_clock requires sample_rate and/or quantum",
+            ));
+        }
+        if let Some(rate) = p.sample_rate
+            && rate != 0
+            && !(8_000..=384_000).contains(&rate)
+        {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("sample_rate must be 0 (auto) or in 8000..=384000, got {rate}"),
+            ));
+        }
+        if let Some(q) = p.quantum
+            && q != 0
+            && !(16..=8_192).contains(&q)
+        {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("quantum must be 0 (auto) or in 16..=8192, got {q}"),
+            ));
+        }
+        self.backend
+            .set_clock(p.sample_rate, p.quantum)
+            .map_err(map_pw_err)?;
+        self.sync_virtual_dsp_nodes();
+        self.sync_device_dsp();
+        let rev = self.bump_revision();
+        let status = self.build_status()?;
+        let evt = make_event(
+            rev,
+            EventTopic::Status,
+            source,
+            serde_json::to_value(&status).unwrap_or(Value::Null),
+        );
+        to_ok(&status, vec![evt])
     }
 
     fn dispatch_graph(
@@ -152,16 +205,20 @@ impl KlangEngine {
     }
 
     fn handle_graph_link(&mut self, source: ClientSource, p: &LinkParams) -> RpcResult {
-        if !p.port_pairs.is_empty() {
-            return Err(RpcError::new(
-                RpcErrorCode::INVALID_PARAMS,
-                "explicit port_pairs linking is not supported by the current PipeWire backend",
-            ));
-        }
-        let ids = self
-            .backend
-            .link_nodes(PwNodeId(p.output_node.0), PwNodeId(p.input_node.0))
-            .map_err(map_pw_err)?;
+        let ids = if p.port_pairs.is_empty() {
+            self.backend
+                .link_nodes(PwNodeId(p.output_node.0), PwNodeId(p.input_node.0))
+                .map_err(map_pw_err)?
+        } else {
+            let pairs: Vec<(PwPortId, PwPortId)> = p
+                .port_pairs
+                .iter()
+                .map(|pair| (PwPortId(pair.output_port.0), PwPortId(pair.input_port.0)))
+                .collect();
+            self.backend
+                .link_ports(PwNodeId(p.output_node.0), PwNodeId(p.input_node.0), &pairs)
+                .map_err(map_pw_err)?
+        };
         let snap = self.backend.snapshot().map_err(map_pw_err)?;
         let created: Vec<LinkInfo> = snap
             .links

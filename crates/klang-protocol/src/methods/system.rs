@@ -81,3 +81,18 @@ pub struct DaemonSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_source: Option<NodeId>,
 }
+
+/// Parameters for `system.set_clock`.
+///
+/// Writes PipeWire's `settings` metadata (`clock.force-rate` / `clock.force-quantum`). Pass `0`
+/// to clear a forced value back to PipeWire's automatic default, or omit (`null`) to leave it
+/// unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClockParams {
+    /// Desired forced sample rate in Hz (`8_000..=384_000`), or `0` to reset to auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    /// Desired forced quantum in frames (`16..=8192`), or `0` to reset to auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantum: Option<u32>,
+}

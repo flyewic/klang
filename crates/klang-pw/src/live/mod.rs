@@ -25,6 +25,7 @@ mod view;
 
 use std::collections::HashMap;
 use std::fmt;
+use self::filter::XrunTracker;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self as std_thread, JoinHandle};
@@ -73,6 +74,11 @@ pub(super) enum PwCommand {
         node_name: String,
         reply: mpsc::Sender<Result<()>>,
     },
+    SetClock {
+        sample_rate: Option<u32>,
+        quantum: Option<u32>,
+        reply: mpsc::Sender<Result<()>>,
+    },
     SetNodeVolume {
         node_id: NodeId,
         gain_db: Option<f32>,
@@ -104,6 +110,7 @@ pub(super) enum PwCommand {
 pub struct LivePipeWire {
     tx: pw::channel::Sender<PwCommand>,
     graph: Arc<RwLock<GraphSnapshot>>,
+    xruns: Arc<XrunTracker>,
     observed_rate: Arc<AtomicU32>,
     /// Hidden DSP insert filter of each virtual node (see `view`).
     inserts: InsertMap,
@@ -129,6 +136,15 @@ impl LivePipeWire {
     /// # Errors
     /// Returns [`PwError::Backend`] if PipeWire is unavailable or connection fails.
     pub fn connect() -> Result<Self> {
+        Self::connect_with_wake(None)
+    }
+
+    /// Connects to the local PipeWire daemon and invokes `graph_wake` (non-blocking) whenever
+    /// external PipeWire graph, volume, default-node, or clock changes occur.
+    ///
+    /// # Errors
+    /// Returns [`PwError::Backend`] if PipeWire is unavailable or connection fails.
+    pub fn connect_with_wake(graph_wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Self> {
         let graph = Arc::new(RwLock::new(GraphSnapshot {
             sample_rate: 48_000,
             quantum: 256,
@@ -138,16 +154,25 @@ impl LivePipeWire {
             ports: Vec::new(),
             links: Vec::new(),
         }));
+        let xruns = Arc::new(XrunTracker::new());
         let observed_rate = Arc::new(AtomicU32::new(0));
         let (pw_tx, pw_rx) = pw::channel::channel::<PwCommand>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let graph_bg = Arc::clone(&graph);
+        let xruns_bg = Arc::clone(&xruns);
         let observed_rate_bg = Arc::clone(&observed_rate);
 
         let handle = std_thread::Builder::new()
             .name("klang-pw".to_owned())
             .spawn(move || {
-                thread::run_pw_thread(pw_rx, &graph_bg, ready_tx, observed_rate_bg);
+                thread::run_pw_thread(
+                    pw_rx,
+                    &graph_bg,
+                    ready_tx,
+                    graph_wake,
+                    xruns_bg,
+                    observed_rate_bg,
+                );
             })
             .map_err(|err| PwError::Backend(err.to_string()))?;
 
@@ -157,6 +182,7 @@ impl LivePipeWire {
                 inserts: InsertMap::new(),
                 device_inserts: HashMap::new(),
                 graph,
+                xruns,
                 observed_rate,
                 thread: Some(handle),
             }),
@@ -220,6 +246,51 @@ impl LivePipeWire {
             }
         })?
     }
+
+    fn link_validated_pairs(
+        &self,
+        snap: &GraphSnapshot,
+        output_node: NodeId,
+        input_node: NodeId,
+        pairs: Vec<(PortId, PortId)>,
+    ) -> Result<Vec<LinkId>> {
+        let mut existing_ids = Vec::new();
+        let mut missing_pairs = Vec::new();
+        for (output_port, input_port) in pairs {
+            if let Some(existing) = snap
+                .links
+                .iter()
+                .find(|l| l.output_port == output_port && l.input_port == input_port)
+            {
+                existing_ids.push(existing.id);
+            } else {
+                missing_pairs.push((output_port, input_port));
+            }
+        }
+        if missing_pairs.is_empty() {
+            return Ok(existing_ids);
+        }
+        // Presented ports may belong to a hidden insert: link the nodes that own them.
+        let raw = self.raw_snapshot()?;
+        let owner = |port: PortId, fallback: NodeId| {
+            raw.ports
+                .iter()
+                .find(|p| p.id == port)
+                .map_or(fallback, |p| p.node_id)
+        };
+        let (real_output, real_input) = missing_pairs
+            .first()
+            .map_or((output_node, input_node), |&(out_port, in_port)| {
+                (owner(out_port, output_node), owner(in_port, input_node))
+            });
+        self.send_cmd(|reply| PwCommand::LinkPorts {
+            output_node: real_output,
+            input_node: real_input,
+            existing_ids,
+            pairs: missing_pairs,
+            reply,
+        })
+    }
 }
 
 impl Drop for LivePipeWire {
@@ -269,42 +340,30 @@ impl PipeWireBackend for LivePipeWire {
     fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>> {
         let snap = self.snapshot()?;
         let pairs = snap.validated_link_pairs(output_node, input_node)?;
-        let mut existing_ids = Vec::new();
-        let mut missing_pairs = Vec::new();
-        for (output_port, input_port) in pairs {
-            if let Some(existing) = snap
-                .links
-                .iter()
-                .find(|l| l.output_port == output_port && l.input_port == input_port)
-            {
-                existing_ids.push(existing.id);
-            } else {
-                missing_pairs.push((output_port, input_port));
-            }
-        }
-        if missing_pairs.is_empty() {
-            return Ok(existing_ids);
-        }
-        // Presented ports may belong to a hidden insert: link the nodes that own them.
-        let raw = self.raw_snapshot()?;
-        let owner = |port: PortId, fallback: NodeId| {
-            raw.ports
-                .iter()
-                .find(|p| p.id == port)
-                .map_or(fallback, |p| p.node_id)
-        };
-        let (real_output, real_input) = missing_pairs
-            .first()
-            .map_or((output_node, input_node), |&(out_port, in_port)| {
-                (owner(out_port, output_node), owner(in_port, input_node))
-            });
-        self.send_cmd(|reply| PwCommand::LinkPorts {
-            output_node: real_output,
-            input_node: real_input,
-            existing_ids,
-            pairs: missing_pairs,
+        self.link_validated_pairs(&snap, output_node, input_node, pairs)
+    }
+
+    fn link_ports(
+        &mut self,
+        output_node: NodeId,
+        input_node: NodeId,
+        pairs: &[(PortId, PortId)],
+    ) -> Result<Vec<LinkId>> {
+        let snap = self.snapshot()?;
+        let validated = snap.validate_explicit_port_pairs(output_node, input_node, pairs)?;
+        self.link_validated_pairs(&snap, output_node, input_node, validated)
+    }
+
+    fn set_clock(&mut self, sample_rate: Option<u32>, quantum: Option<u32>) -> Result<()> {
+        self.send_cmd(|reply| PwCommand::SetClock {
+            sample_rate,
+            quantum,
             reply,
         })
+    }
+
+    fn xrun_count(&self) -> u64 {
+        self.xruns.count()
     }
 
     fn unlink_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<()> {

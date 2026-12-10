@@ -49,7 +49,9 @@ pub use profile_history::{
     BatchOperation, BatchParams, CreateProfileParams, EventNotification, HistoryEntry,
     ProfileNameParams, ProfileSummary, SubscribeParams, UndoRedoParams,
 };
-pub use routing::{AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule};
+pub use routing::{
+    AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule, StreamDirection,
+};
 pub use scripts::{ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult};
 pub use services::{
     DEFAULT_SERVICE_REQUEST_TIMEOUT_MS, DEFAULT_SERVICE_TTL_SECS, MAX_SERVICE_REQUEST_TIMEOUT_MS,
@@ -57,7 +59,7 @@ pub use services::{
     PublishServiceEventParams, RESERVED_SERVICE_NAMESPACES, RegisterServiceParams,
     RegisteredServiceResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
 };
-pub use system::{AudioStatus, DaemonSnapshot, HelloParams, HelloResult};
+pub use system::{AudioStatus, DaemonSnapshot, HelloParams, HelloResult, SetClockParams};
 pub use virtual_node::{
     CreateVirtualParams, DeleteVirtualParams, UpdateVirtualParams, VirtualNodeInfo,
 };
@@ -72,6 +74,8 @@ pub mod method {
     pub const SYSTEM_SCHEMA: &str = "system.schema";
     /// `system.snapshot`
     pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
+    /// `system.set_clock`
+    pub const SYSTEM_SET_CLOCK: &str = "system.set_clock";
 
     /// `graph.list_nodes`
     pub const GRAPH_LIST_NODES: &str = "graph.list_nodes";

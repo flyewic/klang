@@ -143,6 +143,13 @@ pub(super) fn handle_pw_command(
             let res = set_live_default_node(proxies, kind, &node_name);
             drop(reply.send(res));
         }
+        PwCommand::SetClock {
+            sample_rate,
+            quantum,
+            reply,
+        } => {
+            set_live_clock(core, proxies, sample_rate, quantum, reply);
+        }
         PwCommand::SetNodeVolume {
             node_id,
             gain_db,
@@ -348,8 +355,11 @@ fn create_dsp_insert(
         )))));
     });
 
-    let observed_rate = Arc::clone(&proxies.borrow().observed_rate);
-    match LiveFilter::create(core, spec, observed_rate, on_ready, on_error) {
+    let (xruns, observed_rate) = {
+        let borrow = proxies.borrow();
+        (Arc::clone(&borrow.xruns), Arc::clone(&borrow.observed_rate))
+    };
+    match LiveFilter::create(core, spec, xruns, observed_rate, on_ready, on_error) {
         Ok(filter) => match init_state.get() {
             FilterInitState::Pending => {
                 proxies
@@ -619,6 +629,47 @@ fn set_live_target_object(
         node.target_object = target_object.map(ToOwned::to_owned);
     }
     Ok(())
+}
+
+fn set_live_clock(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    sample_rate: Option<u32>,
+    quantum: Option<u32>,
+    reply: mpsc::Sender<Result<()>>,
+) {
+    {
+        let borrow = proxies.borrow();
+        let Some((meta, _)) = borrow.settings_metadata.as_ref() else {
+            drop(reply.send(Err(PwError::Backend(
+                "PipeWire settings metadata object not available".to_owned(),
+            ))));
+            return;
+        };
+        if let Some(rate) = sample_rate {
+            let val = rate.to_string();
+            meta.set_property(0, "clock.force-rate", Some("Spa:Int"), Some(val.as_str()));
+        }
+        if let Some(q) = quantum {
+            let val = q.to_string();
+            meta.set_property(
+                0,
+                "clock.force-quantum",
+                Some("Spa:Int"),
+                Some(val.as_str()),
+            );
+        }
+    }
+    match core.sync(0) {
+        Ok(seq) => {
+            proxies.borrow_mut().pending_syncs.push((seq, reply));
+        }
+        Err(err) => {
+            drop(reply.send(Err(PwError::Backend(format!(
+                "PipeWire sync after clock metadata update failed: {err}"
+            )))));
+        }
+    }
 }
 
 fn set_live_default_node(

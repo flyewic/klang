@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use super::filter::XrunTracker;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock, mpsc};
 
@@ -31,6 +32,8 @@ pub(super) fn run_pw_thread(
     pw_rx: pw::channel::Receiver<PwCommand>,
     graph: &Arc<RwLock<GraphSnapshot>>,
     ready_tx: mpsc::Sender<Result<()>>,
+    graph_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    xruns: Arc<XrunTracker>,
     observed_rate: Arc<AtomicU32>,
 ) {
     pw::init();
@@ -60,7 +63,12 @@ pub(super) fn run_pw_thread(
         return;
     };
 
-    let proxies = Rc::new(RefCell::new(LiveProxies::new(ready_tx, observed_rate)));
+    let proxies = Rc::new(RefCell::new(LiveProxies::new(
+        ready_tx,
+        graph_wake,
+        xruns,
+        observed_rate,
+    )));
 
     let graph_core_info = Arc::clone(graph);
     let graph_core_done = Arc::clone(graph);
@@ -180,6 +188,7 @@ fn handle_global(
                 }
                 bind_audio_node(registry, global, proxies, graph);
                 try_complete_awaiting_nodes(proxies, graph, None);
+                proxies.borrow().notify_graph_changed();
             }
         }
         ObjectType::Port => {
@@ -190,6 +199,7 @@ fn handle_global(
                 }
                 ensure_insert_links(core, proxies, graph);
                 try_complete_awaiting_nodes(proxies, graph, None);
+                proxies.borrow().notify_graph_changed();
             }
         }
         ObjectType::Link => {
@@ -198,6 +208,7 @@ fn handle_global(
             {
                 guard.links.retain(|l| l.id != link.id);
                 guard.links.push(link);
+                proxies.borrow().notify_graph_changed();
             }
         }
         ObjectType::Client
@@ -250,6 +261,7 @@ fn handle_global_remove(
         guard.links.retain(|l| l.id.0 != id);
         proxies.borrow().metadata_state.resolve_defaults(&mut guard);
     }
+    proxies.borrow().notify_graph_changed();
     drop(removed_filter);
     drop(removed_pending);
 }

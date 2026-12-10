@@ -19,11 +19,12 @@ use crate::methods::{
     RegisterServiceParams, RegisteredServiceResult, RemoveDeviceBindingParams, RemoveEffectParams,
     RemoveRuleParams, ReorderEffectsParams, RoutingRule, SavePresetParams, ScriptCheckParams,
     ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo,
-    ServiceLeaseParams, SetBypassParams, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
-    SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams, SetSendParams,
-    SettingsExportResult, SettingsImportParams, SettingsImportResult, StartMidiLearnParams,
-    SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, method,
+    ServiceLeaseParams, SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
+    SetGainParams, SetMidiConfigParams, SetMidiPortParams, SetNodeVolumeParams, SetPanParams,
+    SetSendParams, SettingsExportResult, SettingsImportParams, SettingsImportResult,
+    StartMidiLearnParams, SubscribeParams, TargetNodeParams, ToggleTargetParams, UndoRedoParams,
+    UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
+    VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -85,6 +86,12 @@ fn system_methods() -> Vec<MethodSchema> {
             "Return a full authoritative state snapshot at the current revision.",
             None,
             Some(schema_value::<DaemonSnapshot>()),
+        ),
+        entry(
+            method::SYSTEM_SET_CLOCK,
+            "Override or reset PipeWire clock sample rate and/or quantum via settings metadata.",
+            Some(schema_value::<SetClockParams>()),
+            Some(schema_value::<AudioStatus>()),
         ),
     ]
 }

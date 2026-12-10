@@ -108,8 +108,11 @@ impl MockPipeWire {
             klang_managed: false,
             passive: false,
             application_name: None,
+            media_name: None,
             binary: None,
             media_role: None,
+            pid: None,
+            icon_name: None,
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
@@ -167,8 +170,11 @@ impl MockPipeWire {
             klang_managed: false,
             passive: false,
             application_name: Some(app_name.to_owned()),
+            media_name: Some(app_name.to_owned()),
             binary: Some(binary.to_owned()),
             media_role: media_role.map(ToOwned::to_owned),
+            pid: None,
+            icon_name: None,
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
@@ -231,6 +237,36 @@ impl MockPipeWire {
             });
         }
     }
+
+    fn insert_links(
+        &mut self,
+        output_node: NodeId,
+        input_node: NodeId,
+        pairs: &[(PortId, PortId)],
+    ) -> Vec<LinkId> {
+        let mut created = Vec::with_capacity(pairs.len());
+        for &(output_port, input_port) in pairs {
+            if let Some(existing) = self
+                .graph
+                .links
+                .iter()
+                .find(|l| l.output_port == output_port && l.input_port == input_port)
+            {
+                created.push(existing.id);
+                continue;
+            }
+            let link_id = self.alloc_link_id();
+            self.graph.links.push(PwLink {
+                id: link_id,
+                output_node,
+                output_port,
+                input_node,
+                input_port,
+            });
+            created.push(link_id);
+        }
+        created
+    }
 }
 
 impl PipeWireBackend for MockPipeWire {
@@ -261,8 +297,11 @@ impl PipeWireBackend for MockPipeWire {
             klang_managed: true,
             passive: true,
             application_name: None,
+            media_name: None,
             binary: None,
             media_role: None,
+            pid: None,
+            icon_name: None,
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
@@ -296,28 +335,29 @@ impl PipeWireBackend for MockPipeWire {
 
     fn link_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<Vec<LinkId>> {
         let pairs = self.graph.validated_link_pairs(output_node, input_node)?;
-        let mut created = Vec::with_capacity(pairs.len());
-        for (output_port, input_port) in pairs {
-            if let Some(existing) = self
-                .graph
-                .links
-                .iter()
-                .find(|l| l.output_port == output_port && l.input_port == input_port)
-            {
-                created.push(existing.id);
-                continue;
-            }
-            let link_id = self.alloc_link_id();
-            self.graph.links.push(PwLink {
-                id: link_id,
-                output_node,
-                output_port,
-                input_node,
-                input_port,
-            });
-            created.push(link_id);
+        Ok(self.insert_links(output_node, input_node, &pairs))
+    }
+
+    fn link_ports(
+        &mut self,
+        output_node: NodeId,
+        input_node: NodeId,
+        pairs: &[(PortId, PortId)],
+    ) -> Result<Vec<LinkId>> {
+        let validated = self
+            .graph
+            .validate_explicit_port_pairs(output_node, input_node, pairs)?;
+        Ok(self.insert_links(output_node, input_node, &validated))
+    }
+
+    fn set_clock(&mut self, sample_rate: Option<u32>, quantum: Option<u32>) -> Result<()> {
+        if let Some(rate) = sample_rate {
+            self.graph.sample_rate = if rate == 0 { 48_000 } else { rate };
         }
-        Ok(created)
+        if let Some(q) = quantum {
+            self.graph.quantum = if q == 0 { 256 } else { q };
+        }
+        Ok(())
     }
 
     fn unlink_nodes(&mut self, output_node: NodeId, input_node: NodeId) -> Result<()> {
