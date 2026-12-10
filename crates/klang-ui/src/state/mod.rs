@@ -76,14 +76,16 @@ pub enum PortGrouping {
     Bundled,
 }
 
-/// Presentation-only patchbay state: node positions and port grouping.
+/// Presentation-only patchbay state: node positions, viewport pan, and port grouping.
 #[derive(Debug, Clone, Default)]
 pub struct PatchbayState {
     /// Top-left canvas position per node, assigned by auto-layout and moved by dragging.
     pub positions: HashMap<NodeId, (f32, f32)>,
+    /// Viewport pan offset in logical pixels (where world origin `(0, 0)` sits in the viewport).
+    pub pan: (f32, f32),
     /// Port display mode.
     pub grouping: PortGrouping,
-    /// Chain (`dsp.*` target) to scroll into view on the next patchbay frame.
+    /// Chain (`dsp.*` target) to pan into view on the next patchbay frame.
     pub reveal: Option<String>,
 }
 

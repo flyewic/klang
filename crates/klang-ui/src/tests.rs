@@ -135,6 +135,97 @@ fn patchbay_effects_show_effect_nodes_eq_canvas_and_controls() {
     );
 }
 
+#[test]
+fn patchbay_pans_by_background_drag_middle_drag_and_wheel_in_narrow_window() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Patchbay;
+    let mut app = KlangApp::new(state);
+    // Narrow window where the right column of the patchbay is cut off without panning.
+    let mut target = Offscreen::new(640.0, 520.0, 1.0).unwrap();
+    let mut ctx = Context::new(dark_theme());
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.state.patchbay.pan, (0.0, 0.0));
+
+    // Empty background drag near bottom-left of the canvas pans the map 1:1.
+    let start = (320.0, 440.0);
+    ctx.input.pointer = Some(start);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pointer = Some((start.0 - 120.0, start.1 - 60.0));
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pointer = Some((start.0 - 120.0, start.1 - 60.0));
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        (app.state.patchbay.pan.0 - (-120.0)).abs() < 1e-3
+            && (app.state.patchbay.pan.1 - (-60.0)).abs() < 1e-3,
+        "expected (-120, -60), got {:?}",
+        app.state.patchbay.pan
+    );
+
+    // Middle-button drag pans even when starting over a node card, without moving nodes.
+    let positions_before = app.state.patchbay.positions.clone();
+    let mid_start = (200.0, 180.0);
+    ctx.input.pointer = Some(mid_start);
+    ctx.input.middle_pressed = true;
+    ctx.input.middle_down = true;
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pointer = Some((mid_start.0 - 80.0, mid_start.1 + 30.0));
+    ctx.input.middle_down = true;
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.pointer = Some((mid_start.0 - 80.0, mid_start.1 + 30.0));
+    ctx.input.middle_released = true;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        (app.state.patchbay.pan.0 - (-200.0)).abs() < 1e-3
+            && (app.state.patchbay.pan.1 - (-30.0)).abs() < 1e-3,
+        "expected (-200, -30), got {:?}",
+        app.state.patchbay.pan
+    );
+    assert_eq!(app.state.patchbay.positions, positions_before);
+
+    // Shift + vertical wheel pans horizontally; plain vertical wheel pans vertically.
+    ctx.input.pointer = Some((300.0, 300.0));
+    ctx.input.shift = true;
+    ctx.input.scroll = 40.0;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        (app.state.patchbay.pan.0 - (-240.0)).abs() < 1e-3
+            && (app.state.patchbay.pan.1 - (-30.0)).abs() < 1e-3,
+        "expected (-240, -30), got {:?}",
+        app.state.patchbay.pan
+    );
+
+    ctx.input.pointer = Some((300.0, 300.0));
+    ctx.input.shift = false;
+    ctx.input.scroll = 25.0;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        (app.state.patchbay.pan.0 - (-240.0)).abs() < 1e-3
+            && (app.state.patchbay.pan.1 - (-55.0)).abs() < 1e-3,
+        "expected (-240, -55), got {:?}",
+        app.state.patchbay.pan
+    );
+
+    // Wheel outside the canvas viewport (in the top bar) does not pan the patchbay.
+    ctx.input.pointer = Some((200.0, 12.0));
+    ctx.input.scroll = 50.0;
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        (app.state.patchbay.pan.0 - (-240.0)).abs() < 1e-3
+            && (app.state.patchbay.pan.1 - (-55.0)).abs() < 1e-3,
+        "expected pan unchanged outside viewport, got {:?}",
+        app.state.patchbay.pan
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn client_side_chrome_renders_transparent_rounded_corners_on_linux() {
