@@ -15,6 +15,9 @@ klang-dsp.workspace = true
 livi.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 # Copy of the workspace lint tables with `unsafe_code` lowered from "forbid" to "deny":
 # loading and invoking native CLAP/LV2 shared libraries via `clack-host` and `livi`
 # requires item-level `#[expect(unsafe_code, reason = "...")]`, which "forbid" rejects.

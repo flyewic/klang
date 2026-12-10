@@ -1689,6 +1689,7 @@ dependencies = [
  "clack-host",
  "klang-dsp",
  "livi",
+ "tempfile",
  "tracing",
 ]
 

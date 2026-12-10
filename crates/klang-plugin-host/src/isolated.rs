@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -108,15 +108,11 @@ impl IsolatedPluginHost {
     }
 
     fn spawn_worker(&self) -> Result<(Child, UnixStream), ExternalPluginError> {
-        let sock_path = unique_worker_socket_path();
-        if let Some(parent) = sock_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                ExternalPluginError::HostUnavailable(format!(
-                    "failed to create dsp worker socket dir {}: {err}",
-                    parent.display()
-                ))
-            })?;
-        }
+        let sock_path = unique_worker_socket_path().map_err(|err| {
+            ExternalPluginError::HostUnavailable(format!(
+                "cannot prepare a private dsp worker socket dir: {err}"
+            ))
+        })?;
         drop(fs::remove_file(&sock_path));
         let listener = UnixListener::bind(&sock_path).map_err(|err| {
             ExternalPluginError::HostUnavailable(format!(
@@ -827,14 +823,54 @@ fn serve_processor(stream: &mut UnixStream, host: &dyn ExternalPluginHost) {
     }
 }
 
-fn unique_worker_socket_path() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("klang");
+/// A fresh socket path in [`worker_socket_dir`].
+fn unique_worker_socket_path() -> io::Result<PathBuf> {
+    let dir = worker_socket_dir()?;
     let pid = std::process::id();
     let seq = NEXT_WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
-    base.join(format!("dsp-worker-{pid}-{seq}.sock"))
+    Ok(dir.join(format!("dsp-worker-{pid}-{seq}.sock")))
+}
+
+/// Private directory for worker sockets: `$XDG_RUNTIME_DIR/klang-dsp` (the runtime dir is
+/// already per-user), or `<tmp>/klang-dsp-<uid>` when it is unset. Whoever can write to this
+/// directory can replace a worker socket and sit between `klangd` and its plugin, so it must
+/// be ours alone (see [`ensure_private_dir`]).
+fn worker_socket_dir() -> io::Result<PathBuf> {
+    let uid = fs::metadata("/proc/self")?.uid();
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(runtime) => PathBuf::from(runtime).join("klang-dsp"),
+        None => std::env::temp_dir().join(format!("klang-dsp-{uid}")),
+    };
+    ensure_private_dir(&dir, uid)?;
+    Ok(dir)
+}
+
+/// Creates `dir` with mode 0700, or accepts it only if it is a real directory (not a symlink)
+/// owned by `uid` with no group or other access. Another local user pre-creating the path in a
+/// shared `/tmp` is refused rather than trusted or repaired.
+fn ensure_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    let mode = meta.mode() & 0o777;
+    let problem = if !meta.file_type().is_dir() {
+        Some("is a symlink or not a directory".to_owned())
+    } else if meta.uid() != uid {
+        Some(format!("is owned by uid {}, not {uid}", meta.uid()))
+    } else if mode & 0o077 != 0 {
+        Some(format!("has mode {mode:o}; it must be 700"))
+    } else {
+        None
+    };
+    problem.map_or(Ok(()), |problem| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use {}: it {problem}", dir.display()),
+        ))
+    })
 }
 
 fn reap_child(child: &mut Child) {
@@ -1135,6 +1171,38 @@ mod tests {
         let mut buf3 = AudioBuffer::new(&mut left, &mut right);
         bridge.process(&mut buf3);
         assert!((left[0] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn worker_socket_dir_must_be_private_and_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+
+        let fresh = tmp.path().join("fresh");
+        ensure_private_dir(&fresh, uid).unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        // An existing private dir of ours is reused.
+        ensure_private_dir(&fresh, uid).unwrap();
+
+        let shared = tmp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ensure_private_dir(&shared, uid).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("mode 755"), "{err}");
+
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(
+            ensure_private_dir(&link, uid)
+                .unwrap_err()
+                .to_string()
+                .contains("symlink")
+        );
+
+        // Someone else's directory (simulated by expecting a different uid) is refused.
+        let foreign = ensure_private_dir(&fresh, uid.wrapping_add(1)).unwrap_err();
+        assert!(foreign.to_string().contains("owned by uid"), "{foreign}");
     }
 
     #[test]
