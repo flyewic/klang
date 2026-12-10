@@ -134,6 +134,26 @@ impl DspChain {
         }
     }
 
+    /// Replaces the [`AudioEffect`] inside the slot at `slot_index` without touching sibling
+    /// slots (RT-safe, zero allocations).
+    ///
+    /// Returns `Ok(old_effect)` on success so the caller can return the old effect off-RT for
+    /// dropping, or `Err(effect)` if `slot_index` is out of bounds.
+    ///
+    /// # Errors
+    /// Returns `Err(effect)` when `slot_index >= self.len()`.
+    pub fn replace_slot_effect(
+        &mut self,
+        slot_index: usize,
+        effect: Box<dyn AudioEffect>,
+    ) -> Result<Box<dyn AudioEffect>, Box<dyn AudioEffect>> {
+        if let Some(slot) = self.slots.get_mut(slot_index) {
+            Ok(std::mem::replace(&mut slot.effect, effect))
+        } else {
+            Err(effect)
+        }
+    }
+
     /// Updates a parameter on the slot identified by `slot_id` (RT-safe, zero allocations).
     ///
     /// Returns `true` if the slot was found and the effect accepted the parameter update.

@@ -461,7 +461,8 @@ impl PipeWireBackend for MockPipeWire {
             return Err(PwError::UnknownNode(node_id));
         }
         if let Some(proc) = self.processors.get_mut(&node_id) {
-            proc.process_stereo(left, right);
+            let mut channels = [left, right];
+            proc.process_planar(&mut channels);
         }
         Ok(())
     }

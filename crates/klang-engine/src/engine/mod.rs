@@ -268,7 +268,9 @@ impl KlangEngine {
     /// # Errors
     /// Returns [`RpcError`] if reading the PipeWire graph or updating stream metadata fails.
     pub fn reconcile_streams(&mut self) -> Result<usize, RpcError> {
-        // Devices come and go (hotplug, profile switches); keep device FX and send links attached.
+        // Devices come and go (hotplug, profile switches) and PipeWire's clock rate can change;
+        // keep virtual DSP, device FX, and send links in sync.
+        self.sync_virtual_dsp_nodes();
         self.sync_device_dsp();
         self.sync_virtual_sends();
         self.flush_autosave_if_due();

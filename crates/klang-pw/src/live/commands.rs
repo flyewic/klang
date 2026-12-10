@@ -332,7 +332,8 @@ fn create_dsp_insert(
         )))));
     });
 
-    match LiveFilter::create(core, spec, on_ready, on_error) {
+    let observed_rate = Arc::clone(&proxies.borrow().observed_rate);
+    match LiveFilter::create(core, spec, observed_rate, on_ready, on_error) {
         Ok(filter) => match init_state.get() {
             FilterInitState::Pending => {
                 proxies

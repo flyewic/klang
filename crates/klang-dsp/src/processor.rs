@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::buffer::AudioBuffer;
 use crate::chain::{BypassState, DspChain};
+use crate::effect::AudioEffect;
 use crate::meter::{AtomicMeterSnapshot, StereoMeter};
 use crate::smoother::OnePoleSmoother;
 use crate::spectrum::{AudioTapConsumer, AudioTapProducer, DEFAULT_TAP_CAPACITY, audio_tap};
@@ -63,6 +64,16 @@ pub enum DspCommand {
     /// Atomically swaps in a freshly prepared [`DspChain`]. The replaced chain is pushed
     /// onto the trash ring buffer so it is never dropped on the RT thread.
     SwapChain(DspChain),
+    /// Replaces a single slot's [`AudioEffect`] in-place (prepared off-RT) without disturbing
+    /// sibling slots. The replaced effect is pushed onto the trash ring buffer.
+    ReplaceSlot {
+        /// Positional index of the slot in the active [`DspChain`].
+        slot_index: usize,
+        /// Newly prepared effect instance.
+        effect: Box<dyn AudioEffect>,
+    },
+    /// Updates the processor's sample rate for smoothers and meters (RT-safe, zero allocations).
+    SetSampleRate(f32),
     /// Updates the node's post-DSP trim gain in dB (smoothed per sample).
     SetGainDb(f32),
     /// Updates the node's mute state (smoothed to silence when muted).
@@ -87,6 +98,15 @@ pub enum DspCommand {
     },
 }
 
+#[expect(
+    dead_code,
+    reason = "variants hold RT-retired allocations until dropped off-RT"
+)]
+enum DspTrash {
+    Chain(DspChain),
+    Effect(Box<dyn AudioEffect>),
+}
+
 /// Real-time stereo processor owned by a PipeWire filter callback or mock audio pump.
 pub struct DspNodeProcessor {
     chain: DspChain,
@@ -98,7 +118,7 @@ pub struct DspNodeProcessor {
     atomic_meter: Arc<AtomicMeterSnapshot>,
     tap: AudioTapProducer,
     cmd_rx: rtrb::Consumer<DspCommand>,
-    trash_tx: rtrb::Producer<DspChain>,
+    trash_tx: rtrb::Producer<DspTrash>,
 }
 
 impl fmt::Debug for DspNodeProcessor {
@@ -115,23 +135,31 @@ impl fmt::Debug for DspNodeProcessor {
 impl DspNodeProcessor {
     /// Processes one stereo block in-place on the real-time audio thread (zero allocs, zero locks).
     pub fn process_planar(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let mut channels = [left, right];
+        self.process_channels(&mut channels);
+    }
+
+    /// Processes one N-channel planar block in-place on the real-time audio thread (zero allocs,
+    /// zero locks).
+    pub fn process_channels(&mut self, channels: &mut [&mut [f32]]) {
         self.drain_commands();
 
-        let len = left.len().min(right.len());
-        if len == 0 {
+        let mut buf = AudioBuffer::from_channels(channels);
+        if buf.is_empty() {
             return;
         }
-        let (Some(l_slice), Some(r_slice)) = (left.get_mut(..len), right.get_mut(..len)) else {
-            return;
-        };
 
-        let mut buf = AudioBuffer::new(l_slice, r_slice);
         self.chain.process(&mut buf);
 
-        for (l, r) in buf.iter_frames_mut() {
+        let frames = buf.frames();
+        let chans = buf.channels_mut();
+        for frame_idx in 0..frames {
             let g = self.gain_smoother.next_sample();
-            *l = sanitize_sample(*l) * g;
-            *r = sanitize_sample(*r) * g;
+            for ch in &mut *chans {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample = sanitize_sample(*sample) * g;
+                }
+            }
         }
 
         let gr_db = self.chain.gain_reduction_db();
@@ -142,9 +170,13 @@ impl DspNodeProcessor {
 
     fn drain_commands(&mut self) {
         while let Ok(next) = self.cmd_rx.peek() {
-            // Never pop a SwapChain if the off-RT trash ring is full, so we never drop
-            // a DspChain (and its heap allocations) on the RT audio thread.
-            if matches!(next, DspCommand::SwapChain(_)) && self.trash_tx.is_full() {
+            // Never pop a SwapChain or ReplaceSlot if the off-RT trash ring is full, so we
+            // never drop heap allocations on the RT audio thread.
+            if matches!(
+                next,
+                DspCommand::SwapChain(_) | DspCommand::ReplaceSlot { .. }
+            ) && self.trash_tx.is_full()
+            {
                 break;
             }
             let Ok(cmd) = self.cmd_rx.pop() else {
@@ -155,7 +187,19 @@ impl DspNodeProcessor {
                     new_chain.set_bypass(self.chain_bypass);
                     let old_chain = std::mem::replace(&mut self.chain, new_chain);
                     // Checked !is_full() above; single-producer ring guarantees push succeeds.
-                    drop(self.trash_tx.push(old_chain));
+                    drop(self.trash_tx.push(DspTrash::Chain(old_chain)));
+                }
+                DspCommand::ReplaceSlot { slot_index, effect } => {
+                    let retired = match self.chain.replace_slot_effect(slot_index, effect) {
+                        Ok(old) | Err(old) => old,
+                    };
+                    // Checked !is_full() above; single-producer ring guarantees push succeeds.
+                    drop(self.trash_tx.push(DspTrash::Effect(retired)));
+                }
+                DspCommand::SetSampleRate(sr) => {
+                    let safe_sr = sanitize_sample_rate(sr);
+                    self.gain_smoother.prepare(safe_sr);
+                    self.meter.prepare(safe_sr);
                 }
                 DspCommand::SetGainDb(db) => {
                     if db.is_finite() {
@@ -201,7 +245,7 @@ impl DspNodeProcessor {
 /// Off-RT engine handle controlling a live [`DspNodeProcessor`].
 pub struct DspNodeController {
     cmd_tx: rtrb::Producer<DspCommand>,
-    trash_rx: rtrb::Consumer<DspChain>,
+    trash_rx: rtrb::Consumer<DspTrash>,
     atomic_meter: Arc<AtomicMeterSnapshot>,
 }
 

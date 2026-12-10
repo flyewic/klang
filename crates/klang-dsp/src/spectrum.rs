@@ -50,6 +50,16 @@ impl AudioTapProducer {
         }
         let left = buffer.left();
         let right = buffer.right();
+        if right.is_empty() {
+            let count = left.len().min(self.producer.slots());
+            if count == 0 {
+                return;
+            }
+            if let Ok(chunk) = self.producer.write_chunk_uninit(count) {
+                chunk.fill_from_iter(left.iter().take(count).copied());
+            }
+            return;
+        }
         let count = left.len().min(right.len()).min(self.producer.slots());
         if count == 0 {
             return;

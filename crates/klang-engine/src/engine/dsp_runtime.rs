@@ -28,8 +28,8 @@ struct PwDspAdapter {
 }
 
 impl AudioProcessor for PwDspAdapter {
-    fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.inner.process_planar(left, right);
+    fn process_planar(&mut self, channels: &mut [&mut [f32]]) {
+        self.inner.process_channels(channels);
     }
 
     fn max_block_frames(&self) -> usize {
@@ -43,6 +43,7 @@ impl AudioProcessor for PwDspAdapter {
 pub(super) struct ManagedNodeDsp {
     controller: DspNodeController,
     last_slots: Vec<DspSlot>,
+    last_sample_rate_hz: f32,
     last_gain_db: f32,
     last_muted: bool,
 }
@@ -53,6 +54,7 @@ pub(super) struct DeviceDsp {
     pub(super) device_id: NodeId,
     controller: DspNodeController,
     last_slots: Vec<DspSlot>,
+    last_sample_rate_hz: f32,
 }
 
 /// Constructs an RT-ready [`DspChain`] from protocol [`DspSlot`] definitions.
@@ -83,39 +85,304 @@ pub(super) fn build_dsp_chain(
     chain
 }
 
-/// Applies slot changes to a live [`DspNodeController`], preferring lock-free in-place
-/// parameter/bypass updates over full chain rebuilds when external plugin instances can stay
-/// loaded.
+/// Applies slot and sample-rate changes to a live [`DspNodeController`], preferring lock-free
+/// in-place parameter/bypass updates and single-slot replacements over full chain rebuilds so
+/// unchanged slots (e.g. external plugins, RNNoise, convolvers) stay loaded.
+///
+/// Returns `true` if the sample rate changed and was pushed to the RT thread.
 fn sync_chain_slots(
     controller: &mut DspNodeController,
     last_slots: &mut Vec<DspSlot>,
+    last_sample_rate_hz: &mut f32,
     target_slots: &[DspSlot],
     plugin_host: &dyn ExternalPluginHost,
     sample_rate_hz: f32,
     max_block_size: usize,
-) {
-    if *last_slots == target_slots {
-        return;
+) -> bool {
+    let rate_changed = (*last_sample_rate_hz - sample_rate_hz).abs() > 1e-3;
+    if rate_changed {
+        let chain = build_dsp_chain(target_slots, plugin_host, sample_rate_hz, max_block_size);
+        let cmds = vec![
+            DspCommand::SetSampleRate(sample_rate_hz),
+            DspCommand::SwapChain(chain),
+        ];
+        if controller.try_send_all(cmds) {
+            *last_sample_rate_hz = sample_rate_hz;
+            last_slots.clear();
+            last_slots.extend_from_slice(target_slots);
+            return true;
+        }
+        return false;
     }
-    if let Some(cmds) = plan_in_place_slot_updates(last_slots, target_slots)
-        && controller.try_send_all(cmds)
+    if *last_slots == target_slots {
+        return false;
+    }
+    if let Some(cmds) = plan_in_place_slot_updates(
+        last_slots,
+        target_slots,
+        plugin_host,
+        sample_rate_hz,
+        max_block_size,
+    ) && controller.try_send_all(cmds)
     {
         last_slots.clone_from_slice(target_slots);
-        return;
+        return false;
     }
     let chain = build_dsp_chain(target_slots, plugin_host, sample_rate_hz, max_block_size);
     if controller.send(DspCommand::SwapChain(chain)) {
         last_slots.clear();
         last_slots.extend_from_slice(target_slots);
     }
+    false
 }
 
-/// Computes in-place RT commands when `old` and `new` have identical slot structure and only
-/// bypass flags or external plugin parameter values changed.
-fn plan_in_place_slot_updates(old: &[DspSlot], new: &[DspSlot]) -> Option<Vec<DspCommand>> {
+fn push_param_if_changed(
+    cmds: &mut Vec<DspCommand>,
+    slot_index: usize,
+    name: &str,
+    prev: f32,
+    next: f32,
+) -> Option<()> {
+    if prev.to_bits() != next.to_bits() {
+        let key = ParamKey::new(name)?;
+        cmds.push(DspCommand::SetSlotParameter {
+            slot_index,
+            key,
+            value: next,
+        });
+    }
+    Some(())
+}
+
+/// Attempts to encode a single slot's parameter delta as lock-free `SetSlotParameter` commands.
+/// Returns `None` if the slot requires a `ReplaceSlot` (e.g. effect type changed or EQ band
+/// count/filter kind changed).
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches in-place parameter deltas across all built-in and external DSP effect variants"
+)]
+fn plan_slot_param_updates(
+    slot_index: usize,
+    prev: &DspEffectParams,
+    next: &DspEffectParams,
+    cmds: &mut Vec<DspCommand>,
+) -> Option<()> {
+    match (prev, next) {
+        (
+            DspEffectParams::ParametricEq {
+                preamp_db: old_pre,
+                bands: old_bands,
+            },
+            DspEffectParams::ParametricEq {
+                preamp_db: new_pre,
+                bands: new_bands,
+            },
+        ) if old_bands.len() == new_bands.len()
+            && old_bands
+                .iter()
+                .zip(new_bands.iter())
+                .all(|(a, b)| a.kind == b.kind) =>
+        {
+            push_param_if_changed(cmds, slot_index, "preamp_db", old_pre.get(), new_pre.get())?;
+            for (band_idx, (old_b, new_b)) in old_bands.iter().zip(new_bands.iter()).enumerate() {
+                push_param_if_changed(
+                    cmds,
+                    slot_index,
+                    &format!("band.{band_idx}.freq_hz"),
+                    old_b.freq_hz,
+                    new_b.freq_hz,
+                )?;
+                push_param_if_changed(
+                    cmds,
+                    slot_index,
+                    &format!("band.{band_idx}.gain_db"),
+                    old_b.gain_db.get(),
+                    new_b.gain_db.get(),
+                )?;
+                push_param_if_changed(
+                    cmds,
+                    slot_index,
+                    &format!("band.{band_idx}.q"),
+                    old_b.q,
+                    new_b.q,
+                )?;
+                if old_b.enabled != new_b.enabled {
+                    let key = ParamKey::new(&format!("band.{band_idx}.enabled"))?;
+                    cmds.push(DspCommand::SetSlotParameter {
+                        slot_index,
+                        key,
+                        value: if new_b.enabled { 1.0 } else { 0.0 },
+                    });
+                }
+            }
+            Some(())
+        }
+        (
+            DspEffectParams::NoiseSuppression {
+                vad_threshold: old_vad,
+                mix: old_mix,
+            },
+            DspEffectParams::NoiseSuppression {
+                vad_threshold: new_vad,
+                mix: new_mix,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "vad_threshold", *old_vad, *new_vad)?;
+            push_param_if_changed(cmds, slot_index, "mix", *old_mix, *new_mix)
+        }
+        (
+            DspEffectParams::NoiseGate {
+                threshold_db: old_thr,
+                ratio: old_ratio,
+                attack_ms: old_atk,
+                hold_ms: old_hold,
+                release_ms: old_rel,
+            },
+            DspEffectParams::NoiseGate {
+                threshold_db: new_thr,
+                ratio: new_ratio,
+                attack_ms: new_atk,
+                hold_ms: new_hold,
+                release_ms: new_rel,
+            },
+        ) => {
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "threshold_db",
+                old_thr.get(),
+                new_thr.get(),
+            )?;
+            push_param_if_changed(cmds, slot_index, "ratio", *old_ratio, *new_ratio)?;
+            push_param_if_changed(cmds, slot_index, "attack_ms", *old_atk, *new_atk)?;
+            push_param_if_changed(cmds, slot_index, "hold_ms", *old_hold, *new_hold)?;
+            push_param_if_changed(cmds, slot_index, "release_ms", *old_rel, *new_rel)
+        }
+        (
+            DspEffectParams::Compressor {
+                threshold_db: old_thr,
+                ratio: old_ratio,
+                knee_db: old_knee,
+                attack_ms: old_atk,
+                release_ms: old_rel,
+                makeup_db: old_mk,
+            },
+            DspEffectParams::Compressor {
+                threshold_db: new_thr,
+                ratio: new_ratio,
+                knee_db: new_knee,
+                attack_ms: new_atk,
+                release_ms: new_rel,
+                makeup_db: new_mk,
+            },
+        ) => {
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "threshold_db",
+                old_thr.get(),
+                new_thr.get(),
+            )?;
+            push_param_if_changed(cmds, slot_index, "ratio", *old_ratio, *new_ratio)?;
+            push_param_if_changed(cmds, slot_index, "knee_db", *old_knee, *new_knee)?;
+            push_param_if_changed(cmds, slot_index, "attack_ms", *old_atk, *new_atk)?;
+            push_param_if_changed(cmds, slot_index, "release_ms", *old_rel, *new_rel)?;
+            push_param_if_changed(cmds, slot_index, "makeup_db", old_mk.get(), new_mk.get())
+        }
+        (
+            DspEffectParams::Limiter {
+                ceiling_db: old_ceil,
+                release_ms: old_rel,
+            },
+            DspEffectParams::Limiter {
+                ceiling_db: new_ceil,
+                release_ms: new_rel,
+            },
+        ) => {
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "ceiling_db",
+                old_ceil.get(),
+                new_ceil.get(),
+            )?;
+            push_param_if_changed(cmds, slot_index, "release_ms", *old_rel, *new_rel)
+        }
+        (
+            DspEffectParams::DeEsser {
+                freq_hz: old_freq,
+                threshold_db: old_thr,
+                ratio: old_ratio,
+                max_reduction_db: old_max,
+            },
+            DspEffectParams::DeEsser {
+                freq_hz: new_freq,
+                threshold_db: new_thr,
+                ratio: new_ratio,
+                max_reduction_db: new_max,
+            },
+        ) => {
+            push_param_if_changed(cmds, slot_index, "freq_hz", *old_freq, *new_freq)?;
+            push_param_if_changed(
+                cmds,
+                slot_index,
+                "threshold_db",
+                old_thr.get(),
+                new_thr.get(),
+            )?;
+            push_param_if_changed(cmds, slot_index, "ratio", *old_ratio, *new_ratio)?;
+            push_param_if_changed(cmds, slot_index, "max_reduction_db", *old_max, *new_max)
+        }
+        (
+            DspEffectParams::External {
+                plugin_id: old_id,
+                format: old_fmt,
+                parameters: old_params,
+                state_blob_b64: old_blob,
+            },
+            DspEffectParams::External {
+                plugin_id: new_id,
+                format: new_fmt,
+                parameters: new_params,
+                state_blob_b64: new_blob,
+            },
+        ) if old_id == new_id && old_fmt == new_fmt && old_blob == new_blob => {
+            if old_params.keys().any(|k| !new_params.contains_key(k)) {
+                return None;
+            }
+            for (param_id, &val) in new_params {
+                if old_params.get(param_id).copied() == Some(val) {
+                    continue;
+                }
+                let key = ParamKey::new(param_id)?;
+                cmds.push(DspCommand::SetSlotParameter {
+                    slot_index,
+                    key,
+                    value: val,
+                });
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Computes in-place RT commands when `old` and `new` have identical slot count and IDs:
+/// - bypass flags -> `SetSlotBypass`
+/// - scalar built-in / external params -> `SetSlotParameter`
+/// - structural single-slot changes -> `ReplaceSlot` (sibling slots stay untouched)
+fn plan_in_place_slot_updates(
+    old: &[DspSlot],
+    new: &[DspSlot],
+    plugin_host: &dyn ExternalPluginHost,
+    sample_rate_hz: f32,
+    max_block_size: usize,
+) -> Option<Vec<DspCommand>> {
     if old.len() != new.len() {
         return None;
     }
+    let safe_rate = klang_dsp::sanitize_sample_rate(sample_rate_hz);
+    let safe_block = max_block_size.max(1);
     let mut cmds = Vec::new();
     for (slot_index, (prev, next)) in old.iter().zip(new.iter()).enumerate() {
         if prev.slot_id != next.slot_id {
@@ -132,38 +399,12 @@ fn plan_in_place_slot_updates(old: &[DspSlot], new: &[DspSlot]) -> Option<Vec<Ds
         if prev.effect == next.effect {
             continue;
         }
-        match (&prev.effect, &next.effect) {
-            (
-                DspEffectParams::External {
-                    plugin_id: old_id,
-                    format: old_fmt,
-                    parameters: old_params,
-                    state_blob_b64: old_blob,
-                },
-                DspEffectParams::External {
-                    plugin_id: new_id,
-                    format: new_fmt,
-                    parameters: new_params,
-                    state_blob_b64: new_blob,
-                },
-            ) if old_id == new_id && old_fmt == new_fmt && old_blob == new_blob => {
-                // If a parameter key was removed, rebuild so the plugin resets to its default.
-                if old_params.keys().any(|k| !new_params.contains_key(k)) {
-                    return None;
-                }
-                for (param_id, &val) in new_params {
-                    if old_params.get(param_id).copied() == Some(val) {
-                        continue;
-                    }
-                    let key = ParamKey::new(param_id)?;
-                    cmds.push(DspCommand::SetSlotParameter {
-                        slot_index,
-                        key,
-                        value: val,
-                    });
-                }
-            }
-            _ => return None,
+        let start_len = cmds.len();
+        if plan_slot_param_updates(slot_index, &prev.effect, &next.effect, &mut cmds).is_none() {
+            cmds.truncate(start_len);
+            let mut effect = instantiate_effect(&next.effect, plugin_host, safe_rate, safe_block);
+            effect.prepare(safe_rate, safe_block);
+            cmds.push(DspCommand::ReplaceSlot { slot_index, effect });
         }
     }
     Some(cmds)
@@ -314,6 +555,16 @@ impl KlangEngine {
     /// - Removed virtual nodes are unregistered from `self.telemetry` and dropped.
     /// - Modified DSP chains, bypasses, gains, or mutes are pushed lock-free via `rtrb`.
     pub(super) fn sync_all_virtual_dsp(&mut self) {
+        self.sync_virtual_dsp_nodes();
+        // A committed change may have fixed whatever made a device insert fail.
+        self.failed_device_inserts.clear();
+        self.sync_device_dsp();
+        self.sync_virtual_sends();
+    }
+
+    /// Reconciles inline DSP processors for virtual nodes without clearing failed device insert
+    /// backoff (used by both committed mutations and periodic reconciliation ticks).
+    pub(super) fn sync_virtual_dsp_nodes(&mut self) {
         let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
 
         let active_ids: HashSet<NodeId> = self
@@ -352,14 +603,18 @@ impl KlangEngine {
 
             if let Some(entry) = self.dsp_nodes.get_mut(&node_id) {
                 entry.controller.drain_trash();
-                sync_chain_slots(
+                let rate_changed = sync_chain_slots(
                     &mut entry.controller,
                     &mut entry.last_slots,
+                    &mut entry.last_sample_rate_hz,
                     &v.dsp_chain,
                     self.plugin_host.as_ref(),
                     sample_rate_hz,
                     max_block_size,
                 );
+                if rate_changed {
+                    self.telemetry.update_sample_rate(node_id, sample_rate_hz);
+                }
                 if (entry.last_gain_db - gain_db).abs() > 1e-6
                     && entry.controller.send(DspCommand::SetGainDb(gain_db))
                 {
@@ -401,17 +656,13 @@ impl KlangEngine {
                     ManagedNodeDsp {
                         controller: ctrl,
                         last_slots: v.dsp_chain.clone(),
+                        last_sample_rate_hz: sample_rate_hz,
                         last_gain_db: gain_db,
                         last_muted: muted,
                     },
                 );
             }
         }
-
-        // A committed change may have fixed whatever made a device insert fail.
-        self.failed_device_inserts.clear();
-        self.sync_device_dsp();
-        self.sync_virtual_sends();
     }
 
     /// Reconciles device FX processors with `self.state.device_chains` and the devices
@@ -467,14 +718,18 @@ impl KlangEngine {
             };
             if let Some(entry) = self.device_dsp.get_mut(&name) {
                 entry.controller.drain_trash();
-                sync_chain_slots(
+                let rate_changed = sync_chain_slots(
                     &mut entry.controller,
                     &mut entry.last_slots,
+                    &mut entry.last_sample_rate_hz,
                     slots,
                     self.plugin_host.as_ref(),
                     sample_rate_hz,
                     max_block_size,
                 );
+                if rate_changed {
+                    self.telemetry.update_sample_rate(device_id, sample_rate_hz);
+                }
                 continue;
             }
             let key = (name, device_id);
@@ -536,6 +791,7 @@ impl KlangEngine {
                 device_id,
                 controller: ctrl,
                 last_slots: slots.to_vec(),
+                last_sample_rate_hz: sample_rate_hz,
             },
         );
         true

@@ -25,6 +25,7 @@ mod view;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self as std_thread, JoinHandle};
 use std::time::Duration;
@@ -95,6 +96,7 @@ pub(super) enum PwCommand {
 pub struct LivePipeWire {
     tx: pw::channel::Sender<PwCommand>,
     graph: Arc<RwLock<GraphSnapshot>>,
+    observed_rate: Arc<AtomicU32>,
     /// Hidden DSP insert filter of each virtual node (see `view`).
     inserts: InsertMap,
     /// Device FX inserts by hardware device node ID (see `device`).
@@ -128,14 +130,16 @@ impl LivePipeWire {
             ports: Vec::new(),
             links: Vec::new(),
         }));
+        let observed_rate = Arc::new(AtomicU32::new(0));
         let (pw_tx, pw_rx) = pw::channel::channel::<PwCommand>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let graph_bg = Arc::clone(&graph);
+        let observed_rate_bg = Arc::clone(&observed_rate);
 
         let handle = std_thread::Builder::new()
             .name("klang-pw".to_owned())
             .spawn(move || {
-                thread::run_pw_thread(pw_rx, &graph_bg, ready_tx);
+                thread::run_pw_thread(pw_rx, &graph_bg, ready_tx, observed_rate_bg);
             })
             .map_err(|err| PwError::Backend(err.to_string()))?;
 
@@ -145,6 +149,7 @@ impl LivePipeWire {
                 inserts: InsertMap::new(),
                 device_inserts: HashMap::new(),
                 graph,
+                observed_rate,
                 thread: Some(handle),
             }),
             Ok(Err(err)) => {
@@ -168,10 +173,16 @@ impl LivePipeWire {
     }
 
     fn raw_snapshot(&self) -> Result<GraphSnapshot> {
-        self.graph
+        let mut snap = self
+            .graph
             .read()
             .map(|guard| guard.clone())
-            .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))
+            .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))?;
+        let observed = self.observed_rate.load(Ordering::Relaxed);
+        if observed > 0 {
+            snap.sample_rate = observed;
+        }
+        Ok(snap)
     }
 
     /// Creates the hidden DSP insert for virtual node `id`. The PipeWire thread links it in by

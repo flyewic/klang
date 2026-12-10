@@ -1,7 +1,8 @@
 //! Thread-local proxy and pending-operation state owned by the PipeWire main-loop thread.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, mpsc};
 
 use pipewire as pw;
 use pw::link::Link;
@@ -122,10 +123,13 @@ pub(super) struct LiveProxies {
     pub(super) ready_tx: Option<mpsc::Sender<Result<()>>>,
     pub(super) ready_seq: Option<AsyncSeq>,
     pub(super) pending_syncs: Vec<(AsyncSeq, mpsc::Sender<Result<()>>)>,
+    /// Latest graph clock sample rate observed from `spa_io_position.clock.rate` in RT callbacks
+    /// (0 until first cycle; captures `allowed-rates` switches that settings metadata misses).
+    pub(super) observed_rate: Arc<AtomicU32>,
 }
 
 impl LiveProxies {
-    pub(super) fn new(ready_tx: mpsc::Sender<Result<()>>) -> Self {
+    pub(super) fn new(ready_tx: mpsc::Sender<Result<()>>, observed_rate: Arc<AtomicU32>) -> Self {
         Self {
             managed_nodes: HashMap::new(),
             pending_nodes: HashMap::new(),
@@ -144,6 +148,7 @@ impl LiveProxies {
             ready_tx: Some(ready_tx),
             ready_seq: None,
             pending_syncs: Vec::new(),
+            observed_rate,
         }
     }
 

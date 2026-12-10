@@ -27,6 +27,8 @@ use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use pipewire as pw;
 use pw::core::CoreRc;
@@ -42,6 +44,8 @@ use crate::model::{MONO_CHANNELS, NodeId, STEREO_CHANNELS, VirtualNodeSpec};
 /// A processor handed to (or returned from) the real-time thread; `None` detaches.
 type Slot = Option<Box<dyn AudioProcessor>>;
 
+/// Maximum number of planar channels handled on the stack in `on_process`.
+const MAX_FILTER_CHANNELS: usize = 8;
 /// Scratch length for the right channel of mono nodes; also the largest chunk handed to a
 /// processor in one call.
 const SCRATCH_FRAMES: usize = 8_192;
@@ -53,12 +57,13 @@ const FROM_RT_CAPACITY: usize = 8;
 /// State used only by the `process` callback on PipeWire's data thread.
 struct RtState {
     channels: usize,
-    inputs: [*mut c_void; 2],
-    outputs: [*mut c_void; 2],
+    inputs: [*mut c_void; MAX_FILTER_CHANNELS],
+    outputs: [*mut c_void; MAX_FILTER_CHANNELS],
     incoming: Consumer<Slot>,
     retired: Producer<Slot>,
     current: Slot,
     scratch: Box<[f32]>,
+    observed_rate: Arc<AtomicU32>,
 }
 
 /// One-shot notifications fired by `state_changed` on the main-loop thread.
@@ -119,6 +124,7 @@ impl LiveFilter {
     pub(super) fn create(
         core: &CoreRc,
         spec: &VirtualNodeSpec,
+        observed_rate: Arc<AtomicU32>,
         on_ready: Box<dyn FnOnce(NodeId)>,
         on_error: Box<dyn FnOnce(String)>,
     ) -> Result<Self, String> {
@@ -146,12 +152,13 @@ impl LiveFilter {
         let shared = Box::new(Shared {
             rt: UnsafeCell::new(RtState {
                 channels: labels.len(),
-                inputs: [ptr::null_mut(); 2],
-                outputs: [ptr::null_mut(); 2],
+                inputs: [ptr::null_mut(); MAX_FILTER_CHANNELS],
+                outputs: [ptr::null_mut(); MAX_FILTER_CHANNELS],
                 incoming,
                 retired,
                 current: None,
-                scratch: vec![0.0; SCRATCH_FRAMES].into_boxed_slice(),
+                scratch: vec![0.0; SCRATCH_FRAMES * MAX_FILTER_CHANNELS].into_boxed_slice(),
+                observed_rate,
             }),
             ctl: UnsafeCell::new(CtlState {
                 filter: ptr::null_mut(),
@@ -374,6 +381,14 @@ unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_i
     let rt = unsafe { &mut *(*data.cast::<Shared>()).rt.get() };
     // SAFETY: PipeWire passes a valid position for the current cycle.
     let duration = unsafe { (*position).clock.duration };
+    // SAFETY: `position` was checked non-null above; `clock.rate` is a plain struct field.
+    let clock_rate = unsafe { (*position).clock.rate };
+    if clock_rate.num > 0 && clock_rate.denom > 0 {
+        let hz = clock_rate.denom / clock_rate.num;
+        if hz > 0 {
+            rt.observed_rate.store(hz, Ordering::Relaxed);
+        }
+    }
     let Ok(frames) = u32::try_from(duration) else {
         return;
     };
@@ -386,13 +401,15 @@ unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_i
         return;
     }
 
-    let mut outs: [Option<&mut [f32]>; 2] = [None, None];
-    for ((input, output), slot) in rt
+    let num_channels = rt.channels.min(MAX_FILTER_CHANNELS);
+    let mut dst_ptrs: [*mut f32; MAX_FILTER_CHANNELS] = [ptr::null_mut(); MAX_FILTER_CHANNELS];
+    let mut any_dst = false;
+    for (ch_idx, (input, output)) in rt
         .inputs
         .iter()
         .zip(rt.outputs.iter())
-        .zip(outs.iter_mut())
-        .take(rt.channels)
+        .take(num_channels)
+        .enumerate()
     {
         // SAFETY: the port pointers came from `pw_filter_add_port`; `pw_filter_get_dsp_buffer`
         // is RT-safe and returns null or a buffer of at least `frames` f32 samples.
@@ -401,6 +418,7 @@ unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_i
         if dst.is_null() {
             continue;
         }
+        any_dst = true;
         if src.is_null() {
             // SAFETY: `dst` points to `len` writable `f32` samples owned by PipeWire for this
             // cycle; zeroing before creating `&mut [f32]` keeps pointer provenance clean.
@@ -411,39 +429,44 @@ unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_i
             // runs before creating `&mut [f32]` so `src` never aliases a live `&mut`.
             unsafe { ptr::copy(src, dst, len) };
         }
-        // SAFETY: `dst` points to `len` initialized writable samples owned by PipeWire for this
-        // cycle and is not aliased by any other slice we hold.
-        let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-        *slot = Some(out);
+        if let Some(slot) = dst_ptrs.get_mut(ch_idx) {
+            *slot = dst;
+        }
     }
 
     let Some(processor) = rt.current.as_deref_mut() else {
         return;
     };
+    if !any_dst || num_channels == 0 {
+        return;
+    }
     let chunk = processor.max_block_frames().clamp(1, SCRATCH_FRAMES);
-    match outs {
-        [Some(left), Some(right)] => {
-            for (l, r) in left.chunks_mut(chunk).zip(right.chunks_mut(chunk)) {
-                processor.process_stereo(l, r);
-            }
-        }
-        [Some(mono), None] => {
-            for l in mono.chunks_mut(chunk) {
-                if let Some(r) = rt.scratch.get_mut(..l.len()) {
-                    r.copy_from_slice(l);
-                    processor.process_stereo(l, r);
+    let mut offset = 0_usize;
+    while offset < len {
+        let end = (offset + chunk).min(len);
+        let n = end - offset;
+        let mut chunk_slices: [&mut [f32]; MAX_FILTER_CHANNELS] = Default::default();
+        for ((dst_slot, &raw_dst), scratch_ch) in chunk_slices
+            .iter_mut()
+            .zip(dst_ptrs.iter())
+            .zip(rt.scratch.as_chunks_mut::<SCRATCH_FRAMES>().0.iter_mut())
+            .take(num_channels)
+        {
+            if raw_dst.is_null() {
+                if let Some(buf) = scratch_ch.get_mut(..n) {
+                    buf.fill(0.0);
+                    *dst_slot = buf;
                 }
+            } else {
+                // SAFETY: `raw_dst` is non-null, owns `len` initialized writable `f32` samples
+                // for this cycle, and each channel has a distinct PipeWire output buffer.
+                *dst_slot = unsafe { std::slice::from_raw_parts_mut(raw_dst.add(offset), n) };
             }
         }
-        [None, Some(right)] => {
-            for r in right.chunks_mut(chunk) {
-                if let Some(l) = rt.scratch.get_mut(..r.len()) {
-                    l.copy_from_slice(r);
-                    processor.process_stereo(l, r);
-                }
-            }
+        if let Some(active) = chunk_slices.get_mut(..num_channels) {
+            processor.process_planar(active);
         }
-        [None, None] => {}
+        offset = end;
     }
 }
 

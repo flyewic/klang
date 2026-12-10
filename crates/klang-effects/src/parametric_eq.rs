@@ -164,23 +164,31 @@ impl ParametricEqEffect {
         total_db
     }
 
+    fn redesign_band(&mut self, idx: usize) {
+        let Some(cfg) = self.configs.get_mut(idx) else {
+            return;
+        };
+        let Some(filter) = self.filters.get_mut(idx) else {
+            return;
+        };
+        *cfg = cfg.sanitized(self.sample_rate_hz);
+        if cfg.enabled {
+            filter.set_coeffs(BiquadCoeffs::design(
+                cfg.kind,
+                self.sample_rate_hz,
+                cfg.freq_hz,
+                cfg.q,
+                cfg.gain_db,
+            ));
+        } else {
+            filter.set_coeffs(BiquadCoeffs::IDENTITY);
+            filter.reset();
+        }
+    }
+
     fn redesign_all(&mut self) {
-        let active_configs = self.configs.get_mut(..self.band_count).unwrap_or(&mut []);
-        let active_filters = self.filters.get_mut(..self.band_count).unwrap_or(&mut []);
-        for (cfg, filter) in active_configs.iter_mut().zip(active_filters.iter_mut()) {
-            *cfg = cfg.sanitized(self.sample_rate_hz);
-            let coeffs = if cfg.enabled {
-                BiquadCoeffs::design(
-                    cfg.kind,
-                    self.sample_rate_hz,
-                    cfg.freq_hz,
-                    cfg.q,
-                    cfg.gain_db,
-                )
-            } else {
-                BiquadCoeffs::IDENTITY
-            };
-            filter.set_coeffs(coeffs);
+        for idx in 0..self.band_count {
+            self.redesign_band(idx);
         }
     }
 }
@@ -228,15 +236,56 @@ impl AudioEffect for ParametricEqEffect {
     }
 
     fn set_parameter(&mut self, id: &str, value: f32) -> bool {
-        if id == "preamp_db" && value.is_finite() {
-            self.set_preamp_db(value);
-            true
-        } else {
-            false
+        if !value.is_finite() {
+            return false;
         }
+        if id == "preamp_db" {
+            self.set_preamp_db(value);
+            return true;
+        }
+        let Some(rest) = id.strip_prefix("band.") else {
+            return false;
+        };
+        let Some((idx_str, field)) = rest.split_once('.') else {
+            return false;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            return false;
+        };
+        if idx >= self.band_count {
+            return false;
+        }
+        let Some(cfg) = self.configs.get_mut(idx) else {
+            return false;
+        };
+        match field {
+            "freq_hz" => cfg.freq_hz = value,
+            "gain_db" => cfg.gain_db = value,
+            "q" => cfg.q = value,
+            "enabled" => cfg.enabled = value >= 0.5,
+            _ => return false,
+        }
+        self.redesign_band(idx);
+        true
     }
 
     fn parameter(&self, id: &str) -> Option<f32> {
-        (id == "preamp_db").then_some(self.preamp_db)
+        if id == "preamp_db" {
+            return Some(self.preamp_db);
+        }
+        let rest = id.strip_prefix("band.")?;
+        let (idx_str, field) = rest.split_once('.')?;
+        let idx = idx_str.parse::<usize>().ok()?;
+        if idx >= self.band_count {
+            return None;
+        }
+        let cfg = self.configs.get(idx)?;
+        match field {
+            "freq_hz" => Some(cfg.freq_hz),
+            "gain_db" => Some(cfg.gain_db),
+            "q" => Some(cfg.q),
+            "enabled" => Some(if cfg.enabled { 1.0 } else { 0.0 }),
+            _ => None,
+        }
     }
 }

@@ -82,6 +82,18 @@ impl TelemetryHub {
         }
     }
 
+    /// Updates the FFT analyzer sample rate for an already-registered node.
+    pub fn update_sample_rate(&self, node_id: NodeId, sample_rate_hz: f32) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(entry) = guard.nodes.get_mut(&node_id)
+        {
+            entry.analyzer =
+                SpectrumAnalyzer::new(DEFAULT_FFT_SIZE, sample_rate_hz, DEFAULT_SPECTRUM_BINS);
+            entry.cached_fft.clear();
+            entry.last_fft_at = None;
+        }
+    }
+
     /// Unregisters a destroyed Klang virtual node, disabling its tap.
     pub fn unregister_node(&self, node_id: NodeId) {
         if let Ok(mut guard) = self.inner.lock()
