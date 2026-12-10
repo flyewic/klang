@@ -289,3 +289,258 @@ fn two_bindings_on_same_fader_both_cross_pickup_on_sweep() {
     );
     assert_eq!(high.dispatches.len(), 2);
 }
+
+#[test]
+fn dsp_param_binding_is_continuous_and_dispatches_updates() {
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    router.add_binding(MidiBinding {
+        id: "midi-dsp".to_owned(),
+        label: Some("Desktop Bass".to_owned()),
+        enabled: true,
+        device: None,
+        matcher: MidiMatcher::Cc {
+            channel: 0,
+            controller: 14,
+        },
+        action: MidiAction::DspParam {
+            target: "desktop".to_owned(),
+            slot_id: "slot-1".to_owned(),
+            param: "band.0.gain_db".to_owned(),
+            min: -12.0,
+            max: 12.0,
+            takeover: MidiTakeover::Pickup,
+        },
+    });
+    let mut dsp_params = HashMap::new();
+    dsp_params.insert(
+        (
+            "desktop".to_owned(),
+            "slot-1".to_owned(),
+            "band.0.gain_db".to_owned(),
+        ),
+        0.0,
+    );
+    router.sync_software_state(HashMap::new(), HashMap::new(), dsp_params);
+
+    // Midpoint (CC 64 ≈ 0.0 dB) picks up immediately and dispatches SetDspParam.
+    let mid = router.handle_message(
+        "28:0",
+        "SZ-MINICONTROL MIDI 1",
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 14,
+            value: 64,
+        },
+    );
+    assert_eq!(mid.dispatches.len(), 1);
+    assert!(matches!(
+        mid.dispatches[0],
+        MidiDispatch::SetDspParam {
+            ref target,
+            ref slot_id,
+            ref param,
+            value,
+        } if target == "desktop"
+            && slot_id == "slot-1"
+            && param == "band.0.gain_db"
+            && value.abs() < 0.25
+    ));
+}
+
+#[test]
+fn sync_software_state_keeps_pickup_for_unchanged_targets_and_resets_diverged_ones() {
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    for (id, cc, target) in [("midi-1", 3, "desktop"), ("midi-2", 4, "comms")] {
+        router.add_binding(MidiBinding {
+            id: id.to_owned(),
+            label: None,
+            enabled: true,
+            device: None,
+            matcher: MidiMatcher::Cc {
+                channel: 0,
+                controller: cc,
+            },
+            action: MidiAction::Gain {
+                target: target.to_owned(),
+                min_db: -60.0,
+                max_db: 0.0,
+                taper: MidiTaper::Linear,
+                takeover: MidiTakeover::Pickup,
+            },
+        });
+    }
+
+    let mut gains = HashMap::new();
+    gains.insert("desktop".to_owned(), -30.0);
+    gains.insert("comms".to_owned(), -30.0);
+    router.sync_software_state(gains, HashMap::new(), HashMap::new());
+
+    // Pick up both faders at midpoint.
+    let d1 = router.handle_message(
+        "28:0",
+        "Controller",
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 3,
+            value: 64,
+        },
+    );
+    let c1 = router.handle_message(
+        "28:0",
+        "Controller",
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 4,
+            value: 64,
+        },
+    );
+    assert_eq!(d1.dispatches.len(), 1);
+    assert_eq!(c1.dispatches.len(), 1);
+    if let MidiDispatch::SetGain { gain_db, .. } = d1.dispatches[0] {
+        router.confirm_gain("desktop", gain_db);
+    }
+    if let MidiDispatch::SetGain { gain_db, .. } = c1.dispatches[0] {
+        router.confirm_gain("comms", gain_db);
+    }
+
+    // External sync where desktop matches our confirmed value (e.g. PipeWire Props echo),
+    // while comms was externally moved to -6 dB in the GUI.
+    let mut next_gains = HashMap::new();
+    next_gains.insert("desktop".to_owned(), -60.0 + 60.0 * (64.0 / 127.0));
+    next_gains.insert("comms".to_owned(), -6.0);
+    let later = Instant::now() + Duration::from_secs(2);
+    router.sync_software_state_at(next_gains, HashMap::new(), HashMap::new(), later);
+
+    // Desktop must stay picked up even on a large jump.
+    let d2 = router.handle_message(
+        "28:0",
+        "Controller",
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 3,
+            value: 100,
+        },
+    );
+    assert_eq!(d2.dispatches.len(), 1);
+
+    // Comms diverged externally, so moving further away from -6 dB must re-engage pickup.
+    let c2 = router.handle_message(
+        "28:0",
+        "Controller",
+        MidiMessage::ControlChange {
+            channel: 0,
+            controller: 4,
+            value: 50,
+        },
+    );
+    assert_eq!(c2.dispatches, []);
+}
+
+#[test]
+fn lagging_snapshot_during_fast_move_keeps_pickup() {
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    router.add_binding(MidiBinding {
+        id: "midi-1".to_owned(),
+        label: None,
+        enabled: true,
+        device: None,
+        matcher: MidiMatcher::Cc {
+            channel: 0,
+            controller: 3,
+        },
+        action: MidiAction::Gain {
+            target: "desktop".to_owned(),
+            min_db: -60.0,
+            max_db: 0.0,
+            taper: MidiTaper::Linear,
+            takeover: MidiTakeover::Pickup,
+        },
+    });
+    let mut gains = HashMap::new();
+    gains.insert("desktop".to_owned(), -30.0);
+    router.sync_software_state(gains, HashMap::new(), HashMap::new());
+
+    let cc = |value| MidiMessage::ControlChange {
+        channel: 0,
+        controller: 3,
+        value,
+    };
+    for value in [64, 80, 96] {
+        let r = router.handle_message("28:0", "Controller", cc(value));
+        let [MidiDispatch::SetGain { gain_db, .. }] = r.dispatches[..] else {
+            panic!("expected one SetGain at CC {value}, got {:?}", r.dispatches);
+        };
+        router.confirm_gain("desktop", gain_db);
+    }
+
+    // The PipeWire echo of an older write triggers a resync whose snapshot still shows CC 64.
+    let mut stale = HashMap::new();
+    stale.insert("desktop".to_owned(), -60.0 + 60.0 * (64.0 / 127.0));
+    router.sync_software_state(stale, HashMap::new(), HashMap::new());
+
+    // A big jump (> pickup tolerance, no crossing of the stale value) must still dispatch.
+    let r = router.handle_message("28:0", "Controller", cc(120));
+    assert_eq!(r.dispatches.len(), 1, "fader lost pickup mid-move");
+}
+
+#[test]
+fn push_coalesced_dispatch_keeps_latest_continuous_value_and_respects_barriers() {
+    let mut out = Vec::new();
+    push_coalesced_dispatch(
+        &mut out,
+        MidiDispatch::SetGain {
+            target: "desktop".to_owned(),
+            gain_db: -30.0,
+        },
+    );
+    push_coalesced_dispatch(
+        &mut out,
+        MidiDispatch::SetGain {
+            target: "comms".to_owned(),
+            gain_db: -12.0,
+        },
+    );
+    push_coalesced_dispatch(
+        &mut out,
+        MidiDispatch::SetGain {
+            target: "desktop".to_owned(),
+            gain_db: -6.0,
+        },
+    );
+    push_coalesced_dispatch(
+        &mut out,
+        MidiDispatch::SetMute {
+            target: "desktop".to_owned(),
+            action: ToggleAction::Toggle,
+        },
+    );
+    push_coalesced_dispatch(
+        &mut out,
+        MidiDispatch::SetGain {
+            target: "desktop".to_owned(),
+            gain_db: -2.0,
+        },
+    );
+
+    assert_eq!(
+        out,
+        vec![
+            MidiDispatch::SetGain {
+                target: "desktop".to_owned(),
+                gain_db: -6.0,
+            },
+            MidiDispatch::SetGain {
+                target: "comms".to_owned(),
+                gain_db: -12.0,
+            },
+            MidiDispatch::SetMute {
+                target: "desktop".to_owned(),
+                action: ToggleAction::Toggle,
+            },
+            MidiDispatch::SetGain {
+                target: "desktop".to_owned(),
+                gain_db: -2.0,
+            },
+        ]
+    );
+}

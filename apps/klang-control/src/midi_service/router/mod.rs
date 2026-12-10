@@ -2,6 +2,7 @@
 //! and built-in hardware surface presets.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use klang_config::{
     DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MidiActionConfig, MidiBindingConfig,
@@ -17,6 +18,12 @@ const PICKUP_TOLERANCE: f32 = 0.03;
 
 /// Minimum 7-bit CC movement required to capture a continuous control during MIDI Learn.
 const MIN_LEARN_THRESHOLD_U7: u8 = 3;
+
+/// How long after MIDI last drove a parameter a software resync keeps its pickup and value.
+///
+/// Each MIDI write echoes back through PipeWire as a graph event, and the resulting snapshot
+/// lags a moving fader, so treating it as an external edit would drop pickup mid-move.
+const ACTIVE_CONTROL_WINDOW: Duration = Duration::from_millis(1500);
 
 /// Decoded MIDI 1.0 channel voice message relevant to control surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +126,57 @@ pub(crate) enum MidiDispatch {
     Redo,
 }
 
+/// Appends `dispatch` to `out`, collapsing consecutive continuous updates (`SetGain`, `SetPan`,
+/// `SetDspParam`) for the same target to the latest value while preserving order across discrete
+/// actions (mute, bypass, profile load, undo/redo).
+pub(crate) fn push_coalesced_dispatch(out: &mut Vec<MidiDispatch>, dispatch: MidiDispatch) {
+    if is_continuous_dispatch(&dispatch) {
+        for existing in out.iter_mut().rev() {
+            if !is_continuous_dispatch(existing) {
+                break;
+            }
+            if same_continuous_target(existing, &dispatch) {
+                *existing = dispatch;
+                return;
+            }
+        }
+    }
+    out.push(dispatch);
+}
+
+const fn is_continuous_dispatch(dispatch: &MidiDispatch) -> bool {
+    matches!(
+        dispatch,
+        MidiDispatch::SetGain { .. }
+            | MidiDispatch::SetPan { .. }
+            | MidiDispatch::SetDspParam { .. }
+    )
+}
+
+fn same_continuous_target(a: &MidiDispatch, b: &MidiDispatch) -> bool {
+    match (a, b) {
+        (MidiDispatch::SetGain { target: ta, .. }, MidiDispatch::SetGain { target: tb, .. })
+        | (MidiDispatch::SetPan { target: ta, .. }, MidiDispatch::SetPan { target: tb, .. }) => {
+            ta == tb
+        }
+        (
+            MidiDispatch::SetDspParam {
+                target: ta,
+                slot_id: sa,
+                param: pa,
+                ..
+            },
+            MidiDispatch::SetDspParam {
+                target: tb,
+                slot_id: sb,
+                param: pb,
+                ..
+            },
+        ) => ta == tb && sa == sb && pa == pb,
+        _ => false,
+    }
+}
+
 /// Result of routing one incoming [`MidiMessage`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MidiRouteResult {
@@ -176,6 +234,8 @@ pub(crate) struct MidiRouter {
     software_pans: HashMap<String, f32>,
     software_dsp_params: HashMap<(String, String, String), f32>,
     picked_up: HashMap<String, bool>,
+    /// When MIDI last confirmed a write, keyed by [`param_key`].
+    last_driven: HashMap<String, Instant>,
     button_down: HashMap<(String, MidiMatcher), bool>,
     learn: Option<LearnSession>,
     next_id_seq: u64,
@@ -193,6 +253,7 @@ impl MidiRouter {
             software_pans: HashMap::new(),
             software_dsp_params: HashMap::new(),
             picked_up: HashMap::new(),
+            last_driven: HashMap::new(),
             button_down: HashMap::new(),
             learn: None,
             next_id_seq,
@@ -285,11 +346,15 @@ impl MidiRouter {
     /// Records a gain value confirmed by `klang-engine` for soft-takeover pickup comparison.
     pub(crate) fn confirm_gain(&mut self, target: &str, gain_db: f32) {
         self.software_gains.insert(target.to_owned(), gain_db);
+        self.last_driven
+            .insert(param_key("gain", target, "", ""), Instant::now());
     }
 
     /// Records a pan value confirmed by `klang-engine` for soft-takeover pickup comparison.
     pub(crate) fn confirm_pan(&mut self, target: &str, pan: f32) {
         self.software_pans.insert(target.to_owned(), pan);
+        self.last_driven
+            .insert(param_key("pan", target, "", ""), Instant::now());
     }
 
     /// Records a DSP parameter value confirmed by `klang-engine` for soft-takeover pickup.
@@ -298,6 +363,8 @@ impl MidiRouter {
             (target.to_owned(), slot_id.to_owned(), param.to_owned()),
             val,
         );
+        self.last_driven
+            .insert(param_key("dsp", target, slot_id, param), Instant::now());
     }
 
     pub(crate) fn start_learn(
@@ -324,16 +391,93 @@ impl MidiRouter {
         self.learn = None;
     }
 
+    /// Replaces the software-side values used for soft-takeover pickup.
+    ///
+    /// Pickup is only reset for bindings whose value changed outside MIDI. Parameters MIDI drove
+    /// within [`ACTIVE_CONTROL_WINDOW`] keep both their pickup and their confirmed value.
     pub(crate) fn sync_software_state(
         &mut self,
         gains: HashMap<String, f32>,
         pans: HashMap<String, f32>,
         dsp_params: HashMap<(String, String, String), f32>,
     ) {
+        self.sync_software_state_at(gains, pans, dsp_params, Instant::now());
+    }
+
+    pub(crate) fn sync_software_state_at(
+        &mut self,
+        mut gains: HashMap<String, f32>,
+        mut pans: HashMap<String, f32>,
+        mut dsp_params: HashMap<(String, String, String), f32>,
+        now: Instant,
+    ) {
+        self.last_driven
+            .retain(|_, at| now.saturating_duration_since(*at) < ACTIVE_CONTROL_WINDOW);
+        for (key, value) in &self.software_gains {
+            if self
+                .last_driven
+                .contains_key(&param_key("gain", key, "", ""))
+            {
+                gains.insert(key.clone(), *value);
+            }
+        }
+        for (key, value) in &self.software_pans {
+            if self
+                .last_driven
+                .contains_key(&param_key("pan", key, "", ""))
+            {
+                pans.insert(key.clone(), *value);
+            }
+        }
+        for ((t, s, p), value) in &self.software_dsp_params {
+            if self.last_driven.contains_key(&param_key("dsp", t, s, p)) {
+                dsp_params.insert((t.clone(), s.clone(), p.clone()), *value);
+            }
+        }
+
+        let mut stale_bindings = Vec::new();
+        for binding in &self.bindings {
+            let diverged = match &binding.action {
+                MidiAction::Gain { target, .. } => {
+                    value_diverged(self.software_gains.get(target), gains.get(target), 0.05)
+                }
+                MidiAction::Pan { target, .. } => {
+                    value_diverged(self.software_pans.get(target), pans.get(target), 0.005)
+                }
+                MidiAction::DspParam {
+                    target,
+                    slot_id,
+                    param,
+                    min,
+                    max,
+                    ..
+                } => {
+                    let key = (target.clone(), slot_id.clone(), param.clone());
+                    let eps = ((*max - *min).abs() * 0.005).max(1e-3);
+                    value_diverged(
+                        self.software_dsp_params.get(&key),
+                        dsp_params.get(&key),
+                        eps,
+                    )
+                }
+                MidiAction::Mute { .. }
+                | MidiAction::Solo { .. }
+                | MidiAction::Mono { .. }
+                | MidiAction::DspBypass { .. }
+                | MidiAction::LoadProfile { .. }
+                | MidiAction::Undo
+                | MidiAction::Redo => false,
+            };
+            if diverged {
+                stale_bindings.push(binding.id.clone());
+            }
+        }
+        for id in stale_bindings {
+            self.picked_up.remove(&id);
+        }
         self.software_gains = gains;
         self.software_pans = pans;
         self.software_dsp_params = dsp_params;
-        self.picked_up.clear();
     }
 
     pub(crate) fn handle_message(
@@ -745,8 +889,23 @@ const fn eval_button_action(edge: ButtonEdge, mode: MidiButtonMode) -> Option<To
     }
 }
 
+fn param_key(kind: &str, target: &str, slot_id: &str, param: &str) -> String {
+    format!("{kind}\u{1f}{target}\u{1f}{slot_id}\u{1f}{param}")
+}
+
+fn value_diverged(prev: Option<&f32>, next: Option<&f32>, eps: f32) -> bool {
+    match (prev, next) {
+        (Some(&a), Some(&b)) => (a - b).abs() > eps,
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
 const fn is_continuous_action(action: &MidiAction) -> bool {
-    matches!(action, MidiAction::Gain { .. } | MidiAction::Pan { .. })
+    matches!(
+        action,
+        MidiAction::Gain { .. } | MidiAction::Pan { .. } | MidiAction::DspParam { .. }
+    )
 }
 
 /// Evaluates a gain taper curve for normalized `t` in `0.0..=1.0`.
