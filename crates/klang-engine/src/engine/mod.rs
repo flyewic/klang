@@ -557,8 +557,8 @@ impl KlangEngine {
             .unwrap_or_default())
     }
 
-    /// Mutable form of [`Self::dsp_chain`]; creates an empty device chain on first use (pruned
-    /// again at commit if it stays empty).
+    /// Mutable form of [`Self::dsp_chain`]; seeds from `[devices.<alias>]` on first mutation
+    /// (copy-on-write) or creates an empty device chain on first use.
     pub(super) fn dsp_chain_mut(&mut self, target: &str) -> Result<&mut Vec<DspSlot>, RpcError> {
         if let Some(idx) = self.dsp_virtual_index(target) {
             return self
@@ -574,14 +574,39 @@ impl KlangEngine {
                 });
         }
         let name = self.resolve_dsp_device(target)?;
+        if !self.state.device_chains.contains_key(&name) {
+            let snap = self.backend.snapshot().map_err(convert::map_pw_err)?;
+            let seeded = self
+                .effective_device_chains(&snap)
+                .remove(&name)
+                .unwrap_or_default();
+            self.state.device_chains.insert(name.clone(), seeded);
+        }
         Ok(self.state.device_chains.entry(name).or_default())
     }
 
-    /// Drops device chains left empty by a transaction.
+    /// Drops device chains left empty by a transaction, unless the device has a non-empty
+    /// fallback chain in `devices.toml` (where the empty entry acts as an explicit override,
+    /// preserved even while the hardware device is unplugged).
     pub(super) fn prune_device_chains(&mut self) {
-        self.state
-            .device_chains
-            .retain(|_, chain| !chain.is_empty());
+        let fallback_devices = self
+            .backend
+            .snapshot()
+            .map_or_default(|snap| self.devices_toml_chain_names(&snap));
+        let configured_patterns: Vec<String> = self
+            .devices
+            .devices
+            .values()
+            .filter(|b| !b.dsp_chain.is_empty())
+            .filter_map(|b| b.node_name.clone())
+            .collect();
+        self.state.device_chains.retain(|name, chain| {
+            !chain.is_empty()
+                || fallback_devices.contains(name)
+                || configured_patterns
+                    .iter()
+                    .any(|pat| klang_pw::glob_matches_ignore_case(pat, name))
+        });
     }
 
     pub(super) fn bump_revision(&mut self) -> Revision {
