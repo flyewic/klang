@@ -221,6 +221,55 @@ impl KlangEngine {
         Ok(Value::Null)
     }
 
+    pub(super) fn op_add_patchbay_rule(
+        &mut self,
+        p: klang_protocol::AddPatchbayRuleParams,
+    ) -> Result<Value, RpcError> {
+        if p.output_node.trim().is_empty() || p.input_node.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "patchbay rule output_node and input_node must not be empty",
+            ));
+        }
+        let id = self.alloc_rule_id();
+        let rule = klang_protocol::PatchbayRule {
+            id,
+            output_node: p.output_node,
+            output_port: p.output_port.filter(|s| !s.trim().is_empty()),
+            input_node: p.input_node,
+            input_port: p.input_port.filter(|s| !s.trim().is_empty()),
+            action: p.action,
+            enabled: p.enabled,
+        };
+        self.state.patchbay_rules.push(rule.clone());
+        self.apply_patchbay_rules()?;
+        serde_json::to_value(&rule).map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("failed to serialize patchbay rule: {err}"),
+            )
+        })
+    }
+
+    pub(super) fn op_remove_patchbay_rule(&mut self, id: &str) -> Result<Value, RpcError> {
+        let pos = self
+            .state
+            .patchbay_rules
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::NOT_FOUND,
+                    format!("patchbay rule {id:?} not found"),
+                )
+            })?;
+        let removed = self.state.patchbay_rules.remove(pos);
+        if removed.enabled && removed.action == klang_protocol::PatchbayRuleAction::Connect {
+            self.disconnect_links_for_removed_patchbay_rule(&removed);
+        }
+        Ok(Value::Null)
+    }
+
     pub(super) fn op_set_gain(&mut self, p: &SetGainParams) -> Result<Value, RpcError> {
         self.check_gain_ceiling(p.gain_db)?;
         match self.resolve_mixer_target(&p.target)? {

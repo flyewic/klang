@@ -635,3 +635,155 @@ fn snapshot_reports_default_sink_and_source() {
     assert_eq!(updated.default_sink, Some(speakers_id));
     assert_eq!(updated.default_source, Some(mic_id));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end integration test covering connect, block, profile save, and reload"
+)]
+fn patchbay_rules_connect_block_and_persist_in_profiles() {
+    use klang_protocol::{
+        AddPatchbayRuleParams, PatchbayRule, PatchbayRuleAction, ProfileNameParams,
+        RemoveRuleParams,
+    };
+
+    let (_dir, mut engine) = test_engine();
+    let synth: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "synth".to_owned(),
+            label: "Synth".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let synth_id = synth.node_id.unwrap();
+    let snap: DaemonSnapshot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SNAPSHOT,
+        serde_json::Value::Null,
+    );
+    let headphones_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+
+    // Connect rule linking synth FL -> usb-headphones FL only.
+    let connect_rule: PatchbayRule = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_ADD,
+        serde_json::to_value(AddPatchbayRuleParams {
+            output_node: "synth".to_owned(),
+            output_port: Some("FL".to_owned()),
+            input_node: "alsa_output.usb-headphones".to_owned(),
+            input_port: Some("FL".to_owned()),
+            action: PatchbayRuleAction::Connect,
+            enabled: true,
+        })
+        .unwrap(),
+    );
+    let links: Vec<LinkInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_LINKS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        links
+            .iter()
+            .filter(|l| l.output_node == synth_id && l.input_node == headphones_id)
+            .count(),
+        1,
+        "expected exactly 1 FL->FL link"
+    );
+
+    // Save profile, verify rule persists in list.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "patchbay-test".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    // Replace connect rule with block rule; reconcile removes the link.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_REMOVE,
+        serde_json::to_value(RemoveRuleParams {
+            id: connect_rule.id,
+        })
+        .unwrap(),
+    );
+    call_ok::<PatchbayRule>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_ADD,
+        serde_json::to_value(AddPatchbayRuleParams {
+            output_node: "synth".to_owned(),
+            output_port: None,
+            input_node: "alsa_output.usb-headphones".to_owned(),
+            input_port: None,
+            action: PatchbayRuleAction::Block,
+            enabled: true,
+        })
+        .unwrap(),
+    );
+    let links_after_block: Vec<LinkInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_LINKS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        links_after_block
+            .iter()
+            .filter(|l| l.output_node == synth_id && l.input_node == headphones_id)
+            .count(),
+        0
+    );
+
+    // Reload saved profile -> restores connect rule and re-creates the link.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "patchbay-test".to_owned(),
+        })
+        .unwrap(),
+    );
+    let listed: Vec<PatchbayRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].action, PatchbayRuleAction::Connect);
+    let links_restored: Vec<LinkInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_LINKS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        links_restored
+            .iter()
+            .filter(|l| l.output_node == synth_id && l.input_node == headphones_id)
+            .count(),
+        1
+    );
+}

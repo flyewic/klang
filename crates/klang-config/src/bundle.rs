@@ -184,6 +184,7 @@ mod tests {
                     dsp_chain: Vec::new(),
                 }],
                 rules: Vec::new(),
+                patchbay_rules: Vec::new(),
                 device_fx: Vec::new(),
             },
         );

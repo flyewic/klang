@@ -53,7 +53,8 @@ pub use profile_history::{
     ProfileSummary, SubscribeParams, UndoRedoParams,
 };
 pub use routing::{
-    AddRuleParams, AppStreamInfo, AssignAppParams, RemoveRuleParams, RoutingRule, StreamDirection,
+    AddPatchbayRuleParams, AddRuleParams, AppStreamInfo, AssignAppParams, PatchbayRule,
+    PatchbayRuleAction, RemoveRuleParams, RoutingRule, StreamDirection,
 };
 pub use scripts::{ScriptCheckParams, ScriptCheckResult, ScriptInfo, ScriptTypesResult};
 pub use services::{
@@ -114,6 +115,12 @@ pub mod method {
     pub const ROUTE_RULES_ADD: &str = "route.rules.add";
     /// `route.rules.remove`
     pub const ROUTE_RULES_REMOVE: &str = "route.rules.remove";
+    /// `route.patchbay.list`
+    pub const ROUTE_PATCHBAY_LIST: &str = "route.patchbay.list";
+    /// `route.patchbay.add`
+    pub const ROUTE_PATCHBAY_ADD: &str = "route.patchbay.add";
+    /// `route.patchbay.remove`
+    pub const ROUTE_PATCHBAY_REMOVE: &str = "route.patchbay.remove";
 
     /// `mixer.set_gain`
     pub const MIXER_SET_GAIN: &str = "mixer.set_gain";

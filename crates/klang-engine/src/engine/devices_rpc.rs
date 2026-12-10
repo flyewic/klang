@@ -306,6 +306,7 @@ impl KlangEngine {
                 if let Some((pw_name, _)) = self.resolve_target_pw_info_opt(dest, &snap)
                     && let Some(dest_node) = snap.node_by_name(&pw_name)
                     && dest_node.id != src_pw_id
+                    && !self.is_node_pair_blocked_by_patchbay(&snap, src_pw_id, dest_node.id)
                 {
                     desired.insert((v.id.clone(), dest.clone()), (src_pw_id, dest_node.id));
                 }

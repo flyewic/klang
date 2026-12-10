@@ -528,6 +528,7 @@ pub fn migrate_easyeffects_dirs(dirs: &[PathBuf]) -> Result<EasyEffectsDirMigrat
     let profile = ProfileConfig {
         virtual_nodes: Vec::new(),
         rules: Vec::new(),
+        patchbay_rules: Vec::new(),
         device_fx,
     };
 
