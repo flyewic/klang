@@ -188,16 +188,61 @@ impl LiveFilter {
         on_ready: Box<dyn FnOnce(NodeId)>,
         on_error: Box<dyn FnOnce(String)>,
     ) -> Result<Self, String> {
-        let labels = channel_labels(spec.channels);
         let node_name = insert_node_name(spec);
         let description = format!("{} (DSP)", spec.description);
-        let name = CString::new(node_name.as_str())
-            .map_err(|_err| "node name contains a NUL byte".to_owned())?;
-        // No `media.class`: WirePlumber leaves the insert alone and only Klang links it.
+        Self::create_with_name(
+            core,
+            &node_name,
+            &description,
+            spec.channels,
+            xruns,
+            observed_rate,
+            on_ready,
+            on_error,
+        )
+    }
+
+    /// Creates a standalone `pw_filter` using `spec.node_name` directly (no `.dsp` suffix, no
+    /// `media.class`, invisible to desktop output device pickers).
+    pub(super) fn create_standalone(
+        core: &CoreRc,
+        spec: &VirtualNodeSpec,
+        xruns: Arc<XrunTracker>,
+        observed_rate: Arc<AtomicU32>,
+        on_ready: Box<dyn FnOnce(NodeId)>,
+        on_error: Box<dyn FnOnce(String)>,
+    ) -> Result<Self, String> {
+        Self::create_with_name(
+            core,
+            &spec.node_name,
+            &spec.description,
+            spec.channels,
+            xruns,
+            observed_rate,
+            on_ready,
+            on_error,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal pw_filter constructor")]
+    fn create_with_name(
+        core: &CoreRc,
+        node_name: &str,
+        description: &str,
+        channels: u16,
+        xruns: Arc<XrunTracker>,
+        observed_rate: Arc<AtomicU32>,
+        on_ready: Box<dyn FnOnce(NodeId)>,
+        on_error: Box<dyn FnOnce(String)>,
+    ) -> Result<Self, String> {
+        let labels = channel_labels(channels);
+        let name =
+            CString::new(node_name).map_err(|_err| "node name contains a NUL byte".to_owned())?;
+        // No `media.class`: WirePlumber leaves the filter alone and only Klang links it.
         let props = properties! {
             "media.type" => "Audio",
-            "node.name" => node_name.as_str(),
-            "node.description" => description.as_str(),
+            "node.name" => node_name,
+            "node.description" => description,
             "node.passive" => "true",
             "object.linger" => "false",
             MANAGED_PROPERTY => "true",

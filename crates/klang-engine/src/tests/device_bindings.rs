@@ -533,3 +533,130 @@ fn devices_profiles_list_and_set_switch_hardware_card_profile() {
     );
     assert_eq!(updated[0].active_profile_index, Some(2));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test verifying -12 dB trim, lock-free -6 dB update, and unity collapse"
+)]
+fn non_unity_send_applies_rt_gain_trim_and_collapses_at_unity() {
+    use klang_protocol::{CreateVirtualParams, Decibels, LinkInfo, NodeInfo, ToggleAction};
+
+    let (_dir, mut engine) = super::test_engine();
+    call_ok::<Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        json!(CreateVirtualParams {
+            id: "music".to_owned(),
+            label: "Music".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        }),
+    );
+
+    // Enable a -12 dB send to headphones -> spawns hidden trim node `klang.send.music.*`.
+    call_ok::<Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_SEND,
+        json!(SetSendParams {
+            source: "music".to_owned(),
+            destination: "alsa_output.usb-headphones".to_owned(),
+            action: ToggleAction::Enable,
+            gain_db: Some(Decibels::new(-12.0).unwrap()),
+        }),
+    );
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        Value::Null,
+    );
+    let trim_node = nodes
+        .iter()
+        .find(|n| n.name.starts_with("klang.send.music."))
+        .expect("non-unity send should create a trim node");
+
+    let mut l = [1.0_f32; 256];
+    let mut r = [1.0_f32; 256];
+    engine
+        .pump_mock_audio(trim_node.id, &mut l, &mut r)
+        .unwrap();
+    // -12 dB ~= 0.251 linear.
+    assert!(
+        (l[255] - 0.251).abs() < 0.02,
+        "expected ~0.251 (-12 dB), got {}",
+        l[255]
+    );
+
+    // Update send to -6 dB in-place -> same trim node, gain updated lock-free.
+    call_ok::<Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_SEND,
+        json!(SetSendParams {
+            source: "music".to_owned(),
+            destination: "alsa_output.usb-headphones".to_owned(),
+            action: ToggleAction::Enable,
+            gain_db: Some(Decibels::new(-6.0).unwrap()),
+        }),
+    );
+    let mut l2 = [1.0_f32; 2048];
+    let mut r2 = [1.0_f32; 2048];
+    engine
+        .pump_mock_audio(trim_node.id, &mut l2, &mut r2)
+        .unwrap();
+    assert!(
+        (l2[2047] - 0.501).abs() < 0.03,
+        "expected ~0.501 (-6 dB), got {}",
+        l2[2047]
+    );
+
+    // Set send back to unity (0 dB) -> trim node destroyed and direct link created.
+    call_ok::<Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_SEND,
+        json!(SetSendParams {
+            source: "music".to_owned(),
+            destination: "alsa_output.usb-headphones".to_owned(),
+            action: ToggleAction::Enable,
+            gain_db: Some(Decibels::ZERO),
+        }),
+    );
+    let nodes_after: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        Value::Null,
+    );
+    assert!(
+        !nodes_after
+            .iter()
+            .any(|n| n.name.starts_with("klang.send."))
+    );
+    let links: Vec<LinkInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_LINKS,
+        Value::Null,
+    );
+    let music_id = nodes_after
+        .iter()
+        .find(|n| n.name == "klang.sink.music")
+        .unwrap()
+        .id;
+    let hp_id = nodes_after
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+    assert!(
+        links
+            .iter()
+            .any(|link| link.output_node == music_id && link.input_node == hp_id)
+    );
+}

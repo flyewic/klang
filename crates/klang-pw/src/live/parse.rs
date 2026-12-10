@@ -20,27 +20,33 @@ pub(super) fn parse_default_node_name(json: &str) -> Option<String> {
 
 fn is_klang_managed_node(name: &str, managed_prop: Option<&str>) -> bool {
     managed_prop.map_or_else(
-        || name.starts_with("klang.sink.") || name.starts_with("klang.source."),
+        || {
+            name.starts_with("klang.sink.")
+                || name.starts_with("klang.source.")
+                || name.starts_with("klang.send.")
+        },
         |v| v == "true",
     )
 }
 
 pub(super) fn parse_node(id: u32, props: &DictRef) -> Option<PwNode> {
-    let raw_class = props.get("media.class")?;
     let name = props
         .get("node.name")
         .map_or_else(|| format!("node-{id}"), ToOwned::to_owned);
     // PipeWire's registry `global` event only forwards a standard subset of node properties
     // and omits custom keys like `klang.managed`, so fall back to Klang's deterministic
-    // `klang.sink.*` / `klang.source.*` naming prefix as well.
+    // `klang.sink.*` / `klang.source.*` / `klang.send.*` naming prefixes as well.
     let klang_managed = is_klang_managed_node(&name, props.get(MANAGED_PROPERTY));
-    let media_class = match raw_class {
-        "Audio/Sink" if klang_managed => MediaClass::VirtualSink,
-        "Audio/Sink" => MediaClass::AudioSink,
-        "Audio/Source/Virtual" if klang_managed => MediaClass::VirtualSource,
-        "Audio/Source" | "Audio/Source/Virtual" => MediaClass::AudioSource,
-        "Stream/Output/Audio" => MediaClass::StreamOutputAudio,
-        "Stream/Input/Audio" => MediaClass::StreamInputAudio,
+    let media_class = match props.get("media.class") {
+        Some("Audio/Sink") if klang_managed => MediaClass::VirtualSink,
+        Some("Audio/Sink") => MediaClass::AudioSink,
+        Some("Audio/Source/Virtual") if klang_managed => MediaClass::VirtualSource,
+        Some("Audio/Source" | "Audio/Source/Virtual") => MediaClass::AudioSource,
+        Some("Stream/Output/Audio") => MediaClass::StreamOutputAudio,
+        Some("Stream/Input/Audio") => MediaClass::StreamInputAudio,
+        // Standalone Klang send-trim `pw_filter` nodes intentionally omit `media.class` so
+        // desktop audio settings never list them as output devices.
+        None if name.starts_with("klang.send.") => MediaClass::VirtualSink,
         _ => return None,
     };
 

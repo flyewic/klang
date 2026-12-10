@@ -56,6 +56,10 @@ impl KlangEngine {
                     .managed_send_links
                     .values()
                     .any(|&(src, dst)| src == link.output_node && dst == link.input_node)
+                    || self
+                        .managed_send_trims
+                        .values()
+                        .any(|t| t.node_id == link.output_node || t.node_id == link.input_node)
                 {
                     continue;
                 }

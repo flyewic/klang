@@ -25,11 +25,20 @@ use super::KlangEngine;
 
 /// Thin adapter exposing [`DspNodeProcessor`] behind `klang_pw::AudioProcessor` without
 /// coupling `klang-pw` to `klang-dsp`.
-struct PwDspAdapter {
-    inner: DspNodeProcessor,
+pub(super) struct PwDspAdapter {
+    pub(super) inner: DspNodeProcessor,
     /// Block size the node's first chain was prepared for. Chains are never prepared for
     /// fewer frames later (`dsp_block_frames` only grows), so chunks of this size always fit.
-    max_block_frames: usize,
+    pub(super) max_block_frames: usize,
+}
+
+impl PwDspAdapter {
+    pub(super) const fn new(inner: DspNodeProcessor, max_block_frames: usize) -> Self {
+        Self {
+            inner,
+            max_block_frames,
+        }
+    }
 }
 
 impl AudioProcessor for PwDspAdapter {
@@ -861,7 +870,7 @@ impl KlangEngine {
     }
 
     /// Current sample rate and the block size to prepare DSP chains for (never shrinks).
-    fn dsp_frame_config(&mut self) -> (f32, usize) {
+    pub(super) fn dsp_frame_config(&mut self) -> (f32, usize) {
         let (sample_rate_hz, quantum_frames) = self.backend.snapshot().map_or(
             (
                 #[expect(
@@ -900,8 +909,9 @@ impl KlangEngine {
     /// - Modified DSP chains, bypasses, gains, or mutes are pushed lock-free via `rtrb`.
     pub(super) fn sync_all_virtual_dsp(&mut self) {
         self.sync_virtual_dsp_nodes();
-        // A committed change may have fixed whatever made a device insert fail.
+        // A committed change may have fixed whatever made a device insert or send trim fail.
         self.failed_device_inserts.clear();
+        self.failed_send_trims.clear();
         self.sync_device_dsp();
         self.sync_passive_taps();
         self.sync_virtual_sends();

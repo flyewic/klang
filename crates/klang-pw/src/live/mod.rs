@@ -49,6 +49,10 @@ pub(super) enum PwCommand {
         spec: VirtualNodeSpec,
         reply: mpsc::Sender<Result<NodeId>>,
     },
+    CreateFilterNode {
+        spec: VirtualNodeSpec,
+        reply: mpsc::Sender<Result<NodeId>>,
+    },
     DestroyVirtualNode {
         id: NodeId,
         reply: mpsc::Sender<Result<()>>,
@@ -341,6 +345,15 @@ impl PipeWireBackend for LivePipeWire {
             warn!(node = id.0, error = %err, "virtual node created without a DSP insert");
         }
         Ok(id)
+    }
+
+    fn create_filter_node(&mut self, spec: &VirtualNodeSpec) -> Result<NodeId> {
+        spec.validate()?;
+        let spec_owned = spec.clone();
+        self.send_cmd(|reply| PwCommand::CreateFilterNode {
+            spec: spec_owned,
+            reply,
+        })
     }
 
     fn destroy_virtual_node(&mut self, id: NodeId) -> Result<()> {

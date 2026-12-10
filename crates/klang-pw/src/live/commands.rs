@@ -64,6 +64,9 @@ pub(super) fn handle_pw_command(
         PwCommand::CreateVirtualNode { spec, reply } => {
             create_live_virtual_node(core, proxies, graph, &spec, reply);
         }
+        PwCommand::CreateFilterNode { spec, reply } => {
+            create_live_filter_node(core, proxies, graph, &spec, &reply);
+        }
         PwCommand::CreateDspInsert {
             virtual_id,
             spec,
@@ -89,6 +92,8 @@ pub(super) fn handle_pw_command(
             let mut state = proxies.borrow_mut();
             state.volume_mirrors.remove(&insert);
             state.volume_mirrors.remove(&device);
+            state.mirror_echo.remove(&insert);
+            state.mirror_echo.remove(&device);
         }
         PwCommand::DestroyVirtualNode { id, reply } => {
             let (insert, pending) = {
@@ -96,12 +101,16 @@ pub(super) fn handle_pw_command(
                 state.insert_wiring.remove(&id);
                 if let Some(peer) = state.volume_mirrors.remove(&id) {
                     state.volume_mirrors.remove(&peer);
+                    state.mirror_echo.remove(&peer);
                 }
+                state.mirror_echo.remove(&id);
                 (state.filters.remove(&id), state.pending_filters.remove(&id))
             };
+            let had_standalone_filter = insert.is_some();
             drop(insert);
             drop(pending);
-            let res = if proxies.borrow_mut().managed_nodes.remove(&id).is_some() {
+            let removed_managed = proxies.borrow_mut().managed_nodes.remove(&id).is_some();
+            let res = if removed_managed || had_standalone_filter {
                 proxies.borrow_mut().bound_nodes.remove(&id);
                 if let Ok(mut guard) = graph.write() {
                     guard.remove_node(id);
@@ -449,6 +458,89 @@ enum FilterInitState {
 
 /// Creates the hidden DSP insert filter for `virtual_id` and replies with the filter's node ID
 /// once PipeWire has registered it and all of its ports.
+/// Creates a standalone hidden `pw_filter` node (e.g. a per-send gain trim) with no
+/// `media.class` and no backing null-audio-sink adapter so it never appears in desktop device
+/// pickers.
+fn create_live_filter_node(
+    core: &CoreRc,
+    proxies: &Rc<RefCell<LiveProxies>>,
+    graph: &Arc<RwLock<GraphSnapshot>>,
+    spec: &VirtualNodeSpec,
+    reply: &mpsc::Sender<Result<NodeId>>,
+) {
+    let expected_ports = usize::from(spec.channels) * 2;
+    let init_state = Rc::new(Cell::new(FilterInitState::Pending));
+    let resolved_id = Rc::new(Cell::new(None::<NodeId>));
+    // Temporary key in `pending_filters` until PipeWire assigns the global node ID.
+    let temp_key =
+        NodeId(u32::MAX - u32::try_from(proxies.borrow().pending_filters.len()).unwrap_or(0));
+
+    let ready_proxies = Rc::clone(proxies);
+    let ready_graph = Arc::clone(graph);
+    let ready_core = core.clone();
+    let ready_reply = reply.clone();
+    let ready_init = Rc::clone(&init_state);
+    let ready_id_cell = Rc::clone(&resolved_id);
+    let on_ready = Box::new(move |filter_id: NodeId| {
+        ready_init.set(FilterInitState::Ready);
+        ready_id_cell.set(Some(filter_id));
+        let sync_seq = ready_core.sync(0).ok();
+        {
+            let mut state = ready_proxies.borrow_mut();
+            if let Some(filter) = state.pending_filters.remove(&temp_key) {
+                state.filters.insert(filter_id, filter);
+            }
+            state.awaiting_nodes.push(AwaitingNode {
+                global_id: filter_id,
+                expected_ports,
+                sync_seq,
+                synced: false,
+                hidden: false,
+                reply: ready_reply,
+            });
+        }
+        try_complete_awaiting_nodes(&ready_proxies, &ready_graph, None);
+    });
+
+    let error_proxies = Rc::clone(proxies);
+    let error_reply = reply.clone();
+    let error_init = Rc::clone(&init_state);
+    let on_error = Box::new(move |message: String| {
+        error_init.set(FilterInitState::Failed);
+        let mut state = error_proxies.borrow_mut();
+        if let Some(filter) = state.pending_filters.remove(&temp_key) {
+            state.retired_filters.push(filter);
+        }
+        drop(error_reply.send(Err(PwError::Backend(format!(
+            "standalone filter node failed: {message}"
+        )))));
+    });
+
+    let (xruns, observed_rate) = {
+        let borrow = proxies.borrow();
+        (Arc::clone(&borrow.xruns), Arc::clone(&borrow.observed_rate))
+    };
+    match LiveFilter::create_standalone(core, spec, xruns, observed_rate, on_ready, on_error) {
+        Ok(filter) => match init_state.get() {
+            FilterInitState::Pending => {
+                proxies
+                    .borrow_mut()
+                    .pending_filters
+                    .insert(temp_key, filter);
+            }
+            FilterInitState::Ready => {
+                if let Some(filter_id) = resolved_id.get() {
+                    proxies.borrow_mut().filters.insert(filter_id, filter);
+                }
+            }
+            FilterInitState::Failed => {
+                drop(filter);
+            }
+        },
+        Err(message) => drop(reply.send(Err(PwError::Backend(message)))),
+    }
+}
+
 fn create_dsp_insert(
     core: &CoreRc,
     proxies: &Rc<RefCell<LiveProxies>>,
