@@ -49,6 +49,13 @@ pub(super) struct AwaitingNode {
     pub(super) reply: mpsc::Sender<Result<NodeId>>,
 }
 
+/// Wiring of a registered passive input-only telemetry tap to its hardware device.
+pub(super) struct PassiveTapWiring {
+    pub(super) tap_node_id: NodeId,
+    /// Internal link proxies by `(device_out_port, tap_in_port)`.
+    pub(super) links: HashMap<(PortId, PortId), ManagedLink>,
+}
+
 /// A registered DSP insert and the internal links Klang keeps between it and its virtual node.
 pub(super) struct InsertWiring {
     pub(super) filter_id: NodeId,
@@ -112,6 +119,10 @@ pub(super) struct LiveProxies {
     pub(super) pending_nodes: HashMap<u32, PendingVirtualNode>,
     /// DSP insert filters by their virtual node's ID.
     pub(super) filters: HashMap<NodeId, LiveFilter>,
+    /// Passive input-only telemetry taps by hardware device node ID.
+    pub(super) passive_taps: HashMap<NodeId, LiveFilter>,
+    /// Wiring and internal links for each registered passive telemetry tap, by hardware device ID.
+    pub(super) passive_tap_wiring: HashMap<NodeId, PassiveTapWiring>,
     /// Insert filters connecting but not yet registered, by their virtual node's ID.
     pub(super) pending_filters: HashMap<NodeId, LiveFilter>,
     /// Failed insert filters, dropped at the next command (never inside their own callback).
@@ -155,6 +166,8 @@ impl LiveProxies {
             managed_nodes: HashMap::new(),
             pending_nodes: HashMap::new(),
             filters: HashMap::new(),
+            passive_taps: HashMap::new(),
+            passive_tap_wiring: HashMap::new(),
             pending_filters: HashMap::new(),
             retired_filters: Vec::new(),
             insert_wiring: HashMap::new(),
@@ -221,6 +234,7 @@ impl LiveProxies {
         self.pending_nodes.clear();
         self.managed_nodes.clear();
         self.insert_wiring.clear();
+        self.passive_tap_wiring.clear();
         self.volume_mirrors.clear();
         self.mirror_echo.clear();
         self.bound_nodes.clear();
@@ -232,6 +246,7 @@ impl LiveProxies {
         filters_to_drop.extend(self.pending_filters.drain().map(|(_, f)| f));
         filters_to_drop.append(&mut self.retired_filters);
         filters_to_drop.extend(self.filters.drain().map(|(_, f)| f));
+        filters_to_drop.extend(self.passive_taps.drain().map(|(_, f)| f));
         filters_to_drop
     }
 }

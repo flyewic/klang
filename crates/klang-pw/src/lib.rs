@@ -189,6 +189,21 @@ pub trait PipeWireBackend: Send + std::fmt::Debug {
         Ok(())
     }
 
+    /// Attaches, replaces, or (with `None`) removes a passive input-only telemetry tap on a
+    /// hardware sink or source (without inserting into the audio signal path or altering latency).
+    ///
+    /// # Errors
+    /// Returns [`PwError::UnknownNode`] or [`PwError::InvalidSpec`] if `device` is not a
+    /// hardware sink or source.
+    fn attach_passive_tap(
+        &mut self,
+        device: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        drop((device, processor));
+        Ok(())
+    }
+
     /// Attaches, replaces, or (with `None`) removes the inline DSP insert on a hardware sink or
     /// source (device FX).
     ///

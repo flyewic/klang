@@ -23,9 +23,9 @@ mod state;
 mod thread;
 mod view;
 
+use self::filter::XrunTracker;
 use std::collections::HashMap;
 use std::fmt;
-use self::filter::XrunTracker;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self as std_thread, JoinHandle};
@@ -97,6 +97,11 @@ pub(super) enum PwCommand {
     },
     AttachProcessor {
         node_id: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    AttachPassiveTap {
+        device_id: NodeId,
         processor: Option<Box<dyn AudioProcessor>>,
         reply: mpsc::Sender<Result<()>>,
     },
@@ -459,5 +464,17 @@ impl PipeWireBackend for LivePipeWire {
         processor: Option<Box<dyn AudioProcessor>>,
     ) -> Result<()> {
         self.attach_device(device, processor)
+    }
+
+    fn attach_passive_tap(
+        &mut self,
+        device: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        self.send_cmd(|reply| PwCommand::AttachPassiveTap {
+            device_id: device,
+            processor,
+            reply,
+        })
     }
 }

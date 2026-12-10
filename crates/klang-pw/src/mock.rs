@@ -17,6 +17,7 @@ pub struct MockPipeWire {
     next_link_id: u32,
     graph: GraphSnapshot,
     processors: HashMap<NodeId, Box<dyn AudioProcessor>>,
+    passive_taps: HashMap<NodeId, Box<dyn AudioProcessor>>,
 }
 
 impl fmt::Debug for MockPipeWire {
@@ -53,6 +54,7 @@ impl MockPipeWire {
                 devices: Vec::new(),
             },
             processors: HashMap::new(),
+            passive_taps: HashMap::new(),
         }
     }
 
@@ -536,6 +538,30 @@ impl PipeWireBackend for MockPipeWire {
         Ok(())
     }
 
+    fn attach_passive_tap(
+        &mut self,
+        device: NodeId,
+        processor: Option<Box<dyn AudioProcessor>>,
+    ) -> Result<()> {
+        let Some(node) = self.graph.node(device) else {
+            return Err(PwError::UnknownNode(device));
+        };
+        if !matches!(
+            node.media_class,
+            MediaClass::AudioSink | MediaClass::AudioSource
+        ) {
+            return Err(PwError::InvalidSpec(format!(
+                "node {device} is not a hardware sink or source"
+            )));
+        }
+        if let Some(proc) = processor {
+            self.passive_taps.insert(device, proc);
+        } else {
+            self.passive_taps.remove(&device);
+        }
+        Ok(())
+    }
+
     fn pump_audio(&mut self, node_id: NodeId, left: &mut [f32], right: &mut [f32]) -> Result<()> {
         if self.graph.node(node_id).is_none() {
             return Err(PwError::UnknownNode(node_id));
@@ -543,6 +569,11 @@ impl PipeWireBackend for MockPipeWire {
         if let Some(proc) = self.processors.get_mut(&node_id) {
             let mut channels = [left, right];
             proc.process_planar(&mut channels);
+        } else if let Some(tap) = self.passive_taps.get_mut(&node_id) {
+            let mut l_copy = left.to_vec();
+            let mut r_copy = right.to_vec();
+            let mut channels = [l_copy.as_mut_slice(), r_copy.as_mut_slice()];
+            tap.process_planar(&mut channels);
         }
         Ok(())
     }

@@ -114,6 +114,7 @@ impl XrunTracker {
 /// State used only by the `process` callback on PipeWire's data thread.
 struct RtState {
     channels: usize,
+    passive_tap: bool,
     inputs: [*mut c_void; MAX_FILTER_CHANNELS],
     outputs: [*mut c_void; MAX_FILTER_CHANNELS],
     incoming: Consumer<Slot>,
@@ -207,6 +208,7 @@ impl LiveFilter {
         let shared = Box::new(Shared {
             rt: UnsafeCell::new(RtState {
                 channels: labels.len(),
+                passive_tap: false,
                 inputs: [ptr::null_mut(); MAX_FILTER_CHANNELS],
                 outputs: [ptr::null_mut(); MAX_FILTER_CHANNELS],
                 incoming,
@@ -275,6 +277,107 @@ impl LiveFilter {
 
         // SAFETY: `raw` is valid and fully configured; no format params are needed for DSP
         // ports (PipeWire negotiates 32-bit float mono per port).
+        let res = unsafe {
+            pw_sys::pw_filter_connect(
+                raw.as_ptr(),
+                pw_sys::pw_filter_flags_PW_FILTER_FLAG_RT_PROCESS,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if res < 0 {
+            return Err(format!("pw_filter_connect failed ({res})"));
+        }
+        Ok(filter)
+    }
+
+    /// Creates a passive input-only `pw_filter` telemetry tap for a hardware sink or source.
+    pub(super) fn create_passive_tap(
+        core: &CoreRc,
+        tap_name: &str,
+        channels: u16,
+        xruns: Arc<XrunTracker>,
+        observed_rate: Arc<AtomicU32>,
+        on_ready: Box<dyn FnOnce(NodeId)>,
+        on_error: Box<dyn FnOnce(String)>,
+    ) -> Result<Self, String> {
+        let clamped_ch = channels.clamp(1, 2);
+        let labels = channel_labels(clamped_ch);
+        let name = CString::new(tap_name)
+            .map_err(|_err| "tap node name contains a NUL byte".to_owned())?;
+        let props = properties! {
+            "media.type" => "Audio",
+            "node.name" => tap_name,
+            "node.description" => "Klang Telemetry Tap",
+            "node.passive" => "true",
+            "object.linger" => "false",
+            MANAGED_PROPERTY => "true",
+        };
+
+        let (to_rt, incoming) = RingBuffer::<Slot>::new(TO_RT_CAPACITY);
+        let (retired, from_rt) = RingBuffer::<Slot>::new(FROM_RT_CAPACITY);
+        let shared = Box::new(Shared {
+            rt: UnsafeCell::new(RtState {
+                channels: labels.len(),
+                passive_tap: true,
+                inputs: [ptr::null_mut(); MAX_FILTER_CHANNELS],
+                outputs: [ptr::null_mut(); MAX_FILTER_CHANNELS],
+                incoming,
+                retired,
+                current: None,
+                scratch: vec![0.0; SCRATCH_FRAMES].into_boxed_slice(),
+                xruns,
+                observed_rate,
+            }),
+            ctl: UnsafeCell::new(CtlState {
+                filter: ptr::null_mut(),
+                on_ready: Some(on_ready),
+                on_error: Some(on_error),
+            }),
+        });
+
+        // SAFETY: `core` is a live, connected core owned by this (main-loop) thread; `name` is
+        // a valid NUL-terminated string; `pw_filter_new` takes ownership of `props.into_raw()`.
+        let raw =
+            unsafe { pw_sys::pw_filter_new(core.as_raw_ptr(), name.as_ptr(), props.into_raw()) };
+        let raw = NonNull::new(raw).ok_or_else(|| "pw_filter_new failed".to_owned())?;
+
+        // SAFETY: an all-zero `spa_hook` is its documented initial state (`spa_zero`).
+        let hook = NonNull::from(Box::leak(Box::new(unsafe {
+            std::mem::zeroed::<spa_sys::spa_hook>()
+        })));
+        let shared = NonNull::from(Box::leak(shared));
+        let mut filter = Self {
+            raw,
+            to_rt,
+            from_rt,
+            hook,
+            shared,
+        };
+
+        // SAFETY: filter is unconnected, so writing the control cell cannot race.
+        unsafe { (*(*filter.shared.as_ptr()).ctl.get()).filter = raw.as_ptr() };
+
+        // SAFETY: `raw` is valid; `hook` and `shared` outlive the filter (freed after destroy).
+        unsafe {
+            pw_sys::pw_filter_add_listener(
+                raw.as_ptr(),
+                filter.hook.as_ptr(),
+                &raw const FILTER_EVENTS,
+                filter.shared.as_ptr().cast::<c_void>(),
+            );
+        }
+
+        for (idx, label) in labels.iter().enumerate() {
+            let input = filter.add_dsp_port(spa_sys::SPA_DIRECTION_INPUT, "input", label)?;
+            // SAFETY: still unconnected, so the data thread cannot be reading `RtState`.
+            let rt = unsafe { &mut *(*filter.shared.as_ptr()).rt.get() };
+            if let Some(i) = rt.inputs.get_mut(idx) {
+                *i = input;
+            }
+        }
+
+        // SAFETY: `raw` is valid and configured with input-only DSP ports.
         let res = unsafe {
             pw_sys::pw_filter_connect(
                 raw.as_ptr(),
@@ -426,6 +529,7 @@ unsafe extern "C" fn on_state_changed(
 /// `process` callback (real-time data thread): no allocation, locking, I/O, or panics.
 #[expect(
     unsafe_code,
+    clippy::too_many_lines,
     reason = "C callback reading PipeWire-owned DSP buffers via pw_filter_get_dsp_buffer"
 )]
 unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_io_position) {
@@ -456,6 +560,53 @@ unsafe extern "C" fn on_process(data: *mut c_void, position: *mut spa_sys::spa_i
 
     rt.swap_in();
     if len == 0 {
+        return;
+    }
+
+    if rt.passive_tap {
+        let Some(processor) = rt.current.as_deref_mut() else {
+            return;
+        };
+        let in0 = rt.inputs[0];
+        let in1 = if rt.channels >= 2 { rt.inputs[1] } else { in0 };
+        // SAFETY: port pointers came from `pw_filter_add_port`; `pw_filter_get_dsp_buffer`
+        // is RT-safe and returns null or a readable buffer of at least `frames` f32 samples.
+        let src0 = unsafe { pw_sys::pw_filter_get_dsp_buffer(in0, frames) }.cast::<f32>();
+        let src1 = if in1 == in0 {
+            src0
+        } else {
+            // SAFETY: same as above.
+            unsafe { pw_sys::pw_filter_get_dsp_buffer(in1, frames) }.cast::<f32>()
+        };
+        if src0.is_null() && src1.is_null() {
+            return;
+        }
+        let half = SCRATCH_FRAMES / 2;
+        let chunk = processor.max_block_frames().clamp(1, half);
+        let (scratch_l, scratch_r) = rt.scratch.split_at_mut(half);
+        let mut offset = 0_usize;
+        while offset < len {
+            let n = (len - offset).min(chunk);
+            if let (Some(dst_l), Some(dst_r)) = (scratch_l.get_mut(..n), scratch_r.get_mut(..n)) {
+                if src0.is_null() {
+                    dst_l.fill(0.0);
+                } else {
+                    // SAFETY: `src0.add(offset)` has `n` readable f32 samples within `len`.
+                    let s0 = unsafe { std::slice::from_raw_parts(src0.add(offset), n) };
+                    dst_l.copy_from_slice(s0);
+                }
+                if src1.is_null() {
+                    dst_r.copy_from_slice(dst_l);
+                } else {
+                    // SAFETY: `src1.add(offset)` has `n` readable f32 samples within `len`.
+                    let s1 = unsafe { std::slice::from_raw_parts(src1.add(offset), n) };
+                    dst_r.copy_from_slice(s1);
+                }
+                let mut pair = [dst_l, dst_r];
+                processor.process_planar(&mut pair);
+            }
+            offset += n;
+        }
         return;
     }
 
