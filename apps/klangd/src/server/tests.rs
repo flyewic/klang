@@ -46,6 +46,21 @@ async fn wait_for_socket(sock: &Path) {
     panic!("control socket {} did not become reachable", sock.display());
 }
 
+/// Waits until nothing accepts on `sock`. Other tests in this binary spawn processes, and a
+/// child between `fork` and `exec` briefly keeps a copy of a listener this test has dropped.
+async fn wait_until_stale(sock: &Path) {
+    for _ in 0..200 {
+        match UnixStream::connect(sock).await {
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return,
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+    panic!(
+        "socket {} still accepts after its listener was dropped",
+        sock.display()
+    );
+}
+
 #[tokio::test]
 async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
     let dir = tempfile::tempdir().unwrap();
@@ -154,6 +169,7 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
     let stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     drop(stale);
     assert!(sock.exists());
+    wait_until_stale(&sock).await;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let sock_clone = sock.clone();
