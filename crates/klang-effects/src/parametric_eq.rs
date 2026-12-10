@@ -9,14 +9,16 @@ use klang_dsp::{
 /// Maximum number of pre-allocated biquad filter bands per [`ParametricEqEffect`].
 pub const MAX_EQ_BANDS: usize = 32;
 
-const PARAMETERS: &[ParameterDescriptor] = &[ParameterDescriptor {
+const PARAM_PREAMP_DB: ParameterDescriptor = ParameterDescriptor {
     id: "preamp_db",
     name: "Preamp",
     min: -24.0,
     max: 24.0,
     default: 0.0,
     unit: ParameterUnit::Decibels,
-}];
+};
+
+const PARAMETERS: &[ParameterDescriptor] = &[PARAM_PREAMP_DB];
 
 /// Static descriptor for [`ParametricEqEffect`].
 pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
@@ -80,14 +82,14 @@ pub struct ParametricEqEffect {
 
 impl Default for ParametricEqEffect {
     fn default() -> Self {
-        Self::new(0.0, &[])
+        Self::new(PARAM_PREAMP_DB.default, &[])
     }
 }
 
 impl ParametricEqEffect {
     /// Creates a [`ParametricEqEffect`] with `preamp_db` and initial `bands` (up to [`MAX_EQ_BANDS`]).
     pub fn new(preamp_db: f32, bands: &[EqBandConfig]) -> Self {
-        let clamped_preamp = sanitize_param(preamp_db, 0.0, -24.0, 24.0);
+        let clamped_preamp = PARAM_PREAMP_DB.sanitize(preamp_db);
         let mut eq = Self {
             preamp_db: clamped_preamp,
             preamp_smoother: OnePoleSmoother::new(db_to_linear(clamped_preamp), 5.0),
@@ -143,7 +145,7 @@ impl ParametricEqEffect {
     /// Updates global preamp gain in dB (smoothed per-sample).
     pub fn set_preamp_db(&mut self, preamp_db: f32) {
         if preamp_db.is_finite() {
-            let clamped = preamp_db.clamp(-24.0, 24.0);
+            let clamped = PARAM_PREAMP_DB.clamp(preamp_db);
             self.preamp_db = clamped;
             self.preamp_smoother.set_target(db_to_linear(clamped));
         }

@@ -281,11 +281,7 @@ pub fn dsp_node_channel(
     let (tap_tx, tap_rx) = audio_tap(DEFAULT_TAP_CAPACITY);
     let atomic_meter = Arc::new(AtomicMeterSnapshot::new());
 
-    let gain_db = if initial.gain_db.is_finite() {
-        initial.gain_db.clamp(-96.0, 24.0)
-    } else {
-        0.0
-    };
+    let gain_db = crate::sanitize_param(initial.gain_db, 0.0, -96.0, 24.0);
     let initial_linear = if initial.muted {
         0.0
     } else {

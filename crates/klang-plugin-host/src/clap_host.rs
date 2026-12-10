@@ -37,6 +37,11 @@ use klang_dsp::{
 };
 use tracing::warn;
 
+use crate::audio::{
+    copy_channels_to_stereo, copy_stereo_to_channels, process_stereo_blocks, validate_plugin_id,
+    validate_sample_rate, zero_channels,
+};
+
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_PENDING_PARAM_EVENTS: usize = 32;
 const MAX_AUDIO_PORTS: usize = 8;
@@ -198,11 +203,7 @@ impl ClapHost {
         sample_rate_hz: f32,
         max_block_size: usize,
     ) -> Result<Box<dyn ExternalAudioProcessor>, ExternalPluginError> {
-        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-            return Err(ExternalPluginError::InvalidId(format!(
-                "invalid sample rate {sample_rate_hz}"
-            )));
-        }
+        validate_sample_rate(sample_rate_hz)?;
         let tx = self
             .sender()
             .ok_or_else(|| ExternalPluginError::HostUnavailable("CLAP host unavailable".into()))?;
@@ -292,39 +293,13 @@ impl fmt::Debug for ClapAudioProcessor {
 impl ClapAudioProcessor {
     fn fill_inputs(&mut self, src_l: &[f32], src_r: &[f32], len: usize) {
         if let Some(main_in) = self.input_buffers.first_mut() {
-            if main_in.len() == 1 {
-                if let Some(mono) = main_in.first_mut().and_then(|b| b.get_mut(..len)) {
-                    for ((dst, &l), &r) in mono.iter_mut().zip(src_l).zip(src_r) {
-                        *dst = f32::midpoint(l, r);
-                    }
-                }
-            } else {
-                if let Some(in_l) = main_in.first_mut().and_then(|b| b.get_mut(..len)) {
-                    in_l.copy_from_slice(src_l);
-                }
-                if let Some(in_r) = main_in.get_mut(1).and_then(|b| b.get_mut(..len)) {
-                    in_r.copy_from_slice(src_r);
-                }
-                for extra in main_in.iter_mut().skip(2) {
-                    if let Some(slice) = extra.get_mut(..len) {
-                        slice.fill(0.0);
-                    }
-                }
-            }
+            copy_stereo_to_channels(src_l, src_r, main_in, len);
         }
         for aux_port in self.input_buffers.iter_mut().skip(1) {
-            for ch in aux_port {
-                if let Some(slice) = ch.get_mut(..len) {
-                    slice.fill(0.0);
-                }
-            }
+            zero_channels(aux_port, len);
         }
         for port_bufs in &mut self.output_buffers {
-            for ch in port_bufs {
-                if let Some(slice) = ch.get_mut(..len) {
-                    slice.fill(0.0);
-                }
-            }
+            zero_channels(port_bufs, len);
         }
     }
 
@@ -398,19 +373,7 @@ impl ClapAudioProcessor {
             right.get_mut(..len),
             self.output_buffers.first(),
         ) {
-            if main_out.len() == 1 {
-                if let Some(mono) = main_out.first().and_then(|b| b.get(..len)) {
-                    dst_l.copy_from_slice(mono);
-                    dst_r.copy_from_slice(mono);
-                }
-            } else {
-                if let Some(res_l) = main_out.first().and_then(|b| b.get(..len)) {
-                    dst_l.copy_from_slice(res_l);
-                }
-                if let Some(res_r) = main_out.get(1).and_then(|b| b.get(..len)) {
-                    dst_r.copy_from_slice(res_r);
-                }
-            }
+            copy_channels_to_stereo(main_out, dst_l, dst_r, len);
         }
         true
     }
@@ -431,24 +394,10 @@ impl ExternalAudioProcessor for ClapAudioProcessor {
     }
 
     fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
-        let len = left.len().min(right.len());
-        if len == 0 {
-            return true;
-        }
-        let chunk = self.max_frames.max(1);
-        let (Some(left_slice), Some(right_slice)) = (left.get_mut(..len), right.get_mut(..len))
-        else {
-            return false;
-        };
-        for (l_chunk, r_chunk) in left_slice
-            .chunks_mut(chunk)
-            .zip(right_slice.chunks_mut(chunk))
-        {
-            if !self.process_chunk(l_chunk, r_chunk) {
-                return false;
-            }
-        }
-        true
+        let max_frames = self.max_frames;
+        process_stereo_blocks(left, right, max_frames, |l_chunk, r_chunk| {
+            self.process_chunk(l_chunk, r_chunk)
+        })
     }
 
     fn set_parameter(&mut self, id: &str, value: f32) -> bool {
@@ -646,9 +595,7 @@ fn discover_clap_bundles(dirs: &[PathBuf]) -> Vec<ExternalPluginDescriptor> {
 }
 
 fn find_clap_bundle_for_id(plugin_id: &str) -> Result<(PluginEntry, CString), ExternalPluginError> {
-    let target_cstr = CString::new(plugin_id).map_err(|_err| {
-        ExternalPluginError::InvalidId(format!("CLAP plugin ID contains NUL byte: {plugin_id}"))
-    })?;
+    let target_cstr = validate_plugin_id(plugin_id)?;
     for path in collect_clap_bundle_paths(&default_clap_paths()) {
         let Ok(entry) = load_clap_entry(&path) else {
             continue;

@@ -54,13 +54,8 @@ pub struct DspChain {
 
 impl Default for DspChain {
     fn default() -> Self {
-        #[expect(
-            clippy::as_conversions,
-            clippy::cast_precision_loss,
-            reason = "DEFAULT_SAMPLE_RATE_HZ (48_000) is exact in f32"
-        )]
         Self::new(
-            crate::DEFAULT_SAMPLE_RATE_HZ as f32,
+            crate::DEFAULT_SAMPLE_RATE_F32,
             crate::DEFAULT_MAX_BLOCK_SIZE,
         )
     }

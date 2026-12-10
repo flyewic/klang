@@ -2,30 +2,30 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    ParameterDescriptor, ParameterUnit, db_to_linear, linear_to_db, sanitize_param,
+    ParameterDescriptor, ParameterUnit, db_to_linear, exp_decay_coeff, linear_to_db,
     sanitize_sample, sanitize_sample_rate,
 };
 
 const LOOKAHEAD_MS: f32 = 2.0;
 
-const PARAMETERS: &[ParameterDescriptor] = &[
-    ParameterDescriptor {
-        id: "ceiling_db",
-        name: "Ceiling",
-        min: -24.0,
-        max: 0.0,
-        default: -1.0,
-        unit: ParameterUnit::Decibels,
-    },
-    ParameterDescriptor {
-        id: "release_ms",
-        name: "Release",
-        min: 1.0,
-        max: 500.0,
-        default: 50.0,
-        unit: ParameterUnit::Milliseconds,
-    },
-];
+const PARAM_CEILING_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "ceiling_db",
+    name: "Ceiling",
+    min: -24.0,
+    max: 0.0,
+    default: -1.0,
+    unit: ParameterUnit::Decibels,
+};
+const PARAM_RELEASE_MS: ParameterDescriptor = ParameterDescriptor {
+    id: "release_ms",
+    name: "Release",
+    min: 1.0,
+    max: 500.0,
+    default: 50.0,
+    unit: ParameterUnit::Milliseconds,
+};
+
+const PARAMETERS: &[ParameterDescriptor] = &[PARAM_CEILING_DB, PARAM_RELEASE_MS];
 
 /// Static descriptor for [`LimiterEffect`].
 pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
@@ -128,15 +128,15 @@ pub struct LimiterEffect {
 
 impl Default for LimiterEffect {
     fn default() -> Self {
-        Self::new(-1.0, 50.0)
+        Self::new(PARAM_CEILING_DB.default, PARAM_RELEASE_MS.default)
     }
 }
 
 impl LimiterEffect {
     /// Creates a [`LimiterEffect`] with output `ceiling_db` (`[-24.0, 0.0]`) and `release_ms`.
     pub fn new(ceiling_db: f32, release_ms: f32) -> Self {
-        let ceiling_db = sanitize_param(ceiling_db, -1.0, -24.0, 0.0);
-        let release_ms = sanitize_param(release_ms, 50.0, 1.0, 500.0);
+        let ceiling_db = PARAM_CEILING_DB.sanitize(ceiling_db);
+        let release_ms = PARAM_RELEASE_MS.sanitize(release_ms);
         let mut limiter = Self {
             ceiling_db,
             ceiling_linear: db_to_linear(ceiling_db),
@@ -156,9 +156,8 @@ impl LimiterEffect {
     }
 
     fn update_coeffs(&mut self) {
-        let sr = sanitize_sample_rate(self.sample_rate_hz);
-        self.attack_coeff = (-1.0 / ((LOOKAHEAD_MS * 0.25 * 0.001).max(1e-4) * sr)).exp();
-        self.release_coeff = (-1.0 / ((self.release_ms * 0.001).max(1e-4) * sr)).exp();
+        self.attack_coeff = exp_decay_coeff(LOOKAHEAD_MS * 0.25, self.sample_rate_hz);
+        self.release_coeff = exp_decay_coeff(self.release_ms, self.sample_rate_hz);
     }
 }
 
@@ -262,12 +261,12 @@ impl AudioEffect for LimiterEffect {
         }
         match id {
             "ceiling_db" => {
-                self.ceiling_db = value.clamp(-24.0, 0.0);
+                self.ceiling_db = PARAM_CEILING_DB.clamp(value);
                 self.ceiling_linear = db_to_linear(self.ceiling_db);
                 true
             }
             "release_ms" => {
-                self.release_ms = value.clamp(1.0, 500.0);
+                self.release_ms = PARAM_RELEASE_MS.clamp(value);
                 self.update_coeffs();
                 true
             }

@@ -4,28 +4,28 @@ use std::fmt;
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    ParameterDescriptor, ParameterUnit, sanitize_param, sanitize_sample, sanitize_sample_rate,
+    ParameterDescriptor, ParameterUnit, sanitize_sample, sanitize_sample_rate,
 };
 use nnnoiseless::{DenoiseState, FRAME_SIZE};
 
-const PARAMETERS: &[ParameterDescriptor] = &[
-    ParameterDescriptor {
-        id: "vad_threshold",
-        name: "VAD Threshold",
-        min: 0.0,
-        max: 1.0,
-        default: 0.5,
-        unit: ParameterUnit::Percent,
-    },
-    ParameterDescriptor {
-        id: "mix",
-        name: "Wet/Dry Mix",
-        min: 0.0,
-        max: 1.0,
-        default: 1.0,
-        unit: ParameterUnit::Percent,
-    },
-];
+const PARAM_VAD_THRESHOLD: ParameterDescriptor = ParameterDescriptor {
+    id: "vad_threshold",
+    name: "VAD Threshold",
+    min: 0.0,
+    max: 1.0,
+    default: 0.5,
+    unit: ParameterUnit::Percent,
+};
+const PARAM_MIX: ParameterDescriptor = ParameterDescriptor {
+    id: "mix",
+    name: "Wet/Dry Mix",
+    min: 0.0,
+    max: 1.0,
+    default: 1.0,
+    unit: ParameterUnit::Percent,
+};
+
+const PARAMETERS: &[ParameterDescriptor] = &[PARAM_VAD_THRESHOLD, PARAM_MIX];
 
 /// Static descriptor for [`NoiseSuppressionEffect`].
 pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
@@ -85,7 +85,7 @@ impl fmt::Debug for NoiseSuppressionEffect {
 
 impl Default for NoiseSuppressionEffect {
     fn default() -> Self {
-        Self::new(0.5, 1.0)
+        Self::new(PARAM_VAD_THRESHOLD.default, PARAM_MIX.default)
     }
 }
 
@@ -93,8 +93,8 @@ impl NoiseSuppressionEffect {
     /// Creates a [`NoiseSuppressionEffect`] with `vad_threshold` and wet/dry `mix` in `[0.0, 1.0]`.
     pub fn new(vad_threshold: f32, mix: f32) -> Self {
         Self {
-            vad_threshold: sanitize_param(vad_threshold, 0.5, 0.0, 1.0),
-            mix: sanitize_param(mix, 1.0, 0.0, 1.0),
+            vad_threshold: PARAM_VAD_THRESHOLD.sanitize(vad_threshold),
+            mix: PARAM_MIX.sanitize(mix),
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             rate_supported: true,
             state_l: DenoiseState::new(),
@@ -227,11 +227,11 @@ impl AudioEffect for NoiseSuppressionEffect {
         }
         match id {
             "vad_threshold" => {
-                self.vad_threshold = value.clamp(0.0, 1.0);
+                self.vad_threshold = PARAM_VAD_THRESHOLD.clamp(value);
                 true
             }
             "mix" => {
-                self.mix = value.clamp(0.0, 1.0);
+                self.mix = PARAM_MIX.clamp(value);
                 true
             }
             _ => false,

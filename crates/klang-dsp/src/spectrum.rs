@@ -185,7 +185,7 @@ impl SpectrumAnalyzer {
     pub fn push_samples(&mut self, samples: &[f32]) {
         for &sample in samples {
             if let Some(slot) = self.ring.get_mut(self.write_pos) {
-                *slot = if sample.is_finite() { sample } else { 0.0 };
+                *slot = crate::sanitize_sample(sample);
             }
             self.write_pos = (self.write_pos + 1) % self.fft_size;
         }

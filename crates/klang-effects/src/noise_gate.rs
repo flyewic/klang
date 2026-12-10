@@ -2,51 +2,57 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    ParameterDescriptor, ParameterUnit, db_to_linear, linear_to_db, sanitize_param,
-    sanitize_sample, sanitize_sample_rate,
+    EnvelopeFollower, ParameterDescriptor, ParameterUnit, db_to_linear, exp_decay_coeff,
+    linear_to_db, sanitize_sample, sanitize_sample_rate,
+};
+
+const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
+    id: "threshold_db",
+    name: "Threshold",
+    min: -80.0,
+    max: 0.0,
+    default: -40.0,
+    unit: ParameterUnit::Decibels,
+};
+const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
+    id: "ratio",
+    name: "Ratio",
+    min: 1.0,
+    max: 20.0,
+    default: 6.0,
+    unit: ParameterUnit::Ratio,
+};
+const PARAM_ATTACK_MS: ParameterDescriptor = ParameterDescriptor {
+    id: "attack_ms",
+    name: "Attack",
+    min: 0.1,
+    max: 100.0,
+    default: 2.0,
+    unit: ParameterUnit::Milliseconds,
+};
+const PARAM_HOLD_MS: ParameterDescriptor = ParameterDescriptor {
+    id: "hold_ms",
+    name: "Hold",
+    min: 0.0,
+    max: 500.0,
+    default: 40.0,
+    unit: ParameterUnit::Milliseconds,
+};
+const PARAM_RELEASE_MS: ParameterDescriptor = ParameterDescriptor {
+    id: "release_ms",
+    name: "Release",
+    min: 5.0,
+    max: 2_000.0,
+    default: 120.0,
+    unit: ParameterUnit::Milliseconds,
 };
 
 const PARAMETERS: &[ParameterDescriptor] = &[
-    ParameterDescriptor {
-        id: "threshold_db",
-        name: "Threshold",
-        min: -80.0,
-        max: 0.0,
-        default: -40.0,
-        unit: ParameterUnit::Decibels,
-    },
-    ParameterDescriptor {
-        id: "ratio",
-        name: "Ratio",
-        min: 1.0,
-        max: 20.0,
-        default: 6.0,
-        unit: ParameterUnit::Ratio,
-    },
-    ParameterDescriptor {
-        id: "attack_ms",
-        name: "Attack",
-        min: 0.1,
-        max: 100.0,
-        default: 2.0,
-        unit: ParameterUnit::Milliseconds,
-    },
-    ParameterDescriptor {
-        id: "hold_ms",
-        name: "Hold",
-        min: 0.0,
-        max: 500.0,
-        default: 40.0,
-        unit: ParameterUnit::Milliseconds,
-    },
-    ParameterDescriptor {
-        id: "release_ms",
-        name: "Release",
-        min: 5.0,
-        max: 2_000.0,
-        default: 120.0,
-        unit: ParameterUnit::Milliseconds,
-    },
+    PARAM_THRESHOLD_DB,
+    PARAM_RATIO,
+    PARAM_ATTACK_MS,
+    PARAM_HOLD_MS,
+    PARAM_RELEASE_MS,
 ];
 
 /// Static descriptor for [`NoiseGateEffect`].
@@ -68,17 +74,21 @@ pub struct NoiseGateEffect {
     sample_rate_hz: f32,
     attack_coeff: f32,
     release_coeff: f32,
-    det_attack_coeff: f32,
-    det_release_coeff: f32,
+    detector: EnvelopeFollower,
     hold_samples: usize,
     hold_remaining: usize,
-    env_linear: f32,
     gain_db: f32,
 }
 
 impl Default for NoiseGateEffect {
     fn default() -> Self {
-        Self::new(-40.0, 6.0, 2.0, 40.0, 120.0)
+        Self::new(
+            PARAM_THRESHOLD_DB.default,
+            PARAM_RATIO.default,
+            PARAM_ATTACK_MS.default,
+            PARAM_HOLD_MS.default,
+            PARAM_RELEASE_MS.default,
+        )
     }
 }
 
@@ -92,19 +102,17 @@ impl NoiseGateEffect {
         release_ms: f32,
     ) -> Self {
         let mut gate = Self {
-            threshold_db: sanitize_param(threshold_db, -40.0, -80.0, 0.0),
-            ratio: sanitize_param(ratio, 6.0, 1.0, 20.0),
-            attack_ms: sanitize_param(attack_ms, 2.0, 0.1, 100.0),
-            hold_ms: sanitize_param(hold_ms, 40.0, 0.0, 500.0),
-            release_ms: sanitize_param(release_ms, 120.0, 5.0, 2_000.0),
+            threshold_db: PARAM_THRESHOLD_DB.sanitize(threshold_db),
+            ratio: PARAM_RATIO.sanitize(ratio),
+            attack_ms: PARAM_ATTACK_MS.sanitize(attack_ms),
+            hold_ms: PARAM_HOLD_MS.sanitize(hold_ms),
+            release_ms: PARAM_RELEASE_MS.sanitize(release_ms),
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             attack_coeff: 0.0,
             release_coeff: 0.0,
-            det_attack_coeff: 0.0,
-            det_release_coeff: 0.0,
+            detector: EnvelopeFollower::default(),
             hold_samples: 0,
             hold_remaining: 0,
-            env_linear: 0.0,
             gain_db: 0.0,
         };
         gate.update_coeffs();
@@ -113,12 +121,11 @@ impl NoiseGateEffect {
 
     fn update_coeffs(&mut self) {
         let sr = sanitize_sample_rate(self.sample_rate_hz);
-        self.attack_coeff = (-1.0 / ((self.attack_ms * 0.001).max(1e-4) * sr)).exp();
-        self.release_coeff = (-1.0 / ((self.release_ms * 0.001).max(1e-4) * sr)).exp();
+        self.attack_coeff = exp_decay_coeff(self.attack_ms, sr);
+        self.release_coeff = exp_decay_coeff(self.release_ms, sr);
         // Fast peak detector (~0.5 ms attack, 15 ms release) prevents zero-crossing chatter
         // even when hold_ms == 0.
-        self.det_attack_coeff = (-1.0 / (0.0005 * sr)).exp();
-        self.det_release_coeff = (-1.0 / (0.015 * sr)).exp();
+        self.detector.set_times(0.5, 15.0, sr);
         #[expect(
             clippy::as_conversions,
             clippy::cast_possible_truncation,
@@ -143,7 +150,7 @@ impl AudioEffect for NoiseGateEffect {
 
     fn reset(&mut self) {
         self.hold_remaining = 0;
-        self.env_linear = 0.0;
+        self.detector.reset();
         self.gain_db = 0.0;
     }
 
@@ -155,20 +162,16 @@ impl AudioEffect for NoiseGateEffect {
         let slope = 1.0 - self.ratio;
         let att = self.attack_coeff;
         let rel = self.release_coeff;
-        let det_att = self.det_attack_coeff;
-        let det_rel = self.det_release_coeff;
         let hold_max = self.hold_samples;
 
-        let mut env_lin = self.env_linear;
+        let mut detector = self.detector;
         let mut gain_db = self.gain_db;
         let mut hold_rem = self.hold_remaining;
 
         for (left, right) in buffer.iter_frames_mut() {
             let l = sanitize_sample(*left);
             let r = sanitize_sample(*right);
-            let peak = l.abs().max(r.abs());
-            let det_c = if peak > env_lin { det_att } else { det_rel };
-            env_lin = det_c * env_lin + (1.0 - det_c) * peak;
+            let env_lin = detector.process_sample(l.abs().max(r.abs()));
 
             let level_db = linear_to_db(env_lin);
             let target_db = if level_db >= thresh {
@@ -192,7 +195,8 @@ impl AudioEffect for NoiseGateEffect {
             *right = r * lin;
         }
 
-        self.env_linear = if env_lin < 1e-12 { 0.0 } else { env_lin };
+        detector.flush_denormals();
+        self.detector = detector;
         self.gain_db = gain_db;
         self.hold_remaining = hold_rem;
     }
@@ -202,18 +206,18 @@ impl AudioEffect for NoiseGateEffect {
             return false;
         }
         match id {
-            "threshold_db" => self.threshold_db = value.clamp(-80.0, 0.0),
-            "ratio" => self.ratio = value.clamp(1.0, 20.0),
+            "threshold_db" => self.threshold_db = PARAM_THRESHOLD_DB.clamp(value),
+            "ratio" => self.ratio = PARAM_RATIO.clamp(value),
             "attack_ms" => {
-                self.attack_ms = value.clamp(0.1, 100.0);
+                self.attack_ms = PARAM_ATTACK_MS.clamp(value);
                 self.update_coeffs();
             }
             "hold_ms" => {
-                self.hold_ms = value.clamp(0.0, 500.0);
+                self.hold_ms = PARAM_HOLD_MS.clamp(value);
                 self.update_coeffs();
             }
             "release_ms" => {
-                self.release_ms = value.clamp(5.0, 2_000.0);
+                self.release_ms = PARAM_RELEASE_MS.clamp(value);
                 self.update_coeffs();
             }
             _ => return false,
