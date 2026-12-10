@@ -286,19 +286,23 @@ fn spawn_reconcile_task(
         loop {
             ticker.tick().await;
             match reconcile_engine.reconcile_streams().await {
-                Ok(updated) if updated > 0 => {
-                    debug!(updated, "auto-routed active streams");
-                    drop(events_tx.send(EventNotification {
-                        revision: Revision(0),
-                        topic: EventTopic::Route,
-                        source: ClientSource::Internal,
-                        payload: serde_json::json!({
-                            "action": "reconcile_streams",
-                            "updated": updated,
-                        }),
-                    }));
+                Ok((updated, events)) => {
+                    for event in events {
+                        drop(events_tx.send(event));
+                    }
+                    if updated > 0 {
+                        debug!(updated, "auto-routed active streams");
+                        drop(events_tx.send(EventNotification {
+                            revision: Revision(0),
+                            topic: EventTopic::Route,
+                            source: ClientSource::Internal,
+                            payload: serde_json::json!({
+                                "action": "reconcile_streams",
+                                "updated": updated,
+                            }),
+                        }));
+                    }
                 }
-                Ok(_) => {}
                 Err(err) => {
                     warn!(error = %err.message, code = ?err.code, "periodic stream reconciliation failed");
                 }

@@ -44,6 +44,55 @@ const fn default_true() -> bool {
     true
 }
 
+/// Default TTL in seconds for `profile.leases.acquire` / `profile.leases.heartbeat`.
+pub const DEFAULT_PROFILE_LEASE_TTL_SECS: u64 = 60;
+/// Minimum allowed TTL in seconds for a profile override lease.
+pub const MIN_PROFILE_LEASE_TTL_SECS: u64 = 5;
+/// Maximum allowed TTL in seconds for a profile override lease.
+pub const MAX_PROFILE_LEASE_TTL_SECS: u64 = 3_600;
+
+/// Parameters for `profile.leases.acquire`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AcquireProfileLeaseParams {
+    /// Target saved profile name to activate while this lease is held.
+    pub profile: String,
+    /// Human-readable lease owner identifier (e.g. `"gamemode"`, `"mpris"`).
+    pub owner: String,
+    /// Priority for resolving overlapping leases (higher wins; ties broken by newest).
+    #[serde(default)]
+    pub priority: i32,
+    /// Lease TTL in seconds (`5..=3600`, defaults to `60`). Must be renewed via heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Parameters for `profile.leases.heartbeat` and `profile.leases.release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProfileLeaseTokenParams {
+    /// Opaque lease token returned by `profile.leases.acquire`.
+    pub token: String,
+    /// Optional replacement TTL in seconds when renewing via `profile.leases.heartbeat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Active profile override lease returned by `profile.leases.*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProfileLeaseInfo {
+    /// Opaque lease token used for `heartbeat` and `release`.
+    pub token: String,
+    /// Profile name requested by this lease.
+    pub profile: String,
+    /// Owner identifier that acquired this lease.
+    pub owner: String,
+    /// Priority used to resolve overlapping leases.
+    pub priority: i32,
+    /// Configured TTL in seconds.
+    pub ttl_secs: u64,
+    /// Whether this lease is currently the winning (active) profile override.
+    pub active: bool,
+}
+
 // ---------------------------------------------------------------------------
 // history.*
 // ---------------------------------------------------------------------------

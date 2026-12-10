@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "apps/klang",
   "apps/klang-control",
+  "apps/klang-desktop",
   "apps/klang-gui",
   "apps/klangd",
   "crates/klang-client",

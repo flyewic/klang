@@ -5,7 +5,9 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context as _, Result};
 use klang_engine::{DispatchOutcome, KlangEngine};
-use klang_protocol::{ClientSource, RpcError, RpcErrorCode, RpcRequest, RpcResponse};
+use klang_protocol::{
+    ClientSource, EventNotification, RpcError, RpcErrorCode, RpcRequest, RpcResponse,
+};
 use tokio::sync::{mpsc, oneshot};
 
 const ENGINE_QUEUE_CAPACITY: usize = 128;
@@ -17,7 +19,7 @@ enum EngineMsg {
         reply: oneshot::Sender<DispatchOutcome>,
     },
     ReconcileStreams {
-        reply: oneshot::Sender<Result<usize, RpcError>>,
+        reply: oneshot::Sender<Result<(usize, Vec<EventNotification>), RpcError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -50,7 +52,7 @@ impl EngineHandle {
                             drop(reply.send(outcome));
                         }
                         EngineMsg::ReconcileStreams { reply } => {
-                            let res = engine.reconcile_streams();
+                            let res = engine.reconcile_streams_with_events();
                             drop(reply.send(res));
                         }
                         EngineMsg::Shutdown { reply } => {
@@ -105,7 +107,9 @@ impl EngineHandle {
         })
     }
 
-    pub(crate) async fn reconcile_streams(&self) -> Result<usize, RpcError> {
+    pub(crate) async fn reconcile_streams(
+        &self,
+    ) -> Result<(usize, Vec<EventNotification>), RpcError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(EngineMsg::ReconcileStreams { reply: reply_tx })

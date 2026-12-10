@@ -77,6 +77,18 @@ pub(super) enum MixerTarget {
     Hardware(NodeId),
 }
 
+/// Active TTL-bounded profile override lease held by an external client (e.g. `klang-desktop`).
+#[derive(Debug, Clone)]
+pub(super) struct ProfileLease {
+    pub(super) token: String,
+    pub(super) profile: String,
+    pub(super) owner: String,
+    pub(super) priority: i32,
+    pub(super) ttl_secs: u64,
+    pub(super) expires_at: Instant,
+    pub(super) seq: u64,
+}
+
 /// Output of handling a single JSON-RPC 2.0 request.
 #[derive(Debug)]
 pub struct DispatchOutcome {
@@ -119,6 +131,13 @@ pub struct KlangEngine {
     pub(super) dirty_global: bool,
     /// Timestamp of the last mutation that dirtied profile or global state (for debouncing).
     pub(super) last_dirty_at: Option<Instant>,
+    /// Active TTL-bounded profile override leases (highest priority wins).
+    pub(super) profile_leases: Vec<ProfileLease>,
+    /// Live state snapshotted before the first active profile lease was acquired so releasing
+    /// or expiring the last lease restores unsaved edits and pre-lease profile state.
+    pub(super) lease_base_state: Option<EngineState>,
+    /// Monotonic sequence counter for profile lease tokens and tie-breaking.
+    pub(super) next_lease_seq: u64,
 }
 
 /// Minimum idle window after the latest mutation before periodic auto-save writes to disk.
@@ -222,6 +241,9 @@ impl KlangEngine {
             dirty_profile: false,
             dirty_global: false,
             last_dirty_at: None,
+            profile_leases: Vec::new(),
+            lease_base_state: None,
+            next_lease_seq: 1,
         }
     }
 
@@ -263,18 +285,35 @@ impl KlangEngine {
 
     /// Applies stored auto-routing rules to all active PipeWire application streams.
     ///
-    /// Returns the number of streams whose `target.object` metadata was updated.
+    /// Returns the number of streams/links updated.
     ///
     /// # Errors
     /// Returns [`RpcError`] if reading the PipeWire graph or updating stream metadata fails.
     pub fn reconcile_streams(&mut self) -> Result<usize, RpcError> {
+        let (updated, _events) = self.reconcile_streams_with_events()?;
+        Ok(updated)
+    }
+
+    /// Reconciles expired profile leases, DSP, sends, patchbay rules, and auto-routing rules,
+    /// returning `(updated_count, events)` so the daemon can broadcast lease-expiry notifications.
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if reading the PipeWire graph or updating stream metadata fails.
+    pub fn reconcile_streams_with_events(
+        &mut self,
+    ) -> Result<(usize, Vec<EventNotification>), RpcError> {
+        // Expire stale profile leases first so any reverted profile is reconciled below.
+        let lease_events = self
+            .reconcile_profile_leases(ClientSource::Internal)
+            .unwrap_or_default();
         // Devices come and go (hotplug, profile switches) and PipeWire's clock rate can change;
         // keep virtual DSP, device FX, and send links in sync.
         self.sync_virtual_dsp_nodes();
         self.sync_device_dsp();
         self.sync_virtual_sends();
         self.flush_autosave_if_due();
-        self.apply_routing_rules()
+        let stream_changes = self.apply_routing_rules()?;
+        Ok((stream_changes, lease_events))
     }
 
     /// Marks the active profile as having unsaved mutations (when `global.auto_save` is enabled).
