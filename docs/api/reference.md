@@ -1947,6 +1947,20 @@ Bypass control for a node's DSP chain or a specific effect slot.
 | `target` | `string` | yes | Target virtual ID or hardware device `node.name`. |
 | `type` | `"dsp_bypass"` | yes |  |
 
+#### Variant `dsp_param`
+
+Continuous DSP effect parameter (e.g. `"band.0.gain_db"` on a parametric EQ).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `max` | `float` | no | Value at MIDI 127. |
+| `min` | `float` | no | Value at MIDI 0. |
+| `param` | `string` | yes | Parameter identifier (e.g. `"band.0.gain_db"`, `"preamp_db"`, `"threshold_db"`). |
+| `slot_id` | `string` | yes | Target DSP slot ID (e.g. `"slot-1"`). |
+| `takeover` | [`MidiTakeover`](#type-miditakeover) | no | Soft-takeover mode. |
+| `target` | `string` | yes | Target virtual ID or hardware device `node.name`. |
+| `type` | `"dsp_param"` | yes |  |
+
 #### Variant `load_profile`
 
 Load a named Klang topology profile.

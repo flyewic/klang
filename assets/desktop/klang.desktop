@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Klang
+GenericName=Audio Mixer & DSP
+Comment=PipeWire audio router, virtual device mixer, and real-time DSP platform
+Exec=klang-gui
+Icon=audio-card
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+Keywords=pipewire;audio;mixer;dsp;eq;routing;
+StartupWMClass=klang-gui

@@ -1834,6 +1834,51 @@
             "type": "object"
           },
           {
+            "description": "Continuous DSP effect parameter (e.g. `\"band.0.gain_db\"` on a parametric EQ).",
+            "properties": {
+              "max": {
+                "default": 12.0,
+                "description": "Value at MIDI 127.",
+                "format": "float",
+                "type": "number"
+              },
+              "min": {
+                "default": -12.0,
+                "description": "Value at MIDI 0.",
+                "format": "float",
+                "type": "number"
+              },
+              "param": {
+                "description": "Parameter identifier (e.g. `\"band.0.gain_db\"`, `\"preamp_db\"`, `\"threshold_db\"`).",
+                "type": "string"
+              },
+              "slot_id": {
+                "description": "Target DSP slot ID (e.g. `\"slot-1\"`).",
+                "type": "string"
+              },
+              "takeover": {
+                "$ref": "#/components/schemas/MidiTakeover",
+                "default": "pickup",
+                "description": "Soft-takeover mode."
+              },
+              "target": {
+                "description": "Target virtual ID or hardware device `node.name`.",
+                "type": "string"
+              },
+              "type": {
+                "const": "dsp_param",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target",
+              "slot_id",
+              "param"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Load a named Klang topology profile.",
             "properties": {
               "name": {

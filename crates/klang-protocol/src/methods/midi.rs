@@ -153,6 +153,24 @@ pub enum MidiAction {
         #[serde(default)]
         mode: MidiButtonMode,
     },
+    /// Continuous DSP effect parameter (e.g. `"band.0.gain_db"` on a parametric EQ).
+    DspParam {
+        /// Target virtual ID or hardware device `node.name`.
+        target: String,
+        /// Target DSP slot ID (e.g. `"slot-1"`).
+        slot_id: String,
+        /// Parameter identifier (e.g. `"band.0.gain_db"`, `"preamp_db"`, `"threshold_db"`).
+        param: String,
+        /// Value at MIDI 0.
+        #[serde(default = "default_dsp_param_min")]
+        min: f32,
+        /// Value at MIDI 127.
+        #[serde(default = "default_dsp_param_max")]
+        max: f32,
+        /// Soft-takeover mode.
+        #[serde(default)]
+        takeover: MidiTakeover,
+    },
     /// Load a named Klang topology profile.
     LoadProfile {
         /// Profile name.
@@ -170,6 +188,14 @@ const fn default_min_db() -> f32 {
 
 const fn default_max_db() -> f32 {
     6.0
+}
+
+const fn default_dsp_param_min() -> f32 {
+    -12.0
+}
+
+const fn default_dsp_param_max() -> f32 {
+    12.0
 }
 
 const fn default_true() -> bool {
