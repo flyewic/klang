@@ -23,6 +23,28 @@ fn renders_mixer_scene_headlessly_with_zero_idle_repaint() {
     h.get(Role::Button, "Route Desktop to Headphones");
 }
 
+/// Whether any label in the tree is named `name`, as a shown tooltip is.
+fn shows_label(h: &Harness<KlangApp>, name: &str) -> bool {
+    h.all(Role::Label).iter().any(|l| l.name() == Some(name))
+}
+
+#[test]
+fn rail_and_route_pills_explain_themselves_on_hover() {
+    let mut h = harness(UiState::demo_console(), 1280, 820);
+    h.hover(Role::Button, "Mixer");
+    assert!(!shows_label(&h, "Mixer · Ctrl+1"));
+    h.advance(std::time::Duration::from_secs(1));
+    assert!(
+        shows_label(&h, "Mixer · Ctrl+1"),
+        "rail tooltip with shortcut"
+    );
+
+    // A routing pill only reads `A1`; its tooltip names the route.
+    h.hover(Role::Button, "Route Desktop to Headphones");
+    h.advance(std::time::Duration::from_secs(1));
+    assert!(shows_label(&h, "Route Desktop to Headphones"));
+}
+
 #[test]
 fn settings_tray_switch_shows_only_with_a_tray_and_saves_when_flipped() {
     let mut state = UiState::demo_console();

@@ -370,11 +370,11 @@ fn render_top_bar(state: &mut UiState, chrome: WindowChrome, theme: &Theme, root
             .text_color(color);
 
         for (label, icon, tip, cmd) in [
-            ("Undo", IconName::Undo, "Undo (Ctrl+Z)", UiCommand::Undo),
+            ("Undo", IconName::Undo, "Undo · Ctrl+Z", UiCommand::Undo),
             (
                 "Redo",
                 IconName::Redo,
-                "Redo (Ctrl+Shift+Z)",
+                "Redo · Ctrl+Shift+Z",
                 UiCommand::Redo,
             ),
         ] {
@@ -481,33 +481,44 @@ fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
         .items_center()
         .gap(4)
         .children(|ui| {
-            for (view, label, icon) in [
-                (ActiveView::Mixer, "Mixer (Ctrl+1)", IconName::Volume),
-                (ActiveView::Patchbay, "Patchbay (Ctrl+2)", IconName::Diagram),
-                (ActiveView::Midi, "MIDI (Ctrl+3)", IconName::Music),
-                (ActiveView::Plugins, "Plugins (Ctrl+4)", IconName::Modules),
-            ] {
-                let btn = ui.button(label).icon(icon).icon_only().tooltip(label);
+            let mut rail_button = |rail: &mut Ui<'_>, view, label, icon, tip| {
+                let btn = rail.button(label).icon(icon).icon_only().tooltip(tip);
                 let btn = if state.view == view { btn } else { btn.ghost() };
                 if btn.clicked() {
                     next_view = Some(view);
                 }
+            };
+            for (view, label, icon, tip) in [
+                (
+                    ActiveView::Mixer,
+                    "Mixer",
+                    IconName::Volume,
+                    "Mixer · Ctrl+1",
+                ),
+                (
+                    ActiveView::Patchbay,
+                    "Patchbay",
+                    IconName::Diagram,
+                    "Patchbay · Ctrl+2",
+                ),
+                (ActiveView::Midi, "MIDI", IconName::Music, "MIDI · Ctrl+3"),
+                (
+                    ActiveView::Plugins,
+                    "Plugins",
+                    IconName::Modules,
+                    "Plugins · Ctrl+4",
+                ),
+            ] {
+                rail_button(ui, view, label, icon, tip);
             }
             ui.spacer();
-            let label = "Settings (Ctrl+,)";
-            let btn = ui
-                .button(label)
-                .icon(IconName::Gear)
-                .icon_only()
-                .tooltip(label);
-            let btn = if state.view == ActiveView::Settings {
-                btn
-            } else {
-                btn.ghost()
-            };
-            if btn.clicked() {
-                next_view = Some(ActiveView::Settings);
-            }
+            rail_button(
+                ui,
+                ActiveView::Settings,
+                "Settings",
+                IconName::Gear,
+                "Settings · Ctrl+,",
+            );
         });
     if let Some(view) = next_view {
         state.view = view;
