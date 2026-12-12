@@ -46,6 +46,8 @@ pub(crate) struct DesktopApp {
     check_restored_place: bool,
     /// Layout as last written to `gui.toml`.
     saved_layout: LayoutPrefs,
+    /// Patchbay groups as last written to `gui.toml`.
+    saved_groups: Vec<(String, Vec<String>)>,
 }
 
 impl DesktopApp {
@@ -64,9 +66,18 @@ impl DesktopApp {
             saved.view.as_deref(),
             saved.density.as_deref(),
             saved.port_grouping.as_deref(),
+            saved.fx_floating,
+        );
+        app.state.apply_group_prefs(
+            saved
+                .groups
+                .into_iter()
+                .map(|g| (g.name, g.members))
+                .collect(),
         );
         Self {
             saved_layout: app.state.layout_prefs(),
+            saved_groups: app.state.group_prefs(),
             app,
             chrome,
             local,
@@ -86,12 +97,17 @@ impl DesktopApp {
         restore(window_options(self.chrome), self.geometry.as_ref())
     }
 
-    /// Writes the layout to `gui.toml` when the user changed it.
+    /// Writes the layout and patchbay groups to `gui.toml` when the user changed them.
     fn save_layout_if_changed(&mut self) {
         let layout = self.app.state.layout_prefs();
         if layout != self.saved_layout {
             self.local.save_layout(layout);
             self.saved_layout = layout;
+        }
+        let groups = self.app.state.group_prefs();
+        if groups != self.saved_groups {
+            self.local.save_groups(&groups);
+            self.saved_groups = groups;
         }
     }
 
@@ -545,7 +561,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("gui.toml"),
-            "view = \"mixer\"\ndensity = \"compact\"\nport_grouping = \"bundled\"\n",
+            "view = \"mixer\"\ndensity = \"compact\"\nport_grouping = \"bundled\"\n\n[[groups]]\nname = \"Apps\"\nmembers = [\"virtual:desktop\", \"virtual:music\"]\n",
         )
         .unwrap();
         let local = LocalStore::new(Some(dir.path().to_path_buf()));
@@ -570,5 +586,15 @@ mod tests {
         // Switching views is remembered too.
         h.click(Role::Button, "Patchbay");
         assert_eq!(local.gui_state().view.as_deref(), Some("patchbay"));
+
+        // The saved group is back as one card; ungrouping it and popping effects out are kept.
+        h.get(Role::Group, "Apps");
+        h.click(Role::Button, "Open Apps");
+        h.click(Role::Button, "Ungroup");
+        assert_eq!(local.gui_state().groups.len(), 0);
+        h.app.app.state.select_virtual_for_dsp("desktop");
+        h.frame();
+        h.click(Role::Button, "Pop out effects");
+        assert_eq!(local.gui_state().fx_floating, Some(true));
     }
 }

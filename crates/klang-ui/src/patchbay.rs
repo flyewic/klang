@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 
 use cpui::accesskit::Role;
 use cpui::{
-    Color, Font, FontWeight, IconName, Key, Painter, Path, Rect, Sizing, StrokeStyle, Theme, Ui,
+    Color, Font, FontWeight, IconName, Key, Painter, Path, Rect, Shortcut, Sizing, StrokeStyle,
+    Theme, Ui,
 };
 use klang_protocol::{
     DspEffectParams, DspSlot, LinkId, NodeId, NodeKind, PortDirection, PortId, VirtualNodeKind,
@@ -156,6 +157,41 @@ struct GraphNode {
     w: f32,
     chain: Option<ChainOwner>,
     fx: Option<FxNode>,
+    /// Index into `state.patchbay.groups` when this card stands for a whole group.
+    group: Option<usize>,
+}
+
+/// Which part of the graph a canvas draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Scope {
+    /// The patchbay itself, with each group collapsed into one card.
+    Main,
+    /// The members of one group, in that group's floating panel.
+    Group(usize),
+}
+
+/// Pan of the canvas drawing `scope`.
+fn scope_pan(state: &UiState, scope: Scope) -> (f32, f32) {
+    match scope {
+        Scope::Main => state.patchbay.pan,
+        Scope::Group(g) => state.patchbay.groups.get(g).map_or((0.0, 0.0), |g| g.pan),
+    }
+}
+
+fn set_scope_pan(state: &mut UiState, scope: Scope, pan: (f32, f32)) {
+    match scope {
+        Scope::Main => state.patchbay.pan = pan,
+        Scope::Group(g) => {
+            if let Some(group) = state.patchbay.groups.get_mut(g) {
+                group.pan = pan;
+            }
+        }
+    }
+}
+
+/// A stand-in node ID for group card `g`, outside the range PipeWire hands out.
+fn group_node_id(g: usize) -> NodeId {
+    NodeId(u32::MAX - u32::try_from(g).unwrap_or(u32::MAX / 2))
 }
 
 impl GraphNode {
@@ -226,6 +262,8 @@ struct Graph {
     bounds: Option<Rect>,
     /// Auto-layout left edge of each column.
     col_x: [f32; 3],
+    /// What part of the graph this is.
+    scope: Scope,
 }
 
 const fn kind_color(signal: &SignalPalette, kind: NodeKind) -> Color {
@@ -368,8 +406,76 @@ fn chain_span_height(owner_h: f32, chain_len: usize) -> f32 {
     idx_f32(rows.saturating_sub(1)) * chain_row_step(owner_h) + owner_h
 }
 
+/// Keeps the nodes `scope` draws. On the main graph, each group's members (with their effect
+/// nodes) give way to one group card; returns which card stands in for each member node, so
+/// wires to a member are drawn to its group's edge.
+fn collapse_groups(
+    state: &UiState,
+    nodes: &mut Vec<GraphNode>,
+    scope: Scope,
+) -> HashMap<NodeId, usize> {
+    let grouped = state.grouped_nodes();
+    let mut alias = HashMap::new();
+    match scope {
+        Scope::Group(g) => nodes.retain(|n| grouped.get(&n.id) == Some(&g)),
+        Scope::Main => {
+            let mut cards: Vec<(usize, GraphNode)> = Vec::new();
+            for n in nodes.iter().filter(|n| n.fx.is_none()) {
+                let Some(&g) = grouped.get(&n.id) else {
+                    continue;
+                };
+                if let Some((_, card)) = cards.iter_mut().find(|(cg, _)| *cg == g) {
+                    card.column = card.column.min(n.column);
+                    continue;
+                }
+                let name = state
+                    .patchbay
+                    .groups
+                    .get(g)
+                    .map_or_else(String::new, |grp| grp.name.clone());
+                let edge = |label: &str| GraphPort {
+                    ids: Vec::new(),
+                    label: label.to_owned(),
+                    chain: true,
+                };
+                cards.push((
+                    g,
+                    GraphNode {
+                        id: group_node_id(g),
+                        title: name,
+                        // The header's right end holds the expand button instead.
+                        kind_label: "",
+                        color: n.color,
+                        column: n.column,
+                        order: u8::MAX,
+                        ins: vec![edge("in")],
+                        outs: vec![edge("out")],
+                        x: 0.0,
+                        y: 0.0,
+                        w: NODE_W,
+                        chain: None,
+                        fx: None,
+                        group: Some(g),
+                    },
+                ));
+            }
+            nodes.retain(|n| !grouped.contains_key(&n.id));
+            for (g, card) in cards {
+                let ci = nodes.len();
+                nodes.push(card);
+                for (&id, &member_group) in &grouped {
+                    if member_group == g {
+                        alias.insert(id, ci);
+                    }
+                }
+            }
+        }
+    }
+    alias
+}
+
 impl Graph {
-    fn build(state: &UiState, drag: Option<&FxDrag>) -> Self {
+    fn build(state: &UiState, drag: Option<&FxDrag>, scope: Scope) -> Self {
         let grouping = state.patchbay.grouping;
         let mut nodes: Vec<GraphNode> = Vec::new();
 
@@ -414,6 +520,7 @@ impl Graph {
                 w: NODE_W,
                 chain: owner,
                 fx: None,
+                group: None,
             });
         };
 
@@ -458,14 +565,16 @@ impl Graph {
                 add_chain(&mut nodes, oi, slots, &state.plugins, drag);
             }
         }
+        let alias = collapse_groups(state, &mut nodes, scope);
         let (bounds, col_x) = layout(&mut nodes, state, drag);
-        let mut wires = build_wires(state, &nodes);
+        let mut wires = build_wires(state, &nodes, &alias);
         wires.extend(chain_wires(&nodes));
         Self {
             nodes,
             wires,
             bounds,
             col_x,
+            scope,
         }
     }
 
@@ -788,6 +897,7 @@ fn add_chain(
                 detail: effect_detail(&slot.effect),
                 bypassed: slot.bypassed,
             }),
+            group: None,
         });
     }
 }
@@ -848,12 +958,11 @@ fn layout(
                 .map_or((n.height(), 0), |c| (c.row_height, c.len));
             *y += chain_span_height(row_h, chain_len) + ROW_GAP;
         }
-        let (x, y) = state
-            .patchbay
-            .positions
-            .get(&n.id)
-            .copied()
-            .unwrap_or((auto_x, auto_y));
+        let remembered = match n.group {
+            Some(g) => state.patchbay.groups.get(g).and_then(|grp| grp.pos),
+            None => state.patchbay.positions.get(&n.id).copied(),
+        };
+        let (x, y) = remembered.unwrap_or((auto_x, auto_y));
         n.x = x;
         n.y = y;
     }
@@ -946,10 +1055,16 @@ fn place_effects(nodes: &mut [GraphNode], drag: Option<&FxDrag>) {
     }
 }
 
-fn build_wires(state: &UiState, nodes: &[GraphNode]) -> Vec<Wire> {
+/// PipeWire links as wires. `alias` maps a grouped node to the group card that stands in for
+/// it; links between two members of one group are inside the card and not drawn.
+fn build_wires(state: &UiState, nodes: &[GraphNode], alias: &HashMap<NodeId, usize>) -> Vec<Wire> {
     // Node that draws a PipeWire node's real ports per direction (the owner, or the outer
     // effect node of its chain).
     let mut holder: HashMap<(NodeId, PortDirection), usize> = HashMap::new();
+    for (&id, &card) in alias {
+        holder.insert((id, PortDirection::Input), card);
+        holder.insert((id, PortDirection::Output), card);
+    }
     let mut port_idx: HashMap<PortId, (usize, PortDirection, usize)> = HashMap::new();
     for (ni, n) in nodes.iter().enumerate() {
         for dir in [PortDirection::Input, PortDirection::Output] {
@@ -989,6 +1104,9 @@ fn build_wires(state: &UiState, nodes: &[GraphNode]) -> Vec<Wire> {
         ) else {
             continue;
         };
+        if from.node == to.node && alias.contains_key(&link.output_node) {
+            continue;
+        }
         if let Some(existing) = wires.iter_mut().find(|w| w.from == from && w.to == to) {
             existing.links.push(link.id);
             continue;
@@ -1137,6 +1255,8 @@ struct Interaction {
     viewport: Option<Rect>,
     /// Whether the DSP drawer was open when `viewport` was measured.
     viewport_drawer_open: bool,
+    /// Group card double-clicked this frame, to open its panel.
+    open_group: Option<usize>,
 }
 
 /// One mouse button's state for a single frame.
@@ -1154,68 +1274,144 @@ struct PointerButtons {
     middle: ButtonState,
 }
 
-/// Renders the Patchbay node graph with the effects panel docked under it.
+/// Window rects of the floating panels drawn last frame, which the graph under them ignores.
+#[derive(Debug, Clone, Default)]
+struct Overlays(Vec<Rect>);
+
+impl Overlays {
+    fn cover(&self, p: (f32, f32)) -> bool {
+        self.0.iter().any(|&r| rect_contains(r, p))
+    }
+}
+
+/// Renders the Patchbay node graph, the effects panel docked under it or floating over it, and
+/// an open panel per expanded group.
 pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
-    let mut it = ui.local_mut("patchbay", Interaction::default, |i| i.clone());
-    let before = Graph::build(state, it.fx_drag.as_ref());
-    if it.armed.is_some_and(|a| a.node >= before.nodes.len()) {
-        it.armed = None;
-    }
-    let window_pointer = ui.input().pointer;
     let mut actions = Vec::new();
+    let overlays = ui.local_mut("patchbay-overlays", Overlays::default, |o| o.clone());
+    let drawer = state.dsp_drawer_open && state.fx_target().is_some();
+    let docked = drawer && !state.patchbay.fx_floating;
 
-    handle_pointer(state, &before, window_pointer, &mut it, &mut actions, ui);
-    // Rebuild so a node moved this frame is drawn at its new position.
-    let graph = Graph::build(state, it.fx_drag.as_ref());
-    let drawer_open = state.dsp_drawer_open && state.fx_target().is_some();
-    let viewport_fresh = it.viewport_drawer_open == drawer_open;
-    if let Some(vp) = it.viewport.filter(|vp| vp.w > 0.0 && vp.h > 0.0) {
-        if viewport_fresh {
-            if let Some(target) = state.patchbay.reveal.take()
-                && let Some(rect) = graph.reveal_bounds(&target)
-            {
-                state.patchbay.pan = pan_to_reveal(state.patchbay.pan, rect, vp);
-            }
-            state.patchbay.pan = clamp_pan(state.patchbay.pan, graph.bounds, vp);
-        } else if state.patchbay.reveal.is_some() {
-            ui.request_repaint();
-        }
-    } else if state.patchbay.reveal.is_some() {
-        ui.request_repaint();
-    }
-
-    let hover_pointer = it
-        .viewport
-        .zip(window_pointer)
-        .filter(|&(vp, p)| rect_contains(vp, p))
-        .map(|(vp, (x, y))| {
-            (
-                x - vp.x - state.patchbay.pan.0,
-                y - vp.y - state.patchbay.pan.1,
-            )
-        });
-
+    let (graph, mut it, hover) = prepare_scope(state, Scope::Main, &overlays, ui, &mut actions);
     ui.column().fill().bg(theme.background).children(|ui| {
         render_toolbar(state, &graph, &theme, &it, &mut actions, ui);
         ui.separator();
-        render_canvas(
-            state,
-            &graph,
-            &theme,
-            hover_pointer,
-            &mut it,
-            &mut actions,
-            ui,
-        );
-        if state.dsp_drawer_open
-            && let Some(target) = state.fx_target()
-        {
+        render_canvas(state, &graph, &theme, hover, &mut it, &mut actions, ui);
+        if docked && let Some(target) = state.fx_target() {
             ui.separator();
             render_dsp_drawer(state, &target, &theme, &mut actions, ui);
         }
     });
 
+    // Floating panels are declared last so they draw over the graph.
+    let mut drawn = Overlays::default();
+    let mut ungroup = None;
+    for g in 0..state.patchbay.groups.len() {
+        if state.patchbay.groups.get(g).is_some_and(|grp| grp.open)
+            && render_group_panel(state, g, &theme, &mut drawn, &mut actions, ui)
+        {
+            ungroup = Some(g);
+        }
+    }
+    if drawer && !docked {
+        render_floating_fx(state, &theme, &mut drawn, &mut actions, ui);
+    }
+
+    if let Some(g) = it.open_group.take()
+        && let Some(group) = state.patchbay.groups.get_mut(g)
+    {
+        group.open = true;
+        group.framed = false;
+    }
+    if ui.shortcut_pressed(Shortcut::command('g')) {
+        state.group_selection();
+    }
+    finish_scope(state, Scope::Main, it, &mut actions, ui);
+    if let Some(g) = ungroup {
+        state.ungroup(g);
+    }
+    ui.local_mut("patchbay-overlays", Overlays::default, |o| *o = drawn);
+    apply_actions(state, actions);
+}
+
+/// Handles this frame's pointer on the canvas of `scope` and returns its graph, interaction
+/// state, and the hovered graph point.
+fn prepare_scope(
+    state: &mut UiState,
+    scope: Scope,
+    overlays: &Overlays,
+    ui: &mut Ui<'_>,
+    actions: &mut Vec<MixerAction>,
+) -> (Graph, Interaction, Option<(f32, f32)>) {
+    let mut it = ui.local_mut(("patchbay", scope), Interaction::default, |i| i.clone());
+    let before = Graph::build(state, it.fx_drag.as_ref(), scope);
+    if it.armed.is_some_and(|a| a.node >= before.nodes.len()) {
+        it.armed = None;
+    }
+    // The graph under a floating panel does not see the pointer.
+    let window_pointer = ui.input().pointer.filter(|&p| !overlays.cover(p));
+
+    handle_pointer(state, &before, window_pointer, &mut it, actions, ui);
+    // Rebuild so a node moved this frame is drawn at its new position.
+    let graph = Graph::build(state, it.fx_drag.as_ref(), scope);
+    let drawer_docked = scope == Scope::Main
+        && state.dsp_drawer_open
+        && state.fx_target().is_some()
+        && !state.patchbay.fx_floating;
+    let viewport_fresh = it.viewport_drawer_open == drawer_docked;
+    let reveal = scope == Scope::Main && state.patchbay.reveal.is_some();
+    if let Some(vp) = it.viewport.filter(|vp| vp.w > 0.0 && vp.h > 0.0) {
+        if viewport_fresh {
+            let mut pan = scope_pan(state, scope);
+            // A group panel starts with its members' top-left corner in view, wherever they
+            // sit on the main graph.
+            if let Scope::Group(g) = scope
+                && let Some(group) = state.patchbay.groups.get_mut(g)
+                && !group.framed
+                && let Some(b) = graph.bounds
+            {
+                group.framed = true;
+                pan = (PAD - b.x, PAD - b.y);
+            }
+            if reveal
+                && let Some(target) = state.patchbay.reveal.take()
+                && let Some(rect) = graph.reveal_bounds(&target)
+            {
+                pan = pan_to_reveal(pan, rect, vp);
+            }
+            set_scope_pan(state, scope, clamp_pan(pan, graph.bounds, vp));
+        } else if reveal {
+            ui.request_repaint();
+        }
+    } else if reveal {
+        ui.request_repaint();
+    }
+    // The panel is measured on its first frame, framed on the next.
+    if let Scope::Group(g) = scope
+        && state.patchbay.groups.get(g).is_some_and(|grp| !grp.framed)
+    {
+        ui.request_repaint();
+    }
+    it.viewport_drawer_open = drawer_docked;
+
+    let pan = scope_pan(state, scope);
+    let hover = it
+        .viewport
+        .zip(window_pointer)
+        .filter(|&(vp, p)| rect_contains(vp, p))
+        .map(|(vp, (x, y))| (x - vp.x - pan.0, y - vp.y - pan.1));
+    (graph, it, hover)
+}
+
+/// Keys for the canvas of `scope`, then keeps its interaction state for the next frame.
+fn finish_scope(
+    state: &UiState,
+    scope: Scope,
+    mut it: Interaction,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
     if (ui.key_pressed(Key::Delete) || ui.key_pressed(Key::Backspace)) && !it.selected.is_empty() {
         let unlinks = it.selected.drain(..).map(UiCommand::UnlinkLink);
         actions.extend(unlinks.map(MixerAction::Command));
@@ -1224,12 +1420,112 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
         if it.armed.is_some() || !it.selected.is_empty() {
             it.armed = None;
             it.selected.clear();
-        } else if state.dsp_drawer_open {
+        } else if scope == Scope::Main && state.dsp_drawer_open {
             actions.push(MixerAction::CloseEffects);
         }
     }
-    ui.local_mut("patchbay", Interaction::default, |i| *i = it);
-    apply_actions(state, actions);
+    ui.local_mut(("patchbay", scope), Interaction::default, |i| *i = it);
+}
+
+/// The floating panel of group `g`, with its members drawn as a graph of their own. Returns
+/// whether Ungroup was pressed.
+fn render_group_panel(
+    state: &mut UiState,
+    g: usize,
+    theme: &Theme,
+    drawn: &mut Overlays,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) -> bool {
+    let Some(group) = state.patchbay.groups.get(g) else {
+        return false;
+    };
+    let (mut at, mut size, name, members) = (
+        group.panel_at,
+        group.panel_size,
+        group.name.clone(),
+        group.members.len(),
+    );
+    let scope = Scope::Group(g);
+    let (graph, mut it, hover) = prepare_scope(state, scope, &Overlays::default(), ui, actions);
+    let present = graph.nodes.iter().filter(|n| n.fx.is_none()).count();
+    let (ungroup, resp) = ui
+        .floating_panel(&mut at)
+        .title(&name)
+        .closable()
+        .resizable(&mut size)
+        .min_size(360, 240)
+        .children_with_response(|ui| {
+            let mut ungroup = false;
+            ui.column().fill().children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(34)
+                    .px(10)
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        let missing = members.saturating_sub(present);
+                        let summary = if missing == 0 {
+                            format!("{present} nodes")
+                        } else {
+                            format!("{present} nodes · {missing} not present")
+                        };
+                        ui.text(summary)
+                            .text_size(11)
+                            .text_color(theme.muted_foreground);
+                        ui.spacer();
+                        ungroup = ui
+                            .button("Ungroup")
+                            .icon(IconName::Layers)
+                            .ghost()
+                            .small()
+                            .tooltip("Put these nodes back on the graph")
+                            .clicked();
+                    });
+                ui.separator();
+                render_canvas(state, &graph, theme, hover, &mut it, actions, ui);
+            });
+            ungroup
+        });
+    drawn.0.push(resp.rect());
+    finish_scope(state, scope, it, actions, ui);
+    if let Some(stored) = state.patchbay.groups.get_mut(g) {
+        stored.panel_at = at;
+        stored.panel_size = size;
+        stored.open = !resp.closed();
+    }
+    ungroup
+}
+
+/// The effects panel popped out of the dock, floating over the graph.
+fn render_floating_fx(
+    state: &mut UiState,
+    theme: &Theme,
+    drawn: &mut Overlays,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
+    let Some(target) = state.fx_target() else {
+        return;
+    };
+    let (mut at, mut size) = (state.patchbay.fx_panel_at, state.patchbay.fx_panel_size);
+    let title = format!("Effects · {}", target.label);
+    let ((), resp) = ui
+        .floating_panel(&mut at)
+        .title(title)
+        .closable()
+        .resizable(&mut size)
+        .min_size(520, 260)
+        .children_with_response(|ui| {
+            render_dsp_drawer(state, &target, theme, actions, ui);
+        });
+    drawn.0.push(resp.rect());
+    if resp.closed() {
+        actions.push(MixerAction::CloseEffects);
+    }
+    state.patchbay.fx_panel_at = at;
+    state.patchbay.fx_panel_size = size;
 }
 
 fn render_canvas(
@@ -1241,7 +1537,7 @@ fn render_canvas(
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
-    let pan = state.patchbay.pan;
+    let pan = scope_pan(state, graph.scope);
     let hovered_wire = pointer.and_then(|p| graph.wire_at(p));
     let ((), resp) = ui
         .column()
@@ -1257,8 +1553,8 @@ fn render_canvas(
                         ui.key(("pb-node", idx), |ui| {
                             if graph.nodes.get(idx).is_some_and(|n| n.fx.is_some()) {
                                 render_fx_node(state, graph, idx, theme, pointer, it, ui);
-                            } else {
-                                render_node(state, graph, idx, theme, pointer, it, ui);
+                            } else if render_node(state, graph, idx, theme, pointer, it, ui) {
+                                it.open_group = graph.nodes.get(idx).and_then(|n| n.group);
                             }
                         });
                     }
@@ -1271,7 +1567,6 @@ fn render_canvas(
             });
         });
     it.viewport = Some(resp.rect());
-    it.viewport_drawer_open = state.dsp_drawer_open && state.fx_target().is_some();
 }
 
 fn handle_pointer(
@@ -1316,18 +1611,24 @@ fn handle_pointer(
         } else {
             (scroll.0, scroll.1)
         };
-        state.patchbay.pan = clamp_pan(
-            (state.patchbay.pan.0 - dx, state.patchbay.pan.1 - dy),
-            graph.bounds,
-            vp,
+        let pan = scope_pan(state, graph.scope);
+        set_scope_pan(
+            state,
+            graph.scope,
+            clamp_pan((pan.0 - dx, pan.1 - dy), graph.bounds, vp),
         );
         ui.request_repaint();
     }
 
-    let p = (
-        win_p.0 - vp.x - state.patchbay.pan.0,
-        win_p.1 - vp.y - state.patchbay.pan.1,
-    );
+    let pan = scope_pan(state, graph.scope);
+    let p = (win_p.0 - vp.x - pan.0, win_p.1 - vp.y - pan.1);
+    // Shift+click picks a node for grouping instead of moving it or opening its effects.
+    let pick = (graph.scope == Scope::Main && ui.input().shift)
+        .then(|| graph.node_at(p))
+        .flatten()
+        .and_then(|ni| graph.nodes.get(ni))
+        .filter(|n| n.fx.is_none() && n.group.is_none())
+        .map(|n| n.id);
 
     if buttons.middle.pressed
         && in_viewport
@@ -1338,11 +1639,16 @@ fn handle_pointer(
         it.panning = Some(PanDrag {
             button: PanButton::Middle,
             start_pointer: win_p,
-            start_pan: state.patchbay.pan,
+            start_pan: pan,
             moved: true,
         });
+    } else if buttons.primary.pressed
+        && in_viewport
+        && let Some(id) = pick
+    {
+        state.toggle_node_selected(id);
     } else if buttons.primary.pressed && in_viewport && it.panning.is_none() {
-        on_press(graph, p, win_p, state.patchbay.pan, it, actions);
+        on_press(graph, p, win_p, pan, it, actions);
     }
 
     drag_pan(state, graph, vp, win_p, it, buttons, ui);
@@ -1453,10 +1759,14 @@ fn drag_pan(
             pan.moved = true;
         }
         if pan.moved {
-            state.patchbay.pan = clamp_pan(
-                (pan.start_pan.0 + dx, pan.start_pan.1 + dy),
-                graph.bounds,
-                viewport,
+            set_scope_pan(
+                state,
+                graph.scope,
+                clamp_pan(
+                    (pan.start_pan.0 + dx, pan.start_pan.1 + dy),
+                    graph.bounds,
+                    viewport,
+                ),
             );
             ui.set_cursor(cpui::CursorIcon::Grabbing);
             ui.request_repaint();
@@ -1486,7 +1796,18 @@ fn drag_node(
         .is_none_or(|(_, at)| (p.0 - at.0).hypot(p.1 - at.1) > DRAG_SLOP);
     if buttons.down && travelled {
         it.press = None;
-        state.patchbay.positions.insert(id, (p.0 - gx, p.1 - gy));
+        let at = (p.0 - gx, p.1 - gy);
+        let group = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.group);
+        match group.and_then(|g| state.patchbay.groups.get_mut(g)) {
+            Some(grp) => grp.pos = Some(at),
+            None => {
+                state.patchbay.positions.insert(id, at);
+            }
+        }
         ui.set_cursor(cpui::CursorIcon::Grabbing);
     }
     if buttons.released || !buttons.down {
@@ -1578,6 +1899,17 @@ fn render_toolbar(
                 state.patchbay.grouping = grouping;
             }
             if ui
+                .button("Group")
+                .icon(IconName::Layers)
+                .ghost()
+                .small()
+                .disabled(!state.can_group_selection())
+                .tooltip("Group the Shift-clicked nodes into one card · Ctrl+G")
+                .clicked()
+            {
+                state.group_selection();
+            }
+            if ui
                 .button("Arrange")
                 .icon(IconName::Layers)
                 .ghost()
@@ -1611,12 +1943,17 @@ fn render_toolbar(
                 actions.push(MixerAction::Command(UiCommand::Refresh));
             }
             ui.spacer();
-            let (hint, color) = toolbar_hint(graph, it, theme);
+            let (hint, color) = toolbar_hint(graph, it, &state.patchbay.selection, theme);
             ui.text(hint).text_size(11).text_color(color);
         });
 }
 
-fn toolbar_hint(graph: &Graph, it: &Interaction, theme: &Theme) -> (String, Color) {
+fn toolbar_hint(
+    graph: &Graph,
+    it: &Interaction,
+    picked: &[NodeId],
+    theme: &Theme,
+) -> (String, Color) {
     if let Some(a) = it.armed {
         let name = graph.nodes.get(a.node).map_or("", |n| n.title.as_str());
         (
@@ -1633,9 +1970,17 @@ fn toolbar_hint(graph: &Graph, it: &Interaction, theme: &Theme) -> (String, Colo
             "Press Delete or click Unlink to disconnect · Esc deselects".to_owned(),
             theme.accent,
         )
+    } else if !picked.is_empty() {
+        (
+            format!(
+                "{} picked · Shift-click more, then Group (Ctrl+G)",
+                picked.len()
+            ),
+            theme.accent,
+        )
     } else {
         (
-            "Drag background or middle-drag to pan · click a channel or device for effects · drag port to port to link"
+            "Drag background or middle-drag to pan · click a channel or device for effects · drag port to port to link · Shift-click to pick nodes to group"
                 .to_owned(),
             theme.muted_foreground,
         )
@@ -1878,12 +2223,13 @@ fn render_node(
     pointer: Option<(f32, f32)>,
     it: &Interaction,
     ui: &mut Ui<'_>,
-) {
-    let pan = state.patchbay.pan;
+) -> bool {
+    let pan = scope_pan(state, graph.scope);
     let Some(node) = graph.nodes.get(idx) else {
-        return;
+        return false;
     };
     let ports = PortPaint::new(graph, idx, pointer, theme);
+    let picked = node.group.is_none() && state.patchbay.selection.contains(&node.id);
     let drop_target = it.armed.is_some_and(|a| {
         a.node != idx
             && pointer.is_some_and(|p| node.contains(p) || ports.hovered.is_some())
@@ -1896,7 +2242,7 @@ fn render_node(
     let moving = it.moving.is_some_and(|(id, _, _)| id == node.id) && it.press.is_none();
     let h = node.height();
     let card = theme.surface;
-    let border = if drop_target || moving {
+    let border = if drop_target || moving || picked {
         theme.accent
     } else if selected {
         theme.accent.alpha(0.5)
@@ -1904,19 +2250,29 @@ fn render_node(
         theme.border_strong
     };
     let (fg, muted, sep) = (theme.foreground, theme.muted_foreground, theme.border);
+    let members = node
+        .group
+        .and_then(|g| state.patchbay.groups.get(g))
+        .map(|g| g.members.len());
+    let description = match members {
+        Some(n) => format!("Group of {n} nodes, double-click to open"),
+        None => format!(
+            "{}, {} in, {} out",
+            node.kind_label,
+            node.ins.len(),
+            node.outs.len()
+        ),
+    };
 
+    let mut opened = false;
     ui.row()
         .offset(node.x - OVERHANG + pan.0, node.y + pan.1)
         .children(|ui| {
-            ui.canvas(node.w + 2.0 * OVERHANG, h)
+            let resp = ui
+                .canvas(node.w + 2.0 * OVERHANG, h)
                 .aria_role(Role::Group)
                 .aria_label(&node.title)
-                .aria_value(format!(
-                    "{}, {} in, {} out",
-                    node.kind_label,
-                    node.ins.len(),
-                    node.outs.len()
-                ))
+                .aria_value(description)
                 .paint(|p| {
                     let x0 = OVERHANG;
                     let w = node.w;
@@ -1941,9 +2297,41 @@ fn render_node(
                         muted.alpha(0.8),
                     );
                     p.rect(Rect::new(x0 + 1.0, HEADER_H, w - 2.0, 1.0), sep);
+                    if let Some(n) = members {
+                        p.text(
+                            kind_font,
+                            (x0 + 12.0, HEADER_H + BODY_PAD + 4.0),
+                            format!("{n} nodes · double-click to open"),
+                            muted,
+                        );
+                    }
                     ports.paint(p, node, x0);
                 });
+            opened = node.group.is_some() && resp.double_clicked();
         });
+    if node.group.is_some() && render_open_group_button(node, pan, ui) {
+        opened = true;
+    }
+    opened
+}
+
+/// The expand button in a group card's header; returns `true` when clicked.
+fn render_open_group_button(node: &GraphNode, pan: (f32, f32), ui: &mut Ui<'_>) -> bool {
+    let mut clicked = false;
+    ui.row()
+        .offset(node.x + node.w - 30.0 + pan.0, node.y + 4.0 + pan.1)
+        .children(|ui| {
+            let label = format!("Open {}", node.title);
+            clicked = ui
+                .button(&label)
+                .icon(IconName::Expand)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip(&label)
+                .clicked();
+        });
+    clicked
 }
 
 fn render_fx_node(
@@ -1955,7 +2343,7 @@ fn render_fx_node(
     it: &Interaction,
     ui: &mut Ui<'_>,
 ) {
-    let pan = state.patchbay.pan;
+    let pan = scope_pan(state, graph.scope);
     let Some(node) = graph.nodes.get(idx) else {
         return;
     };
@@ -2045,7 +2433,7 @@ mod tests {
     #[test]
     fn graph_has_port_level_wires_for_every_demo_link() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let wired: usize = graph.wires.iter().map(|w| w.links.len()).sum();
         assert_eq!(wired, state.links.len());
         // Per-channel mode: each stereo link pair is two separate wires.
@@ -2062,7 +2450,7 @@ mod tests {
     fn bundled_mode_collapses_parallel_channel_links() {
         let mut state = UiState::demo_console();
         state.patchbay.grouping = PortGrouping::Bundled;
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let wired: usize = graph.wires.iter().map(|w| w.links.len()).sum();
         assert_eq!(wired, state.links.len());
         assert!(graph.wires.iter().filter(|w| !w.chain).count() < state.links.len());
@@ -2077,19 +2465,19 @@ mod tests {
     #[test]
     fn auto_layout_follows_signal_flow_and_respects_moved_nodes() {
         let mut state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let x_of = |g: &Graph, id: u32| g.nodes[idx(g, id)].x;
         assert!(x_of(&graph, 10) < x_of(&graph, 101));
         assert!(x_of(&graph, 101) < x_of(&graph, 1));
         state.patchbay.positions.insert(NodeId(1), (5.0, 7.0));
-        let moved = Graph::build(&state, None);
+        let moved = Graph::build(&state, None, Scope::Main);
         assert!((x_of(&moved, 1) - 5.0).abs() < 1e-6);
     }
 
     #[test]
     fn connect_requires_opposite_directions_on_different_nodes() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let chromium_out = PortRef {
             node: idx(&graph, 16),
             dir: PortDirection::Output,
@@ -2118,7 +2506,7 @@ mod tests {
     #[test]
     fn wire_hit_testing_finds_wires_near_the_curve() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let wire = &graph.wires[0];
         let mid = bezier_at(graph.wire_points(wire).unwrap(), 0.5);
         assert!(graph.wire_at((mid.0, mid.1 + 2.0)).is_some());
@@ -2128,7 +2516,7 @@ mod tests {
     #[test]
     fn effects_are_serial_nodes_on_the_insert_side_of_their_owner() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let fx_of = |id: u32| -> Vec<&GraphNode> {
             let mut fx: Vec<&GraphNode> = graph
                 .nodes
@@ -2184,7 +2572,7 @@ mod tests {
     #[test]
     fn dragging_an_effect_previews_the_new_order_and_insert_chips_span_the_chain() {
         let state = UiState::demo_console();
-        let rest = Graph::build(&state, None);
+        let rest = Graph::build(&state, None, Scope::Main);
         let mic = idx(&rest, 104);
         let drag = FxDrag {
             owner: NodeId(104),
@@ -2198,7 +2586,7 @@ mod tests {
             slot_ids: rest.chain_slot_ids(NodeId(104)),
         };
         assert_eq!(drag.slot_ids.len(), 4);
-        let preview = Graph::build(&state, Some(&drag));
+        let preview = Graph::build(&state, Some(&drag), Scope::Main);
         let first = preview
             .nodes
             .iter()
@@ -2234,7 +2622,7 @@ mod tests {
     #[test]
     fn long_effect_chains_wrap_vertically_without_overlapping_column_neighbors() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let mic = &graph.nodes[idx(&graph, 104)];
         let mut mic_fx: Vec<&GraphNode> = graph
             .nodes
@@ -2273,7 +2661,7 @@ mod tests {
     #[test]
     fn clamp_pan_keeps_graph_reachable_in_narrow_viewport() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let bounds = graph.bounds.unwrap();
         let narrow = Rect::new(48.0, 80.0, 480.0, 320.0);
 
@@ -2302,7 +2690,7 @@ mod tests {
     #[test]
     fn pan_to_reveal_brings_offscreen_chain_into_narrow_viewport() {
         let state = UiState::demo_console();
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         let narrow = Rect::new(0.0, 0.0, 500.0, 400.0);
         // Right-column output device with effects before it sits past x = 500.
         let headphones = &graph.nodes[idx(&graph, 1)];
@@ -2340,7 +2728,7 @@ mod tests {
             make_slot("s4"),
         ];
 
-        let graph = Graph::build(&state, None);
+        let graph = Graph::build(&state, None, Scope::Main);
         for (i, a) in graph.nodes.iter().enumerate() {
             for b in graph.nodes.iter().skip(i + 1) {
                 let overlap_x = a.x < b.x + b.w && b.x < a.x + a.w;

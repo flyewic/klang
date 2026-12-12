@@ -112,9 +112,25 @@ pub struct GuiStateConfig {
     /// Patchbay port grouping (`channels`, `bundled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_grouping: Option<String>,
+    /// Whether the patchbay effects panel floats over the graph instead of docking under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_floating: Option<bool>,
+    /// Patchbay node groups (`[[groups]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<NodeGroupConfig>,
     /// Main window size and place when it last closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowGeometry>,
+}
+
+/// Nodes the patchbay draws as one card (`[[groups]]` in `gui.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeGroupConfig {
+    /// Display name.
+    pub name: String,
+    /// Members: `virtual:<id>` for a klang strip, otherwise the PipeWire `node.name`.
+    #[serde(default)]
+    pub members: Vec<String>,
 }
 
 /// Where the main window was and how large, in logical pixels (`[window]` in `gui.toml`).
@@ -203,6 +219,11 @@ mod tests {
             view: Some("patchbay".to_owned()),
             density: Some("compact".to_owned()),
             port_grouping: Some("bundled".to_owned()),
+            fx_floating: Some(true),
+            groups: vec![NodeGroupConfig {
+                name: "Voice".to_owned(),
+                members: vec!["virtual:mic".to_owned(), "alsa_input.usb-Shure".to_owned()],
+            }],
             window: Some(WindowGeometry {
                 width: 1400,
                 height: 900,

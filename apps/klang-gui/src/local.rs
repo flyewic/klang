@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use cpui::Waker;
-use klang_config::{ConfigStore, GuiStateConfig, THEMES_DIR, ThemeOrigin, WindowGeometry};
+use klang_config::{
+    ConfigStore, GuiStateConfig, NodeGroupConfig, THEMES_DIR, ThemeOrigin, WindowGeometry,
+};
 use klang_ui::{LayoutPrefs, LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
 use tracing::{info, warn};
 
@@ -88,8 +90,24 @@ impl LocalStore {
             s.view = Some(layout.view.to_owned());
             s.density = Some(layout.density.to_owned());
             s.port_grouping = Some(layout.port_grouping.to_owned());
+            s.fx_floating = Some(layout.fx_floating);
         }) {
             warn!(%err, "could not remember the layout");
+        }
+    }
+
+    /// Remembers the patchbay node groups, logged only on failure like the layout.
+    pub(crate) fn save_groups(&self, groups: &[(String, Vec<String>)]) {
+        if let Err(err) = self.update_gui_state(|s| {
+            s.groups = groups
+                .iter()
+                .map(|(name, members)| NodeGroupConfig {
+                    name: name.clone(),
+                    members: members.clone(),
+                })
+                .collect();
+        }) {
+            warn!(%err, "could not remember the patchbay groups");
         }
     }
 

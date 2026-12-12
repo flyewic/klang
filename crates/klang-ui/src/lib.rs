@@ -32,9 +32,9 @@ pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_sce
 pub use routing::{ChannelPickerState, InstalledApp, SettingsRuleDraft};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
 pub use state::{
-    ActiveView, Fetch, FormatFilter, LayoutPrefs, LocalRequest, PatchbayState, PluginKey,
-    PluginLibrary, PluginUsage, PortGrouping, RenameDraft, StripDensity, TrayPrefs, UiCommand,
-    UiState,
+    ActiveView, Fetch, FormatFilter, LayoutPrefs, LocalRequest, NodeGroup, PatchbayState,
+    PluginKey, PluginLibrary, PluginUsage, PortGrouping, RenameDraft, StripDensity, TrayPrefs,
+    UiCommand, UiState,
 };
 pub use story::{RecordOptions, STORIES, record_story};
 pub use theme::{

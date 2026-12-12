@@ -372,3 +372,62 @@ fn settings_rules_card_renders_inline_add_rule_controls() {
     assert!(labels.iter().any(|l| l == "AUTO-ROUTING RULES"));
     assert!(labels.iter().any(|l| l == "Add rule"));
 }
+
+#[test]
+fn patchbay_groups_picked_nodes_into_a_card_that_opens_in_a_panel() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Patchbay;
+    let mut h = harness(state, 1440, 900);
+    let group_disabled = |hn: &Harness<KlangApp>| hn.get(Role::Button, "Group").node.is_disabled();
+    assert!(group_disabled(&h), "nothing picked yet");
+
+    h.hold_shift(true);
+    h.click(Role::Group, "Desktop");
+    h.click(Role::Group, "Music");
+    h.hold_shift(false);
+    assert!(!group_disabled(&h));
+    // Picking does not open effects.
+    assert!(!h.app.state.dsp_drawer_open);
+
+    h.click(Role::Button, "Group");
+    assert_eq!(h.app.state.patchbay.groups.len(), 1);
+    assert!(
+        h.find(Role::Group, "Desktop").is_none(),
+        "members fold into the card"
+    );
+    h.get(Role::Group, "Group 1");
+
+    // Double-click opens the panel with the members inside.
+    h.double_click(Role::Group, "Group 1");
+    assert!(h.app.state.patchbay.groups[0].open);
+    h.get(Role::Group, "Desktop");
+    h.get(Role::Group, "Music");
+    h.click(Role::Button, "Ungroup");
+    assert_eq!(h.app.state.patchbay.groups.len(), 0);
+    h.get(Role::Group, "Desktop");
+
+    // Ctrl+G groups too, and the expand button on the card opens it.
+    h.hold_shift(true);
+    h.click(Role::Group, "Desktop");
+    h.click(Role::Group, "Music");
+    h.hold_shift(false);
+    h.shortcut(cpui::Shortcut::command('g'));
+    h.click(Role::Button, "Open Group 1");
+    assert!(h.app.state.patchbay.groups[0].open);
+}
+
+#[test]
+fn effects_panel_pops_out_over_the_patchbay_and_docks_back() {
+    let mut state = UiState::demo_console();
+    state.select_virtual_for_dsp("desktop");
+    state.view = ActiveView::Patchbay;
+    let mut h = harness(state, 1440, 900);
+    h.click(Role::Button, "Pop out effects");
+    assert!(h.app.state.patchbay.fx_floating);
+    h.get(Role::Image, "Parametric EQ response");
+    assert!(h.find(Role::Button, "Close effects").is_none());
+
+    h.click(Role::Button, "Dock effects");
+    assert!(!h.app.state.patchbay.fx_floating);
+    h.get(Role::Button, "Close effects");
+}

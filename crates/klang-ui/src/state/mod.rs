@@ -1,5 +1,6 @@
 //! Pure protocol-backed UI state and outbound command queue for `klang-ui`.
 
+mod groups;
 mod layout;
 
 pub use layout::LayoutPrefs;
@@ -84,7 +85,7 @@ pub enum PortGrouping {
 }
 
 /// Presentation-only patchbay state: node positions, viewport pan, and port grouping.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PatchbayState {
     /// Top-left canvas position per node, assigned by auto-layout and moved by dragging.
     pub positions: HashMap<NodeId, (f32, f32)>,
@@ -94,6 +95,69 @@ pub struct PatchbayState {
     pub grouping: PortGrouping,
     /// Chain (`dsp.*` target) to pan into view on the next patchbay frame.
     pub reveal: Option<String>,
+    /// Node groups, each drawn as one node on the graph.
+    pub groups: Vec<NodeGroup>,
+    /// Nodes picked with Shift+click, to group.
+    pub selection: Vec<NodeId>,
+    /// Whether the effects panel floats over the graph instead of docking under it.
+    pub fx_floating: bool,
+    /// Top-left of the floating effects panel, in window pixels.
+    pub fx_panel_at: (f32, f32),
+    /// Size of the floating effects panel.
+    pub fx_panel_size: (f32, f32),
+}
+
+impl Default for PatchbayState {
+    fn default() -> Self {
+        Self {
+            positions: HashMap::new(),
+            pan: (0.0, 0.0),
+            grouping: PortGrouping::default(),
+            reveal: None,
+            groups: Vec::new(),
+            selection: Vec::new(),
+            fx_floating: false,
+            fx_panel_at: (72.0, 120.0),
+            fx_panel_size: (760.0, 380.0),
+        }
+    }
+}
+
+/// Nodes the patchbay draws as one card, opened in a floating panel to edit what is inside.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeGroup {
+    /// Display name.
+    pub name: String,
+    /// PipeWire `node.name` of each member: stable across sessions, unlike node IDs.
+    pub members: Vec<String>,
+    /// Top-left of the group card on the graph, or `None` for auto-layout.
+    pub pos: Option<(f32, f32)>,
+    /// Whether its panel is open.
+    pub open: bool,
+    /// Top-left of the panel, in window pixels.
+    pub panel_at: (f32, f32),
+    /// Size of the panel.
+    pub panel_size: (f32, f32),
+    /// Pan of the graph inside the panel.
+    pub pan: (f32, f32),
+    /// Whether `pan` has been fitted to the members since the panel opened.
+    pub framed: bool,
+}
+
+impl NodeGroup {
+    /// A closed group of `members` named `name`.
+    pub fn new(name: String, members: Vec<String>) -> Self {
+        Self {
+            name,
+            members,
+            pos: None,
+            open: false,
+            panel_at: (120.0, 120.0),
+            panel_size: (640.0, 420.0),
+            pan: (0.0, 0.0),
+            framed: false,
+        }
+    }
 }
 
 /// Outbound user intent emitted by UI widgets and dispatched over `klang-client` by `klang-gui`.

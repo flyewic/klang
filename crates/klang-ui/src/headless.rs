@@ -70,6 +70,25 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         s.open_fx("alsa_output.usb-sennheiser", 0);
         s.patchbay.reveal = Some("alsa_output.usb-sennheiser".to_owned());
     }),
+    ("patchbay-group", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.apply_group_prefs(vec![(
+            "Apps".to_owned(),
+            vec!["virtual:desktop".to_owned(), "virtual:music".to_owned()],
+        )]);
+        if let Some(group) = s.patchbay.groups.first_mut() {
+            group.open = true;
+            group.panel_at = (150.0, 420.0);
+            group.panel_size = (560.0, 360.0);
+        }
+    }),
+    ("patchbay-fx-floating", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.patchbay.fx_floating = true;
+        s.open_fx("mic", 2);
+    }),
     ("patchbay-bundled", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Patchbay;

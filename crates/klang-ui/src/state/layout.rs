@@ -1,5 +1,5 @@
-//! Layout choices `klang-gui` remembers between runs: the view, strip density, and patchbay port
-//! grouping, under stable IDs for `gui.toml`.
+//! Layout choices `klang-gui` remembers between runs: the view, strip density, patchbay port
+//! grouping, and where the effects panel sits, under stable IDs for `gui.toml`.
 
 use super::{ActiveView, PortGrouping, StripDensity, UiState};
 
@@ -42,6 +42,8 @@ pub struct LayoutPrefs {
     pub density: &'static str,
     /// [`PortGrouping`] ID.
     pub port_grouping: &'static str,
+    /// Whether the effects panel floats over the patchbay.
+    pub fx_floating: bool,
 }
 
 impl UiState {
@@ -51,6 +53,7 @@ impl UiState {
             view: id_of(&VIEWS, self.view),
             density: id_of(&DENSITIES, self.density),
             port_grouping: id_of(&GROUPINGS, self.patchbay.grouping),
+            fx_floating: self.patchbay.fx_floating,
         }
     }
 
@@ -61,6 +64,7 @@ impl UiState {
         view: Option<&str>,
         density: Option<&str>,
         port_grouping: Option<&str>,
+        fx_floating: Option<bool>,
     ) {
         if let Some(v) = view.and_then(|id| value_of(&VIEWS, id)) {
             self.view = v;
@@ -70,6 +74,9 @@ impl UiState {
         }
         if let Some(g) = port_grouping.and_then(|id| value_of(&GROUPINGS, id)) {
             self.patchbay.grouping = g;
+        }
+        if let Some(floating) = fx_floating {
+            self.patchbay.fx_floating = floating;
         }
     }
 }
@@ -100,6 +107,7 @@ mod tests {
                         Some(saved.view),
                         Some(saved.density),
                         Some(saved.port_grouping),
+                        Some(saved.fx_floating),
                     );
                     assert_eq!(to.layout_prefs(), saved);
                 }
@@ -110,7 +118,7 @@ mod tests {
     #[test]
     fn unknown_or_missing_ids_keep_the_defaults() {
         let mut state = UiState::default();
-        state.apply_layout_prefs(Some("timeline"), None, Some("Bundled"));
+        state.apply_layout_prefs(Some("timeline"), None, Some("Bundled"), None);
         assert_eq!(state.view, ActiveView::Mixer);
         assert_eq!(state.density, StripDensity::Standard);
         assert_eq!(state.patchbay.grouping, PortGrouping::Channels);
