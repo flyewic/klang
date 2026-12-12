@@ -9,17 +9,18 @@ use std::time::Duration;
 use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
-    AddEffectParams, AssignAppParams, AssignMidiControlsParams, ClientSource, CreateVirtualParams,
-    DaemonInfo, DaemonSnapshot, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
-    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, EventNotification, EventTopic,
-    GlobalSettings, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
-    ImportProfileParams, LinkParams, ListPortsParams, LoadMidiPresetParams, MidiBindingIdParams,
-    MidiState, MidiSurfaceFile, MidiSurfaceIdParams, NodeId, Pan, PortInfo, ProfileNameParams,
-    RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
-    SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
-    StartMidiCaptureParams, StartMidiLearnParams, TargetNodeParams, TelemetryFrame,
-    TelemetrySubscribe, ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams,
-    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams,
+    AddEffectParams, AddRuleParams, AssignAppParams, AssignMidiControlsParams, ClientSource,
+    CreateVirtualParams, DaemonInfo, DaemonSnapshot, Decibels, DeleteVirtualParams,
+    DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest,
+    EventNotification, EventTopic, GlobalSettings, HistoryEntry, ImportAutoEqParams,
+    ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams, ListPortsParams,
+    LoadMidiPresetParams, MidiBindingIdParams, MidiState, MidiSurfaceFile, MidiSurfaceIdParams,
+    NodeId, Pan, PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams,
+    ReorderEffectsParams, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
+    SetPanParams, SettingsImportParams, StartMidiCaptureParams, StartMidiLearnParams,
+    TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction, ToggleTargetParams,
+    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams,
+    UpdateVirtualParams,
 };
 use klang_ui::{PluginKey, TransferCommand, TransferResult, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
@@ -853,6 +854,18 @@ async fn dispatch_command(
                 .await
         }
         UiCommand::UnlinkLink(link_id) => client.unlink(&UnlinkParams::ById { link_id }).await,
+        UiCommand::AddRule {
+            match_field,
+            pattern,
+            target,
+        } => client
+            .add_rule(&AddRuleParams {
+                match_field,
+                pattern,
+                target,
+            })
+            .await
+            .map(|_| ()),
         UiCommand::RemoveRule { id } => client.remove_rule(&RemoveRuleParams { id }).await,
         UiCommand::ToggleMute { target } => {
             client

@@ -1,6 +1,7 @@
 //! `klang-gui`: thin CPUI desktop client for `klangd`.
 
 mod bridge;
+mod desktop_apps;
 mod local;
 
 use std::io::Write as _;
@@ -163,6 +164,9 @@ fn main() -> Result<()> {
     let preferred = args.theme.clone().or_else(|| local.saved_theme());
     state.apply_startup_theme(preferred.as_deref());
     state.theme_dir = Some(local.theme_dir().display().to_string());
+    if !args.demo {
+        state.installed_apps = desktop_apps::discover_installed_apps();
+    }
 
     let theme_watcher = ThemeWatcher::spawn(local.theme_dir());
     let app = if args.demo {

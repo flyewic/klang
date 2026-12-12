@@ -8,10 +8,11 @@ use klang_protocol::{
     GlobalSettings, HistoryEntry, LinkId, LinkInfo, MeterRecord, MidiAction, MidiBinding,
     MidiCaptureState, MidiControl, MidiControlAssignment, MidiLearnState, MidiState, MidiSurface,
     NodeId, NodeInfo, NodeKind, Pan, PortDirection, PortId, PortInfo, ProfileSummary, Revision,
-    RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
+    RoutingRule, RuleMatchField, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
 use crate::engine::EngineState;
+use crate::routing::{ChannelPickerState, InstalledApp, SettingsRuleDraft};
 use crate::theme::{DEFAULT_THEME_ID, KlangTheme, ThemeCatalog};
 use crate::transfer::{TransferCommand, TransferState};
 
@@ -206,6 +207,15 @@ pub enum UiCommand {
     },
     /// Remove a single link by ID.
     UnlinkLink(LinkId),
+    /// Add a persistent auto-routing rule (`route.rules.add`).
+    AddRule {
+        /// Stream metadata field to match against.
+        match_field: RuleMatchField,
+        /// Case-insensitive glob or exact pattern.
+        pattern: String,
+        /// Target virtual or hardware node identifier.
+        target: String,
+    },
     /// Remove a persistent auto-routing rule.
     RemoveRule {
         /// Rule ID.
@@ -578,6 +588,12 @@ pub struct UiState {
     pub midi_ui: MidiUi,
     /// Engine build info, pending-restart notice, and restart progress.
     pub engine: EngineState,
+    /// Installed desktop applications discovered from `.desktop` files (populated by `klang-gui`).
+    pub installed_apps: Vec<InstalledApp>,
+    /// Floating panel state for picking apps / rules on a channel strip.
+    pub channel_picker: ChannelPickerState,
+    /// Draft state for adding a custom rule in Settings -> Auto-routing rules.
+    pub settings_rule: SettingsRuleDraft,
     next_virtual_seq: u32,
 }
 
@@ -715,6 +731,9 @@ impl Default for UiState {
             transfer: TransferState::default(),
             midi_ui: MidiUi::default(),
             engine: EngineState::default(),
+            installed_apps: Vec::new(),
+            channel_picker: ChannelPickerState::default(),
+            settings_rule: SettingsRuleDraft::default(),
             next_virtual_seq: 1,
         }
     }
@@ -949,6 +968,7 @@ impl UiState {
             | UiCommand::LinkNodes { .. }
             | UiCommand::UnlinkNodes { .. }
             | UiCommand::UnlinkLink(_)
+            | UiCommand::AddRule { .. }
             | UiCommand::RemoveRule { .. }
             | UiCommand::LoadProfile { .. }
             | UiCommand::SaveProfile { .. }
@@ -1369,6 +1389,8 @@ impl UiState {
             || self.transfer.name_focused
             || self.transfer.profile_draft.is_some()
             || self.transfer.create_draft.is_some()
+            || self.channel_picker.text_focused
+            || self.settings_rule.text_focused
     }
 
     /// Updates the active FFT subscription target when it changes, clearing stale bins.
@@ -1583,6 +1605,28 @@ impl UiState {
             ..Self::default()
         };
         state.virtual_nodes = demo::virtual_nodes();
+        state.installed_apps = vec![
+            InstalledApp {
+                name: "Discord".to_owned(),
+                binary: "discord".to_owned(),
+            },
+            InstalledApp {
+                name: "Firefox".to_owned(),
+                binary: "firefox".to_owned(),
+            },
+            InstalledApp {
+                name: "OBS Studio".to_owned(),
+                binary: "obs".to_owned(),
+            },
+            InstalledApp {
+                name: "Spotify".to_owned(),
+                binary: "spotify".to_owned(),
+            },
+            InstalledApp {
+                name: "Steam".to_owned(),
+                binary: "steam".to_owned(),
+            },
+        ];
         state.nodes = demo::nodes();
         state.ports = demo::ports(&state);
         state.links = demo::links(&state.ports);
