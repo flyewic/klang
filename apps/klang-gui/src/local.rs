@@ -78,8 +78,10 @@ impl LocalStore {
     }
 
     /// Changes `gui.toml` with `edit`, keeping the keys it leaves alone.
+    ///
+    /// Fails instead of overwriting if the existing `gui.toml` is unreadable or malformed.
     fn update_gui_state(&self, edit: impl FnOnce(&mut GuiStateConfig)) -> klang_config::Result<()> {
-        let mut saved = self.gui_state();
+        let mut saved = self.store.load_gui_state()?;
         edit(&mut saved);
         self.store.save_gui_state(&saved)
     }

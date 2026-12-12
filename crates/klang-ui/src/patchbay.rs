@@ -1548,13 +1548,24 @@ struct PointerButtons {
     middle: ButtonState,
 }
 
-/// Window rects of the floating panels drawn last frame, which the graph under them ignores.
+/// Window rects of the floating panels drawn last frame in draw order (`Some(g)` for group `g`,
+/// `None` for the floating effects panel), which canvases drawn under them ignore.
 #[derive(Debug, Clone, Default)]
-struct Overlays(Vec<Rect>);
+struct Overlays(Vec<(Option<usize>, Rect)>);
 
 impl Overlays {
-    fn cover(&self, p: (f32, f32)) -> bool {
-        self.0.iter().any(|&r| rect_contains(r, p))
+    fn cover_for(&self, scope: Scope, p: (f32, f32)) -> bool {
+        let start = match scope {
+            Scope::Main => 0,
+            Scope::Group(g) => self
+                .0
+                .iter()
+                .position(|(owner, _)| *owner == Some(g))
+                .map_or(self.0.len(), |i| i + 1),
+        };
+        self.0
+            .get(start..)
+            .is_some_and(|above| above.iter().any(|&(_, r)| rect_contains(r, p)))
     }
 }
 
@@ -1581,15 +1592,22 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
     // Floating panels are declared last so they draw over the graph.
     let mut drawn = Overlays::default();
     let mut ungroup = None;
+    let mut esc = EscapeKey::Available;
     for g in 0..state.patchbay.groups.len() {
         if state
             .patchbay
             .groups
             .get(g)
             .is_some_and(|grp| grp.pane.is_open())
-            && render_group_panel(state, g, &theme, &mut drawn, &mut actions, ui)
         {
-            ungroup = Some(g);
+            let (did_ungroup, group_esc) =
+                render_group_panel(state, g, &theme, &overlays, &mut drawn, &mut actions, ui);
+            if group_esc == EscapeKey::Consumed {
+                esc = EscapeKey::Consumed;
+            }
+            if did_ungroup {
+                ungroup = Some(g);
+            }
         }
     }
     if drawer && !docked {
@@ -1605,7 +1623,7 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
     if ui.shortcut_pressed(Shortcut::command('g')) {
         state.group_selection();
     }
-    finish_scope(state, Scope::Main, it, &mut actions, ui);
+    finish_scope(state, Scope::Main, it, esc, &mut actions, ui);
     if let Some(g) = ungroup {
         state.ungroup(g);
     }
@@ -1627,8 +1645,11 @@ fn prepare_scope(
     if it.armed.is_some_and(|a| a.node >= before.nodes.len()) {
         it.armed = None;
     }
-    // The graph under a floating panel does not see the pointer.
-    let window_pointer = ui.input().pointer.filter(|&p| !overlays.cover(p));
+    // The graph under a floating panel drawn above it does not see the pointer.
+    let window_pointer = ui
+        .input()
+        .pointer
+        .filter(|&p| !overlays.cover_for(scope, p));
 
     handle_pointer(state, &before, window_pointer, &mut it, actions, ui);
     // Rebuild so a node moved this frame is drawn at its new position.
@@ -1683,27 +1704,39 @@ fn prepare_scope(
     (graph, it, hover)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeKey {
+    Available,
+    Consumed,
+}
+
 /// Keys for the canvas of `scope`, then keeps its interaction state for the next frame.
+/// Returns [`EscapeKey::Consumed`] if `Escape` was handled by this scope.
 fn finish_scope(
     state: &UiState,
     scope: Scope,
     mut it: Interaction,
+    esc: EscapeKey,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
-) {
+) -> EscapeKey {
     if (ui.key_pressed(Key::Delete) || ui.key_pressed(Key::Backspace)) && !it.selected.is_empty() {
         let unlinks = it.selected.drain(..).map(UiCommand::UnlinkLink);
         actions.extend(unlinks.map(MixerAction::Command));
     }
-    if ui.key_pressed(Key::Escape) {
+    let mut handled = esc;
+    if ui.key_pressed(Key::Escape) && handled == EscapeKey::Available {
         if it.armed.is_some() || !it.selected.is_empty() {
             it.armed = None;
             it.selected.clear();
+            handled = EscapeKey::Consumed;
         } else if scope == Scope::Main && state.dsp_drawer_open {
             actions.push(MixerAction::CloseEffects);
+            handled = EscapeKey::Consumed;
         }
     }
     ui.local_mut(("patchbay", scope), Interaction::default, |i| *i = it);
+    handled
 }
 
 /// Window rect of a floating pane drawn with `geom`, which the graph under it ignores.
@@ -1712,17 +1745,18 @@ fn pane_rect(geom: PaneGeometry) -> Rect {
 }
 
 /// The floating panel of group `g`, with its members drawn as a graph of their own. Returns
-/// whether Ungroup was pressed.
+/// `(ungroup_pressed, escape_state)`.
 fn render_group_panel(
     state: &mut UiState,
     g: usize,
     theme: &Theme,
+    overlays: &Overlays,
     drawn: &mut Overlays,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
-) -> bool {
+) -> (bool, EscapeKey) {
     let Some(group) = state.patchbay.groups.get(g) else {
-        return false;
+        return (false, EscapeKey::Available);
     };
     let (geom, name, members) = (
         group.pane.snapshot(),
@@ -1730,7 +1764,7 @@ fn render_group_panel(
         group.members.len(),
     );
     let scope = Scope::Group(g);
-    let (graph, mut it, hover) = prepare_scope(state, scope, &Overlays::default(), ui, actions);
+    let (graph, mut it, hover) = prepare_scope(state, scope, overlays, ui, actions);
     let present = graph.nodes.iter().filter(|n| n.fx.is_none()).count();
     let mut ungroup = false;
     let outcome = floating_fill_pane(ui, ("patchbay-group", g), &name, geom, |ui| {
@@ -1755,12 +1789,12 @@ fn render_group_panel(
         });
         render_canvas(state, &graph, theme, hover, &mut it, actions, ui);
     });
-    drawn.0.push(pane_rect(outcome.geom));
-    finish_scope(state, scope, it, actions, ui);
+    drawn.0.push((Some(g), pane_rect(outcome.geom)));
+    let esc = finish_scope(state, scope, it, EscapeKey::Available, actions, ui);
     if let Some(stored) = state.patchbay.groups.get_mut(g) {
         stored.pane.apply(outcome);
     }
-    ungroup
+    (ungroup, esc)
 }
 
 /// The effects panel popped out of the dock, floating over the graph. Its close button closes
@@ -1780,7 +1814,7 @@ fn render_floating_fx(
     let outcome = floating_fill_pane(ui, "patchbay-fx", &title, geom, |ui| {
         render_dsp_drawer(state, &target, theme, actions, ui);
     });
-    drawn.0.push(pane_rect(outcome.geom));
+    drawn.0.push((None, pane_rect(outcome.geom)));
     if outcome.closed {
         actions.push(MixerAction::CloseEffects);
     }
@@ -1916,6 +1950,7 @@ fn handle_pointer(
         if buttons.primary.released {
             it.armed = None;
             it.moving = None;
+            it.guides.clear();
             it.press = None;
             it.fx_drag = None;
         }
@@ -1959,7 +1994,7 @@ fn handle_pointer(
     {
         state.toggle_node_selected(id);
     } else if buttons.primary.pressed && in_viewport && it.panning.is_none() {
-        on_press(graph, p, win_p, pan, it, actions);
+        on_press(graph, p, win_p, pan, view.zoom, it, actions);
     }
 
     drag_pan(state, graph, vp, win_p, it, buttons, ui);
@@ -1994,6 +2029,7 @@ fn on_press(
     p: (f32, f32),
     win_p: (f32, f32),
     pan: (f32, f32),
+    zoom: f32,
     it: &mut Interaction,
     actions: &mut Vec<MixerAction>,
 ) {
@@ -2005,8 +2041,8 @@ fn on_press(
         let Some(n) = graph.nodes.get(ni) else {
             return;
         };
-        // The header button (fold, or open a group) handles its own click.
-        if n.has_header_button() && n.in_header_button(p) {
+        // The header button (fold, or open a group) handles its own click (hidden below 0.75 zoom).
+        if zoom >= 0.75 && n.has_header_button() && n.in_header_button(p) {
             return;
         }
         if let Some(fx) = n.fx.as_ref().filter(|fx| fx.count > 1) {
@@ -2245,6 +2281,9 @@ fn render_toolbar(
                 .clicked()
             {
                 state.patchbay.positions.clear();
+                for grp in &mut state.patchbay.groups {
+                    grp.pos = None;
+                }
                 state.patchbay.pan = (0.0, 0.0);
                 state.patchbay.zoom = 1.0;
             }

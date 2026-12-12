@@ -127,10 +127,11 @@ impl DesktopApp {
         }
     }
 
-    fn show_main(&self, app: &mut AppControl<'_>) {
+    fn show_main(&mut self, app: &mut AppControl<'_>) {
         if app.windows().contains(&Window::MAIN) {
             app.focus_window(Window::MAIN);
         } else {
+            self.check_restored_place = self.geometry.is_some_and(|g| g.x.is_some());
             app.open_window(Window::MAIN, self.main_options());
         }
     }
