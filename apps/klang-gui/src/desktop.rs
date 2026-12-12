@@ -5,7 +5,8 @@ use cpui::{App, AppControl, Bitmap, Frame, Options, Rect, Ui, Waker, Window};
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use klang_config::WindowGeometry;
 use klang_ui::{
-    APP_ID, KlangApp, MIN_WINDOW_SIZE, UiCommand, UiState, WindowChrome, window_options,
+    APP_ID, KlangApp, LayoutPrefs, MIN_WINDOW_SIZE, UiCommand, UiState, WindowChrome,
+    window_options,
 };
 use tracing::{info, warn};
 
@@ -43,6 +44,8 @@ pub(crate) struct DesktopApp {
     geometry: Option<WindowGeometry>,
     /// Whether the first frame still has to check the restored place is on a screen.
     check_restored_place: bool,
+    /// Layout as last written to `gui.toml`.
+    saved_layout: LayoutPrefs,
 }
 
 impl DesktopApp {
@@ -53,10 +56,17 @@ impl DesktopApp {
         instance: Option<SingleInstance>,
         background: BackgroundSync,
     ) -> Self {
-        let geometry = local.gui_state().window.map(sanitize);
+        let saved = local.gui_state();
+        let geometry = saved.window.map(sanitize);
         let mut app = app.with_window_chrome(chrome);
         app.state.tray.supported = true;
+        app.state.apply_layout_prefs(
+            saved.view.as_deref(),
+            saved.density.as_deref(),
+            saved.port_grouping.as_deref(),
+        );
         Self {
+            saved_layout: app.state.layout_prefs(),
             app,
             chrome,
             local,
@@ -74,6 +84,15 @@ impl DesktopApp {
     /// Options for the main window, opened where it last was.
     pub(crate) fn main_options(&self) -> Options {
         restore(window_options(self.chrome), self.geometry.as_ref())
+    }
+
+    /// Writes the layout to `gui.toml` when the user changed it.
+    fn save_layout_if_changed(&mut self) {
+        let layout = self.app.state.layout_prefs();
+        if layout != self.saved_layout {
+            self.local.save_layout(layout);
+            self.saved_layout = layout;
+        }
     }
 
     fn save_geometry(&self) {
@@ -210,6 +229,7 @@ impl App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.track_geometry(ui);
         self.app.ui(ui);
+        self.save_layout_if_changed();
         // Settings flipped the tray switch: `update` makes or drops the icon.
         if self.app.state.tray.enabled != (self.tray.is_some() || self.tray_tried)
             && let Some(waker) = &self.update_waker
@@ -403,7 +423,9 @@ fn logical_coord(v: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use cpui_test::{Harness, Role, Setup};
     use klang_protocol::ProfileSummary;
+    use klang_ui::{PortGrouping, StripDensity};
 
     use super::*;
 
@@ -516,5 +538,37 @@ mod tests {
         );
         assert!(desktop.app.state.tray.supported);
         assert!(UiState::default().tray.enabled);
+    }
+
+    #[test]
+    fn layout_is_restored_from_gui_toml_and_saved_when_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("gui.toml"),
+            "view = \"mixer\"\ndensity = \"compact\"\nport_grouping = \"bundled\"\n",
+        )
+        .unwrap();
+        let local = LocalStore::new(Some(dir.path().to_path_buf()));
+        let desktop = DesktopApp::new(
+            KlangApp::new(UiState::demo_console()),
+            WindowChrome::System,
+            local.clone(),
+            None,
+            Box::new(|_, _| {}),
+        );
+        let mut h = Harness::with(Setup::new().size(1280, 820), desktop);
+        assert_eq!(h.app.app.state.density, StripDensity::Compact);
+        assert_eq!(h.app.app.state.patchbay.grouping, PortGrouping::Bundled);
+
+        // Picking a density in the top bar writes it straight away.
+        h.click(Role::RadioButton, "Broadcast");
+        assert_eq!(h.app.app.state.density, StripDensity::Broadcast);
+        let saved = local.gui_state();
+        assert_eq!(saved.density.as_deref(), Some("broadcast"));
+        assert_eq!(saved.port_grouping.as_deref(), Some("bundled"));
+
+        // Switching views is remembered too.
+        h.click(Role::Button, "Patchbay");
+        assert_eq!(local.gui_state().view.as_deref(), Some("patchbay"));
     }
 }

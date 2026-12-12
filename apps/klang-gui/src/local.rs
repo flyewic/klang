@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use cpui::Waker;
 use klang_config::{ConfigStore, GuiStateConfig, THEMES_DIR, ThemeOrigin, WindowGeometry};
-use klang_ui::{LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
+use klang_ui::{LayoutPrefs, LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
 use tracing::{info, warn};
 
 const THEME_WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -79,6 +79,18 @@ impl LocalStore {
         let mut saved = self.gui_state();
         edit(&mut saved);
         self.store.save_gui_state(&saved)
+    }
+
+    /// Remembers the view, strip density, and port grouping. Logged only on failure: it runs
+    /// whenever the layout changes, and a toast each time would be noise.
+    pub(crate) fn save_layout(&self, layout: LayoutPrefs) {
+        if let Err(err) = self.update_gui_state(|s| {
+            s.view = Some(layout.view.to_owned());
+            s.density = Some(layout.density.to_owned());
+            s.port_grouping = Some(layout.port_grouping.to_owned());
+        }) {
+            warn!(%err, "could not remember the layout");
+        }
     }
 
     /// Remembers the main window's size and place. A read-only `gui.toml` is only logged: the

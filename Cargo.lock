@@ -1708,6 +1708,7 @@ dependencies = [
  "clap",
  "cpui",
  "cpui-desktop",
+ "cpui-test",
  "klang-client",
  "klang-config",
  "klang-protocol",

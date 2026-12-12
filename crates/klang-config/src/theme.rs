@@ -103,6 +103,15 @@ pub struct GuiStateConfig {
     /// the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tray: Option<bool>,
+    /// View shown last (`mixer`, `patchbay`, `midi`, `plugins`, `settings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Mixer strip density (`compact`, `standard`, `broadcast`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    /// Patchbay port grouping (`channels`, `bundled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_grouping: Option<String>,
     /// Main window size and place when it last closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowGeometry>,
@@ -191,6 +200,9 @@ mod tests {
         let full = GuiStateConfig {
             theme: Some("ocean".to_owned()),
             tray: Some(false),
+            view: Some("patchbay".to_owned()),
+            density: Some("compact".to_owned()),
+            port_grouping: Some("bundled".to_owned()),
             window: Some(WindowGeometry {
                 width: 1400,
                 height: 900,

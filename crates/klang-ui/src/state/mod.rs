@@ -1,5 +1,9 @@
 //! Pure protocol-backed UI state and outbound command queue for `klang-ui`.
 
+mod layout;
+
+pub use layout::LayoutPrefs;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use klang_protocol::{

@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+cpui-test.workspace = true
 tempfile.workspace = true
 
 [lints]
