@@ -1,6 +1,8 @@
 //! Desktop integration around [`KlangApp`]: one running instance, a tray icon that keeps Klang
 //! running with its window closed, and the main window's size and place between runs.
 
+use std::collections::BTreeSet;
+
 use cpui::{App, AppControl, Bitmap, Frame, Options, Rect, Ui, Waker, Window};
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use klang_config::WindowGeometry;
@@ -48,6 +50,8 @@ pub(crate) struct DesktopApp {
     saved_layout: LayoutPrefs,
     /// Patchbay groups as last written to `gui.toml`.
     saved_groups: Vec<(String, Vec<String>)>,
+    /// Folded effect chains as last written to `gui.toml`.
+    saved_folded: BTreeSet<String>,
 }
 
 impl DesktopApp {
@@ -75,9 +79,11 @@ impl DesktopApp {
                 .map(|g| (g.name, g.members))
                 .collect(),
         );
+        app.state.patchbay.folded_chains = saved.folded_chains.into_iter().collect();
         Self {
             saved_layout: app.state.layout_prefs(),
             saved_groups: app.state.group_prefs(),
+            saved_folded: app.state.patchbay.folded_chains.clone(),
             app,
             chrome,
             local,
@@ -97,7 +103,7 @@ impl DesktopApp {
         restore(window_options(self.chrome), self.geometry.as_ref())
     }
 
-    /// Writes the layout and patchbay groups to `gui.toml` when the user changed them.
+    /// Writes the layout, patchbay groups, and folded chains to `gui.toml` when they change.
     fn save_layout_if_changed(&mut self) {
         let layout = self.app.state.layout_prefs();
         if layout != self.saved_layout {
@@ -108,6 +114,10 @@ impl DesktopApp {
         if groups != self.saved_groups {
             self.local.save_groups(&groups);
             self.saved_groups = groups;
+        }
+        if self.app.state.patchbay.folded_chains != self.saved_folded {
+            self.saved_folded = self.app.state.patchbay.folded_chains.clone();
+            self.local.save_folded_chains(&self.saved_folded);
         }
     }
 
@@ -586,6 +596,8 @@ mod tests {
         // Switching views is remembered too.
         h.click(Role::Button, "Patchbay");
         assert_eq!(local.gui_state().view.as_deref(), Some("patchbay"));
+        h.click(Role::RadioButton, "Channels");
+        assert_eq!(local.gui_state().port_grouping.as_deref(), Some("channels"));
 
         // The saved group is back as one card; ungrouping it and popping effects out are kept.
         h.get(Role::Group, "Apps");

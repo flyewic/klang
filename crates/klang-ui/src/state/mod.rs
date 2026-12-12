@@ -5,7 +5,7 @@ mod layout;
 
 pub use layout::LayoutPrefs;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use klang_protocol::{
     AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams,
@@ -97,6 +97,8 @@ pub struct PatchbayState {
     pub reveal: Option<String>,
     /// Node groups, each drawn as one node on the graph.
     pub groups: Vec<NodeGroup>,
+    /// Effect chains (`dsp.*` targets) drawn as one card instead of a node per effect.
+    pub folded_chains: BTreeSet<String>,
     /// Nodes picked with Shift+click, to group.
     pub selection: Vec<NodeId>,
     /// Whether the effects panel floats over the graph instead of docking under it.
@@ -115,6 +117,7 @@ impl Default for PatchbayState {
             grouping: PortGrouping::default(),
             reveal: None,
             groups: Vec::new(),
+            folded_chains: BTreeSet::new(),
             selection: Vec::new(),
             fx_floating: false,
             fx_panel_at: (72.0, 120.0),

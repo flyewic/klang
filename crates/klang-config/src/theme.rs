@@ -118,6 +118,9 @@ pub struct GuiStateConfig {
     /// Patchbay node groups (`[[groups]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<NodeGroupConfig>,
+    /// Effect chains (`dsp.*` targets) the patchbay draws as one card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_chains: Vec<String>,
     /// Main window size and place when it last closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowGeometry>,
@@ -220,6 +223,7 @@ mod tests {
             density: Some("compact".to_owned()),
             port_grouping: Some("bundled".to_owned()),
             fx_floating: Some(true),
+            folded_chains: vec!["mic".to_owned()],
             groups: vec![NodeGroupConfig {
                 name: "Voice".to_owned(),
                 members: vec!["virtual:mic".to_owned(), "alsa_input.usb-Shure".to_owned()],

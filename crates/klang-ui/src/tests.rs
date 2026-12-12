@@ -431,3 +431,26 @@ fn effects_panel_pops_out_over_the_patchbay_and_docks_back() {
     assert!(!h.app.state.patchbay.fx_floating);
     h.get(Role::Button, "Close effects");
 }
+
+#[test]
+fn patchbay_folds_an_effect_chain_into_one_card_and_back() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Patchbay;
+    let mut h = harness(state, 1440, 900);
+    h.get(Role::Button, "Gate effect");
+
+    h.click(Role::Button, "Fold Mic effects into one card");
+    assert!(h.app.state.patchbay.folded_chains.contains("mic"));
+    assert!(h.find(Role::Button, "Gate effect").is_none());
+    assert!(
+        !h.app.state.dsp_drawer_open,
+        "folding does not open effects"
+    );
+
+    // The card opens the chain's effects, and its button unfolds it.
+    h.click(Role::Button, "4 effects");
+    assert!(h.app.state.dsp_drawer_open);
+    h.click(Role::Button, "Show Mic effects one by one");
+    assert_eq!(h.app.state.patchbay.folded_chains.len(), 0);
+    h.get(Role::Button, "Gate effect");
+}

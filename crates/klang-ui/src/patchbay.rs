@@ -48,6 +48,8 @@ const FX_PER_ROW: usize = 2;
 /// Vertical gap between wrapped rows of the same effect chain.
 const FX_ROW_GAP: f32 = 16.0;
 const HEADER_H: f32 = 30.0;
+/// Width of the button at the right end of a node header.
+const HEADER_BUTTON: f32 = 30.0;
 const ROW_H: f32 = 20.0;
 const BODY_PAD: f32 = 6.0;
 /// How far port dots overhang the card edge.
@@ -122,7 +124,12 @@ struct ChainOwner {
     /// `dsp.*` target: virtual node ID or device `node.name`.
     target: String,
     side: ChainSide,
+    /// Effect nodes drawn: one when folded.
     len: usize,
+    /// Effects in the chain.
+    slots: usize,
+    /// Whether the chain is drawn as one card.
+    folded: bool,
     /// Tallest node height across the owner and its effect nodes (captured before `add_chain`
     /// moves the owner's real ports onto the outer effect node).
     row_height: f32,
@@ -139,6 +146,8 @@ struct FxNode {
     slot_id: String,
     detail: String,
     bypassed: bool,
+    /// Effects this card stands for: more than one when its chain is folded.
+    count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +237,29 @@ impl GraphNode {
 
     fn in_header(&self, (x, y): (f32, f32)) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + HEADER_H
+    }
+
+    /// Whether the header ends in a button: fold or unfold the chain, or open the group.
+    fn has_header_button(&self) -> bool {
+        self.group.is_some()
+            || self.fx.as_ref().is_some_and(|fx| fx.count > 1)
+            || self.chain.as_ref().is_some_and(|c| c.slots > 1)
+    }
+
+    /// The `dsp.*` chain this node owns or, for an effect node, belongs to.
+    fn chain_target(&self) -> Option<&str> {
+        self.chain
+            .as_ref()
+            .map(|c| c.target.as_str())
+            .or_else(|| self.fx.as_ref().map(|fx| fx.target.as_str()))
+    }
+
+    /// Hit area of the header button.
+    fn in_header_button(&self, (x, y): (f32, f32)) -> bool {
+        x >= self.x + self.w - HEADER_BUTTON
+            && x <= self.x + self.w
+            && y >= self.y
+            && y <= self.y + HEADER_H
     }
 
     /// Hit area of an effect node's bypass dot.
@@ -499,11 +531,14 @@ impl Graph {
             let (ins, outs) = node_ports(state, id, kind, channels, grouping);
             let row_height =
                 HEADER_H + idx_f32(ins.len().max(outs.len()).max(1)) * ROW_H + 2.0 * BODY_PAD;
-            let (target, len) = chain;
+            let (target, slots) = chain;
+            let folded = slots > 1 && state.patchbay.folded_chains.contains(target);
             let owner = chain_side(kind).map(|side| ChainOwner {
                 target: target.to_owned(),
                 side,
-                len,
+                len: if folded { 1 } else { slots },
+                slots,
+                folded,
                 row_height,
             });
             nodes.push(GraphNode {
@@ -745,7 +780,7 @@ impl Graph {
         let Some(owner) = self.nodes.get(oi) else {
             return Vec::new();
         };
-        let Some(c) = &owner.chain else {
+        let Some(c) = owner.chain.as_ref().filter(|c| !c.folded) else {
             return Vec::new();
         };
         let step = chain_row_step(c.row_height);
@@ -818,6 +853,29 @@ fn node_ports(
 
 /// Appends one effect node per slot of `nodes[oi]`'s chain, and moves the owner's ports on the
 /// chain side to the chain's outer end so links to the owner are drawn from the last effect.
+/// Name an effect node shows: a plugin's discovered name, or the built-in effect's.
+fn slot_title(effect: &DspEffectParams, plugins: &PluginLibrary) -> String {
+    match effect {
+        DspEffectParams::External {
+            plugin_id, format, ..
+        } => plugins.display_name(*format, plugin_id),
+        other @ (DspEffectParams::ParametricEq { .. }
+        | DspEffectParams::NoiseSuppression { .. }
+        | DspEffectParams::NoiseGate { .. }
+        | DspEffectParams::Compressor { .. }
+        | DspEffectParams::Limiter { .. }
+        | DspEffectParams::DeEsser { .. }
+        | DspEffectParams::Crossfeed { .. }
+        | DspEffectParams::StereoTools { .. }
+        | DspEffectParams::SignalGenerator { .. }
+        | DspEffectParams::Loudness { .. }
+        | DspEffectParams::MultibandCompressor { .. }
+        | DspEffectParams::Convolver { .. }
+        | DspEffectParams::SidechainDucker { .. }
+        | DspEffectParams::Crossover { .. }) => effect_title(other).to_owned(),
+    }
+}
+
 fn add_chain(
     nodes: &mut Vec<GraphNode>,
     oi: usize,
@@ -840,6 +898,44 @@ fn add_chain(
         ChainSide::Before => std::mem::replace(&mut owner.ins, GraphPort::hop()),
     });
     let (id, color, column, order) = (owner.id, owner.color, owner.column, owner.order);
+    if chain.folded {
+        let real = outer.take().unwrap_or_else(GraphPort::hop);
+        let (ins, outs) = match chain.side {
+            ChainSide::After => (GraphPort::hop(), real),
+            ChainSide::Before => (real, GraphPort::hop()),
+        };
+        let names: Vec<String> = slots
+            .iter()
+            .map(|s| slot_title(&s.effect, plugins))
+            .collect();
+        nodes.push(GraphNode {
+            id,
+            title: format!("{len} FX"),
+            kind_label: "",
+            color,
+            column,
+            order,
+            ins,
+            outs,
+            x: 0.0,
+            y: 0.0,
+            w: FX_W,
+            chain: None,
+            fx: Some(FxNode {
+                target: chain.target,
+                slot: 0,
+                pos: 0,
+                slot_id: slots
+                    .first()
+                    .map_or_else(String::new, |s| s.slot_id.clone()),
+                detail: names.join(" › "),
+                bypassed: slots.iter().all(|s| s.bypassed),
+                count: len,
+            }),
+            group: None,
+        });
+        return;
+    }
     let mut drawn: Vec<usize> = (0..len).collect();
     if let Some(d) = drag.filter(|d| d.owner == id && d.from < len) {
         let moved = drawn.remove(d.from);
@@ -860,25 +956,7 @@ fn add_chain(
         };
         nodes.push(GraphNode {
             id,
-            title: match &slot.effect {
-                DspEffectParams::External {
-                    plugin_id, format, ..
-                } => plugins.display_name(*format, plugin_id),
-                other @ (DspEffectParams::ParametricEq { .. }
-                | DspEffectParams::NoiseSuppression { .. }
-                | DspEffectParams::NoiseGate { .. }
-                | DspEffectParams::Compressor { .. }
-                | DspEffectParams::Limiter { .. }
-                | DspEffectParams::DeEsser { .. }
-                | DspEffectParams::Crossfeed { .. }
-                | DspEffectParams::StereoTools { .. }
-                | DspEffectParams::SignalGenerator { .. }
-                | DspEffectParams::Loudness { .. }
-                | DspEffectParams::MultibandCompressor { .. }
-                | DspEffectParams::Convolver { .. }
-                | DspEffectParams::SidechainDucker { .. }
-                | DspEffectParams::Crossover { .. }) => effect_title(other).to_owned(),
-            },
+            title: slot_title(&slot.effect, plugins),
             kind_label: "",
             color,
             column,
@@ -896,6 +974,7 @@ fn add_chain(
                 slot_id: slot.slot_id.clone(),
                 detail: effect_detail(&slot.effect),
                 bypassed: slot.bypassed,
+                count: 1,
             }),
             group: None,
         });
@@ -1556,6 +1635,15 @@ fn render_canvas(
                             } else if render_node(state, graph, idx, theme, pointer, it, ui) {
                                 it.open_group = graph.nodes.get(idx).and_then(|n| n.group);
                             }
+                            if let Some(node) = graph.nodes.get(idx)
+                                && render_header_button(node, pan, ui)
+                            {
+                                if let Some(g) = node.group {
+                                    it.open_group = Some(g);
+                                } else if let Some(target) = node.chain_target() {
+                                    actions.push(MixerAction::ToggleChainFold(target.to_owned()));
+                                }
+                            }
                         });
                     }
                     render_insert_chips(state, graph, pan, it, actions, ui);
@@ -1694,7 +1782,14 @@ fn on_press(
         let Some(n) = graph.nodes.get(ni) else {
             return;
         };
-        if let Some(fx) = &n.fx {
+        // The header button (fold, or open a group) handles its own click.
+        if n.has_header_button() && n.in_header_button(p) {
+            return;
+        }
+        if let Some(fx) = n.fx.as_ref().filter(|fx| fx.count > 1) {
+            // A folded chain opens on its first effect; its effects are reordered unfolded.
+            actions.push(MixerAction::OpenChain(fx.target.clone()));
+        } else if let Some(fx) = &n.fx {
             if n.in_bypass_dot(p) {
                 actions.push(MixerAction::Command(UiCommand::ToggleEffectBypass {
                     target: fx.target.clone(),
@@ -2287,12 +2382,18 @@ fn render_node(
                     let title_font = Font::ui(12.0).weight(FontWeight::SEMIBOLD);
                     let kind_font = Font::ui(10.0);
                     let kind_w = p.measure(kind_font, node.kind_label);
-                    let title =
-                        fit_text(&node.title, w - kind_w - 30.0, |t| p.measure(title_font, t));
+                    let button = if node.has_header_button() {
+                        HEADER_BUTTON - 6.0
+                    } else {
+                        0.0
+                    };
+                    let title = fit_text(&node.title, w - kind_w - button - 30.0, |t| {
+                        p.measure(title_font, t)
+                    });
                     p.text(title_font, (x0 + 12.0, 7.0), title, fg);
                     p.text(
                         kind_font,
-                        (x0 + w - kind_w - 10.0, 9.0),
+                        (x0 + w - kind_w - button - 10.0, 9.0),
                         node.kind_label,
                         muted.alpha(0.8),
                     );
@@ -2309,22 +2410,40 @@ fn render_node(
                 });
             opened = node.group.is_some() && resp.double_clicked();
         });
-    if node.group.is_some() && render_open_group_button(node, pan, ui) {
-        opened = true;
-    }
     opened
 }
 
-/// The expand button in a group card's header; returns `true` when clicked.
-fn render_open_group_button(node: &GraphNode, pan: (f32, f32), ui: &mut Ui<'_>) -> bool {
+/// The button at the right end of a node header, if it has one: open a group, or fold or
+/// unfold an effect chain. Returns `true` when clicked.
+fn render_header_button(node: &GraphNode, pan: (f32, f32), ui: &mut Ui<'_>) -> bool {
+    if !node.has_header_button() {
+        return false;
+    }
+    let (label, icon) = if node.group.is_some() {
+        (format!("Open {}", node.title), IconName::Expand)
+    } else if node.fx.is_some() {
+        ("Show each effect".to_owned(), IconName::ExpandAll)
+    } else if node.chain.as_ref().is_some_and(|c| c.folded) {
+        (
+            format!("Show {} effects one by one", node.title),
+            IconName::ExpandAll,
+        )
+    } else {
+        (
+            format!("Fold {} effects into one card", node.title),
+            IconName::CollapseAll,
+        )
+    };
     let mut clicked = false;
     ui.row()
-        .offset(node.x + node.w - 30.0 + pan.0, node.y + 4.0 + pan.1)
+        .offset(
+            node.x + node.w - HEADER_BUTTON + pan.0,
+            node.y + 4.0 + pan.1,
+        )
         .children(|ui| {
-            let label = format!("Open {}", node.title);
             clicked = ui
                 .button(&label)
-                .icon(IconName::Expand)
+                .icon(icon)
                 .ghost()
                 .small()
                 .icon_only()
@@ -2352,7 +2471,7 @@ fn render_fx_node(
     };
     let ports = PortPaint::new(graph, idx, pointer, theme);
     let open = state.dsp_drawer_open
-        && state.selected_dsp_slot == fx.slot
+        && (fx.count > 1 || state.selected_dsp_slot == fx.slot)
         && state.fx_target().is_some_and(|t| t.id == fx.target);
     let held = it
         .fx_drag
@@ -2383,9 +2502,14 @@ fn render_fx_node(
     ui.row()
         .offset(node.x - OVERHANG + pan.0, node.y + pan.1)
         .children(|ui| {
-            ui.canvas(node.w + 2.0 * OVERHANG, h)
+            let resp = ui
+                .canvas(node.w + 2.0 * OVERHANG, h)
                 .aria_role(Role::Button)
-                .aria_label(format!("{} effect", node.title))
+                .aria_label(if fx.count > 1 {
+                    format!("{} effects", fx.count)
+                } else {
+                    format!("{} effect", node.title)
+                })
                 .aria_value(if fx.bypassed { "bypassed" } else { "active" })
                 .paint(|p| {
                     let x0 = OVERHANG;
@@ -2398,7 +2522,13 @@ fn render_fx_node(
                         dot,
                     );
                     let title_font = Font::ui(11.5).weight(FontWeight::SEMIBOLD);
-                    let title = fit_text(&node.title, w - 34.0, |t| p.measure(title_font, t));
+                    let button = if node.has_header_button() {
+                        HEADER_BUTTON - 6.0
+                    } else {
+                        0.0
+                    };
+                    let title =
+                        fit_text(&node.title, w - 34.0 - button, |t| p.measure(title_font, t));
                     p.text(title_font, (x0 + 24.0, 8.0), title, title_color);
                     p.rect(Rect::new(x0 + 1.0, HEADER_H, w - 2.0, 1.0), sep);
                     let detail_font = Font::ui(10.0);
@@ -2415,6 +2545,10 @@ fn render_fx_node(
                     p.text(detail_font, (x0 + (w - dw) / 2.0, dy), &detail, muted);
                     ports.paint(p, node, x0);
                 });
+            // A folded card is too narrow for its chain, so hovering names every effect.
+            if fx.count > 1 {
+                ui.tooltip(&resp, &fx.detail);
+            }
         });
 }
 

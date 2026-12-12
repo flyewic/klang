@@ -1,5 +1,6 @@
 //! Local `klang-gui` state: theme files and `gui.toml` (never sent to `klangd`).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
@@ -93,6 +94,15 @@ impl LocalStore {
             s.fx_floating = Some(layout.fx_floating);
         }) {
             warn!(%err, "could not remember the layout");
+        }
+    }
+
+    /// Remembers which effect chains the patchbay draws folded, logged only on failure.
+    pub(crate) fn save_folded_chains(&self, folded: &BTreeSet<String>) {
+        if let Err(err) =
+            self.update_gui_state(|s| s.folded_chains = folded.iter().cloned().collect())
+        {
+            warn!(%err, "could not remember the folded effect chains");
         }
     }
 

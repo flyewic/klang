@@ -1,4 +1,5 @@
-//! Patchbay node groups: picking nodes, grouping them, and the stable names groups keep.
+//! Patchbay node groups and folded effect chains: what gets drawn as one card, under names that
+//! survive restarts.
 
 use std::collections::HashMap;
 
@@ -90,6 +91,14 @@ impl UiState {
     pub fn ungroup(&mut self, index: usize) {
         if index < self.patchbay.groups.len() {
             self.patchbay.groups.remove(index);
+        }
+    }
+
+    /// Folds `target`'s effect chain into one card on the patchbay, or unfolds it.
+    pub fn toggle_chain_folded(&mut self, target: &str) {
+        let folded = &mut self.patchbay.folded_chains;
+        if !folded.remove(target) {
+            folded.insert(target.to_owned());
         }
     }
 

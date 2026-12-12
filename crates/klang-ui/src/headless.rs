@@ -83,6 +83,12 @@ pub const SCENES: &[(&str, SceneFn)] = &[
             group.panel_size = (560.0, 360.0);
         }
     }),
+    ("patchbay-folded", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.toggle_chain_folded("mic");
+        s.toggle_chain_folded("comms");
+    }),
     ("patchbay-fx-floating", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Patchbay;
