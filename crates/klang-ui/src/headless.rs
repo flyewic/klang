@@ -209,6 +209,17 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.demo_engine("0.4.0", "0.3.2");
     }),
+    ("mixer-app-picker", |s| {
+        *s = UiState::demo_console();
+        s.channel_picker.open("comms");
+    }),
+    ("mixer-app-picker-custom", |s| {
+        *s = UiState::demo_console();
+        s.channel_picker.open("comms");
+        s.channel_picker.custom_open = true;
+        s.channel_picker.custom_field = klang_protocol::RuleMatchField::MediaRole;
+        "Game".clone_into(&mut s.channel_picker.custom_pattern);
+    }),
     ("import-report", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;

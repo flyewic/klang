@@ -357,3 +357,33 @@ fn stale_gui_banner_asks_to_restart_klang_not_the_engine() {
     );
     assert!(!labels.iter().any(|l| l == "Restart engine"));
 }
+
+#[test]
+fn channel_app_picker_floating_panel_lists_rules_active_installed_and_custom_builder() {
+    let mut state = UiState::demo_console();
+    state.channel_picker.open("comms");
+    state.channel_picker.custom_open = true;
+    state.channel_picker.custom_field = klang_protocol::RuleMatchField::MediaRole;
+    state.channel_picker.custom_pattern = "Game".to_owned();
+
+    let labels = labels(state);
+    assert!(
+        labels.iter().any(|l| l == "Apps · Comms"),
+        "expected floating panel title: {labels:?}"
+    );
+    assert!(labels.iter().any(|l| l == "ACTIVE NOW"));
+    assert!(labels.iter().any(|l| l == "INSTALLED APPS"));
+    assert!(labels.iter().any(|l| l == "Steam"));
+    assert!(labels.iter().any(|l| l == "Custom rule"));
+    assert!(labels.iter().any(|l| l == "Media role"));
+    assert!(labels.iter().any(|l| l == "Add rule"));
+}
+
+#[test]
+fn settings_rules_card_renders_inline_add_rule_controls() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Settings;
+    let labels = labels(state);
+    assert!(labels.iter().any(|l| l == "AUTO-ROUTING RULES"));
+    assert!(labels.iter().any(|l| l == "Add rule"));
+}

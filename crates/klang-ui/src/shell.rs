@@ -193,8 +193,14 @@ impl App for KlangApp {
             body.row().fill().children(|main| {
                 render_rail(&mut self.state, &theme, main);
                 main.vertical_separator();
+                if self.state.view != ActiveView::Mixer {
+                    self.state.channel_picker.text_focused = false;
+                }
                 if self.state.view != ActiveView::Plugins {
                     self.state.plugins.search_focused = false;
+                }
+                if self.state.view != ActiveView::Settings {
+                    self.state.settings_rule.text_focused = false;
                 }
                 match self.state.view {
                     ActiveView::Mixer => view_mixer(&mut self.state, main),

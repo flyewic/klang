@@ -43,6 +43,8 @@ pub(crate) enum MixerAction {
     BrowsePlugins(String),
     /// Open the Plugins view on one plugin.
     ShowPlugin(PluginKey),
+    /// Open or close the floating app / rule picker for this virtual channel.
+    ToggleAppPicker(String),
 }
 
 /// Renders the Mixer workspace.
@@ -81,6 +83,7 @@ pub(crate) fn view_mixer(state: &mut UiState, ui: &mut Ui<'_>) {
     }
 
     apply_actions(state, actions);
+    crate::channel_picker::render_channel_picker(state, ui);
 }
 
 pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
@@ -114,6 +117,7 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
             MixerAction::CommitRename => state.commit_rename(),
             MixerAction::CancelRename => state.cancel_rename(),
             MixerAction::BrowsePlugins(target) => state.browse_plugins(&target),
+            MixerAction::ToggleAppPicker(id) => state.channel_picker.toggle(&id),
             MixerAction::ShowPlugin(key) => {
                 if !state.plugins.filter.admits(key.format) {
                     state.plugins.filter = crate::state::FormatFilter::All;
@@ -315,7 +319,7 @@ fn channel_strip(
                 strip_toggles(v, density, actions, ui);
                 strip_routes(state, v, actions, ui);
                 if density.roomy() {
-                    strip_apps(state, theme, v, ui);
+                    strip_apps(state, theme, v, actions, ui);
                 }
             });
         });
@@ -402,6 +406,9 @@ fn channel_menu(v: &VirtualNodeInfo, actions: &mut Vec<MixerAction>, ui: &mut Ui
     }
     if ui.menu_item("Effects…").clicked() {
         actions.push(MixerAction::OpenEffects(v.id.clone()));
+    }
+    if v.kind == VirtualNodeKind::Sink && ui.menu_item("Apps & rules…").clicked() {
+        actions.push(MixerAction::ToggleAppPicker(v.id.clone()));
     }
     ui.menu_separator();
     if ui
@@ -602,18 +609,46 @@ fn strip_routes(
     });
 }
 
-/// Fixed-height footer so every strip's fader lines up: sinks list the apps playing into them
-/// (draggable), sources list the apps recording from them.
-fn strip_apps(state: &UiState, theme: &Theme, v: &VirtualNodeInfo, ui: &mut Ui<'_>) {
+/// Fixed-height footer so every strip's fader lines up: sinks show an Apps / rules picker
+/// button plus the apps playing into them (draggable), sources list the apps recording from them.
+fn strip_apps(
+    state: &UiState,
+    theme: &Theme,
+    v: &VirtualNodeInfo,
+    actions: &mut Vec<MixerAction>,
+    ui: &mut Ui<'_>,
+) {
     ui.separator();
     ui.column()
         .w_fill()
-        .h(52)
-        .gap(1)
+        .h(72)
+        .gap(2)
         .overflow_hidden()
         .children(|ui| {
             let empty = match v.kind {
                 VirtualNodeKind::Sink => {
+                    let rule_count = state.rules.iter().filter(|r| r.target == v.id).count();
+                    let open = state.channel_picker.pane.is_open_on(&v.id);
+                    let label = if rule_count > 0 {
+                        format!("Apps · {rule_count}")
+                    } else {
+                        "Apps".to_owned()
+                    };
+                    let picker_btn = ui
+                        .button(&label)
+                        .icon(IconName::Plus)
+                        .small()
+                        .w_fill()
+                        .tooltip("Choose apps and auto-routing rules for this channel");
+                    let clicked = if open {
+                        picker_btn.outline().clicked()
+                    } else {
+                        picker_btn.ghost().clicked()
+                    };
+                    if clicked {
+                        actions.push(MixerAction::ToggleAppPicker(v.id.clone()));
+                    }
+
                     let assigned: Vec<&AppStreamInfo> = state
                         .apps
                         .iter()

@@ -2,8 +2,9 @@
 //! undo history, and engine info, as a centred column of quiet setting cards.
 
 use cpui::{FileDialog, IconName, Theme, Ui};
-use klang_protocol::{InstallSource, RuleMatchField};
+use klang_protocol::{InstallSource, RuleMatchField, VirtualNodeKind};
 
+use crate::routing::{COMMON_MEDIA_ROLES, find_exact_rule, match_field_label};
 use crate::state::{Fetch, LocalRequest, StripDensity, UiCommand, UiState};
 use crate::theme::ThemeSource;
 use crate::widgets::caption;
@@ -297,7 +298,34 @@ fn render_auto_save(
     });
 }
 
-fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "auto-routing rules list plus inline add-rule form"
+)]
+fn render_rules(
+    state: &mut UiState,
+    theme: &Theme,
+    commands: &mut Vec<UiCommand>,
+    ui: &mut Ui<'_>,
+) {
+    let sinks: Vec<(String, String)> = state
+        .virtual_nodes
+        .iter()
+        .filter(|v| v.kind == VirtualNodeKind::Sink)
+        .map(|v| (v.id.clone(), v.label.clone()))
+        .collect();
+    if !sinks
+        .iter()
+        .any(|(id, _)| id == &state.settings_rule.target)
+    {
+        state.settings_rule.target = sinks.first().map_or_else(String::new, |(id, _)| id.clone());
+    }
+
+    let mut match_field = state.settings_rule.match_field;
+    let mut pattern = state.settings_rule.pattern.clone();
+    let mut target = state.settings_rule.target.clone();
+    let mut text_focused = false;
+
     card(theme, ui, "AUTO-ROUTING RULES", |ui| {
         if state.rules.is_empty() {
             setting_row(
@@ -312,13 +340,9 @@ fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, u
             if idx > 0 {
                 ui.separator();
             }
-            let field = match rule.match_field {
-                RuleMatchField::AppName => "App name",
-                RuleMatchField::Binary => "Binary",
-                RuleMatchField::MediaRole => "Media role",
-            };
-            let target = state.target_label(&rule.target);
-            let title = format!("{} → {target}", rule.pattern);
+            let field = match_field_label(rule.match_field);
+            let target_label = state.target_label(&rule.target);
+            let title = format!("{} → {target_label}", rule.pattern);
             let desc = format!("{field} matches “{}”", rule.pattern);
             ui.key(("rule", idx), |ui| {
                 setting_row(theme, ui, &title, &desc, |ui| {
@@ -338,7 +362,85 @@ fn render_rules(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, u
                 });
             });
         }
+
+        if !sinks.is_empty() {
+            ui.separator();
+            ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
+                ui.text("Add rule")
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(theme.foreground);
+                ui.row()
+                    .w_fill()
+                    .gap(8)
+                    .items_center()
+                    .flex_wrap()
+                    .children(|ui| {
+                        let field_options = [
+                            (RuleMatchField::Binary, "Binary"),
+                            (RuleMatchField::AppName, "App name"),
+                            (RuleMatchField::MediaRole, "Media role"),
+                        ];
+                        drop(ui.select(&mut match_field, &field_options).small());
+
+                        let placeholder = match match_field {
+                            RuleMatchField::Binary => "Pattern (e.g. *firefox*)",
+                            RuleMatchField::AppName => "App name (e.g. Discord)",
+                            RuleMatchField::MediaRole => "Role (e.g. Game)",
+                        };
+                        let input = ui
+                            .text_input(&mut pattern)
+                            .placeholder(placeholder)
+                            .w(190)
+                            .small()
+                            .response();
+                        text_focused = input.focused();
+
+                        let sink_options: Vec<(String, &str)> = sinks
+                            .iter()
+                            .map(|(id, label)| (id.clone(), label.as_str()))
+                            .collect();
+                        drop(ui.select(&mut target, &sink_options).small());
+
+                        let trimmed = pattern.trim().to_owned();
+                        let duplicate = !trimmed.is_empty()
+                            && find_exact_rule(&state.rules, &target, match_field, &trimmed)
+                                .is_some();
+                        let can_add = !trimmed.is_empty() && !target.is_empty() && !duplicate;
+                        let submit = (input.submitted() && can_add)
+                            || ui
+                                .button("Add rule")
+                                .primary()
+                                .small()
+                                .disabled(!can_add)
+                                .clicked();
+                        if submit {
+                            commands.push(UiCommand::AddRule {
+                                match_field,
+                                pattern: trimmed,
+                                target: target.clone(),
+                            });
+                            pattern.clear();
+                        }
+                    });
+
+                if match_field == RuleMatchField::MediaRole {
+                    ui.row().w_fill().gap(4).flex_wrap().children(|ui| {
+                        for role in COMMON_MEDIA_ROLES {
+                            if ui.button(*role).outline().small().clicked() {
+                                (*role).clone_into(&mut pattern);
+                            }
+                        }
+                    });
+                }
+            });
+        }
     });
+
+    state.settings_rule.match_field = match_field;
+    state.settings_rule.pattern = pattern;
+    state.settings_rule.target = target;
+    state.settings_rule.text_focused = text_focused;
 }
 
 fn render_history(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>, ui: &mut Ui<'_>) {
