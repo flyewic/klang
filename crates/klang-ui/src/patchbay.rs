@@ -32,6 +32,7 @@ use klang_protocol::{
 };
 
 use crate::dsp_drawer::{add_effect_items, effect_title, render_dsp_drawer};
+use crate::floating::{PaneGeometry, floating_fill_pane};
 use crate::mixer::{MixerAction, apply_actions};
 use crate::state::{PluginLibrary, PortGrouping, UiCommand, UiState, format_label};
 use crate::theme::SignalPalette;
@@ -1581,7 +1582,11 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
     let mut drawn = Overlays::default();
     let mut ungroup = None;
     for g in 0..state.patchbay.groups.len() {
-        if state.patchbay.groups.get(g).is_some_and(|grp| grp.open)
+        if state
+            .patchbay
+            .groups
+            .get(g)
+            .is_some_and(|grp| grp.pane.is_open())
             && render_group_panel(state, g, &theme, &mut drawn, &mut actions, ui)
         {
             ungroup = Some(g);
@@ -1594,7 +1599,7 @@ pub(crate) fn view_patchbay(state: &mut UiState, ui: &mut Ui<'_>) {
     if let Some(g) = it.open_group.take()
         && let Some(group) = state.patchbay.groups.get_mut(g)
     {
-        group.open = true;
+        group.pane.open(());
         group.framed = false;
     }
     if ui.shortcut_pressed(Shortcut::command('g')) {
@@ -1701,6 +1706,11 @@ fn finish_scope(
     ui.local_mut(("patchbay", scope), Interaction::default, |i| *i = it);
 }
 
+/// Window rect of a floating pane drawn with `geom`, which the graph under it ignores.
+fn pane_rect(geom: PaneGeometry) -> Rect {
+    Rect::new(geom.at.0, geom.at.1, geom.size.0, geom.size.1)
+}
+
 /// The floating panel of group `g`, with its members drawn as a graph of their own. Returns
 /// whether Ungroup was pressed.
 fn render_group_panel(
@@ -1714,65 +1724,47 @@ fn render_group_panel(
     let Some(group) = state.patchbay.groups.get(g) else {
         return false;
     };
-    let (mut at, mut size, name, members) = (
-        group.panel_at,
-        group.panel_size,
+    let (geom, name, members) = (
+        group.pane.snapshot(),
         group.name.clone(),
         group.members.len(),
     );
     let scope = Scope::Group(g);
     let (graph, mut it, hover) = prepare_scope(state, scope, &Overlays::default(), ui, actions);
     let present = graph.nodes.iter().filter(|n| n.fx.is_none()).count();
-    let (ungroup, resp) = ui
-        .floating_panel(&mut at)
-        .title(&name)
-        .closable()
-        .resizable(&mut size)
-        .min_size(360, 240)
-        .children_with_response(|ui| {
-            let mut ungroup = false;
-            ui.column().fill().children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(34)
-                    .px(10)
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        let missing = members.saturating_sub(present);
-                        let summary = if missing == 0 {
-                            format!("{present} nodes")
-                        } else {
-                            format!("{present} nodes · {missing} not present")
-                        };
-                        ui.text(summary)
-                            .text_size(11)
-                            .text_color(theme.muted_foreground);
-                        ui.spacer();
-                        ungroup = ui
-                            .button("Ungroup")
-                            .icon(IconName::Layers)
-                            .ghost()
-                            .small()
-                            .tooltip("Put these nodes back on the graph")
-                            .clicked();
-                    });
-                ui.separator();
-                render_canvas(state, &graph, theme, hover, &mut it, actions, ui);
-            });
-            ungroup
+    let mut ungroup = false;
+    let outcome = floating_fill_pane(ui, ("patchbay-group", g), &name, geom, |ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            let missing = members.saturating_sub(present);
+            let summary = if missing == 0 {
+                format!("{present} nodes")
+            } else {
+                format!("{present} nodes · {missing} not present")
+            };
+            ui.text(summary)
+                .text_size(11)
+                .text_color(theme.muted_foreground);
+            ui.spacer();
+            ungroup = ui
+                .button("Ungroup")
+                .icon(IconName::Layers)
+                .ghost()
+                .small()
+                .tooltip("Put these nodes back on the graph")
+                .clicked();
         });
-    drawn.0.push(resp.rect());
+        render_canvas(state, &graph, theme, hover, &mut it, actions, ui);
+    });
+    drawn.0.push(pane_rect(outcome.geom));
     finish_scope(state, scope, it, actions, ui);
     if let Some(stored) = state.patchbay.groups.get_mut(g) {
-        stored.panel_at = at;
-        stored.panel_size = size;
-        stored.open = !resp.closed();
+        stored.pane.apply(outcome);
     }
     ungroup
 }
 
-/// The effects panel popped out of the dock, floating over the graph.
+/// The effects panel popped out of the dock, floating over the graph. Its close button closes
+/// the effects; the dock button in its toolbar puts it back under the graph.
 fn render_floating_fx(
     state: &mut UiState,
     theme: &Theme,
@@ -1783,23 +1775,16 @@ fn render_floating_fx(
     let Some(target) = state.fx_target() else {
         return;
     };
-    let (mut at, mut size) = (state.patchbay.fx_panel_at, state.patchbay.fx_panel_size);
     let title = format!("Effects · {}", target.label);
-    let ((), resp) = ui
-        .floating_panel(&mut at)
-        .title(title)
-        .closable()
-        .resizable(&mut size)
-        .min_size(520, 260)
-        .children_with_response(|ui| {
-            render_dsp_drawer(state, &target, theme, actions, ui);
-        });
-    drawn.0.push(resp.rect());
-    if resp.closed() {
+    let geom = state.patchbay.fx_pane.snapshot();
+    let outcome = floating_fill_pane(ui, "patchbay-fx", &title, geom, |ui| {
+        render_dsp_drawer(state, &target, theme, actions, ui);
+    });
+    drawn.0.push(pane_rect(outcome.geom));
+    if outcome.closed {
         actions.push(MixerAction::CloseEffects);
     }
-    state.patchbay.fx_panel_at = at;
-    state.patchbay.fx_panel_size = size;
+    state.patchbay.fx_pane.apply(outcome);
 }
 
 fn render_canvas(

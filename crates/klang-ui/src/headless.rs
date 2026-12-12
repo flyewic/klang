@@ -78,9 +78,9 @@ pub const SCENES: &[(&str, SceneFn)] = &[
             vec!["virtual:desktop".to_owned(), "virtual:music".to_owned()],
         )]);
         if let Some(group) = s.patchbay.groups.first_mut() {
-            group.open = true;
-            group.panel_at = (150.0, 420.0);
-            group.panel_size = (560.0, 360.0);
+            group.pane.open(());
+            group.pane.at = (150.0, 420.0);
+            group.pane.size = (560.0, 360.0);
         }
     }),
     ("patchbay-zoomed-out", |s| {

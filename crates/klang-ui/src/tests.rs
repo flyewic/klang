@@ -399,7 +399,7 @@ fn patchbay_groups_picked_nodes_into_a_card_that_opens_in_a_panel() {
 
     // Double-click opens the panel with the members inside.
     h.double_click(Role::Group, "Group 1");
-    assert!(h.app.state.patchbay.groups[0].open);
+    assert!(h.app.state.patchbay.groups[0].pane.is_open());
     h.get(Role::Group, "Desktop");
     h.get(Role::Group, "Music");
     h.click(Role::Button, "Ungroup");
@@ -413,7 +413,7 @@ fn patchbay_groups_picked_nodes_into_a_card_that_opens_in_a_panel() {
     h.hold_shift(false);
     h.shortcut(cpui::Shortcut::command('g'));
     h.click(Role::Button, "Open Group 1");
-    assert!(h.app.state.patchbay.groups[0].open);
+    assert!(h.app.state.patchbay.groups[0].pane.is_open());
 }
 
 #[test]

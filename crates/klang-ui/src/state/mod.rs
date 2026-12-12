@@ -17,6 +17,7 @@ use klang_protocol::{
 };
 
 use crate::engine::EngineState;
+use crate::floating::FloatingPane;
 use crate::routing::{ChannelPickerState, InstalledApp, SettingsRuleDraft};
 use crate::theme::{DEFAULT_THEME_ID, KlangTheme, ThemeCatalog};
 use crate::transfer::{TransferCommand, TransferState};
@@ -105,10 +106,9 @@ pub struct PatchbayState {
     pub selection: Vec<NodeId>,
     /// Whether the effects panel floats over the graph instead of docking under it.
     pub fx_floating: bool,
-    /// Top-left of the floating effects panel, in window pixels.
-    pub fx_panel_at: (f32, f32),
-    /// Size of the floating effects panel.
-    pub fx_panel_size: (f32, f32),
+    /// Where the floating effects panel sits and how large it is. Whether it floats is
+    /// `fx_floating`; its close button closes the effects.
+    pub fx_pane: FloatingPane,
 }
 
 impl Default for PatchbayState {
@@ -123,8 +123,7 @@ impl Default for PatchbayState {
             folded_chains: BTreeSet::new(),
             selection: Vec::new(),
             fx_floating: false,
-            fx_panel_at: (72.0, 120.0),
-            fx_panel_size: (760.0, 380.0),
+            fx_pane: FloatingPane::new((72.0, 120.0), (760.0, 380.0), (520.0, 260.0)),
         }
     }
 }
@@ -138,12 +137,8 @@ pub struct NodeGroup {
     pub members: Vec<String>,
     /// Top-left of the group card on the graph, or `None` for auto-layout.
     pub pos: Option<(f32, f32)>,
-    /// Whether its panel is open.
-    pub open: bool,
-    /// Top-left of the panel, in window pixels.
-    pub panel_at: (f32, f32),
-    /// Size of the panel.
-    pub panel_size: (f32, f32),
+    /// Its floating panel: open, where, and how large.
+    pub pane: FloatingPane,
     /// Pan of the graph inside the panel.
     pub pan: (f32, f32),
     /// Zoom of the graph inside the panel.
@@ -159,9 +154,7 @@ impl NodeGroup {
             name,
             members,
             pos: None,
-            open: false,
-            panel_at: (120.0, 120.0),
-            panel_size: (640.0, 420.0),
+            pane: FloatingPane::new((120.0, 120.0), (640.0, 420.0), (360.0, 240.0)),
             pan: (0.0, 0.0),
             zoom: 1.0,
             framed: false,
