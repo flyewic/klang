@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+- **Inline PipeWire DSP & Telemetry (`klang-dsp`, `klang-effects`, `klang-pw`, `klangd`):**
+  - Real-time `pw_filter` inserts running lock-free DSP chains directly in PipeWire audio callbacks, supporting up to 8 channels, in-place parameter updates, sample-rate propagation, post-DSP fader/pan/solo/mono, and per-send `gain_db` via RT trim nodes.
+  - Built-in effects suite: Parametric EQ (with split L/R bands and AutoEQ `.txt` import/export), RNNoise Noise Suppression, Noise Gate / Expander, Compressor, Brickwall Limiter, De-Esser, Convolver, Multiband Compressor, Loudness, BS2B Crossfeed, Stereo Tools, LR4 2-way Crossover, Sidechain Ducker (backed by a wait-free sidechain envelope bus), Test Signal Generator, and A/B chain comparison.
+  - **Device FX:** inline DSP chains on hardware sinks and sources, plus passive input-only telemetry taps for hardware devices.
+  - **Telemetry server (`telemetry.sock`):** binary 60 Hz stereo Peak/RMS metering and on-demand off-RT FFT spectrum streaming.
+- **Native CLAP & LV2 Plugin Hosting (`klang-plugin-host`):**
+  - Discovery, parameter inspection (`dsp.plugins.list`, `dsp.plugins.params`), and real-time hosting for native CLAP (`clack-host`) and LV2 (`livi`) plugins inside `pw_filter` chains.
+  - Optional out-of-process crash isolation (`--isolate-plugins` / `isolate_plugins = true`) running third-party plugins in isolated worker subprocesses over private sockets.
+- **Desktop GUI (`klang-gui`, `klang-ui` on `cpui 0.3`):**
+  - Console/Mixer view with virtual strips, Devices rack, inline channel rename, and a floating channel app/rule picker (`FloatingPanel`) backed by an XDG `.desktop` app scanner.
+  - PipeWire Patchbay with map-style panning, Ctrl+scroll zoom around the pointer, collapsible node groups in floating panels, foldable inline effect chains, and a docked or floating Effects drawer with live FFT EQ and transfer-curve editors.
+  - System tray integration (`cpui-desktop`) with single-instance focus forwarding, close-to-tray, and persisted window geometry and layout preferences.
+  - Declarative TOML theme system (`klang-dark`, `slate-dark`, `slate-light`, plus hot-reloading user/system themes in `themes/`).
+  - MIDI view (controller surfaces, guided onboarding, live MIDI Learn), Plugins library view, Settings backup/restore, EasyEffects migration (including v8+ data dirs), inline auto-routing rule editor, and Engine status/restart controls.
+  - `dev.klang.Klang` hicolor app icons, desktop entry, and `make install` / `make uninstall`.
+- **External Control & Session Daemons (`klang-control`, `klang-desktop`):**
+  - Dynamic `services.*` RPC proxy broker in `klangd` with TTL leases and capability propagation.
+  - `klang-control`: external ALSA MIDI sequencer daemon (serving `midi.*` over `control.sock`), controller surface definitions and onboarding, `dsp_param` bindings, soft-takeover pickup, OSC 1.0 UDP, and `--trigger` hotkey bindings.
+  - `klang-desktop`: external desktop session daemon for active-app profile rules and `--hold` command wrappers over `profile.leases.*`.
+- **Engine & Daemon Features:**
+  - `system.info` and state-preserving `system.restart` (`resume.toml` hand-over, systemd exit `75` with `RestartMode=direct`, or unsupervised in-place `exec`), plus `klang engine info` and `klang engine restart`.
+  - Per-device hardware bindings, aliases, fallbacks (`devices.toml`), and hardware card profile discovery (`devices.profiles.*`).
+  - Persistent patchbay connect/block rules (`route.patchbay.*`), whole-chain DSP presets (`dsp.chains.*`), `system.set_clock`, `default_sink`/`default_source` in `system.snapshot`, and PipeWire Device Route volume/mute handling.
+  - Out-of-process integration plugin supervisor (`plugin.toml`, `plugins.*`) and sandboxed embedded Luau automation scripts (`mlua`, `scripts.*`, generated `klang.d.luau`).
+- **Release Packaging:**
+  - Tag-triggered release tarballs now include all five binaries (`klangd`, `klang`, `klang-gui`, `klang-control`, `klang-desktop`), systemd user units, desktop entry, and hicolor icons.
+
+### Changed
+- Removed `release-plz` in favor of tag-triggered releases via `.github/workflows/release.yml`.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added
@@ -16,9 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI client (`klang`):** `status`, `nodes`, `virtual` (`create`/`update`/`delete`/`list`), `link`/`unlink`, `default`, `route`, `rules`, `gain`, `mute`, `solo`, `mono`, `profile` (`list`/`load`/`save`/`delete`), `undo`/`redo`/`history`, `batch`, `watch`, and `schema`, with human-readable and `--json` output, `--source` / `KLANG_SOURCE` undo attribution, and `klang --skill` built-in agent manual.
 - **Protocol & client SDK (`klang-protocol`, `klang-client`):** versioned NDJSON JSON-RPC 2.0 wire types, binary telemetry frame codec, generated OpenRPC specification (`docs/api/openrpc.json`) and Markdown API reference (`docs/api/reference.md`), and async Tokio UDS client SDK.
 - **Configuration persistence (`klang-config`):** atomic temp-file + `sync_all` + rename TOML persistence for global config, profiles, and presets, `/etc/klang` read fallback, path-traversal guards, and read-only Nix store symlink protection.
-- **DSP foundation (`klang-dsp`, `klang-effects`):** real-time-safe `AudioEffect` trait, `AudioBuffer`, `DspChain`, `EffectRegistry`, and reference `GainEffect` (inline `pw_filter` execution ships in `0.2.0`).
+- **DSP foundation (`klang-dsp`, `klang-effects`):** real-time-safe `AudioEffect` trait, `AudioBuffer`, `DspChain`, `EffectRegistry`, and reference `GainEffect`.
 - **Nix flake (`flake.nix`):** Crane-cached `klangd` and `klang` packages, `devShell`, overlays, and declarative `nixosModules.klangd` + `homeManagerModules.klangd` with `settings` (`config.toml`), `profiles.<name>` (`profiles/<name>.toml`), and module evaluation checks in `nix flake check`.
 - **Documentation & tooling:** `docs/architecture.md`, `docs/protocol.md`, `docs/roadmap.md`, `docs/plugins.md`, `docs/design.md`, `xtask` (`check`, `deps`, `schema`, `commit-msg`), GitHub Actions CI, and tag-triggered Linux `x86_64`/`aarch64` release builds.
 
-[Unreleased]: https://github.com/flyewic/klang/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/flyewic/klang/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/flyewic/klang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/flyewic/klang/releases/tag/v0.1.0
