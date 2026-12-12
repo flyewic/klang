@@ -56,6 +56,8 @@ const BODY_PAD: f32 = 6.0;
 const OVERHANG: f32 = 6.0;
 const PORT_R: f32 = 4.5;
 const PORT_HIT: f32 = 9.0;
+/// Inset of a port label from the card edge its dot sits on.
+const PORT_LABEL_X: f32 = 10.0;
 const COL_GAP: f32 = 110.0;
 /// Clear space kept for wires in a column gap that also holds effect chains.
 const CHAIN_WIRE_ROOM: f32 = 56.0;
@@ -992,6 +994,16 @@ fn slot_title(effect: &DspEffectParams, plugins: &PluginLibrary) -> String {
     }
 }
 
+/// An effect card is narrow and its side already says the direction, so a bundled
+/// `out · 2 ch` reads `2 ch` there, leaving room for the effect's detail.
+fn drop_direction(ports: &mut [GraphPort]) {
+    for port in ports {
+        if let Some((_, rest)) = port.label.split_once(" · ") {
+            port.label = rest.to_owned();
+        }
+    }
+}
+
 fn add_chain(
     nodes: &mut Vec<GraphNode>,
     oi: usize,
@@ -1013,6 +1025,9 @@ fn add_chain(
         ChainSide::After => std::mem::replace(&mut owner.outs, GraphPort::hop()),
         ChainSide::Before => std::mem::replace(&mut owner.ins, GraphPort::hop()),
     });
+    if let Some(ports) = outer.as_mut() {
+        drop_direction(ports);
+    }
     let (id, color, column, order) = (owner.id, owner.color, owner.column, owner.order);
     if chain.folded {
         let real = outer.take().unwrap_or_else(GraphPort::hop);
@@ -2548,8 +2563,10 @@ impl PortPaint {
                     continue;
                 }
                 let tx = match dir {
-                    PortDirection::Input => x0 + 10.0,
-                    PortDirection::Output => x0 + node.w - 10.0 - p.measure(font, &port.label),
+                    PortDirection::Input => x0 + PORT_LABEL_X,
+                    PortDirection::Output => {
+                        x0 + node.w - PORT_LABEL_X - p.measure(font, &port.label)
+                    }
                 };
                 p.text(font, (tx, cy - 7.0), &port.label, self.label);
                 let hot = self
@@ -2798,17 +2815,30 @@ fn render_fx_node(
                     p.text(title_font, (x0 + 24.0, 8.0), title, title_color);
                     p.rect(Rect::new(x0 + 1.0, HEADER_H, w - 2.0, 1.0), sep);
                     let detail_font = Font::ui(10.0);
-                    let room = if node.has_real_ports(PortDirection::Input)
-                        || node.has_real_ports(PortDirection::Output)
-                    {
-                        w - 64.0
-                    } else {
-                        w - 20.0
+                    // The detail sits centred on the first port row, so it keeps clear of the
+                    // widest port label on either side (bundled labels like "2 ch" run long).
+                    let label_font = Font::mono(10.0);
+                    let edge = |dir: PortDirection| {
+                        node.ports(dir)
+                            .iter()
+                            .filter(|port| !port.chain)
+                            .map(|port| PORT_LABEL_X + p.measure(label_font, &port.label) + 6.0)
+                            .fold(10.0, f32::max)
                     };
-                    let detail = fit_text(&fx.detail, room, |t| p.measure(detail_font, t));
-                    let dw = p.measure(detail_font, &detail);
-                    let dy = HEADER_H + BODY_PAD + ROW_H / 2.0 - 7.0;
-                    p.text(detail_font, (x0 + (w - dw) / 2.0, dy), &detail, muted);
+                    let (left, right) = (edge(PortDirection::Input), edge(PortDirection::Output));
+                    let room = w - left - right;
+                    if room >= 24.0 {
+                        let detail = fit_text(&fx.detail, room, |t| p.measure(detail_font, t));
+                        let dw = p.measure(detail_font, &detail);
+                        let dy = HEADER_H + BODY_PAD + ROW_H / 2.0 - 7.0;
+                        // Centred in the space the port labels leave free.
+                        p.text(
+                            detail_font,
+                            (x0 + left + (room - dw) / 2.0, dy),
+                            &detail,
+                            muted,
+                        );
+                    }
                     ports.paint(p, node, x0);
                 });
             // A folded card is too narrow for its chain, so hovering names every effect.

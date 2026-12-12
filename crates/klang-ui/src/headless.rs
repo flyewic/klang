@@ -93,6 +93,7 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         s.view = ActiveView::Patchbay;
         s.toggle_chain_folded("mic");
         s.toggle_chain_folded("comms");
+        s.patchbay.grouping = PortGrouping::Bundled;
     }),
     ("patchbay-fx-floating", |s| {
         *s = UiState::demo_console();
