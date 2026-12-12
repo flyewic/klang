@@ -11,7 +11,7 @@
 
 ## Visual Stack & Design Language
 
-- **Framework:** Native CPU-rendered [CPUI](https://github.com/DEEIX-AI/cpui) (zero GPU requirement, fast startup, headless `cpui::Offscreen` visual testing).
+- **Framework:** Native CPU-rendered [CPUI](https://github.com/DEEIX-AI/cpui) (zero GPU requirement, fast startup, headless `cpui-test` GUI tests).
 - **Themes:** Klang Dark (default), Slate Dark, Slate Light, plus any user or system TOML themes (see [Themes](#themes)): quiet chrome, 1 px hairlines, color reserved for signal (meters, EQ curves, gain-reduction bars, strip accents).
 - **Shell:** 40 px top bar (wordmark, profile switcher, density segmented control, sample-rate status, undo/redo, client-side window controls), 48 px icon rail (Mixer `Ctrl+1`, Patchbay `Ctrl+2`, MIDI `Ctrl+3`, Plugins `Ctrl+4`, Settings `Ctrl+,`), dismissable toast bar, a dismissable restart banner when the running engine is behind the installed binary (with a **Restart engine** button, or a notice to restart Klang when the window itself is older than the engine), and a 24 px mono status bar (daemon version, rate, quantum, latency, revision).
 - **Views:**

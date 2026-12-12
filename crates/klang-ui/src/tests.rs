@@ -1,31 +1,26 @@
 use cpui::{Context, Offscreen};
+use cpui_test::{Harness, Role, Setup};
 
 use super::*;
 
+/// Runs `state` in a headless window of `width` × `height` in the default dark theme.
+fn harness(state: UiState, width: u32, height: u32) -> Harness<KlangApp> {
+    Harness::with(
+        Setup::new().size(width, height).theme(dark_theme()),
+        KlangApp::new(state),
+    )
+}
+
 #[test]
 fn renders_mixer_scene_headlessly_with_zero_idle_repaint() {
-    let mut app = KlangApp::new(UiState::demo_console());
-    let mut target = Offscreen::new(1280.0, 820.0, 1.0).unwrap();
-    let mut ctx = Context::new(dark_theme());
-
-    ctx.frame(&mut target, &mut app);
-    ctx.frame(&mut target, &mut app);
-    let idle = ctx.frame(&mut target, &mut app);
+    let mut h = harness(UiState::demo_console(), 1280, 820);
+    h.frame();
+    let idle = h.frame();
 
     assert!(!idle.repaint && idle.damaged < 1.0);
-    let tree = dump_tree(&ctx);
-    assert!(
-        tree.iter()
-            .any(|n| n.label.as_deref() == Some("Desktop gain"))
-    );
-    assert!(
-        tree.iter()
-            .any(|n| n.label.as_deref() == Some("Headphones gain"))
-    );
-    assert!(
-        tree.iter()
-            .any(|n| n.label.as_deref() == Some("Route Desktop to Headphones"))
-    );
+    h.get(Role::Slider, "Desktop gain");
+    h.get(Role::Slider, "Headphones gain");
+    h.get(Role::Button, "Route Desktop to Headphones");
 }
 
 #[test]
@@ -86,26 +81,22 @@ fn settings_offers_backup_profile_import_and_easyeffects_migration() {
     let mut state = UiState::demo_console();
     state.view = ActiveView::Settings;
     state.demo_easyeffects();
-    let mut app = KlangApp::new(state);
-    let mut target = Offscreen::new(1280.0, 2400.0, 1.0).unwrap();
-    let mut ctx = Context::new(dark_theme());
-    ctx.frame(&mut target, &mut app);
-    ctx.frame(&mut target, &mut app);
-
-    let tree = dump_tree(&ctx);
-    let has = |label: &str| tree.iter().any(|n| n.label.as_deref() == Some(label));
-    for label in [
-        "Export…",
-        "Import…",
-        "Export streaming",
-        "Import mode",
-        "Apply Bass Boost to",
-        "Migration profile name",
-        "Save effect presets",
-        "Migrate",
-    ] {
-        assert!(has(label), "missing {label:?}");
-    }
+    let h = harness(state, 1280, 2400);
+    let named = |role: Role, name: &str| {
+        h.all(role)
+            .iter()
+            .filter(|e| e.name() == Some(name))
+            .count()
+    };
+    h.get(Role::Button, "Export…");
+    // Settings import and profile import each have one.
+    assert_eq!(named(Role::Button, "Import…"), 2);
+    h.get(Role::Button, "Export streaming");
+    h.get(Role::RadioGroup, "Import mode");
+    h.get(Role::Button, "Apply Bass Boost to");
+    h.get(Role::TextInput, "Migration profile name");
+    h.get(Role::Switch, "Save effect presets");
+    h.get(Role::Button, "Migrate");
 }
 
 #[test]
@@ -113,25 +104,24 @@ fn patchbay_effects_show_effect_nodes_eq_canvas_and_controls() {
     let mut state = UiState::demo_console();
     state.select_virtual_for_dsp("desktop");
     state.view = ActiveView::Patchbay;
-    let mut app = KlangApp::new(state);
-    let mut target = Offscreen::new(1280.0, 820.0, 1.0).unwrap();
-    let mut ctx = Context::new(dark_theme());
-    ctx.frame(&mut target, &mut app);
-    ctx.frame(&mut target, &mut app);
-
-    let tree = dump_tree(&ctx);
-    assert!(
-        tree.iter()
-            .any(|n| n.label.as_deref() == Some("Parametric EQ response"))
-    );
-    assert!(
-        tree.iter()
-            .any(|n| n.label.as_deref() == Some("Close effects"))
-    );
+    let h = harness(state, 1280, 820);
+    h.get(Role::Image, "Parametric EQ response");
+    h.get(Role::Button, "Close effects");
     // The chain is drawn as effect nodes in the graph.
     assert!(
-        tree.iter()
-            .any(|n| n.label.as_deref() == Some("Param EQ effect"))
+        h.all(Role::Button)
+            .iter()
+            .any(|e| e.name() == Some("Param EQ effect"))
+    );
+}
+
+/// Asserts the patchbay is panned to `want`.
+#[track_caller]
+fn assert_pan(h: &Harness<KlangApp>, want: (f32, f32)) {
+    let pan = h.app.state.patchbay.pan;
+    assert!(
+        (pan.0 - want.0).abs() < 1e-3 && (pan.1 - want.1).abs() < 1e-3,
+        "expected {want:?}, got {pan:?}"
     );
 }
 
@@ -139,91 +129,40 @@ fn patchbay_effects_show_effect_nodes_eq_canvas_and_controls() {
 fn patchbay_pans_by_background_drag_middle_drag_and_wheel_in_narrow_window() {
     let mut state = UiState::demo_console();
     state.view = ActiveView::Patchbay;
-    let mut app = KlangApp::new(state);
     // Narrow window where the right column of the patchbay is cut off without panning.
-    let mut target = Offscreen::new(640.0, 520.0, 1.0).unwrap();
-    let mut ctx = Context::new(dark_theme());
-    ctx.frame(&mut target, &mut app);
-    ctx.frame(&mut target, &mut app);
-    assert_eq!(app.state.patchbay.pan, (0.0, 0.0));
+    let mut h = harness(state, 640, 520);
+    assert_eq!(h.app.state.patchbay.pan, (0.0, 0.0));
 
     // Empty background drag near bottom-left of the canvas pans the map 1:1.
     let start = (320.0, 440.0);
-    ctx.input.pointer = Some(start);
-    ctx.input.pressed = true;
-    ctx.input.down = true;
-    ctx.frame(&mut target, &mut app);
-
-    ctx.input.pointer = Some((start.0 - 120.0, start.1 - 60.0));
-    ctx.input.down = true;
-    ctx.frame(&mut target, &mut app);
-
-    ctx.input.pointer = Some((start.0 - 120.0, start.1 - 60.0));
-    ctx.input.released = true;
-    ctx.frame(&mut target, &mut app);
-    assert!(
-        (app.state.patchbay.pan.0 - (-120.0)).abs() < 1e-3
-            && (app.state.patchbay.pan.1 - (-60.0)).abs() < 1e-3,
-        "expected (-120, -60), got {:?}",
-        app.state.patchbay.pan
-    );
+    h.drag_at(start, (start.0 - 120.0, start.1 - 60.0));
+    assert_pan(&h, (-120.0, -60.0));
 
     // Middle-button drag pans even when starting over a node card, without moving nodes.
-    let positions_before = app.state.patchbay.positions.clone();
-    let mid_start = (200.0, 180.0);
-    ctx.input.pointer = Some(mid_start);
-    ctx.input.middle_pressed = true;
-    ctx.input.middle_down = true;
-    ctx.frame(&mut target, &mut app);
-
-    ctx.input.pointer = Some((mid_start.0 - 80.0, mid_start.1 + 30.0));
-    ctx.input.middle_down = true;
-    ctx.frame(&mut target, &mut app);
-
-    ctx.input.pointer = Some((mid_start.0 - 80.0, mid_start.1 + 30.0));
-    ctx.input.middle_released = true;
-    ctx.frame(&mut target, &mut app);
-    assert!(
-        (app.state.patchbay.pan.0 - (-200.0)).abs() < 1e-3
-            && (app.state.patchbay.pan.1 - (-30.0)).abs() < 1e-3,
-        "expected (-200, -30), got {:?}",
-        app.state.patchbay.pan
-    );
-    assert_eq!(app.state.patchbay.positions, positions_before);
+    let positions_before = h.app.state.patchbay.positions.clone();
+    let (mid_start, mid_end) = ((200.0, 180.0), (120.0, 210.0));
+    h.ctx.input.pointer = Some(mid_start);
+    (h.ctx.input.middle_pressed, h.ctx.input.middle_down) = (true, true);
+    h.frame();
+    h.ctx.input.pointer = Some(mid_end);
+    h.ctx.input.middle_down = true;
+    h.frame();
+    h.ctx.input.middle_released = true;
+    h.frame();
+    assert_pan(&h, (-200.0, -30.0));
+    assert_eq!(h.app.state.patchbay.positions, positions_before);
 
     // Shift + vertical wheel pans horizontally; plain vertical wheel pans vertically.
-    ctx.input.pointer = Some((300.0, 300.0));
-    ctx.input.shift = true;
-    ctx.input.scroll = 40.0;
-    ctx.frame(&mut target, &mut app);
-    assert!(
-        (app.state.patchbay.pan.0 - (-240.0)).abs() < 1e-3
-            && (app.state.patchbay.pan.1 - (-30.0)).abs() < 1e-3,
-        "expected (-240, -30), got {:?}",
-        app.state.patchbay.pan
-    );
-
-    ctx.input.pointer = Some((300.0, 300.0));
-    ctx.input.shift = false;
-    ctx.input.scroll = 25.0;
-    ctx.frame(&mut target, &mut app);
-    assert!(
-        (app.state.patchbay.pan.0 - (-240.0)).abs() < 1e-3
-            && (app.state.patchbay.pan.1 - (-55.0)).abs() < 1e-3,
-        "expected (-240, -55), got {:?}",
-        app.state.patchbay.pan
-    );
+    h.hold_shift(true);
+    h.scroll_at((300.0, 300.0), 0.0, 40.0);
+    h.hold_shift(false);
+    assert_pan(&h, (-240.0, -30.0));
+    h.scroll_at((300.0, 300.0), 0.0, 25.0);
+    assert_pan(&h, (-240.0, -55.0));
 
     // Wheel outside the canvas viewport (in the top bar) does not pan the patchbay.
-    ctx.input.pointer = Some((200.0, 12.0));
-    ctx.input.scroll = 50.0;
-    ctx.frame(&mut target, &mut app);
-    assert!(
-        (app.state.patchbay.pan.0 - (-240.0)).abs() < 1e-3
-            && (app.state.patchbay.pan.1 - (-55.0)).abs() < 1e-3,
-        "expected pan unchanged outside viewport, got {:?}",
-        app.state.patchbay.pan
-    );
+    h.scroll_at((200.0, 12.0), 0.0, 50.0);
+    assert_pan(&h, (-240.0, -55.0));
 }
 
 #[cfg(target_os = "linux")]

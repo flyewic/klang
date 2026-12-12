@@ -17,6 +17,7 @@ thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+cpui-test.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

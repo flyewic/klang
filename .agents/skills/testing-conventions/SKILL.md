@@ -1,6 +1,6 @@
 ---
 name: testing-conventions
-description: How to write and fix tests in the Klang workspace so they are deterministic, headless, and stable under full-suite load. Use when adding tests, touching code with tests, debugging a flaky or timing-dependent test, writing cpui::Offscreen visual tests, or testing sockets, subprocesses, files, or the engine.
+description: How to write and fix tests in the Klang workspace so they are deterministic, headless, and stable under full-suite load. Use when adding tests, touching code with tests, debugging a flaky or timing-dependent test, writing cpui-test GUI tests, or testing sockets, subprocesses, files, or the engine.
 ---
 
 # Klang Testing Conventions
@@ -19,7 +19,7 @@ integration tests, and protocol/DSP roundtrip tests. This skill is the how-to.
 | Pure logic, parsing, DSP math, framing | `#[cfg(test)] mod tests` in the same file | plain `#[test]` |
 | Engine, routing, undo/redo, device bindings | `crates/klang-engine/src/tests/*.rs` | `KlangEngine` + `MockPipeWire::seeded_desktop()`; drive audio with `pump_mock_audio` |
 | `klangd` RPCs and sockets | `apps/klangd/src/server/tests.rs`, `telemetry_server.rs` | real Unix sockets in a `tempfile::tempdir()`, `#[tokio::test]` |
-| GUI views | `crates/klang-ui` | `cpui::Offscreen` + `Context::frame`; assert pixels or the AccessKit tree (`dump_tree`) |
+| GUI views | `crates/klang-ui` | `cpui_test::Harness` (the `harness` helper in `src/tests.rs`); find widgets by role and name, click/drag/scroll/type as a user. Raw `cpui::Offscreen` + `Context::frame` only for what the harness lacks (transparent targets, injected-theme pixel counts) |
 | GUI local I/O (themes, `gui.toml`) | `apps/klang-gui/src/local.rs` | `tempfile` config dir |
 | Cross-process plugin isolation | `crates/klang-plugin-host/src/isolated/tests.rs` | re-exec the test binary as the worker (`current_exe()` + `--exact <helper>`) |
 
@@ -96,10 +96,18 @@ nextest runs each test in its own process, which removes most cross-test fd shar
 write tests that pass under plain `cargo test`: `xtask check` falls back to it when nextest is
 missing.
 
-## Visual (Offscreen) tests
+## GUI tests
 
-- Render twice before asserting (`ctx.frame(..)` ×2) so layout settles. For animated views, loop
-  until `out.repaint` is false, with a deadline (`render_app` in `headless.rs`).
+- Use `cpui_test::Harness`. It draws the first frame on creation, turns transitions off, and runs
+  on its own clock: `advance(duration)` for tooltips, toasts and spinners, `settle()` for
+  transitions. Never sleep in a GUI test.
+- Find widgets with `get(role, name)`. It fails when there's none or more than one, which keeps a
+  test from acting on the wrong widget. When a name repeats on purpose, filter `all(role)`.
+- Drive input with `click`, `drag_at`, `scroll_at`, `hold_shift`, `key`, `type_text`. For input
+  the harness has no method for (middle-button drags), set `h.ctx.input` and call `h.frame()`.
+- Without the harness (transparent targets, raw pixel counts), render twice before asserting
+  (`ctx.frame(..)` ×2). For animated views, step `ctx.input.time` on a fixed clock until
+  `out.repaint` is false (`render_app` in `headless.rs`).
 - Assert on **specific colours you injected**, not whole-image hashes. Example: install a
   theme with `background = "#203040"` and count exact ARGB pixels. Also assert that the stock
   render does *not* contain them, so the test can't pass by accident.

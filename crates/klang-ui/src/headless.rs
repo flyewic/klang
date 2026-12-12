@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use cpui::{Context, Offscreen, Theme};
 use serde::Serialize;
@@ -14,8 +15,10 @@ use crate::{Result, UiError};
 
 const MIN_SURFACE_DIM: f32 = 64.0;
 const MAX_SURFACE_DIM: f32 = 8192.0;
-/// Longest time spent letting animations settle before a snapshot.
-const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+/// Longest clock time spent letting animations settle before a snapshot.
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Clock step between settle frames, one 60 Hz refresh.
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Registered deterministic scene function.
 pub type SceneFn = fn(&mut UiState);
@@ -325,12 +328,16 @@ fn render_app(
     let mut target =
         Offscreen::new(width, height, 2.0).map_err(|err| UiError::Cpui(err.to_string()))?;
     let mut ctx = Context::new(*theme);
+    // Frames run on a clock of our own, so snapshots match from run to run on any machine.
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    ctx.input.time = Some(start);
     ctx.frame(&mut target, app);
     let mut out = ctx.frame(&mut target, app);
     // Let short entrance animations (dialogs, popovers) settle so snapshots show them whole.
-    let deadline = std::time::Instant::now() + SETTLE_TIMEOUT;
-    while out.repaint && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(16));
+    while out.repaint && elapsed < SETTLE_TIMEOUT {
+        elapsed += FRAME_INTERVAL;
+        ctx.input.time = Some(start + elapsed);
         out = ctx.frame(&mut target, app);
     }
 
