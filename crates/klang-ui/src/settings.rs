@@ -1,10 +1,10 @@
 //! Settings view: appearance, profiles, backup and EasyEffects migration, auto-routing rules,
-//! undo history, and daemon info, as a centred column of quiet setting cards.
+//! undo history, and engine info, as a centred column of quiet setting cards.
 
 use cpui::{FileDialog, IconName, Theme, Ui};
-use klang_protocol::RuleMatchField;
+use klang_protocol::{InstallSource, RuleMatchField};
 
-use crate::state::{LocalRequest, StripDensity, UiCommand, UiState};
+use crate::state::{Fetch, LocalRequest, StripDensity, UiCommand, UiState};
 use crate::theme::ThemeSource;
 use crate::widgets::caption;
 
@@ -31,7 +31,7 @@ pub(crate) fn view_settings(state: &mut UiState, ui: &mut Ui<'_>) {
                     crate::settings_transfer::render_easyeffects(state, &theme, ui);
                     render_rules(state, &theme, &mut commands, ui);
                     render_history(state, &theme, &mut commands, ui);
-                    render_about(state, &theme, ui);
+                    render_engine(state, &theme, &mut commands, ui);
                 });
             });
     });
@@ -369,22 +369,150 @@ fn render_history(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>,
     });
 }
 
-fn render_about(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
-    card(theme, ui, "DAEMON", |ui| {
-        let status = if state.connected {
+/// Engine card: connection status, build details, restart, and where updates come from.
+fn render_engine(
+    state: &mut UiState,
+    theme: &Theme,
+    commands: &mut Vec<UiCommand>,
+    ui: &mut Ui<'_>,
+) {
+    let engine = &state.engine;
+    let info = engine.info.ready();
+    let restarting = engine.restarting();
+    let notice = engine.notice();
+    let can_restart = state.connected && engine.can_restart() && !restarting;
+    let mut open_releases = false;
+    card(theme, ui, "ENGINE", |ui| {
+        let status = if restarting {
+            "Restarting engine..."
+        } else if state.connected {
             "Connected"
         } else {
             "Offline, reconnecting"
         };
+        let version = info.map_or(state.daemon_version.as_str(), |i| i.version.as_str());
         setting_row(
             theme,
             ui,
-            &format!("klangd {}", state.daemon_version),
+            &format!("klangd {version}"),
             &format!(
                 "{status} · {} Hz · {} frames · revision {}",
                 state.sample_rate_hz, state.quantum, state.revision.0
             ),
             |_| {},
         );
+        if let Some(notice) = notice.as_ref().filter(|_| !restarting) {
+            ui.column().w_fill().px(16).pb(12).children(|ui| {
+                notice_box(theme, ui, &notice.message());
+            });
+        }
+        ui.separator();
+        render_engine_details(engine, info, version, theme, ui);
+        ui.separator();
+        let restart_hint = if restarting {
+            "Restarting engine..."
+        } else if let Fetch::Failed(err) = &engine.info {
+            err.as_str()
+        } else {
+            "Audio drops for a moment. Channels, routing, and levels come back as they were."
+        };
+        setting_row(theme, ui, "Restart engine", restart_hint, |ui| {
+            if ui
+                .button("Restart engine")
+                .icon(IconName::Refresh)
+                .small()
+                .outline()
+                .disabled(!can_restart)
+                .clicked()
+            {
+                commands.push(UiCommand::RestartEngine);
+            }
+        });
+        ui.separator();
+        let source = info.map(|i| i.install_source);
+        let guidance = source.map_or(
+            "Waiting for klangd to report how it was installed.",
+            crate::engine::update_guidance,
+        );
+        setting_row(theme, ui, "Updates", guidance, |ui| {
+            if source == Some(InstallSource::Manual)
+                && ui
+                    .button("Open releases page")
+                    .icon(IconName::ExternalLink)
+                    .small()
+                    .ghost()
+                    .clicked()
+            {
+                open_releases = true;
+            }
+        });
     });
+    if open_releases {
+        state.local_requests.push(LocalRequest::OpenReleasesPage);
+    }
+}
+
+/// Label and value lines for the engine's build details.
+fn render_engine_details(
+    engine: &crate::engine::EngineState,
+    info: Option<&klang_protocol::DaemonInfo>,
+    version: &str,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) {
+    let not_reported = "Not reported";
+    let rows = [
+        ("Engine version", version.to_owned()),
+        ("GUI version", engine.gui_version.clone()),
+        (
+            "Installed from",
+            info.map_or(not_reported, |i| {
+                crate::engine::install_source_label(i.install_source)
+            })
+            .to_owned(),
+        ),
+        (
+            "Supervisor",
+            info.map_or(not_reported, |i| {
+                crate::engine::supervisor_label(i.supervisor)
+            })
+            .to_owned(),
+        ),
+        (
+            "Uptime",
+            info.map_or_else(
+                || not_reported.to_owned(),
+                |i| crate::engine::format_uptime(i.uptime_secs),
+            ),
+        ),
+    ];
+    ui.column().w_fill().px(16).py(12).gap(6).children(|ui| {
+        for (label, value) in rows {
+            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                ui.text(label)
+                    .text_size(11)
+                    .w(120)
+                    .text_color(theme.muted_foreground);
+                ui.text(value)
+                    .text_size(11)
+                    .tabular_nums(true)
+                    .text_color(theme.foreground);
+            });
+        }
+    });
+}
+
+/// Warning-tinted line with an alert icon, used for the pending-restart notice.
+pub(crate) fn notice_box(theme: &Theme, ui: &mut Ui<'_>, text: &str) {
+    ui.row()
+        .w_fill()
+        .gap(6)
+        .px(8)
+        .py(6)
+        .rounded(6)
+        .bg(theme.warning.alpha(0.10))
+        .children(|ui| {
+            ui.icon(IconName::Alert).size(12).text_color(theme.warning);
+            ui.text(text).text_size(11).text_color(theme.foreground);
+        });
 }

@@ -70,7 +70,10 @@ pub use services::{
     PublishServiceEventParams, RESERVED_SERVICE_NAMESPACES, RegisterServiceParams,
     RegisteredServiceResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
 };
-pub use system::{AudioStatus, DaemonSnapshot, HelloParams, HelloResult, SetClockParams};
+pub use system::{
+    AudioStatus, DaemonInfo, DaemonSnapshot, HelloParams, HelloResult, InstallSource, RestartMode,
+    RestartResult, SetClockParams, Supervisor, UpdateState, parse_version,
+};
 pub use virtual_node::{
     CreateVirtualParams, DeleteVirtualParams, UpdateVirtualParams, VirtualNodeInfo,
 };
@@ -87,6 +90,10 @@ pub mod method {
     pub const SYSTEM_SNAPSHOT: &str = "system.snapshot";
     /// `system.set_clock`
     pub const SYSTEM_SET_CLOCK: &str = "system.set_clock";
+    /// `system.info`
+    pub const SYSTEM_INFO: &str = "system.info";
+    /// `system.restart`
+    pub const SYSTEM_RESTART: &str = "system.restart";
 
     /// `graph.list_nodes`
     pub const GRAPH_LIST_NODES: &str = "graph.list_nodes";

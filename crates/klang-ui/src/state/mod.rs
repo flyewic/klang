@@ -11,6 +11,7 @@ use klang_protocol::{
     RoutingRule, TelemetryFrame, VirtualNodeInfo, VirtualNodeKind,
 };
 
+use crate::engine::EngineState;
 use crate::theme::{DEFAULT_THEME_ID, KlangTheme, ThemeCatalog};
 use crate::transfer::{TransferCommand, TransferState};
 
@@ -298,6 +299,8 @@ pub enum UiCommand {
     Transfer(TransferCommand),
     /// Force a full state refresh from `klangd`.
     Refresh,
+    /// Restart `klangd` in place (`system.restart`); live state survives.
+    RestartEngine,
 }
 
 /// Identifies one native plugin: its format plus its CLAP ID or LV2 URI.
@@ -485,6 +488,8 @@ pub enum LocalRequest {
     SaveGuiState,
     /// Reread theme files and call [`UiState::install_themes`].
     ReloadThemes,
+    /// Open Klang's releases page ([`crate::RELEASES_URL`]) in the default browser.
+    OpenReleasesPage,
 }
 
 /// Complete client-side UI state rendered by [`crate::KlangApp`].
@@ -571,6 +576,8 @@ pub struct UiState {
     pub transfer: TransferState,
     /// MIDI view browsing state: tab, selected surface and control, walk-the-board.
     pub midi_ui: MidiUi,
+    /// Engine build info, pending-restart notice, and restart progress.
+    pub engine: EngineState,
     next_virtual_seq: u32,
 }
 
@@ -707,6 +714,7 @@ impl Default for UiState {
             midi_renaming: None,
             transfer: TransferState::default(),
             midi_ui: MidiUi::default(),
+            engine: EngineState::default(),
             next_virtual_seq: 1,
         }
     }
@@ -948,6 +956,7 @@ impl UiState {
             | UiCommand::Redo
             | UiCommand::InspectFft(_)
             | UiCommand::Refresh => {}
+            UiCommand::RestartEngine => self.begin_engine_restart(),
             UiCommand::SetAutoSave(on) => {
                 if let Some(settings) = &mut self.settings {
                     settings.auto_save = *on;

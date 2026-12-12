@@ -5,8 +5,8 @@ use std::borrow::Cow;
 
 use anyhow::Result;
 use klang_protocol::{
-    AppStreamInfo, AudioStatus, EventNotification, HistoryEntry, NodeInfo, ProfileSummary,
-    RoutingRule, VirtualNodeInfo,
+    AppStreamInfo, AudioStatus, EventNotification, HistoryEntry, InstallSource, NodeInfo,
+    ProfileSummary, RestartMode, RestartResult, RoutingRule, Supervisor, VirtualNodeInfo,
 };
 use serde::Serialize;
 
@@ -53,6 +53,77 @@ pub(crate) fn print_status(status: &AudioStatus) {
         status.dsp_cpu_percent,
         status.revision
     );
+}
+
+pub(crate) fn print_engine_report(report: &crate::commands::EngineReport) {
+    let daemon = &report.daemon;
+    let source = match daemon.install_source {
+        InstallSource::Nix => "Nix",
+        InstallSource::Flatpak => "Flatpak",
+        InstallSource::SystemPackage => "system package",
+        InstallSource::Manual => "manual install",
+        InstallSource::Development => "development build",
+        InstallSource::Unknown => "unknown",
+    };
+    let supervisor = match daemon.supervisor {
+        Supervisor::Systemd => "systemd",
+        Supervisor::None => "none",
+    };
+    println!(
+        "engine: {} (pid {}, up {}s) | cli: {} | installed from: {source} | supervisor: {supervisor}",
+        sanitize_terminal(&daemon.version),
+        daemon.pid,
+        daemon.uptime_secs,
+        report.cli_version,
+    );
+    if let Some(exe) = &daemon.executable {
+        println!("binary: {}", sanitize_terminal(exe));
+    }
+    if report.restart_pending {
+        println!("A newer engine is installed. Run `klang engine restart` to switch to it.");
+    } else if report.cli_outdated {
+        println!("This klang CLI is older than the engine; your PATH may point at an old copy.");
+    }
+    println!("updates: {}", update_hint(daemon.install_source));
+}
+
+const fn update_hint(source: InstallSource) -> &'static str {
+    match source {
+        InstallSource::Nix => {
+            "through your Nix configuration (update the flake input, then rebuild)"
+        }
+        InstallSource::Flatpak => "through Flatpak (`flatpak update`)",
+        InstallSource::SystemPackage => "through your package manager (pacman, an AUR helper, ...)",
+        InstallSource::Manual => {
+            "download a release from https://github.com/flyewic/klang/releases"
+        }
+        InstallSource::Development => "rebuild from source",
+        InstallSource::Unknown => "however you installed Klang",
+    }
+}
+
+pub(crate) fn print_restart_requested(result: RestartResult) {
+    let how = match result.mode {
+        RestartMode::Systemd => "systemd will start it again",
+        RestartMode::Exec => "it will re-execute in place",
+    };
+    println!("Restarting klangd ({how}).");
+}
+
+pub(crate) fn print_restart_report(report: &crate::commands::RestartReport) {
+    let now = sanitize_terminal(&report.daemon.version);
+    let before = sanitize_terminal(&report.previous_version);
+    if now == before {
+        println!("klangd {now} is back (pid {}).", report.daemon.pid);
+    } else {
+        println!(
+            "klangd updated {before} -> {now} (pid {}).",
+            report.daemon.pid
+        );
+    }
+    if !report.daemon.resumed {
+        println!("Live state was not restored; the saved profile was loaded instead.");
+    }
 }
 
 pub(crate) fn print_nodes(nodes: &[NodeInfo]) {

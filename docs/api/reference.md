@@ -8,7 +8,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 
 ## Namespaces
 
-- [`system.*`](#system) (5 methods)
+- [`system.*`](#system) (7 methods)
 - [`graph.*`](#graph) (7 methods)
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (8 methods)
@@ -80,6 +80,22 @@ Override or reset PipeWire clock sample rate and/or quantum via settings metadat
 | `sample_rate` | `uint32` (`>= 0`) \| `null` | no | Desired forced sample rate in Hz (`8_000..=384_000`), or `0` to reset to auto. |
 
 **Result:** [`AudioStatus`](#type-audiostatus)
+
+### `system.info`
+
+Return the running daemon version, install source, supervisor, and whether its binary was replaced on disk.
+
+**Parameters:** None
+
+**Result:** [`DaemonInfo`](#type-daemoninfo)
+
+### `system.restart`
+
+Hand live state to the next process, then restart klangd (systemd exit 75 or in-place exec).
+
+**Parameters:** None
+
+**Result:** [`RestartResult`](#type-restartresult)
 
 ---
 
@@ -1522,6 +1538,22 @@ Client attribution tag recorded in `klangd` undo history and push events.
 - `"script"`: Third-party script or integration.
 - `"internal"`: Internal daemon reconciliation or auto-routing.
 
+### `DaemonInfo` <a id="type-daemoninfo"></a>
+
+Running daemon build and lifecycle details returned by `system.info`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `binary_replaced` | `boolean` | yes | `true` when the executable on disk was replaced or removed since this process started (a package upgrade landed), so a restart would pick up a different build. |
+| `executable` | `string` \| `null` | no | Absolute path of the running executable, if readable. |
+| `install_source` | [`InstallSource`](#type-installsource) | yes | How the running binary was installed. |
+| `pid` | `uint32` (`>= 0`) | yes | Daemon process ID. |
+| `protocol` | `string` | yes | Protocol version this daemon speaks. |
+| `resumed` | `boolean` | yes | `true` when this process restored live state handed over by a previous `system.restart`. |
+| `supervisor` | [`Supervisor`](#type-supervisor) | yes | Supervisor that restarts the daemon after `system.restart`. |
+| `uptime_secs` | `uint64` (`>= 0`) | yes | Seconds since the daemon process started. |
+| `version` | `string` | yes | Running `klangd` crate version. |
+
 ### `DaemonSnapshot` <a id="type-daemonsnapshot"></a>
 
 Full point-in-time daemon state returned by `system.snapshot`.
@@ -1936,6 +1968,22 @@ Result returned by `config.easyeffects.import_preset`.
 | `skipped_plugins` | array&lt;[`SkippedEasyEffectsPluginInfo`](#type-skippedeasyeffectsplugininfo)&gt; | no | Unsupported EasyEffects plugins skipped during conversion. |
 | `slots` | array&lt;[`DspSlot`](#type-dspslot)&gt; | yes | Converted Klang DSP slots (applied to `target` if one was provided). |
 | `warnings` | array&lt;`string`&gt; | no | Non-fatal conversion notes. |
+
+### `InstallSource` <a id="type-installsource"></a>
+
+How the running `klangd` binary was installed, guessed from its executable path.
+
+Clients use this to explain where updates come from instead of offering an in-app updater
+for installs a package manager owns.
+
+**Variants:**
+
+- `"nix"`: Nix store path (`/nix/store/...`), updated through the user's Nix configuration.
+- `"flatpak"`: Flatpak sandbox (`/app/...` or `FLATPAK_ID` set), updated by Flatpak.
+- `"system_package"`: Distribution package under `/usr` (pacman, AUR helpers, apt, ...).
+- `"manual"`: Unpacked release tarball or hand-copied binary (e.g. `~/.local/bin`).
+- `"development"`: Cargo build output (`target/debug` or `target/release`).
+- `"unknown"`: The executable path could not be read.
 
 ### `LinkId` <a id="type-linkid"></a>
 
@@ -2596,6 +2644,23 @@ Result returned by `services.register`.
 | `request_timeout_ms` | `uint32` (`>= 0`) | yes | Effective per-call proxy timeout in milliseconds. |
 | `ttl_secs` | `uint32` (`>= 0`) | yes | Effective lease TTL in seconds. |
 
+### `RestartMode` <a id="type-restartmode"></a>
+
+How `klangd` comes back after `system.restart`.
+
+**Variants:**
+
+- `"systemd"`: Exit with code `75`; systemd starts the unit again.
+- `"exec"`: Re-execute the on-disk binary in place with the same arguments.
+
+### `RestartResult` <a id="type-restartresult"></a>
+
+Result returned by `system.restart` before the daemon shuts down.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `mode` | [`RestartMode`](#type-restartmode) | yes | How the daemon will come back. |
+
 ### `Revision` <a id="type-revision"></a>
 
 Monotonically increasing authoritative state revision owned by `klangd`.
@@ -2726,6 +2791,16 @@ Signal direction of an application audio stream.
 
 - `"stream_out"`: Application playback stream (`Stream/Output/Audio`).
 - `"stream_in"`: Application capture stream (`Stream/Input/Audio`).
+
+### `Supervisor` <a id="type-supervisor"></a>
+
+Process supervisor that will bring `klangd` back after `system.restart`.
+
+**Variants:**
+
+- `"systemd"`: Running as a systemd unit (`INVOCATION_ID` set); restarts exit with code `75` and let
+systemd start the unit's current `ExecStart`.
+- `"none"`: Started by hand or by a non-systemd launcher; restarts re-execute the binary in place.
 
 ### `TestSignalKind` <a id="type-testsignalkind"></a>
 

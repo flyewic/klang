@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use klang_config::{ConfigError, ConfigStore, DevicesConfig, GlobalConfig};
+use klang_config::{ConfigError, ConfigStore, DevicesConfig, GlobalConfig, ResumeState};
 use klang_dsp::{ExternalPluginHost, PassthroughPluginHost, SidechainEnvelopeBus};
 use klang_protocol::{
     ClientSource, Decibels, DspSlot, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
@@ -178,16 +178,67 @@ impl KlangEngine {
         plugin_host: Arc<dyn ExternalPluginHost>,
     ) -> Self {
         let mut engine = Self::init_empty(backend, store, plugin_host);
-        let default_profile = engine.global.default_profile.clone();
-        if let Ok(profile) = engine.store.load_profile(&default_profile) {
-            drop(engine.apply_profile_config(
+        engine.load_default_profile();
+        engine.sync_all_virtual_dsp();
+        engine
+    }
+
+    /// Loads `global.default_profile` if it exists on disk (best effort, gains clamped).
+    fn load_default_profile(&mut self) {
+        let default_profile = self.global.default_profile.clone();
+        if let Ok(profile) = self.store.load_profile(&default_profile) {
+            drop(self.apply_profile_config(
                 Some(default_profile),
                 &profile,
                 GainCeilingPolicy::Clamp,
             ));
         }
+    }
+
+    /// Initializes a [`KlangEngine`] from live state handed over by a restarting daemon.
+    ///
+    /// Restores the topology and active profile name from `resume` (including edits that were
+    /// never saved) without marking anything dirty. If the hand-over can't be applied, falls back
+    /// to `global.default_profile` like [`Self::with_plugin_host`]. The returned flag is `true`
+    /// when the hand-over was restored.
+    pub fn with_resume_state_and_host(
+        backend: Box<dyn PipeWireBackend>,
+        store: ConfigStore,
+        resume: &ResumeState,
+        plugin_host: Arc<dyn ExternalPluginHost>,
+    ) -> (Self, bool) {
+        let mut engine = Self::init_empty(backend, store, plugin_host);
+        let restored = match engine.apply_profile_config(
+            resume.active_profile.clone(),
+            &resume.profile,
+            GainCeilingPolicy::Clamp,
+        ) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(error = %err.message, "could not restore handed-over state; loading the default profile");
+                engine.load_default_profile();
+                false
+            }
+        };
         engine.sync_all_virtual_dsp();
-        engine
+        (engine, restored)
+    }
+
+    /// Captures live state for a `system.restart` hand-over.
+    ///
+    /// While profile leases are active this exports the pre-lease state, since lease holders
+    /// reacquire their leases against the next daemon.
+    ///
+    /// # Errors
+    /// Returns [`RpcError`] if a DSP slot can't be converted to its config form.
+    pub fn export_resume_state(&self) -> Result<ResumeState, RpcError> {
+        let base = self.lease_base_state.as_ref().unwrap_or(&self.state);
+        let profile = reconcile::profile_config_from_state(base)?;
+        Ok(ResumeState::new(
+            env!("CARGO_PKG_VERSION"),
+            base.active_profile.clone(),
+            profile,
+        ))
     }
 
     /// Initializes a [`KlangEngine`] with an optional explicit startup profile override.

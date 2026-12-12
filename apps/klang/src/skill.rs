@@ -20,6 +20,7 @@ so every mutation is clearly attributed in `klangd`'s unified undo/redo history.
 ### Inspect State (Read-Only)
 ```sh
 klang --json status                  # PipeWire status, sample rate, quantum, active profile
+klang --json engine info             # Engine & CLI versions, install source, supervisor, pending restart
 klang --json nodes                   # All PipeWire nodes (filter with --kind or --managed)
 klang --json virtual list            # Klang-managed virtual sinks and sources
 klang --json route list              # Active application audio streams and current targets
@@ -137,6 +138,11 @@ klang --json midi deadband <ticks>   # Set ADC jitter idle deadband (0..=16)
 klang --json midi preset <name>      # Load a built-in controller preset (e.g. sz-minicontrol)
 klang --json midi remove <id>        # Remove a MIDI binding by ID
 klang --json midi cancel-learn       # Cancel any active MIDI Learn session
+```
+
+### Daemon Lifecycle
+```sh
+klang --json engine restart          # Restart klangd onto the installed binary, keeping live state (brief audio drop)
 ```
 
 ### Live Events

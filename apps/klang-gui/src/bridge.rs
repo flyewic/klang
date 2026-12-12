@@ -10,11 +10,11 @@ use cpui::Waker;
 use klang_client::{ClientConfig, ClientError, KlangClient, TelemetryClient};
 use klang_protocol::{
     AddEffectParams, AssignAppParams, AssignMidiControlsParams, ClientSource, CreateVirtualParams,
-    DaemonSnapshot, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams, DspPluginInfo,
-    DspPluginParamInfo, DspPluginParamsRequest, EventNotification, EventTopic, GlobalSettings,
-    HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
-    LinkParams, ListPortsParams, LoadMidiPresetParams, MidiBindingIdParams, MidiState,
-    MidiSurfaceFile, MidiSurfaceIdParams, NodeId, Pan, PortInfo, ProfileNameParams,
+    DaemonInfo, DaemonSnapshot, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
+    DspPluginInfo, DspPluginParamInfo, DspPluginParamsRequest, EventNotification, EventTopic,
+    GlobalSettings, HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams,
+    ImportProfileParams, LinkParams, ListPortsParams, LoadMidiPresetParams, MidiBindingIdParams,
+    MidiState, MidiSurfaceFile, MidiSurfaceIdParams, NodeId, Pan, PortInfo, ProfileNameParams,
     RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams, SetBypassParams, SetGainParams,
     SetMidiConfigParams, SetMidiPortParams, SetPanParams, SettingsImportParams,
     StartMidiCaptureParams, StartMidiLearnParams, TargetNodeParams, TelemetryFrame,
@@ -27,6 +27,8 @@ use tracing::{debug, warn};
 
 const TELEMETRY_FPS: u8 = 60;
 const RECONNECT_DELAY: Duration = Duration::from_millis(750);
+/// How often `system.info` is re-read, so a package upgrade under a running engine shows up.
+const INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Coalesced latest-only mailbox shared between the background Tokio thread and the UI thread.
 ///
@@ -75,6 +77,13 @@ enum MidiFetch {
     Skip,
 }
 
+/// A `system.info` answer.
+enum InfoAnswer {
+    Ready(DaemonInfo),
+    /// The daemon predates `system.info`.
+    Unsupported,
+}
+
 #[derive(Default)]
 struct BridgeMailbox {
     waker: Option<Waker>,
@@ -89,6 +98,12 @@ struct BridgeMailbox {
     plugin_params: Vec<(PluginKey, Result<Vec<DspPluginParamInfo>, String>)>,
     /// Finished file imports and exports, in completion order.
     transfers: Vec<TransferResult>,
+    /// Latest `system.info` answer.
+    latest_info: Option<InfoAnswer>,
+    /// `klangd` announced it is restarting (`status` event with `action: "restarting"`).
+    engine_restarting: bool,
+    /// `system.restart` was refused, with the error text.
+    restart_failed: Option<String>,
     /// Incremented on every disconnect so fast reconnects still reset the UI's plugin cache
     /// and stale detached tasks from the old connection are dropped.
     connection_gen: u64,
@@ -164,9 +179,15 @@ impl GuiBridge {
         if guard.waker.is_none() {
             guard.waker = Some(waker);
         }
+        // Before the connection check, so a restart announced just before the drop is seen as
+        // going down rather than still pending.
+        if std::mem::take(&mut guard.engine_restarting) {
+            state.begin_engine_restart();
+        }
         if guard.seen_connection_gen != guard.connection_gen {
             guard.seen_connection_gen = guard.connection_gen;
             state.reset_plugin_cache();
+            state.engine_connection_lost();
         }
         if let Some(bundle) = guard.latest_snapshot.take() {
             state.daemon_version = bundle.version;
@@ -182,6 +203,15 @@ impl GuiBridge {
             if let Side::Set(settings) = bundle.settings {
                 state.settings = settings;
             }
+        }
+        if let Some(answer) = guard.latest_info.take() {
+            state.apply_daemon_info(match answer {
+                InfoAnswer::Ready(info) => Some(info),
+                InfoAnswer::Unsupported => None,
+            });
+        }
+        if let Some(err) = guard.restart_failed.take() {
+            state.engine_restart_failed(&err);
         }
         if let Some(midi) = guard.latest_midi.take() {
             state.apply_midi(midi);
@@ -212,7 +242,12 @@ impl GuiBridge {
             state.connected = false;
             state.meters.clear();
             state.fft_bins.clear();
-            state.set_toast("Disconnected from klangd, reconnecting...");
+            state.engine_connection_lost();
+            state.set_toast(if state.engine.restarting() {
+                "Restarting engine..."
+            } else {
+                "Disconnected from klangd, reconnecting..."
+            });
         }
         if let Some(err) = guard.last_error.take() {
             state.set_toast(err);
@@ -290,8 +325,19 @@ async fn run_bridge(
             tokio::time::sleep(RECONNECT_DELAY).await;
             continue;
         }
+        if let Err(err) = fetch_and_push_info(&client, &mailbox).await {
+            warn!(error = %err, "initial system.info failed; reconnecting");
+            push_disconnected(&mailbox);
+            tokio::time::sleep(RECONNECT_DELAY).await;
+            continue;
+        }
 
         let mut events = client.events();
+        let mut info_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + INFO_REFRESH_INTERVAL,
+            INFO_REFRESH_INTERVAL,
+        );
+        info_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => {
@@ -304,6 +350,13 @@ async fn run_bridge(
                 }
                 ev = events.recv() => {
                     if !handle_event(&client, &daemon_version, ev, &mut events, &mailbox).await {
+                        break;
+                    }
+                }
+                _ = info_tick.tick() => {
+                    if let Err(err) = fetch_and_push_info(&client, &mailbox).await {
+                        warn!(error = %err, "system.info refresh failed; reconnecting");
+                        push_disconnected(&mailbox);
                         break;
                     }
                 }
@@ -363,6 +416,12 @@ async fn handle_event(
     let mut need = RefreshNeed::default();
 
     match ev {
+        Ok(first) if is_restarting_event(&first) => {
+            // The daemon is going down: skip the refresh and let the closed connection drive
+            // the reconnect.
+            push_engine_restarting(mailbox);
+            return true;
+        }
         Ok(first) => need.add(first.topic),
         Err(broadcast::error::RecvError::Lagged(_)) => need.everything(),
         Err(broadcast::error::RecvError::Closed) => {
@@ -373,7 +432,10 @@ async fn handle_event(
 
     loop {
         match events.try_recv() {
-            Ok(next) => need.add(next.topic),
+            Ok(next) => {
+                note_restarting(&next, mailbox);
+                need.add(next.topic);
+            }
             Err(broadcast::error::TryRecvError::Lagged(_)) => need.everything(),
             Err(broadcast::error::TryRecvError::Empty) => break,
             Err(broadcast::error::TryRecvError::Closed) => {
@@ -441,10 +503,7 @@ async fn handle_client_command(
         }
         warn!(error = %err, "GUI command failed");
         push_error(mailbox, err.to_string());
-    } else if force_refresh
-        && let Err(err) =
-            fetch_and_push_snapshot(client, daemon_version, mailbox, MidiFetch::Include).await
-    {
+    } else if force_refresh && let Err(err) = refresh_all(client, daemon_version, mailbox).await {
         warn!(error = %err, "snapshot refresh failed; reconnecting");
         push_disconnected(mailbox);
         return false;
@@ -611,6 +670,70 @@ async fn refresh_midi(
     }
 }
 
+/// Snapshot plus `system.info`, for an explicit refresh.
+async fn refresh_all(
+    client: &KlangClient,
+    daemon_version: &str,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> Result<(), ClientError> {
+    fetch_and_push_snapshot(client, daemon_version, mailbox, MidiFetch::Include).await?;
+    fetch_and_push_info(client, mailbox).await
+}
+
+/// Reads `system.info`. Daemons that predate it (`METHOD_NOT_FOUND`, or an answer that does not
+/// parse) count as "no engine info", which hides the restart banner; other RPC errors keep the
+/// last answer. Only transport errors fail.
+async fn fetch_and_push_info(
+    client: &KlangClient,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> Result<(), ClientError> {
+    let answer = match client.daemon_info().await {
+        Ok(info) => InfoAnswer::Ready(info),
+        Err(ClientError::Rpc(err))
+            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND =>
+        {
+            InfoAnswer::Unsupported
+        }
+        Err(ClientError::Json(err)) => {
+            debug!(error = %err, "system.info answer did not parse; treating as unsupported");
+            InfoAnswer::Unsupported
+        }
+        Err(ClientError::Rpc(err)) => {
+            warn!(code = err.code.0, error = %err.message, "system.info failed");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    push_info(mailbox, answer);
+    Ok(())
+}
+
+fn push_info(mailbox: &Arc<Mutex<BridgeMailbox>>, answer: InfoAnswer) {
+    if let Ok(mut guard) = mailbox.lock() {
+        guard.latest_info = Some(answer);
+        guard.wake();
+    }
+}
+
+/// Whether `ev` is `klangd` announcing a `system.restart`.
+fn is_restarting_event(ev: &EventNotification) -> bool {
+    ev.topic == EventTopic::Status
+        && ev.payload.get("action").and_then(|a| a.as_str()) == Some("restarting")
+}
+
+fn note_restarting(ev: &EventNotification, mailbox: &Arc<Mutex<BridgeMailbox>>) {
+    if is_restarting_event(ev) {
+        push_engine_restarting(mailbox);
+    }
+}
+
+fn push_engine_restarting(mailbox: &Arc<Mutex<BridgeMailbox>>) {
+    if let Ok(mut guard) = mailbox.lock() {
+        guard.engine_restarting = true;
+        guard.wake();
+    }
+}
+
 fn push_midi(mailbox: &Arc<Mutex<BridgeMailbox>>, midi: MidiState) {
     if let Ok(mut guard) = mailbox.lock() {
         guard.latest_midi = Some(midi);
@@ -655,6 +778,8 @@ fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
         guard.plugin_scan = None;
         guard.plugin_params.clear();
         guard.transfers.clear();
+        guard.latest_info = None;
+        guard.restart_failed = None;
         guard.connection_gen = guard.connection_gen.wrapping_add(1);
         guard.scan_gen = guard.scan_gen.wrapping_add(1);
         guard.disconnected = true;
@@ -983,6 +1108,45 @@ async fn dispatch_command(
             Ok(())
         }
         UiCommand::InspectFft(_) | UiCommand::Refresh => Ok(()),
+        // The daemon answers and then drops the connection; run beside the command loop so the
+        // drop is noticed by the event stream, not by a command waiting on a dead socket.
+        UiCommand::RestartEngine => {
+            let client = client.clone();
+            let mailbox = Arc::clone(mailbox);
+            let conn_gen = mailbox.lock().map_or(0, |guard| guard.connection_gen);
+            tokio::spawn(async move {
+                match client.restart_daemon().await {
+                    Ok(result) => debug!(mode = ?result.mode, "klangd is restarting"),
+                    // The socket can close before the answer arrives; the reconnect loop takes
+                    // it from here.
+                    Err(err @ (ClientError::Disconnected | ClientError::Io(_))) => {
+                        debug!(error = %err, "system.restart closed the connection");
+                    }
+                    Err(ClientError::Rpc(rpc)) => {
+                        if let Ok(mut guard) = mailbox.lock()
+                            && guard.connection_gen == conn_gen
+                        {
+                            guard.restart_failed = Some(rpc.message);
+                            guard.wake();
+                        }
+                    }
+                    Err(
+                        err @ (ClientError::Timeout(_)
+                        | ClientError::Protocol(_)
+                        | ClientError::Json(_)
+                        | ClientError::UnexpectedResponse(_)),
+                    ) => {
+                        if let Ok(mut guard) = mailbox.lock()
+                            && guard.connection_gen == conn_gen
+                        {
+                            guard.restart_failed = Some(err.to_string());
+                            guard.wake();
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
     }
 }
 

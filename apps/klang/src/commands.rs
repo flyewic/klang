@@ -4,17 +4,17 @@ use std::fs;
 use std::io::Read as _;
 
 use anyhow::{Context as _, Result, bail};
-use klang_client::KlangClient;
+use klang_client::{ClientConfig, KlangClient};
 use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateProfileParams,
-    CreateVirtualParams, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
+    CreateVirtualParams, DaemonInfo, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
     EventNotification, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
     LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MidiBindingIdParams,
     MigrateEasyEffectsParams, NodeId, PluginIdParams, PluginInfo, PluginLogsParams,
     ProfileNameParams, RemoveDeviceBindingParams, RemoveRuleParams, Revision, SavePresetParams,
     ScriptCheckParams, ScriptInfo, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
     SetMidiConfigParams, SetMidiPortParams, SettingsImportParams, TargetNodeParams, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateGlobalSettingsParams,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateGlobalSettingsParams, UpdateState,
     UpdateVirtualParams, VirtualNodeKind,
 };
 use serde::Serialize;
@@ -22,9 +22,9 @@ use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::args::{ToggleArg, all_topics};
 use crate::cli::{
-    Command, ConfigCommand, DevicesCommand, DspCommand, EasyEffectsMigrateCommand, MidiCommand,
-    MigrateCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand, ScriptCommand,
-    VirtualCommand,
+    Command, ConfigCommand, DevicesCommand, DspCommand, EasyEffectsMigrateCommand, EngineCommand,
+    MidiCommand, MigrateCommand, PluginCommand, ProfileCommand, RouteCommand, RulesCommand,
+    ScriptCommand, VirtualCommand,
 };
 use crate::output;
 
@@ -68,6 +68,117 @@ pub(crate) fn read_batch_operations(
     serde_json::from_str(&raw).context("parsing batch operations JSON array")
 }
 
+/// `klang engine info` output: the daemon's view plus how it compares with this CLI build.
+#[derive(Debug, Serialize)]
+pub(crate) struct EngineReport {
+    pub(crate) cli_version: &'static str,
+    /// `true` when a newer engine is installed than the one running.
+    pub(crate) restart_pending: bool,
+    /// `true` when the engine is newer than this CLI (the shell found an old `klang`).
+    pub(crate) cli_outdated: bool,
+    pub(crate) daemon: DaemonInfo,
+}
+
+impl EngineReport {
+    fn new(daemon: DaemonInfo) -> Self {
+        let cli_version = env!("CARGO_PKG_VERSION");
+        let state = daemon.update_state(cli_version);
+        Self {
+            cli_version,
+            restart_pending: state == UpdateState::EngineOutdated,
+            cli_outdated: state == UpdateState::ClientOutdated,
+            daemon,
+        }
+    }
+}
+
+/// `klang engine restart --json` output once the new daemon answers.
+#[derive(Debug, Serialize)]
+pub(crate) struct RestartReport {
+    pub(crate) mode: klang_protocol::RestartMode,
+    pub(crate) previous_version: String,
+    pub(crate) daemon: DaemonInfo,
+}
+
+/// How long `klang engine restart` waits for the new daemon (systemd waits `RestartSec=2` first).
+const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether `klang engine restart` waits for the replacement daemon to answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartWait {
+    Wait,
+    NoWait,
+}
+
+/// Asks `klangd` to restart and, unless `RestartWait::NoWait`, waits for the old daemon to
+/// disconnect and the replacement process to answer.
+pub(crate) async fn restart_engine(
+    client: KlangClient,
+    config: ClientConfig,
+    wait: RestartWait,
+    mode: OutputMode,
+) -> Result<()> {
+    let before = client.daemon_info().await?;
+    let mut old_events = client.events();
+    let result = client.restart_daemon().await?;
+    if wait == RestartWait::NoWait {
+        drop(client);
+        return mode.emit(&result, |r| output::print_restart_requested(*r));
+    }
+    if !mode.is_json() {
+        output::print_restart_requested(result);
+    }
+
+    let deadline = tokio::time::Instant::now() + RESTART_WAIT;
+    // Wait until the old daemon closes this connection so we cannot reconnect to the outgoing
+    // process (important under `RestartMode::Exec`, where the PID stays the same and uptime
+    // before the restart can be 0s).
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "klangd did not shut down within {}s",
+                RESTART_WAIT.as_secs()
+            );
+        }
+        match tokio::time::timeout(remaining, old_events.recv()).await {
+            Ok(Err(RecvError::Closed)) => break,
+            Ok(Ok(_) | Err(RecvError::Lagged(_))) => {}
+            Err(_) => {
+                bail!(
+                    "klangd did not shut down within {}s",
+                    RESTART_WAIT.as_secs()
+                );
+            }
+        }
+    }
+    drop(client);
+
+    loop {
+        if let Ok(next) = KlangClient::connect(config.clone()).await
+            && let Ok(info) = next.daemon_info().await
+        {
+            let report = RestartReport {
+                mode: result.mode,
+                previous_version: before.version,
+                daemon: info,
+            };
+            return mode.emit(&report, output::print_restart_report);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let hint = match result.mode {
+                klang_protocol::RestartMode::Systemd => "check `journalctl --user -u klangd`",
+                klang_protocol::RestartMode::Exec => "start `klangd` again manually",
+            };
+            bail!(
+                "klangd did not come back within {}s; {hint}",
+                RESTART_WAIT.as_secs()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 pub(crate) async fn dispatch(
     client: &KlangClient,
     command: Command,
@@ -79,6 +190,16 @@ pub(crate) async fn dispatch(
             let status = client.status().await?;
             mode.emit(&status, output::print_status)?;
         }
+        Command::Engine { action } => match action {
+            EngineCommand::Info => {
+                let report = EngineReport::new(client.daemon_info().await?);
+                mode.emit(&report, output::print_engine_report)?;
+            }
+            EngineCommand::Restart { .. } => {
+                let result = client.restart_daemon().await?;
+                mode.emit(&result, |r| output::print_restart_requested(*r))?;
+            }
+        },
         Command::Nodes { kind, managed } => {
             let nodes = client
                 .list_nodes(&ListNodesParams {

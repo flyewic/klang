@@ -166,3 +166,13 @@ Klang splits extensibility across three tiers so control-plane integrations neve
 1. **Out-of-process integration plugins:** Hardware/network bridges (MIDI, OSC, HID, OBS, serial, D-Bus) run as supervised external processes speaking `control.sock` and `telemetry.sock`.
 2. **In-daemon automation scripts:** Lightweight reactive routing and event hooks run on the off-RT control thread via embedded Luau (`mlua`).
 3. **Real-time DSP plugins:** Native CLAP and LV2 processors plug into `klang_dsp::AudioEffect` for inline `pw_filter` audio chains.
+
+---
+
+## Updates & Engine Restarts
+
+`klangd` never downloads or replaces its own binary. Package managers (Nix, pacman/AUR, Flatpak) or manual installs update the files on disk, and `klangd` handles switching the running process onto the new build without losing live state:
+
+- **Detection (`system.info`):** `klangd` reports its running version, install source (inferred from `/proc/self/exe` and `FLATPAK_ID`), supervisor (`systemd` when `INVOCATION_ID` is set, else `none`), and whether the executable on disk was replaced or deleted since startup (inode/deleted-link check). Clients also compare their own version against `DaemonInfo.version` via `DaemonInfo::update_state`.
+- **State hand-over (`system.restart`):** Before shutting down, `klangd` atomically writes live state (including unsaved edits, or the pre-lease base state while profile leases are active) to `resume.toml` in the private runtime directory next to `control.sock`, broadcasts a `status` event (`{"action":"restarting","mode":"systemd"|"exec"}`), and replies to the caller. On startup the next daemon consumes and removes `resume.toml` if it is fresh (within 120 seconds).
+- **Supervision:** Under systemd, `klangd` exits with status `75` (`SuccessExitStatus=75`, `RestartForceExitStatus=75`, `RestartMode=direct`) so systemd starts the unit's current `ExecStart` (picking up a new Nix store path) without stopping bound companion units like `klang-control`. Without a supervisor, `klangd` re-executes the on-disk binary in place with the same arguments.

@@ -195,6 +195,20 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         s.view = ActiveView::Settings;
         s.demo_easyeffects();
     }),
+    ("settings-engine", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Settings;
+        s.demo_engine("0.3.2", "0.3.2");
+    }),
+    ("settings-engine-restart", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Settings;
+        s.demo_engine("0.4.0", "0.3.2");
+    }),
+    ("restart-banner", |s| {
+        *s = UiState::demo_console();
+        s.demo_engine("0.4.0", "0.3.2");
+    }),
     ("import-report", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Settings;

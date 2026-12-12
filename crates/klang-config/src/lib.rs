@@ -12,6 +12,7 @@ mod fs;
 mod midi;
 mod model;
 mod plugin;
+mod resume;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,10 @@ pub use model::{
 pub use plugin::{
     DiscoveredPlugin, PLUGIN_API_VERSION, PluginConfigMeta, PluginManifest, PluginMeta,
     PluginRestartConfig, PluginRuntimeConfig, default_plugin_search_dirs, discover_plugins,
+};
+pub use resume::{
+    RESUME_FILE_NAME, RESUME_MAX_AGE, RESUME_STATE_VERSION, ResumeState, save_resume_state,
+    take_resume_state,
 };
 pub use store::{ConfigStore, default_config_dir, resolve_config_dir};
 pub use theme::{

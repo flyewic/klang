@@ -15,19 +15,21 @@ use anyhow::{Context as _, Result, bail};
 use klang_dsp::ExternalPluginHost;
 use klang_protocol::{
     ClientSource, EventNotification, EventTopic, HelloParams, HelloResult, MAX_LINE_BYTES,
-    RpcError, RpcErrorCode, RpcNotification, RpcOutcome, RpcRequest, RpcResponse, SubscribeParams,
-    WireMessage, default_runtime_dir, encode_line, methods::method,
+    RestartMode, RestartResult, Revision, RpcError, RpcErrorCode, RpcNotification, RpcOutcome,
+    RpcRequest, RpcResponse, SubscribeParams, WireMessage, default_runtime_dir, encode_line,
+    methods::method,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::broker::{LEASE_SWEEP_INTERVAL, ServiceBroker};
 use crate::engine_actor::EngineHandle;
+use crate::lifecycle::Lifecycle;
 use crate::plugins::PluginSupervisor;
 use crate::scripts::ScriptHost;
 
@@ -43,6 +45,7 @@ pub(crate) struct ConnectionCtx {
     pub(crate) broker: ServiceBroker,
     pub(crate) dsp_host: Arc<dyn ExternalPluginHost>,
     pub(crate) events_tx: broadcast::Sender<EventNotification>,
+    pub(crate) lifecycle: Lifecycle,
 }
 
 /// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
@@ -58,6 +61,7 @@ pub(crate) async fn serve_control_socket(
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
     ensure_socket_path_available(socket_path).await?;
+    ctx.lifecycle.set_resume_path(resume_path_for(socket_path));
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding control socket at {}", socket_path.display()))?;
@@ -121,6 +125,13 @@ pub(crate) async fn serve_control_socket(
 
     sweep_task.abort();
     script_task.abort();
+    if ctx.lifecycle.requested_restart().is_some() {
+        // Rewrite the hand-over with the very latest state; the copy written when the restart
+        // was accepted stays in place if this fails.
+        if let Err(err) = write_resume_state(&ctx).await {
+            warn!(error = %err.message, "could not refresh restart hand-over; using the earlier copy");
+        }
+    }
     ctx.plugins.shutdown_all().await;
     ctx.engine.shutdown().await;
     if socket_path.exists() {
@@ -222,21 +233,9 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
 
 async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let (writer_tx, mut writer_rx) = mpsc::channel::<WireMessage>(CONNECTION_WRITER_CAPACITY);
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = writer_rx.recv().await {
-            let res = match &msg {
-                WireMessage::Response(resp) => write_response_line(&mut write_half, resp).await,
-                WireMessage::Request(req) => write_json_line(&mut write_half, req).await,
-                WireMessage::Notification(notif) => write_json_line(&mut write_half, notif).await,
-            };
-            if res.is_err() {
-                break;
-            }
-        }
-    });
+    let (writer_tx, flushed_rx, writer_task) = spawn_connection_writer(write_half);
 
     let mut events_rx = ctx.events_tx.subscribe();
     let mut subscribed: HashSet<EventTopic> = HashSet::new();
@@ -293,6 +292,18 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
                                     break;
                                 }
                             }
+                            LineAction::RespondAndRestart(response) => {
+                                let before = *flushed_rx.borrow();
+                                if writer_tx.send(WireMessage::Response(response)).await.is_err() {
+                                    ctx.lifecycle.request_restart();
+                                    break;
+                                }
+                                schedule_restart_after_flush(
+                                    flushed_rx.clone(),
+                                    before,
+                                    ctx.lifecycle.clone(),
+                                );
+                            }
                         }
                     }
                 }
@@ -324,9 +335,53 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
     drop(writer_task.await);
 }
 
+fn spawn_connection_writer(
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+) -> (
+    mpsc::Sender<WireMessage>,
+    watch::Receiver<u64>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<WireMessage>(CONNECTION_WRITER_CAPACITY);
+    let (flushed_tx, flushed_rx) = watch::channel(0_u64);
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = writer_rx.recv().await {
+            let res = match &msg {
+                WireMessage::Response(resp) => write_response_line(&mut write_half, resp).await,
+                WireMessage::Request(req) => write_json_line(&mut write_half, req).await,
+                WireMessage::Notification(notif) => write_json_line(&mut write_half, notif).await,
+            };
+            if res.is_err() {
+                break;
+            }
+            flushed_tx.send_modify(|n| *n = n.saturating_add(1));
+        }
+    });
+    (writer_tx, flushed_rx, writer_task)
+}
+
+fn schedule_restart_after_flush(
+    mut flushed_rx: watch::Receiver<u64>,
+    before: u64,
+    lifecycle: Lifecycle,
+) {
+    tokio::spawn(async move {
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                flushed_rx.wait_for(|&n| n > before),
+            )
+            .await,
+        );
+        lifecycle.request_restart();
+    });
+}
+
 enum LineAction {
     None,
     Respond(RpcResponse),
+    /// Send the response and trigger daemon shutdown once the writer task has flushed it.
+    RespondAndRestart(RpcResponse),
 }
 
 async fn handle_incoming_line(
@@ -410,6 +465,10 @@ async fn handle_incoming_line(
         return LineAction::None;
     }
 
+    if req.method == method::SYSTEM_RESTART {
+        return handle_restart(req.id, ctx, *client_source).await;
+    }
+
     LineAction::Respond(dispatch_builtin_request(req, ctx, client_source, subscribed).await)
 }
 
@@ -429,7 +488,7 @@ async fn process_line(
 ) -> RpcResponse {
     let (writer_tx, _writer_rx) = mpsc::channel(4);
     match handle_incoming_line(buf, 0, &writer_tx, ctx, client_source, subscribed).await {
-        LineAction::Respond(resp) => resp,
+        LineAction::Respond(resp) | LineAction::RespondAndRestart(resp) => resp,
         LineAction::None => RpcResponse::ok_null(0_i64),
     }
 }
@@ -469,6 +528,9 @@ async fn dispatch_builtin_request(
             }
             return outcome.response;
         }
+        method::SYSTEM_INFO => {
+            return RpcResponse::from_serializable(req.id, &ctx.lifecycle.daemon_info());
+        }
         _ => {}
     }
 
@@ -491,6 +553,75 @@ async fn dispatch_builtin_request(
         drop(ctx.events_tx.send(event));
     }
     outcome.response
+}
+
+/// The restart hand-over lives next to `control.sock` in the private runtime directory.
+pub(crate) fn resume_path_for(socket_path: &Path) -> PathBuf {
+    socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(klang_config::RESUME_FILE_NAME)
+}
+
+async fn write_resume_state(ctx: &ConnectionCtx) -> Result<(), RpcError> {
+    let Some(path) = ctx.lifecycle.resume_path().map(Path::to_path_buf) else {
+        return Err(RpcError::new(
+            RpcErrorCode::INTERNAL_ERROR,
+            "control socket is not bound yet",
+        ));
+    };
+    let state = ctx.engine.export_resume_state().await?;
+    tokio::task::spawn_blocking(move || klang_config::save_resume_state(&path, &state))
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("hand-over write task failed: {err}"),
+            )
+        })?
+        .map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("could not save live state for the restart: {err}"),
+            )
+        })
+}
+
+/// Saves the hand-over, announces the restart, and asks `handle_connection` to trigger shutdown
+/// once the reply is flushed to the client.
+///
+/// Nothing restarts if the target binary is missing (in `Exec` mode) or the hand-over can't be
+/// written, so unsaved edits are never dropped and the daemon never exits into a dead path.
+async fn handle_restart(
+    id: klang_protocol::RequestId,
+    ctx: &ConnectionCtx,
+    source: ClientSource,
+) -> LineAction {
+    if let Some(mode) = ctx.lifecycle.requested_restart() {
+        return LineAction::Respond(RpcResponse::from_serializable(id, &RestartResult { mode }));
+    }
+    let mode = ctx.lifecycle.restart_mode();
+    if mode == RestartMode::Exec && crate::lifecycle::exec_target().is_none() {
+        return LineAction::Respond(RpcResponse::err(
+            Some(id),
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                "the klangd binary is gone from its install path; reinstall it before restarting",
+            ),
+        ));
+    }
+    if let Err(err) = write_resume_state(ctx).await {
+        return LineAction::Respond(RpcResponse::err(Some(id), err));
+    }
+    info!(?mode, ?source, "restart requested");
+    drop(ctx.events_tx.send(EventNotification {
+        revision: Revision(0),
+        topic: EventTopic::Status,
+        source,
+        payload: serde_json::json!({ "action": "restarting", "mode": mode }),
+    }));
+    LineAction::RespondAndRestart(RpcResponse::from_serializable(id, &RestartResult { mode }))
 }
 
 async fn handle_dsp_plugins_list(

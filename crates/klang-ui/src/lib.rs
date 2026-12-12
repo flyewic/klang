@@ -1,6 +1,7 @@
 //! CPU-rendered CPUI frontend components, themes, and headless visual test scenes for Klang.
 
 mod dsp_drawer;
+mod engine;
 mod headless;
 mod midi;
 mod midi_surface;
@@ -22,6 +23,7 @@ mod widgets;
 use cpui::Options;
 use thiserror::Error;
 
+pub use engine::{EngineState, RELEASES_URL, RestartNotice, RestartPhase, restart_notice};
 pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_scene};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
 pub use state::{
