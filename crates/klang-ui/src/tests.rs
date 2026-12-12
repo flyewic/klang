@@ -24,6 +24,30 @@ fn renders_mixer_scene_headlessly_with_zero_idle_repaint() {
 }
 
 #[test]
+fn settings_tray_switch_shows_only_with_a_tray_and_saves_when_flipped() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Settings;
+    let plain = harness(state.clone(), 1280, 1200);
+    assert!(plain.find(Role::Switch, "Tray icon").is_none());
+
+    state.tray.supported = true;
+    let mut h2 = harness(state, 1280, 1200);
+    h2.click(Role::Switch, "Tray icon");
+    assert!(!h2.app.state.tray.enabled);
+    assert_eq!(h2.app.state.local_requests, [LocalRequest::SaveGuiState]);
+
+    // A desktop with no status icon host says so where the switch is.
+    h2.app.state.local_requests.clear();
+    h2.app.state.tray.enabled = true;
+    h2.app.state.tray.unavailable = Some("no StatusNotifierWatcher".to_owned());
+    h2.frame();
+    assert!(h2.all(Role::Label).iter().any(|l| {
+        l.name()
+            .is_some_and(|n| n.contains("no StatusNotifierWatcher"))
+    }));
+}
+
+#[test]
 fn renders_all_registered_scenes_and_exports_png_and_tree() {
     let dir = tempfile::tempdir().unwrap();
     for &(scene, _) in SCENES {

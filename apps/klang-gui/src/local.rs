@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use cpui::Waker;
-use klang_config::{ConfigStore, GuiStateConfig, THEMES_DIR, ThemeOrigin};
+use klang_config::{ConfigStore, GuiStateConfig, THEMES_DIR, ThemeOrigin, WindowGeometry};
 use klang_ui::{LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
 use tracing::{info, warn};
 
@@ -66,14 +66,26 @@ impl LocalStore {
         catalog
     }
 
-    /// The theme chosen last time, if any.
-    pub(crate) fn saved_theme(&self) -> Option<String> {
-        match self.store.load_gui_state() {
-            Ok(state) => state.theme,
-            Err(err) => {
-                warn!(%err, "ignoring unreadable gui.toml");
-                None
-            }
+    /// What `gui.toml` holds, or the defaults when it is missing or unreadable.
+    pub(crate) fn gui_state(&self) -> GuiStateConfig {
+        self.store.load_gui_state().unwrap_or_else(|err| {
+            warn!(%err, "ignoring unreadable gui.toml");
+            GuiStateConfig::default()
+        })
+    }
+
+    /// Changes `gui.toml` with `edit`, keeping the keys it leaves alone.
+    fn update_gui_state(&self, edit: impl FnOnce(&mut GuiStateConfig)) -> klang_config::Result<()> {
+        let mut saved = self.gui_state();
+        edit(&mut saved);
+        self.store.save_gui_state(&saved)
+    }
+
+    /// Remembers the main window's size and place. A read-only `gui.toml` is only logged: the
+    /// window has already closed, so there is nobody to tell.
+    pub(crate) fn save_window(&self, geometry: WindowGeometry) {
+        if let Err(err) = self.update_gui_state(|s| s.window = Some(geometry)) {
+            warn!(%err, "could not remember the window size");
         }
     }
 
@@ -85,13 +97,15 @@ impl LocalStore {
         for request in requests {
             match request {
                 LocalRequest::SaveGuiState => {
-                    let saved = GuiStateConfig {
-                        theme: Some(state.theme_id().to_owned()),
-                    };
-                    if let Err(err) = self.store.save_gui_state(&saved) {
-                        warn!(%err, "could not remember the theme");
+                    let theme = state.theme_id().to_owned();
+                    let tray = state.tray.enabled;
+                    if let Err(err) = self.update_gui_state(|s| {
+                        s.theme = Some(theme);
+                        s.tray = Some(tray);
+                    }) {
+                        warn!(%err, "could not save gui.toml");
                         state.set_toast(format!(
-                            "Theme applied, but it could not be saved for next time: {err}"
+                            "Setting applied, but it could not be saved for next time: {err}"
                         ));
                     }
                 }
@@ -336,13 +350,13 @@ mod tests {
 
         let mut state = UiState::default();
         state.install_themes(local.load_themes());
-        state.apply_startup_theme(local.saved_theme().as_deref());
+        state.apply_startup_theme(local.gui_state().theme.as_deref());
         assert_eq!(state.theme_id(), "klang-dark");
 
         assert!(!local.serve(&mut state));
         state.choose_theme("ocean");
         assert!(local.serve(&mut state));
-        assert_eq!(local.saved_theme().as_deref(), Some("ocean"));
+        assert_eq!(local.gui_state().theme.as_deref(), Some("ocean"));
 
         // Edit the file, then reload: the active theme picks up the change.
         fs::write(
@@ -371,6 +385,39 @@ mod tests {
     }
 
     #[test]
+    fn theme_tray_and_window_saves_keep_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::new(Some(dir.path().to_path_buf()));
+        let window = WindowGeometry {
+            width: 1200,
+            height: 800,
+            x: Some(10),
+            y: Some(20),
+            maximized: false,
+        };
+        local.save_window(window);
+
+        let mut state = UiState::default();
+        state.install_themes(local.load_themes());
+        state.choose_theme("slate-light");
+        state.toggle_tray();
+        assert!(local.serve(&mut state));
+
+        let saved = local.gui_state();
+        assert_eq!(saved.theme.as_deref(), Some("slate-light"));
+        assert_eq!(saved.tray, Some(false));
+        assert_eq!(saved.window, Some(window));
+
+        local.save_window(WindowGeometry {
+            maximized: true,
+            ..window
+        });
+        let resaved = local.gui_state();
+        assert_eq!(resaved.theme.as_deref(), Some("slate-light"));
+        assert!(resaved.window.unwrap().maximized);
+    }
+
+    #[test]
     fn broken_saved_theme_falls_back_on_startup() {
         let dir = tempfile::tempdir().unwrap();
         let themes = dir.path().join(THEMES_DIR);
@@ -384,7 +431,7 @@ mod tests {
         let local = LocalStore::new(Some(dir.path().to_path_buf()));
         let mut state = UiState::default();
         state.install_themes(local.load_themes());
-        state.apply_startup_theme(local.saved_theme().as_deref());
+        state.apply_startup_theme(local.gui_state().theme.as_deref());
         assert_eq!(state.theme_id(), "klang-dark");
         assert!(
             state

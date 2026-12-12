@@ -99,6 +99,33 @@ pub struct GuiStateConfig {
     /// Active theme ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Whether to show a tray icon and keep running in it when the window closes. `None` means
+    /// the default (on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray: Option<bool>,
+    /// Main window size and place when it last closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowGeometry>,
+}
+
+/// Where the main window was and how large, in logical pixels (`[window]` in `gui.toml`).
+///
+/// Values are read from a user-editable file: `klang-gui` clamps them before use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    /// Width when not maximized.
+    pub width: u32,
+    /// Height when not maximized.
+    pub height: u32,
+    /// Left edge when not maximized, if the desktop reports it (Wayland does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    /// Top edge when not maximized, if the desktop reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// Whether the window was maximized.
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 #[cfg(test)]
@@ -157,5 +184,32 @@ mod tests {
         assert!(gone.source.as_ref().unwrap_err().contains("dangling"));
         let nix = found.iter().find(|f| f.id == "nix").unwrap();
         assert_eq!(nix.source.as_deref(), Ok("appearance = \"dark\"\n"));
+    }
+
+    #[test]
+    fn gui_state_roundtrips_and_older_files_still_parse() {
+        let full = GuiStateConfig {
+            theme: Some("ocean".to_owned()),
+            tray: Some(false),
+            window: Some(WindowGeometry {
+                width: 1400,
+                height: 900,
+                x: Some(-1200),
+                y: Some(40),
+                maximized: true,
+            }),
+        };
+        let text = toml::to_string(&full).unwrap();
+        assert_eq!(toml::from_str::<GuiStateConfig>(&text).unwrap(), full);
+
+        // A file from before tray and window were remembered.
+        let old: GuiStateConfig = toml::from_str("theme = \"ocean\"\n").unwrap();
+        assert_eq!((old.tray, old.window), (None, None));
+
+        // Wayland reports no position, and an unmaximized window leaves the flag out.
+        let wayland: GuiStateConfig =
+            toml::from_str("[window]\nwidth = 900\nheight = 600\n").unwrap();
+        let w = wayland.window.unwrap();
+        assert_eq!((w.x, w.y, w.maximized), (None, None, false));
     }
 }

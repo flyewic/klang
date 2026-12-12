@@ -494,12 +494,33 @@ const INPUT_LABELS: [&str; 8] = ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"]
 /// Local work the UI asks `klang-gui` to do (file I/O stays out of `klang-ui`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalRequest {
-    /// Write `gui.toml` with the active theme.
+    /// Write the active theme and tray preference to `gui.toml`.
     SaveGuiState,
     /// Reread theme files and call [`UiState::install_themes`].
     ReloadThemes,
     /// Open Klang's releases page ([`crate::RELEASES_URL`]) in the default browser.
     OpenReleasesPage,
+}
+
+/// Tray icon state, owned by `klang-gui` and shown in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayPrefs {
+    /// The user wants a tray icon, and Klang to keep running in it when the window closes.
+    pub enabled: bool,
+    /// Why the desktop gave no tray icon, once creating one failed.
+    pub unavailable: Option<String>,
+    /// Whether this build runs a tray at all (`false` in headless scenes and tests).
+    pub supported: bool,
+}
+
+impl Default for TrayPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            unavailable: None,
+            supported: false,
+        }
+    }
 }
 
 /// Complete client-side UI state rendered by [`crate::KlangApp`].
@@ -554,6 +575,8 @@ pub struct UiState {
     pub local_requests: Vec<LocalRequest>,
     /// User themes directory shown in Settings (set by `klang-gui`).
     pub theme_dir: Option<String>,
+    /// Tray icon preference and availability.
+    pub tray: TrayPrefs,
     /// Currently selected virtual node ID (strip highlight and effects drawer target).
     pub selected_virtual_id: Option<String>,
     /// Whether the docked effects drawer is open.
@@ -714,6 +737,7 @@ impl Default for UiState {
             themes: builtin_themes,
             local_requests: Vec::new(),
             theme_dir: None,
+            tray: TrayPrefs::default(),
             selected_virtual_id: None,
             dsp_drawer_open: false,
             fx_device: None,
@@ -779,6 +803,12 @@ impl UiState {
         if self.set_theme(id) {
             self.local_requests.push(LocalRequest::SaveGuiState);
         }
+    }
+
+    /// Flips the tray icon preference and asks `klang-gui` to remember it.
+    pub fn toggle_tray(&mut self) {
+        self.tray.enabled = !self.tray.enabled;
+        self.local_requests.push(LocalRequest::SaveGuiState);
     }
 
     /// Replaces the loaded themes (startup or reload), keeping the active theme when it still
