@@ -4,7 +4,7 @@ use klang_protocol::{
     AcquireProfileLeaseParams, AddEffectParams, AddMidiBindingParams, AddPatchbayRuleParams,
     AddRuleParams, AppStreamInfo, AssignAppParams, AssignMidiControlsParams,
     AudioDeviceProfilesInfo, AudioStatus, BatchParams, ChainPresetNameParams, ChainPresetSummary,
-    CreateProfileParams, CreateVirtualParams, DaemonSnapshot, DeleteVirtualParams,
+    CreateProfileParams, CreateVirtualParams, DaemonInfo, DaemonSnapshot, DeleteVirtualParams,
     DeviceBindingInfo, DiscoverEasyEffectsParams, DspPluginInfo, DspPluginParamInfo,
     DspPluginParamsRequest, DspSlot, EasyEffectsDiscoveryResult, EventTopic, GlobalSettings,
     HistoryEntry, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
@@ -16,9 +16,9 @@ use klang_protocol::{
     ProfileLeaseTokenParams, ProfileNameParams, ProfileSummary, ProtocolSchema,
     PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
     RemoveDeviceBindingParams, RemoveEffectParams, RemoveRuleParams, ReorderEffectsParams,
-    RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams, ScriptCheckResult,
-    ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
-    SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
+    RestartResult, RoutingRule, SaveChainPresetParams, SavePresetParams, ScriptCheckParams,
+    ScriptCheckResult, ScriptInfo, ScriptTypesResult, ServiceHeartbeatResult, ServiceInfo,
+    ServiceLeaseParams, SetBypassParams, SetClockParams, SetDefaultParams, SetDeviceBindingParams,
     SetDeviceProfileParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
     SettingsImportResult, StartMidiCaptureParams, StartMidiLearnParams, SubscribeParams,
@@ -90,6 +90,10 @@ impl KlangClient {
     rpc_methods! {
         /// Queries `system.status`.
         pub async fn status(&self) -> Result<AudioStatus> => method::SYSTEM_STATUS;
+        /// Queries `system.info`.
+        pub async fn daemon_info(&self) -> Result<DaemonInfo> => method::SYSTEM_INFO;
+        /// Invokes `system.restart` (the daemon disconnects right after replying).
+        pub async fn restart_daemon(&self) -> Result<RestartResult> => method::SYSTEM_RESTART;
         /// Queries `system.snapshot`.
         pub async fn snapshot(&self) -> Result<DaemonSnapshot> => method::SYSTEM_SNAPSHOT;
         /// Queries `system.schema`.

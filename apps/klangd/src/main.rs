@@ -2,28 +2,32 @@
 
 mod broker;
 mod engine_actor;
+mod lifecycle;
 mod plugins;
 mod scripts;
 mod server;
 mod telemetry_server;
 
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::Parser;
 use engine_actor::EngineHandle;
-use klang_config::ConfigStore;
+use klang_config::{ConfigStore, ResumeState};
 use klang_engine::KlangEngine;
 use klang_protocol::{
-    ClientSource, EventNotification, EventTopic, Revision, resolve_control_socket_path,
-    resolve_telemetry_socket_path,
+    ClientSource, EventNotification, EventTopic, RestartMode, Revision,
+    resolve_control_socket_path, resolve_telemetry_socket_path,
 };
 use klang_pw::{MockPipeWire, PipeWireBackend, connect_or_mock_with_wake};
+use lifecycle::{Lifecycle, Startup};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 const LIVE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
@@ -98,11 +102,11 @@ fn build_dsp_host(
     reason = "top-level daemon startup and shutdown wiring"
 )]
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let args = Args::parse();
     if let Some(worker_sock) = args.dsp_worker {
         klang_plugin_host::run_dsp_worker(&worker_sock).map_err(|msg| anyhow::anyhow!("{msg}"))?;
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     tracing_subscriber::fmt()
@@ -120,6 +124,9 @@ async fn main() -> Result<()> {
         );
     }
     let store = ConfigStore::from_env_or_default(args.config_dir);
+    // Verify the runtime directory before trusting a hand-over file inside it.
+    server::prepare_socket_dir(&socket_path)?;
+    let resume = take_resume(&server::resume_path_for(&socket_path));
 
     let (graph_wake_tx, graph_wake_rx) = tokio::sync::mpsc::channel::<()>(1);
     let backend: Box<dyn PipeWireBackend> = if args.mock {
@@ -140,12 +147,35 @@ async fn main() -> Result<()> {
         PluginIsolation::InProcess
     };
     let dsp_host = build_dsp_host(isolation, &store);
-    let engine = build_engine(
-        backend,
-        store,
-        args.profile.as_deref(),
-        Arc::clone(&dsp_host),
-    )?;
+    let (engine, startup) = match resume {
+        Some(resume) => {
+            let (engine, restored) = KlangEngine::with_resume_state_and_host(
+                backend,
+                store,
+                &resume,
+                Arc::clone(&dsp_host),
+            );
+            if restored {
+                info!(from_version = %resume.daemon_version, "restored live state from restart hand-over");
+            }
+            let startup = if restored {
+                Startup::Resumed
+            } else {
+                Startup::Fresh
+            };
+            (engine, startup)
+        }
+        None => (
+            build_engine(
+                backend,
+                store,
+                args.profile.as_deref(),
+                Arc::clone(&dsp_host),
+            )?,
+            Startup::Fresh,
+        ),
+    };
+    let lifecycle = Lifecycle::new(startup);
 
     let is_live = engine.is_live();
     let active_profile = engine.active_profile().map(str::to_owned);
@@ -165,7 +195,8 @@ async fn main() -> Result<()> {
 
     let (engine, engine_thread) = EngineHandle::spawn(engine)?;
 
-    let (shutdown_rx, telemetry_shutdown_tx, telemetry_shutdown_rx) = spawn_shutdown_channels();
+    let (shutdown_rx, telemetry_shutdown_tx, telemetry_shutdown_rx) =
+        spawn_shutdown_channels(lifecycle.subscribe_restart());
 
     let plugins = plugins::PluginSupervisor::new(
         klang_config::default_plugin_search_dirs(),
@@ -201,6 +232,7 @@ async fn main() -> Result<()> {
             broker,
             dsp_host,
             events_tx,
+            lifecycle: lifecycle.clone(),
         },
         shutdown_rx,
     )
@@ -223,7 +255,43 @@ async fn main() -> Result<()> {
     if let Err(err) = engine_thread.join() {
         warn!(?err, "klang-engine thread panicked on shutdown");
     }
-    result
+    result?;
+    Ok(match lifecycle.requested_restart() {
+        None => ExitCode::SUCCESS,
+        Some(RestartMode::Systemd) => {
+            info!("exiting for systemd to restart the unit");
+            ExitCode::from(lifecycle::RESTART_EXIT_CODE)
+        }
+        Some(RestartMode::Exec) => reexec(),
+    })
+}
+
+/// Reads the restart hand-over, if a previous daemon left one. Problems are logged, never fatal.
+fn take_resume(path: &Path) -> Option<ResumeState> {
+    match klang_config::take_resume_state(path) {
+        Ok(resume) => resume,
+        Err(err) => {
+            warn!(error = %err, "ignoring unusable restart hand-over");
+            None
+        }
+    }
+}
+
+/// Replaces this process with the on-disk binary. Only returns if that fails.
+fn reexec() -> ExitCode {
+    let result = lifecycle::exec_target()
+        .context("the klangd binary is gone from its install path")
+        .and_then(|exe| -> Result<()> {
+            info!(exe = %exe.display(), "re-executing klangd");
+            let err = std::process::Command::new(&exe)
+                .args(lifecycle::exec_args())
+                .exec();
+            Err(err).with_context(|| format!("executing {}", exe.display()))
+        });
+    if let Err(err) = result {
+        error!(error = %format!("{err:#}"), "restart failed; start klangd again by hand");
+    }
+    ExitCode::FAILURE
 }
 
 fn build_engine(
@@ -238,7 +306,9 @@ fn build_engine(
     })
 }
 
-fn spawn_shutdown_channels() -> (
+fn spawn_shutdown_channels(
+    mut restart_rx: watch::Receiver<Option<RestartMode>>,
+) -> (
     oneshot::Receiver<()>,
     watch::Sender<bool>,
     watch::Receiver<bool>,
@@ -247,7 +317,17 @@ fn spawn_shutdown_channels() -> (
     let (telemetry_shutdown_tx, telemetry_shutdown_rx) = watch::channel(false);
     let signal_telemetry_tx = telemetry_shutdown_tx.clone();
     tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
+        let restart_requested = async move {
+            let requested = restart_rx.wait_for(Option::is_some).await.is_ok();
+            if !requested {
+                // Lifecycle dropped; fall back to waiting for a signal.
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {}
+            () = restart_requested => {}
+        }
         if shutdown_tx.send(()).is_err() {
             // Control server already exited.
         }

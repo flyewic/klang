@@ -339,6 +339,65 @@
           }
         ]
       },
+      "DaemonInfo": {
+        "description": "Running daemon build and lifecycle details returned by `system.info`.",
+        "properties": {
+          "binary_replaced": {
+            "description": "`true` when the executable on disk was replaced or removed since this process started\n(a package upgrade landed), so a restart would pick up a different build.",
+            "type": "boolean"
+          },
+          "executable": {
+            "description": "Absolute path of the running executable, if readable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "install_source": {
+            "$ref": "#/components/schemas/InstallSource",
+            "description": "How the running binary was installed."
+          },
+          "pid": {
+            "description": "Daemon process ID.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protocol": {
+            "description": "Protocol version this daemon speaks.",
+            "type": "string"
+          },
+          "resumed": {
+            "description": "`true` when this process restored live state handed over by a previous `system.restart`.",
+            "type": "boolean"
+          },
+          "supervisor": {
+            "$ref": "#/components/schemas/Supervisor",
+            "description": "Supervisor that restarts the daemon after `system.restart`."
+          },
+          "uptime_secs": {
+            "description": "Seconds since the daemon process started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "Running `klangd` crate version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "protocol",
+          "pid",
+          "uptime_secs",
+          "install_source",
+          "supervisor",
+          "binary_replaced",
+          "resumed"
+        ],
+        "type": "object"
+      },
       "DaemonSnapshot": {
         "description": "Full point-in-time daemon state returned by `system.snapshot`.",
         "properties": {
@@ -1605,6 +1664,41 @@
           "slots"
         ],
         "type": "object"
+      },
+      "InstallSource": {
+        "description": "How the running `klangd` binary was installed, guessed from its executable path.\n\nClients use this to explain where updates come from instead of offering an in-app updater\nfor installs a package manager owns.",
+        "oneOf": [
+          {
+            "const": "nix",
+            "description": "Nix store path (`/nix/store/...`), updated through the user's Nix configuration.",
+            "type": "string"
+          },
+          {
+            "const": "flatpak",
+            "description": "Flatpak sandbox (`/app/...` or `FLATPAK_ID` set), updated by Flatpak.",
+            "type": "string"
+          },
+          {
+            "const": "system_package",
+            "description": "Distribution package under `/usr` (pacman, AUR helpers, apt, ...).",
+            "type": "string"
+          },
+          {
+            "const": "manual",
+            "description": "Unpacked release tarball or hand-copied binary (e.g. `~/.local/bin`).",
+            "type": "string"
+          },
+          {
+            "const": "development",
+            "description": "Cargo build output (`target/debug` or `target/release`).",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "The executable path could not be read.",
+            "type": "string"
+          }
+        ]
       },
       "LinkId": {
         "description": "PipeWire link identifier.",
@@ -3358,6 +3452,34 @@
         ],
         "type": "object"
       },
+      "RestartMode": {
+        "description": "How `klangd` comes back after `system.restart`.",
+        "oneOf": [
+          {
+            "const": "systemd",
+            "description": "Exit with code `75`; systemd starts the unit again.",
+            "type": "string"
+          },
+          {
+            "const": "exec",
+            "description": "Re-execute the on-disk binary in place with the same arguments.",
+            "type": "string"
+          }
+        ]
+      },
+      "RestartResult": {
+        "description": "Result returned by `system.restart` before the daemon shuts down.",
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/RestartMode",
+            "description": "How the daemon will come back."
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
       "Revision": {
         "description": "Monotonically increasing authoritative state revision owned by `klangd`.",
         "format": "uint64",
@@ -3694,6 +3816,21 @@
           }
         ]
       },
+      "Supervisor": {
+        "description": "Process supervisor that will bring `klangd` back after `system.restart`.",
+        "oneOf": [
+          {
+            "const": "systemd",
+            "description": "Running as a systemd unit (`INVOCATION_ID` set); restarts exit with code `75` and let\nsystemd start the unit's current `ExecStart`.",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Started by hand or by a non-systemd launcher; restarts re-execute the binary in place.",
+            "type": "string"
+          }
+        ]
+      },
       "TestSignalKind": {
         "description": "Waveform type for [`DspEffectParams::SignalGenerator`].",
         "oneOf": [
@@ -3982,6 +4119,40 @@
         }
       },
       "summary": "Override or reset PipeWire clock sample rate and/or quantum via settings metadata.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.info",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DaemonInfo"
+        }
+      },
+      "summary": "Return the running daemon version, install source, supervisor, and whether its binary was replaced on disk.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.restart",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RestartResult"
+        }
+      },
+      "summary": "Hand live state to the next process, then restart klangd (systemd exit 75 or in-place exec).",
       "tags": [
         {
           "name": "system"

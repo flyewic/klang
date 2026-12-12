@@ -6,6 +6,7 @@ mod device_fx;
 mod history;
 mod mixer_dsp;
 mod profiles;
+mod resume;
 mod routing_graph;
 
 use klang_config::ConfigStore;

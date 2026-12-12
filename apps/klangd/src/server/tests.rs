@@ -6,12 +6,13 @@ use klang_client::{ClientConfig, KlangClient};
 use klang_config::ConfigStore;
 use klang_engine::KlangEngine;
 use klang_protocol::{
-    CreateVirtualParams, Decibels, RequestId, Revision, RpcOutcome, SetGainParams, UndoRedoParams,
-    VirtualNodeKind, decode_line,
+    CreateVirtualParams, Decibels, InstallSource, RequestId, RestartMode, Revision, RpcOutcome,
+    SetGainParams, Supervisor, UndoRedoParams, VirtualNodeKind, decode_line,
 };
 use klang_pw::MockPipeWire;
 
 use super::*;
+use crate::lifecycle::Startup;
 
 fn test_scripts(dir: &Path) -> ScriptHost {
     ScriptHost::new(dir.join("scripts"))
@@ -24,6 +25,10 @@ fn test_plugins(dir: &Path) -> PluginSupervisor {
         dir.join("runtime").join("telemetry.sock"),
         dir.join("config"),
     )
+}
+
+fn test_lifecycle() -> Lifecycle {
+    Lifecycle::with_supervisor(Startup::Fresh, Supervisor::None)
 }
 
 fn test_engine(dir: &Path) -> EngineHandle {
@@ -84,6 +89,7 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
                 broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
+                lifecycle: test_lifecycle(),
             },
             shutdown_rx,
         )
@@ -143,6 +149,94 @@ async fn klangd_serves_klang_client_rpcs_events_and_graceful_shutdown() {
     assert!(!sock.exists());
 }
 
+#[tokio::test]
+async fn restart_reports_info_hands_over_live_state_and_requests_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("runtime").join("control.sock");
+    let resume_path = resume_path_for(&sock);
+    let (events_tx, _) = broadcast::channel::<EventNotification>(EVENT_BROADCAST_CAPACITY);
+    let ctx = test_ctx(dir.path(), events_tx);
+    let lifecycle = ctx.lifecycle.clone();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let sock_clone = sock.clone();
+    let server_task = tokio::spawn(async move {
+        serve_control_socket(&sock_clone, ctx, shutdown_rx)
+            .await
+            .unwrap();
+    });
+    wait_for_socket(&sock).await;
+
+    let client = KlangClient::connect(
+        ClientConfig::new("restart-test", ClientSource::Gui)
+            .with_socket_path(&sock)
+            .with_timeout(Duration::from_secs(2)),
+    )
+    .await
+    .unwrap();
+
+    let info = client.daemon_info().await.unwrap();
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(info.pid, std::process::id());
+    assert_eq!(info.supervisor, Supervisor::None);
+    assert_ne!(info.install_source, InstallSource::Unknown);
+    assert!(!info.binary_replaced);
+    assert!(!info.resumed);
+
+    client
+        .create_virtual(&CreateVirtualParams {
+            id: "unsaved".to_owned(),
+            label: "Unsaved".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut events = client.events();
+    client.subscribe(vec![EventTopic::Status]).await.unwrap();
+    let restart = client.restart_daemon().await.unwrap();
+    assert_eq!(restart.mode, RestartMode::Exec);
+
+    let evt = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evt.topic, EventTopic::Status);
+    assert_eq!(evt.payload["action"], "restarting");
+    assert_eq!(evt.payload["mode"], "exec");
+
+    for _ in 0..500 {
+        if lifecycle.requested_restart().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(lifecycle.requested_restart(), Some(RestartMode::Exec));
+
+    // A second request while going down reports the same restart instead of failing.
+    assert_eq!(
+        client.restart_daemon().await.unwrap().mode,
+        RestartMode::Exec
+    );
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    server_task.await.unwrap();
+
+    let resume = klang_config::take_resume_state(&resume_path)
+        .unwrap()
+        .expect("restart must leave a hand-over");
+    let ids: Vec<&str> = resume
+        .profile
+        .virtual_nodes
+        .iter()
+        .map(|v| v.id.as_str())
+        .collect();
+    assert_eq!(ids, ["unsaved"]);
+}
+
 #[test]
 fn prepare_socket_dir_preserves_existing_parent_permissions() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,6 +282,7 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
                 broker: broker_one,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx: events_tx_one,
+                lifecycle: test_lifecycle(),
             },
             shutdown_rx,
         )
@@ -209,6 +304,7 @@ async fn serve_control_socket_refuses_active_listener_and_cleans_stale_socket() 
             broker: broker_two,
             dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
             events_tx: events_tx_two,
+            lifecycle: test_lifecycle(),
         },
         rx2,
     )
@@ -243,6 +339,7 @@ fn test_ctx(dir: &Path, events_tx: broadcast::Sender<EventNotification>) -> Conn
         broker,
         dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
         events_tx,
+        lifecycle: test_lifecycle(),
     }
 }
 
@@ -487,6 +584,7 @@ async fn service_broker_register_proxy_reentrant_events_and_unregister() {
                 broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
+                lifecycle: test_lifecycle(),
             },
             shutdown_rx,
         )
@@ -648,6 +746,7 @@ async fn service_broker_rejects_reserved_and_duplicate_namespaces() {
                 broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
+                lifecycle: test_lifecycle(),
             },
             shutdown_rx,
         )
@@ -789,6 +888,7 @@ async fn service_broker_timeout_and_eof_fail_inflight_calls() {
                 broker,
                 dsp_host: Arc::new(klang_dsp::PassthroughPluginHost),
                 events_tx,
+                lifecycle: test_lifecycle(),
             },
             shutdown_rx,
         )

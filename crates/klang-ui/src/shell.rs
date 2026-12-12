@@ -189,6 +189,7 @@ impl App for KlangApp {
         root.children(|body| {
             render_top_bar(&mut self.state, self.chrome, &theme, body);
             body.separator();
+            render_restart_banner(&mut self.state, &theme, body);
             body.row().fill().children(|main| {
                 render_rail(&mut self.state, &theme, main);
                 main.vertical_separator();
@@ -504,6 +505,59 @@ fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
         });
     if let Some(view) = next_view {
         state.view = view;
+    }
+}
+
+/// Full-width bar under the top bar while an update needs a restart, dismissable per session.
+fn render_restart_banner(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let Some(notice) = state.engine.banner() else {
+        return;
+    };
+    let can_restart = state.connected && notice.engine_restart();
+    let mut restart = false;
+    let mut dismiss = false;
+    ui.row()
+        .w_fill()
+        .px(14)
+        .py(6)
+        .gap(10)
+        .items_center()
+        .bg(theme.warning.alpha(0.12))
+        .children(|ui| {
+            ui.icon(IconName::Alert).size(14).text_color(theme.warning);
+            ui.text(notice.message())
+                .text_size(12)
+                .truncate()
+                .text_color(theme.foreground);
+            ui.spacer();
+            if notice.engine_restart()
+                && ui
+                    .button("Restart engine")
+                    .icon(IconName::Refresh)
+                    .small()
+                    .disabled(!can_restart)
+                    .tooltip("Audio drops for a moment while klangd restarts")
+                    .clicked()
+            {
+                restart = true;
+            }
+            if ui
+                .button("Dismiss")
+                .icon(IconName::Close)
+                .small()
+                .ghost()
+                .icon_only()
+                .tooltip("Hide until Klang restarts")
+                .clicked()
+            {
+                dismiss = true;
+            }
+        });
+    ui.separator();
+    if restart {
+        state.push_command(UiCommand::RestartEngine);
+    } else if dismiss {
+        state.dismiss_restart_banner();
     }
 }
 

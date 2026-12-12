@@ -285,6 +285,11 @@
             );
             Restart = "on-failure";
             RestartSec = 2;
+            # `system.restart` exits 75 so systemd starts the current ExecStart (new store path).
+            SuccessExitStatus = 75;
+            RestartForceExitStatus = 75;
+            # Restart in place so units bound to klangd (klang-control) aren't stopped (systemd 254+).
+            RestartMode = "direct";
             Environment = lib.mapAttrsToList (k: v: "${k}=${toString v}") cfg.environment;
           };
           Install = {
@@ -609,6 +614,11 @@
                   );
                   Restart = "on-failure";
                   RestartSec = 2;
+                  # `system.restart` exits 75 so systemd starts the current ExecStart (new store path).
+                  SuccessExitStatus = 75;
+                  RestartForceExitStatus = 75;
+                  # Restart in place so units bound to klangd (klang-control) aren't stopped (systemd 254+).
+                  RestartMode = "direct";
                 };
                 inherit (cfg) environment;
               };

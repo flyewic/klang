@@ -50,6 +50,13 @@ pub(crate) enum Command {
     /// Show live daemon status (PipeWire state, rate, quantum, latency, xruns, active profile).
     Status,
 
+    /// Inspect or restart the running `klangd` engine (version, install source, updates).
+    Engine {
+        /// Engine action.
+        #[command(subcommand)]
+        action: EngineCommand,
+    },
+
     /// List PipeWire nodes in the audio graph.
     Nodes {
         /// Optional node kind filter.
@@ -387,6 +394,18 @@ pub(crate) enum ProfileCommand {
         /// Immediately load and activate the imported profile.
         #[arg(long)]
         load: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum EngineCommand {
+    /// Show engine and CLI versions, install source, supervisor, and whether a restart is pending.
+    Info,
+    /// Restart `klangd` onto the installed binary, keeping live state (audio drops briefly).
+    Restart {
+        /// Return as soon as the daemon accepts the restart instead of waiting for it to come back.
+        #[arg(long)]
+        no_wait: bool,
     },
 }
 
@@ -822,6 +841,22 @@ mod tests {
                 action: MigrateCommand::Easyeffects {
                     action: EasyEffectsMigrateCommand::All { load: true, .. }
                 }
+            })
+        ));
+
+        let eng_info = Cli::try_parse_from(["klang", "engine", "info"]).unwrap();
+        assert!(matches!(
+            eng_info.command,
+            Some(Command::Engine {
+                action: EngineCommand::Info
+            })
+        ));
+
+        let eng_restart = Cli::try_parse_from(["klang", "engine", "restart", "--no-wait"]).unwrap();
+        assert!(matches!(
+            eng_restart.command,
+            Some(Command::Engine {
+                action: EngineCommand::Restart { no_wait: true }
             })
         ));
     }

@@ -254,3 +254,106 @@ fn client_side_chrome_renders_transparent_rounded_corners_on_linux() {
     );
     assert_eq!(alpha(w / 2, h / 2), 255, "window interior should be opaque");
 }
+
+/// Renders `state` on a tall surface (so the whole Settings column fits) and returns its labels.
+fn labels(state: UiState) -> Vec<String> {
+    let mut app = KlangApp::new(state);
+    let mut target = Offscreen::new(1280.0, 2800.0, 1.0).unwrap();
+    let mut ctx = Context::new(dark_theme());
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    dump_tree(&ctx)
+        .into_iter()
+        .flat_map(|n| [n.label, n.value])
+        .flatten()
+        .collect()
+}
+
+fn engine_state(gui: &str, engine: &str) -> UiState {
+    let mut state = UiState::demo_console();
+    state.demo_engine(gui, engine);
+    state
+}
+
+const PENDING: &str = "Klang 0.4.0 is installed, the engine is running 0.3.2.";
+
+#[test]
+fn engine_card_shows_build_details_and_restart() {
+    let mut state = engine_state("0.3.2", "0.3.2");
+    state.view = ActiveView::Settings;
+    let labels = labels(state);
+    let has = |label: &str| labels.iter().any(|l| l == label);
+    for label in [
+        "ENGINE",
+        "klangd 0.3.2",
+        "System package",
+        "systemd",
+        "3 h 12 min",
+        "Restart engine",
+        "Updated by your package manager (pacman, an AUR helper, ...).",
+    ] {
+        assert!(has(label), "missing {label:?} in {labels:?}");
+    }
+    assert!(!has(PENDING));
+    assert!(!has("Dismiss"), "no banner without a pending restart");
+    assert!(
+        !has("Open releases page"),
+        "package installs do not link releases"
+    );
+}
+
+#[test]
+fn manual_install_links_the_releases_page() {
+    let mut state = engine_state("0.3.2", "0.3.2");
+    state.view = ActiveView::Settings;
+    if let Fetch::Ready(info) = &mut state.engine.info {
+        info.install_source = klang_protocol::InstallSource::Manual;
+        info.supervisor = klang_protocol::Supervisor::None;
+    }
+    let labels = labels(state);
+    assert!(labels.iter().any(|l| l == "Open releases page"));
+    assert!(labels.iter().any(|l| l == "Not supervised"));
+    assert!(labels.iter().any(|l| l == "Manual install"));
+}
+
+#[test]
+fn pending_restart_shows_banner_and_card_notice() {
+    let mut state = engine_state("0.4.0", "0.3.2");
+    state.view = ActiveView::Settings;
+    let labels = labels(state);
+    let notices = labels.iter().filter(|l| *l == PENDING).count();
+    assert_eq!(
+        notices, 2,
+        "banner and Engine card both explain: {labels:?}"
+    );
+    assert!(labels.iter().any(|l| l == "Dismiss"));
+    // Two buttons (banner and card) plus the card's row title.
+    let restart = labels.iter().filter(|l| *l == "Restart engine").count();
+    assert_eq!(restart, 3, "banner and card each offer a restart");
+}
+
+#[test]
+fn dismissed_banner_stays_hidden_and_restarting_hides_it() {
+    let mut dismissed = engine_state("0.4.0", "0.3.2");
+    dismissed.dismiss_restart_banner();
+    assert!(!labels(dismissed).iter().any(|l| l == PENDING));
+
+    let mut restarting = engine_state("0.4.0", "0.3.2");
+    restarting.push_command(UiCommand::RestartEngine);
+    assert_eq!(restarting.drain_commands(), [UiCommand::RestartEngine]);
+    restarting.view = ActiveView::Settings;
+    let labels = labels(restarting);
+    assert!(!labels.iter().any(|l| l == PENDING));
+    assert!(labels.iter().any(|l| l.starts_with("Restarting engine...")));
+}
+
+#[test]
+fn stale_gui_banner_asks_to_restart_klang_not_the_engine() {
+    let labels = labels(engine_state("0.3.2", "0.4.0"));
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.ends_with("Restart Klang to finish updating."))
+    );
+    assert!(!labels.iter().any(|l| l == "Restart engine"));
+}

@@ -13,8 +13,8 @@ use klang_client::{ClientConfig, KlangClient};
 use klang_protocol::{ClientSource, resolve_control_socket_path};
 
 use crate::args::{SourceArg, parse_source_env};
-use crate::cli::{Cli, Command};
-use crate::commands::{OutputMode, dispatch, read_batch_operations};
+use crate::cli::{Cli, Command, EngineCommand};
+use crate::commands::{OutputMode, RestartWait, dispatch, read_batch_operations, restart_engine};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     let source = resolve_source(cli.source)?;
     let config = ClientConfig::new("klang-cli", source)
         .with_socket_path(resolve_control_socket_path(cli.socket));
-    let client = KlangClient::connect(config)
+    let client = KlangClient::connect(config.clone())
         .await
         .context("connecting to klangd (is klangd running?)")?;
 
@@ -59,6 +59,17 @@ async fn main() -> Result<()> {
     } else {
         OutputMode::Human
     };
+    if let Command::Engine {
+        action: EngineCommand::Restart { no_wait },
+    } = command
+    {
+        let wait = if no_wait {
+            RestartWait::NoWait
+        } else {
+            RestartWait::Wait
+        };
+        return restart_engine(client, config, wait, mode).await;
+    }
     dispatch(&client, command, preloaded_batch, mode).await
 }
 

@@ -835,78 +835,81 @@ impl KlangEngine {
     }
 
     pub(super) fn export_profile_config(&self) -> Result<ProfileConfig, RpcError> {
-        let mut virtual_nodes = Vec::with_capacity(self.state.virtual_nodes.len());
-        for v in &self.state.virtual_nodes {
-            let mut dsp_chain = Vec::with_capacity(v.dsp_chain.len());
-            for slot in &v.dsp_chain {
-                dsp_chain.push(dsp_slot_to_config(slot)?);
-            }
-            virtual_nodes.push(VirtualNodeConfig {
-                id: v.id.clone(),
-                label: v.label.clone(),
-                kind: match v.kind {
-                    VirtualNodeKind::Sink => VirtualNodeKindConfig::Sink,
-                    VirtualNodeKind::Source => VirtualNodeKindConfig::Source,
-                },
-                channels: v.channels,
-                color: v.color.clone(),
-                gain_db: v.gain_db.get(),
-                pan: v.pan.get(),
-                muted: v.muted,
-                solo: v.solo,
-                mono: v.mono,
-                sends: v.sends.iter().map(|(k, d)| (k.clone(), d.get())).collect(),
-                dsp_chain,
-            });
-        }
-        let mut device_fx = Vec::with_capacity(self.state.device_chains.len());
-        for (node_name, chain) in &self.state.device_chains {
-            let mut dsp_chain = Vec::with_capacity(chain.len());
-            for slot in chain {
-                dsp_chain.push(dsp_slot_to_config(slot)?);
-            }
-            device_fx.push(DeviceFxConfig {
-                node_name: node_name.clone(),
-                dsp_chain,
-            });
-        }
-        Ok(ProfileConfig {
-            device_fx,
-            virtual_nodes,
-            rules: self
-                .state
-                .rules
-                .iter()
-                .map(|r| RoutingRuleConfig {
-                    id: r.id.clone(),
-                    match_field: match r.match_field {
-                        RuleMatchField::Binary => RuleMatchFieldConfig::Binary,
-                        RuleMatchField::AppName => RuleMatchFieldConfig::AppName,
-                        RuleMatchField::MediaRole => RuleMatchFieldConfig::MediaRole,
-                    },
-                    pattern: r.pattern.clone(),
-                    target: r.target.clone(),
-                })
-                .collect(),
-            patchbay_rules: self
-                .state
-                .patchbay_rules
-                .iter()
-                .map(|r| PatchbayRuleConfig {
-                    id: r.id.clone(),
-                    output_node: r.output_node.clone(),
-                    output_port: r.output_port.clone(),
-                    input_node: r.input_node.clone(),
-                    input_port: r.input_port.clone(),
-                    action: match r.action {
-                        PatchbayRuleAction::Connect => PatchbayRuleActionConfig::Connect,
-                        PatchbayRuleAction::Block => PatchbayRuleActionConfig::Block,
-                    },
-                    enabled: r.enabled,
-                })
-                .collect(),
-        })
+        profile_config_from_state(&self.state)
     }
+}
+
+/// Converts live engine state into a persistable [`ProfileConfig`].
+pub(super) fn profile_config_from_state(state: &EngineState) -> Result<ProfileConfig, RpcError> {
+    let mut virtual_nodes = Vec::with_capacity(state.virtual_nodes.len());
+    for v in &state.virtual_nodes {
+        let mut dsp_chain = Vec::with_capacity(v.dsp_chain.len());
+        for slot in &v.dsp_chain {
+            dsp_chain.push(dsp_slot_to_config(slot)?);
+        }
+        virtual_nodes.push(VirtualNodeConfig {
+            id: v.id.clone(),
+            label: v.label.clone(),
+            kind: match v.kind {
+                VirtualNodeKind::Sink => VirtualNodeKindConfig::Sink,
+                VirtualNodeKind::Source => VirtualNodeKindConfig::Source,
+            },
+            channels: v.channels,
+            color: v.color.clone(),
+            gain_db: v.gain_db.get(),
+            pan: v.pan.get(),
+            muted: v.muted,
+            solo: v.solo,
+            mono: v.mono,
+            sends: v.sends.iter().map(|(k, d)| (k.clone(), d.get())).collect(),
+            dsp_chain,
+        });
+    }
+    let mut device_fx = Vec::with_capacity(state.device_chains.len());
+    for (node_name, chain) in &state.device_chains {
+        let mut dsp_chain = Vec::with_capacity(chain.len());
+        for slot in chain {
+            dsp_chain.push(dsp_slot_to_config(slot)?);
+        }
+        device_fx.push(DeviceFxConfig {
+            node_name: node_name.clone(),
+            dsp_chain,
+        });
+    }
+    Ok(ProfileConfig {
+        device_fx,
+        virtual_nodes,
+        rules: state
+            .rules
+            .iter()
+            .map(|r| RoutingRuleConfig {
+                id: r.id.clone(),
+                match_field: match r.match_field {
+                    RuleMatchField::Binary => RuleMatchFieldConfig::Binary,
+                    RuleMatchField::AppName => RuleMatchFieldConfig::AppName,
+                    RuleMatchField::MediaRole => RuleMatchFieldConfig::MediaRole,
+                },
+                pattern: r.pattern.clone(),
+                target: r.target.clone(),
+            })
+            .collect(),
+        patchbay_rules: state
+            .patchbay_rules
+            .iter()
+            .map(|r| PatchbayRuleConfig {
+                id: r.id.clone(),
+                output_node: r.output_node.clone(),
+                output_port: r.output_port.clone(),
+                input_node: r.input_node.clone(),
+                input_port: r.input_port.clone(),
+                action: match r.action {
+                    PatchbayRuleAction::Connect => PatchbayRuleActionConfig::Connect,
+                    PatchbayRuleAction::Block => PatchbayRuleActionConfig::Block,
+                },
+                enabled: r.enabled,
+            })
+            .collect(),
+    })
 }
 
 fn changed_map_keys<K: Copy + Eq + Hash + Ord, V: PartialEq>(

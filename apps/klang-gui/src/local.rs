@@ -95,6 +95,15 @@ impl LocalStore {
                         ));
                     }
                 }
+                LocalRequest::OpenReleasesPage => {
+                    if let Err(err) = open_url(klang_ui::RELEASES_URL) {
+                        warn!(%err, "could not open the releases page");
+                        state.set_toast(format!(
+                            "Could not open a browser ({err}). Releases are at {}",
+                            klang_ui::RELEASES_URL
+                        ));
+                    }
+                }
                 LocalRequest::ReloadThemes => {
                     let catalog = self.load_themes();
                     let custom = catalog
@@ -238,6 +247,23 @@ struct ThemeFileStamp {
     len: u64,
     modified: Option<SystemTime>,
     content_hash: Option<u64>,
+}
+
+/// Opens `url` with the desktop's default handler (`xdg-open`), without a shell.
+///
+/// The child inherits the session environment (`xdg-open` needs `DISPLAY`, `WAYLAND_DISPLAY`,
+/// and the D-Bus address to reach the browser) but no stdio, and a helper thread reaps it.
+fn open_url(url: &str) -> std::io::Result<()> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    thread::Builder::new()
+        .name("klang-gui-xdg-open".to_owned())
+        .spawn(move || drop(child.wait()))?;
+    Ok(())
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

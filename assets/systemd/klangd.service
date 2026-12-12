@@ -11,6 +11,11 @@ Type=simple
 ExecStart=%h/.local/bin/klangd
 Restart=on-failure
 RestartSec=2
+# `klang engine restart` (system.restart) exits 75 so systemd starts the unit again.
+SuccessExitStatus=75
+RestartForceExitStatus=75
+# Restart in place so units bound to klangd (klang-control) aren't stopped (systemd 254+).
+RestartMode=direct
 Environment=RUST_LOG=info
 
 [Install]

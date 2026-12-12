@@ -4,6 +4,7 @@
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context as _, Result};
+use klang_config::ResumeState;
 use klang_engine::{DispatchOutcome, KlangEngine};
 use klang_protocol::{
     ClientSource, EventNotification, RpcError, RpcErrorCode, RpcRequest, RpcResponse,
@@ -20,6 +21,9 @@ enum EngineMsg {
     },
     ReconcileStreams {
         reply: oneshot::Sender<Result<(usize, Vec<EventNotification>), RpcError>>,
+    },
+    ExportResume {
+        reply: oneshot::Sender<Result<ResumeState, RpcError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -54,6 +58,9 @@ impl EngineHandle {
                         EngineMsg::ReconcileStreams { reply } => {
                             let res = engine.reconcile_streams_with_events();
                             drop(reply.send(res));
+                        }
+                        EngineMsg::ExportResume { reply } => {
+                            drop(reply.send(engine.export_resume_state()));
                         }
                         EngineMsg::Shutdown { reply } => {
                             engine.shutdown();
@@ -113,6 +120,20 @@ impl EngineHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(EngineMsg::ReconcileStreams { reply: reply_tx })
+            .await
+            .map_err(|_send_err| {
+                RpcError::new(RpcErrorCode::INTERNAL_ERROR, "engine thread disconnected")
+            })?;
+        reply_rx.await.map_err(|_recv_err| {
+            RpcError::new(RpcErrorCode::INTERNAL_ERROR, "engine thread dropped reply")
+        })?
+    }
+
+    /// Captures live state for a `system.restart` hand-over.
+    pub(crate) async fn export_resume_state(&self) -> Result<ResumeState, RpcError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(EngineMsg::ExportResume { reply: reply_tx })
             .await
             .map_err(|_send_err| {
                 RpcError::new(RpcErrorCode::INTERNAL_ERROR, "engine thread disconnected")
