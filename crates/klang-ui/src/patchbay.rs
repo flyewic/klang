@@ -179,11 +179,127 @@ enum Scope {
     Group(usize),
 }
 
-/// Pan of the canvas drawing `scope`.
-fn scope_pan(state: &UiState, scope: Scope) -> (f32, f32) {
+/// Pan and zoom of the canvas drawing `scope`.
+fn scope_view(state: &UiState, scope: Scope) -> View {
     match scope {
-        Scope::Main => state.patchbay.pan,
-        Scope::Group(g) => state.patchbay.groups.get(g).map_or((0.0, 0.0), |g| g.pan),
+        Scope::Main => View {
+            pan: state.patchbay.pan,
+            zoom: state.patchbay.zoom,
+        },
+        Scope::Group(g) => state
+            .patchbay
+            .groups
+            .get(g)
+            .map_or(View::default(), |g| View {
+                pan: g.pan,
+                zoom: g.zoom,
+            }),
+    }
+}
+
+fn set_scope_zoom(state: &mut UiState, scope: Scope, zoom: f32) {
+    match scope {
+        Scope::Main => state.patchbay.zoom = zoom,
+        Scope::Group(g) => {
+            if let Some(group) = state.patchbay.groups.get_mut(g) {
+                group.zoom = zoom;
+            }
+        }
+    }
+}
+
+/// How graph coordinates map to the canvas: `screen = graph × zoom + pan`, relative to the
+/// canvas viewport's top-left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct View {
+    pan: (f32, f32),
+    zoom: f32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+        }
+    }
+}
+
+impl View {
+    /// Canvas x of graph x `gx`.
+    fn x(self, gx: f32) -> f32 {
+        gx * self.zoom + self.pan.0
+    }
+
+    /// Canvas y of graph y `gy`.
+    fn y(self, gy: f32) -> f32 {
+        gy * self.zoom + self.pan.1
+    }
+
+    /// Canvas point of graph point `p`.
+    fn point(self, (gx, gy): (f32, f32)) -> (f32, f32) {
+        (self.x(gx), self.y(gy))
+    }
+
+    /// Graph point under canvas point `p`.
+    fn to_graph(self, (sx, sy): (f32, f32)) -> (f32, f32) {
+        ((sx - self.pan.0) / self.zoom, (sy - self.pan.1) / self.zoom)
+    }
+
+    /// `bounds` scaled to canvas size, still with pan left out (as `clamp_pan` wants).
+    fn scaled(self, bounds: Option<Rect>) -> Option<Rect> {
+        bounds.map(|b| {
+            Rect::new(
+                b.x * self.zoom,
+                b.y * self.zoom,
+                b.w * self.zoom,
+                b.h * self.zoom,
+            )
+        })
+    }
+}
+
+/// Smallest and largest patchbay zoom.
+const ZOOM_RANGE: (f32, f32) = (0.4, 2.0);
+
+/// A painter that draws in graph units at the canvas zoom.
+struct Zoomed<'a, 'p> {
+    p: &'a mut Painter<'p>,
+    z: f32,
+}
+
+impl<'a, 'p> Zoomed<'a, 'p> {
+    fn new(p: &'a mut Painter<'p>, z: f32) -> Self {
+        Self { p, z }
+    }
+
+    fn r(&self, r: Rect) -> Rect {
+        Rect::new(r.x * self.z, r.y * self.z, r.w * self.z, r.h * self.z)
+    }
+
+    fn font(&self, mut font: Font) -> Font {
+        font.size *= self.z;
+        font
+    }
+
+    fn rect(&mut self, r: Rect, color: Color) {
+        let r = self.r(r);
+        self.p.rect(r, color);
+    }
+
+    fn rounded(&mut self, r: Rect, radius: f32, color: Color) {
+        let r = self.r(r);
+        self.p.rounded(r, radius * self.z, color);
+    }
+
+    fn text(&mut self, font: Font, (x, y): (f32, f32), text: impl std::fmt::Display, color: Color) {
+        let font = self.font(font);
+        self.p.text(font, (x * self.z, y * self.z), text, color);
+    }
+
+    /// Width of `text` in graph units.
+    fn measure(&self, font: Font, text: &str) -> f32 {
+        self.p.measure(self.font(font), text) / self.z
     }
 }
 
@@ -1336,6 +1452,69 @@ struct Interaction {
     viewport_drawer_open: bool,
     /// Group card double-clicked this frame, to open its panel.
     open_group: Option<usize>,
+    /// Edges the dragged node snapped to, drawn as guide lines.
+    guides: Vec<Guide>,
+}
+
+/// A line through the graph a dragged node lined up with, in graph units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Guide {
+    Vertical(f32),
+    Horizontal(f32),
+}
+
+/// How close (in screen pixels) a dragged node's edge must come to another's to line up.
+const SNAP_DIST: f32 = 8.0;
+
+/// Where a node dragged to `at` lands: lined up with another node's edge when one is within
+/// [`SNAP_DIST`], otherwise on the dot grid. Returns the spot and the edges it lined up with.
+fn snap_node(graph: &Graph, moving: usize, at: (f32, f32), zoom: f32) -> ((f32, f32), Vec<Guide>) {
+    let Some(node) = graph.nodes.get(moving) else {
+        return (at, Vec::new());
+    };
+    let (w, h) = (node.w, node.height());
+    let reach = SNAP_DIST / zoom;
+    let others = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, n)| i != moving && n.fx.is_none());
+    // Best (distance, snapped coordinate, guide line) per axis.
+    let mut best_x: Option<(f32, f32, f32)> = None;
+    let mut best_y: Option<(f32, f32, f32)> = None;
+    let offer = |best: &mut Option<(f32, f32, f32)>, mine: f32, theirs: f32, shift: f32| {
+        let d = (mine - theirs).abs();
+        if d <= reach && best.is_none_or(|(bd, _, _)| d < bd) {
+            *best = Some((d, theirs - shift, theirs));
+        }
+    };
+    for (_, o) in others {
+        let (ow, oh) = (o.w, o.height());
+        // Left to left, right to right, and centres; tops, bottoms, and middles.
+        offer(&mut best_x, at.0, o.x, 0.0);
+        offer(&mut best_x, at.0 + w, o.x + ow, w);
+        offer(&mut best_x, at.0 + w / 2.0, o.x + ow / 2.0, w / 2.0);
+        offer(&mut best_y, at.1, o.y, 0.0);
+        offer(&mut best_y, at.1 + h, o.y + oh, h);
+        offer(&mut best_y, at.1 + h / 2.0, o.y + oh / 2.0, h / 2.0);
+    }
+    let grid = |v: f32| (v / GRID_STEP).round() * GRID_STEP;
+    let mut guides = Vec::new();
+    let x = best_x.map_or_else(
+        || grid(at.0),
+        |(_, x, line)| {
+            guides.push(Guide::Vertical(line));
+            x
+        },
+    );
+    let y = best_y.map_or_else(
+        || grid(at.1),
+        |(_, y, line)| {
+            guides.push(Guide::Horizontal(line));
+            y
+        },
+    );
+    ((x, y), guides)
 }
 
 /// One mouse button's state for a single frame.
@@ -1442,7 +1621,8 @@ fn prepare_scope(
     let reveal = scope == Scope::Main && state.patchbay.reveal.is_some();
     if let Some(vp) = it.viewport.filter(|vp| vp.w > 0.0 && vp.h > 0.0) {
         if viewport_fresh {
-            let mut pan = scope_pan(state, scope);
+            let view = scope_view(state, scope);
+            let mut pan = view.pan;
             // A group panel starts with its members' top-left corner in view, wherever they
             // sit on the main graph.
             if let Scope::Group(g) = scope
@@ -1451,15 +1631,15 @@ fn prepare_scope(
                 && let Some(b) = graph.bounds
             {
                 group.framed = true;
-                pan = (PAD - b.x, PAD - b.y);
+                pan = (PAD - b.x * view.zoom, PAD - b.y * view.zoom);
             }
             if reveal
                 && let Some(target) = state.patchbay.reveal.take()
                 && let Some(rect) = graph.reveal_bounds(&target)
             {
-                pan = pan_to_reveal(pan, rect, vp);
+                pan = pan_to_reveal(pan, view.scaled(Some(rect)).unwrap_or(rect), vp);
             }
-            set_scope_pan(state, scope, clamp_pan(pan, graph.bounds, vp));
+            set_scope_pan(state, scope, clamp_pan(pan, view.scaled(graph.bounds), vp));
         } else if reveal {
             ui.request_repaint();
         }
@@ -1474,12 +1654,12 @@ fn prepare_scope(
     }
     it.viewport_drawer_open = drawer_docked;
 
-    let pan = scope_pan(state, scope);
+    let view = scope_view(state, scope);
     let hover = it
         .viewport
         .zip(window_pointer)
         .filter(|&(vp, p)| rect_contains(vp, p))
-        .map(|(vp, (x, y))| (x - vp.x - pan.0, y - vp.y - pan.1));
+        .map(|(vp, (x, y))| view.to_graph((x - vp.x, y - vp.y)));
     (graph, it, hover)
 }
 
@@ -1616,7 +1796,7 @@ fn render_canvas(
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
-    let pan = scope_pan(state, graph.scope);
+    let view = scope_view(state, graph.scope);
     let hovered_wire = pointer.and_then(|p| graph.wire_at(p));
     let ((), resp) = ui
         .column()
@@ -1626,8 +1806,8 @@ fn render_canvas(
         .children_with_response(|ui| {
             ui.row().w_fill().h_fill().overflow_hidden().children(|ui| {
                 ui.stack().w_fill().h_fill().children(|ui| {
-                    render_wires(graph, theme, pan, pointer, hovered_wire, it, ui);
-                    render_column_labels(graph, theme, pan, ui);
+                    render_wires(graph, theme, view, pointer, hovered_wire, it, ui);
+                    render_column_labels(graph, theme, view, ui);
                     for idx in 0..graph.nodes.len() {
                         ui.key(("pb-node", idx), |ui| {
                             if graph.nodes.get(idx).is_some_and(|n| n.fx.is_some()) {
@@ -1636,7 +1816,7 @@ fn render_canvas(
                                 it.open_group = graph.nodes.get(idx).and_then(|n| n.group);
                             }
                             if let Some(node) = graph.nodes.get(idx)
-                                && render_header_button(node, pan, ui)
+                                && render_header_button(node, view, ui)
                             {
                                 if let Some(g) = node.group {
                                     it.open_group = Some(g);
@@ -1646,8 +1826,8 @@ fn render_canvas(
                             }
                         });
                     }
-                    render_insert_chips(state, graph, pan, it, actions, ui);
-                    if render_unlink_button(graph, pan, it, ui) {
+                    render_insert_chips(state, graph, view, it, actions, ui);
+                    if render_unlink_button(graph, view, it, ui) {
                         let unlinks = it.selected.drain(..).map(UiCommand::UnlinkLink);
                         actions.extend(unlinks.map(MixerAction::Command));
                     }
@@ -1655,6 +1835,54 @@ fn render_canvas(
             });
         });
     it.viewport = Some(resp.rect());
+}
+
+/// This frame's scroll wheel over the canvas.
+#[derive(Debug, Clone, Copy)]
+struct Wheel {
+    dx: f32,
+    dy: f32,
+    /// Shift held: a vertical wheel pans sideways.
+    shift: bool,
+    /// Ctrl held: the wheel zooms.
+    zoom: bool,
+}
+
+impl Wheel {
+    fn moved(self) -> bool {
+        self.dx != 0.0 || self.dy != 0.0
+    }
+}
+
+/// Pans the canvas with the wheel, or zooms it around canvas point `cursor` with Ctrl held.
+fn scroll_view(state: &mut UiState, graph: &Graph, vp: Rect, cursor: (f32, f32), wheel: Wheel) {
+    let view = scope_view(state, graph.scope);
+    let next = if wheel.zoom {
+        // Wheel down (positive) zooms out, as in maps and other node editors, and the graph
+        // point under the pointer stays where it is.
+        let zoom = (view.zoom * (-wheel.dy * 0.004).exp()).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+        let anchor = view.to_graph(cursor);
+        View {
+            pan: (cursor.0 - anchor.0 * zoom, cursor.1 - anchor.1 * zoom),
+            zoom,
+        }
+    } else {
+        let (dx, dy) = if wheel.shift && wheel.dx == 0.0 {
+            (wheel.dy, 0.0)
+        } else {
+            (wheel.dx, wheel.dy)
+        };
+        View {
+            pan: (view.pan.0 - dx, view.pan.1 - dy),
+            zoom: view.zoom,
+        }
+    };
+    set_scope_zoom(state, graph.scope, next.zoom);
+    set_scope_pan(
+        state,
+        graph.scope,
+        clamp_pan(next.pan, next.scaled(graph.bounds), vp),
+    );
 }
 
 fn handle_pointer(
@@ -1678,7 +1906,12 @@ fn handle_pointer(
             down: input.middle_down,
         },
     };
-    let scroll = (input.scroll_x, input.scroll, input.shift);
+    let wheel = Wheel {
+        dx: input.scroll_x,
+        dy: input.scroll,
+        shift: input.shift,
+        zoom: input.command,
+    };
     let Some((vp, win_p)) = it.viewport.zip(window_pointer) else {
         if buttons.primary.released {
             it.armed = None;
@@ -1692,24 +1925,14 @@ fn handle_pointer(
         return;
     };
     let in_viewport = rect_contains(vp, win_p);
-
-    if in_viewport && (scroll.0 != 0.0 || scroll.1 != 0.0) {
-        let (dx, dy) = if scroll.2 && scroll.0 == 0.0 {
-            (scroll.1, 0.0)
-        } else {
-            (scroll.0, scroll.1)
-        };
-        let pan = scope_pan(state, graph.scope);
-        set_scope_pan(
-            state,
-            graph.scope,
-            clamp_pan((pan.0 - dx, pan.1 - dy), graph.bounds, vp),
-        );
+    if in_viewport && wheel.moved() {
+        scroll_view(state, graph, vp, (win_p.0 - vp.x, win_p.1 - vp.y), wheel);
         ui.request_repaint();
     }
 
-    let pan = scope_pan(state, graph.scope);
-    let p = (win_p.0 - vp.x - pan.0, win_p.1 - vp.y - pan.1);
+    let view = scope_view(state, graph.scope);
+    let pan = view.pan;
+    let p = view.to_graph((win_p.0 - vp.x, win_p.1 - vp.y));
     // Shift+click picks a node for grouping instead of moving it or opening its effects.
     let pick = (graph.scope == Scope::Main && ui.input().shift)
         .then(|| graph.node_at(p))
@@ -1859,7 +2082,7 @@ fn drag_pan(
                 graph.scope,
                 clamp_pan(
                     (pan.start_pan.0 + dx, pan.start_pan.1 + dy),
-                    graph.bounds,
+                    scope_view(state, graph.scope).scaled(graph.bounds),
                     viewport,
                 ),
             );
@@ -1891,12 +2114,20 @@ fn drag_node(
         .is_none_or(|(_, at)| (p.0 - at.0).hypot(p.1 - at.1) > DRAG_SLOP);
     if buttons.down && travelled {
         it.press = None;
-        let at = (p.0 - gx, p.1 - gy);
-        let group = graph
+        let free = (p.0 - gx, p.1 - gy);
+        let index = graph
             .nodes
             .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.group);
+            .position(|n| n.id == id && n.fx.is_none());
+        // Shift drags freely; otherwise the node lines up with others or lands on the grid.
+        let (at, guides) = match index {
+            Some(i) if !ui.input().shift => {
+                snap_node(graph, i, free, scope_view(state, graph.scope).zoom)
+            }
+            _ => (free, Vec::new()),
+        };
+        it.guides = guides;
+        let group = index.and_then(|i| graph.nodes.get(i)).and_then(|n| n.group);
         match group.and_then(|g| state.patchbay.groups.get_mut(g)) {
             Some(grp) => grp.pos = Some(at),
             None => {
@@ -1912,6 +2143,7 @@ fn drag_node(
             state.open_chain(&chain.target);
         }
         it.moving = None;
+        it.guides.clear();
     }
 }
 
@@ -2014,6 +2246,7 @@ fn render_toolbar(
             {
                 state.patchbay.positions.clear();
                 state.patchbay.pan = (0.0, 0.0);
+                state.patchbay.zoom = 1.0;
             }
             if ui
                 .button("Center")
@@ -2021,10 +2254,11 @@ fn render_toolbar(
                 .ghost()
                 .small()
                 .icon_only()
-                .tooltip("Reset view pan to the origin")
+                .tooltip("Reset pan and zoom")
                 .clicked()
             {
                 state.patchbay.pan = (0.0, 0.0);
+                state.patchbay.zoom = 1.0;
             }
             if ui
                 .button("Refresh")
@@ -2065,6 +2299,12 @@ fn toolbar_hint(
             "Press Delete or click Unlink to disconnect · Esc deselects".to_owned(),
             theme.accent,
         )
+    } else if it.moving.is_some() && it.press.is_none() {
+        (
+            "Snaps to the grid and lines up with other nodes · hold Shift to place freely"
+                .to_owned(),
+            theme.accent,
+        )
     } else if !picked.is_empty() {
         (
             format!(
@@ -2075,7 +2315,7 @@ fn toolbar_hint(
         )
     } else {
         (
-            "Drag background or middle-drag to pan · click a channel or device for effects · drag port to port to link · Shift-click to pick nodes to group"
+            "Drag background or middle-drag to pan · Ctrl+scroll to zoom · click a channel or device for effects · drag port to port to link · Shift-click to pick nodes to group"
                 .to_owned(),
             theme.muted_foreground,
         )
@@ -2083,7 +2323,7 @@ fn toolbar_hint(
 }
 
 /// A small "Unlink" pill at the midpoint of the selected wire; returns `true` when clicked.
-fn render_unlink_button(graph: &Graph, pan: (f32, f32), it: &Interaction, ui: &mut Ui<'_>) -> bool {
+fn render_unlink_button(graph: &Graph, view: View, it: &Interaction, ui: &mut Ui<'_>) -> bool {
     if it.selected.is_empty() {
         return false;
     }
@@ -2098,7 +2338,7 @@ fn render_unlink_button(graph: &Graph, pan: (f32, f32), it: &Interaction, ui: &m
     };
     let mut clicked = false;
     ui.row()
-        .offset(mid.0 - 32.0 + pan.0, mid.1 - 11.0 + pan.1)
+        .offset(view.x(mid.0) - 32.0, view.y(mid.1) - 11.0)
         .children(|ui| {
             clicked = ui
                 .button("Unlink")
@@ -2114,7 +2354,7 @@ fn render_unlink_button(graph: &Graph, pan: (f32, f32), it: &Interaction, ui: &m
 fn render_insert_chips(
     state: &UiState,
     graph: &Graph,
-    pan: (f32, f32),
+    view: View,
     it: &Interaction,
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
@@ -2131,7 +2371,7 @@ fn render_insert_chips(
     for (index, (cx, cy)) in graph.insert_points(oi) {
         ui.key(("fx-insert", index), |ui| {
             ui.row()
-                .offset(cx - 12.0 + pan.0, cy - 12.0 + pan.1)
+                .offset(view.x(cx) - 12.0, view.y(cy) - 12.0)
                 .children(|ui| {
                     let trigger = ui
                         .button("Insert effect")
@@ -2148,7 +2388,7 @@ fn render_insert_chips(
     }
 }
 
-fn render_column_labels(graph: &Graph, theme: &Theme, pan: (f32, f32), ui: &mut Ui<'_>) {
+fn render_column_labels(graph: &Graph, theme: &Theme, view: View, ui: &mut Ui<'_>) {
     for (col, label) in [
         (Column::Sources, "SOURCES"),
         (Column::Klang, "KLANG"),
@@ -2161,7 +2401,7 @@ fn render_column_labels(graph: &Graph, theme: &Theme, pan: (f32, f32), ui: &mut 
             .iter()
             .any(|n| n.column == col && n.fx.is_none())
         {
-            ui.row().offset(x + pan.0, 14.0 + pan.1).children(|ui| {
+            ui.row().offset(view.x(x), view.y(14.0)).children(|ui| {
                 ui.text(label)
                     .text_size(10)
                     .font_semibold()
@@ -2171,14 +2411,14 @@ fn render_column_labels(graph: &Graph, theme: &Theme, pan: (f32, f32), ui: &mut 
     }
 }
 
-fn shift_bezier(pts: [(f32, f32); 4], pan: (f32, f32)) -> [(f32, f32); 4] {
-    pts.map(|(x, y)| (x + pan.0, y + pan.1))
+fn shift_bezier(pts: [(f32, f32); 4], view: View) -> [(f32, f32); 4] {
+    pts.map(|p| view.point(p))
 }
 
 fn render_wires(
     graph: &Graph,
     theme: &Theme,
-    pan: (f32, f32),
+    view: View,
     pointer: Option<(f32, f32)>,
     hovered: Option<usize>,
     it: &Interaction,
@@ -2191,9 +2431,11 @@ fn render_wires(
             PortDirection::Output => bezier(start, p),
             PortDirection::Input => bezier(p, start),
         };
-        Some((shift_bezier(pts, pan), node.color))
+        Some((shift_bezier(pts, view), node.color))
     });
-    let grid = theme.border.alpha(0.45);
+    let grid = theme.muted_foreground.alpha(0.22);
+    let guide = theme.accent.alpha(0.6);
+    let zoom = view.zoom;
     let total: usize = graph.wires.iter().map(|w| w.links.len()).sum();
     ui.canvas(Sizing::FILL, Sizing::FILL)
         .aria_role(Role::Group)
@@ -2201,17 +2443,32 @@ fn render_wires(
         .aria_value(format!("{} nodes, {total} links", graph.nodes.len()))
         .paint(|p| {
             let (w, h) = p.size();
-            // Infinite dot grid backdrop that pans with the graph.
-            let start_x = pan.0.rem_euclid(GRID_STEP);
-            let start_y = pan.1.rem_euclid(GRID_STEP);
+            // Infinite dot grid that pans and zooms with the graph, and that dragged nodes snap
+            // to. Every other dot is dropped when zoomed far out, so it never turns to noise.
+            let step = if GRID_STEP * zoom < 12.0 {
+                2.0 * GRID_STEP * zoom
+            } else {
+                GRID_STEP * zoom
+            };
+            let start_x = view.pan.0.rem_euclid(step);
+            let start_y = view.pan.1.rem_euclid(step);
             let mut y = start_y;
             while y < h {
                 let mut x = start_x;
                 while x < w {
-                    p.rect(Rect::new(x, y, 1.5, 1.5), grid);
-                    x += GRID_STEP;
+                    p.rounded(Rect::new(x - 1.0, y - 1.0, 2.0, 2.0), 1.0, grid);
+                    x += step;
                 }
-                y += GRID_STEP;
+                y += step;
+            }
+            // Alignment guides while a node is dragged onto another's edge.
+            for g in &it.guides {
+                match *g {
+                    Guide::Vertical(gx) => p.rect(Rect::new(view.x(gx) - 0.5, 0.0, 1.0, h), guide),
+                    Guide::Horizontal(gy) => {
+                        p.rect(Rect::new(0.0, view.y(gy) - 0.5, w, 1.0), guide);
+                    }
+                }
             }
             for (i, wire) in graph.wires.iter().enumerate() {
                 let Some(pts) = graph.wire_points(wire) else {
@@ -2228,13 +2485,17 @@ fn render_wires(
                     (2.0, wire.color.alpha(0.8))
                 };
                 p.stroke_path(
-                    &wire_path(shift_bezier(pts, pan)),
-                    StrokeStyle::new(width),
+                    &wire_path(shift_bezier(pts, view)),
+                    StrokeStyle::new((width * zoom).max(1.0)),
                     color,
                 );
             }
             if let Some((pts, color)) = preview {
-                p.stroke_path(&wire_path(pts), StrokeStyle::new(2.0), color.alpha(0.7));
+                p.stroke_path(
+                    &wire_path(pts),
+                    StrokeStyle::new((2.0 * zoom).max(1.0)),
+                    color.alpha(0.7),
+                );
             }
         });
 }
@@ -2272,7 +2533,7 @@ impl PortPaint {
     }
 
     /// Paints `node`'s port dots and labels, with the card's left edge at `x0`.
-    fn paint(&self, p: &mut Painter<'_>, node: &GraphNode, x0: f32) {
+    fn paint(&self, p: &mut Zoomed<'_, '_>, node: &GraphNode, x0: f32) {
         let font = Font::mono(10.0);
         for dir in [PortDirection::Input, PortDirection::Output] {
             for (pi, port) in node.ports(dir).iter().enumerate() {
@@ -2319,7 +2580,8 @@ fn render_node(
     it: &Interaction,
     ui: &mut Ui<'_>,
 ) -> bool {
-    let pan = scope_pan(state, graph.scope);
+    let view = scope_view(state, graph.scope);
+    let z = view.zoom;
     let Some(node) = graph.nodes.get(idx) else {
         return false;
     };
@@ -2361,14 +2623,15 @@ fn render_node(
 
     let mut opened = false;
     ui.row()
-        .offset(node.x - OVERHANG + pan.0, node.y + pan.1)
+        .offset(view.x(node.x - OVERHANG), view.y(node.y))
         .children(|ui| {
             let resp = ui
-                .canvas(node.w + 2.0 * OVERHANG, h)
+                .canvas((node.w + 2.0 * OVERHANG) * z, h * z)
                 .aria_role(Role::Group)
                 .aria_label(&node.title)
                 .aria_value(description)
                 .paint(|p| {
+                    let p = &mut Zoomed::new(p, z);
                     let x0 = OVERHANG;
                     let w = node.w;
                     p.rounded(Rect::new(x0, 0.0, w, h), 7.0, border);
@@ -2415,8 +2678,9 @@ fn render_node(
 
 /// The button at the right end of a node header, if it has one: open a group, or fold or
 /// unfold an effect chain. Returns `true` when clicked.
-fn render_header_button(node: &GraphNode, pan: (f32, f32), ui: &mut Ui<'_>) -> bool {
-    if !node.has_header_button() {
+fn render_header_button(node: &GraphNode, view: View, ui: &mut Ui<'_>) -> bool {
+    // Zoomed far out the header is too small to hold a button.
+    if !node.has_header_button() || view.zoom < 0.75 {
         return false;
     }
     let (label, icon) = if node.group.is_some() {
@@ -2437,8 +2701,8 @@ fn render_header_button(node: &GraphNode, pan: (f32, f32), ui: &mut Ui<'_>) -> b
     let mut clicked = false;
     ui.row()
         .offset(
-            node.x + node.w - HEADER_BUTTON + pan.0,
-            node.y + 4.0 + pan.1,
+            view.x(node.x + node.w - HEADER_BUTTON),
+            view.y(node.y) + 4.0 * view.zoom,
         )
         .children(|ui| {
             clicked = ui
@@ -2462,7 +2726,8 @@ fn render_fx_node(
     it: &Interaction,
     ui: &mut Ui<'_>,
 ) {
-    let pan = scope_pan(state, graph.scope);
+    let view = scope_view(state, graph.scope);
+    let z = view.zoom;
     let Some(node) = graph.nodes.get(idx) else {
         return;
     };
@@ -2500,10 +2765,10 @@ fn render_fx_node(
     let (muted, sep) = (theme.muted_foreground, theme.border);
 
     ui.row()
-        .offset(node.x - OVERHANG + pan.0, node.y + pan.1)
+        .offset(view.x(node.x - OVERHANG), view.y(node.y))
         .children(|ui| {
             let resp = ui
-                .canvas(node.w + 2.0 * OVERHANG, h)
+                .canvas((node.w + 2.0 * OVERHANG) * z, h * z)
                 .aria_role(Role::Button)
                 .aria_label(if fx.count > 1 {
                     format!("{} effects", fx.count)
@@ -2512,6 +2777,7 @@ fn render_fx_node(
                 })
                 .aria_value(if fx.bypassed { "bypassed" } else { "active" })
                 .paint(|p| {
+                    let p = &mut Zoomed::new(p, z);
                     let x0 = OVERHANG;
                     let w = node.w;
                     p.rounded(Rect::new(x0, 0.0, w, h), 7.0, border);
@@ -2790,6 +3056,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dragged_nodes_line_up_with_neighbours_or_land_on_the_grid() {
+        let state = UiState::demo_console();
+        let graph = Graph::build(&state, None, Scope::Main);
+        let (desktop, comms) = (idx(&graph, 101), idx(&graph, 102));
+        let other = &graph.nodes[comms];
+
+        // A few pixels off another node's left edge lines up with it, with a guide.
+        let near = (other.x + 5.0, other.y + 300.0 + 7.0);
+        let ((x, y), guides) = snap_node(&graph, desktop, near, 1.0);
+        assert!((x - other.x).abs() < 1e-3);
+        assert!(guides.contains(&Guide::Vertical(other.x)));
+        assert!(
+            guides.iter().all(|g| matches!(g, Guide::Vertical(_))) || (y % GRID_STEP).abs() < 1e-3
+        );
+
+        // Nowhere near anything, it lands on the dot grid.
+        let ((gx, gy), free) = snap_node(&graph, desktop, (5_013.0, 4_990.0), 1.0);
+        assert_eq!(free, []);
+        assert!((gx % GRID_STEP).abs() < 1e-3 && (gy % GRID_STEP).abs() < 1e-3);
+
+        // Zoomed out, the same screen distance reaches further in graph units.
+        let off = (other.x + 14.0, 9_000.0);
+        assert!((snap_node(&graph, desktop, off, 1.0).0.0 - other.x).abs() > 1.0);
+        assert!((snap_node(&graph, desktop, off, 0.5).0.0 - other.x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn view_maps_graph_points_to_canvas_and_back() {
+        let view = View {
+            pan: (40.0, -12.0),
+            zoom: 0.5,
+        };
+        assert_eq!(view.point((100.0, 60.0)), (90.0, 18.0));
+        assert_eq!(view.to_graph((90.0, 18.0)), (100.0, 60.0));
     }
 
     #[test]

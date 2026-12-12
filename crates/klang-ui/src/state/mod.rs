@@ -91,6 +91,8 @@ pub struct PatchbayState {
     pub positions: HashMap<NodeId, (f32, f32)>,
     /// Viewport pan offset in logical pixels (where world origin `(0, 0)` sits in the viewport).
     pub pan: (f32, f32),
+    /// Zoom: 1.0 draws the graph at its natural size.
+    pub zoom: f32,
     /// Port display mode.
     pub grouping: PortGrouping,
     /// Chain (`dsp.*` target) to pan into view on the next patchbay frame.
@@ -114,6 +116,7 @@ impl Default for PatchbayState {
         Self {
             positions: HashMap::new(),
             pan: (0.0, 0.0),
+            zoom: 1.0,
             grouping: PortGrouping::default(),
             reveal: None,
             groups: Vec::new(),
@@ -143,6 +146,8 @@ pub struct NodeGroup {
     pub panel_size: (f32, f32),
     /// Pan of the graph inside the panel.
     pub pan: (f32, f32),
+    /// Zoom of the graph inside the panel.
+    pub zoom: f32,
     /// Whether `pan` has been fitted to the members since the panel opened.
     pub framed: bool,
 }
@@ -158,6 +163,7 @@ impl NodeGroup {
             panel_at: (120.0, 120.0),
             panel_size: (640.0, 420.0),
             pan: (0.0, 0.0),
+            zoom: 1.0,
             framed: false,
         }
     }

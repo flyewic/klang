@@ -433,6 +433,35 @@ fn effects_panel_pops_out_over_the_patchbay_and_docks_back() {
 }
 
 #[test]
+fn patchbay_zooms_around_the_pointer_with_ctrl_scroll() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Patchbay;
+    let mut h = harness(state, 1440, 900);
+    let at = h.get(Role::Group, "Desktop").center();
+
+    // Ctrl+wheel down zooms out; the point under the pointer stays put.
+    h.ctx.input.command = true;
+    h.scroll_at(at, 0.0, 120.0);
+    h.ctx.input.command = false;
+    let zoom = h.app.state.patchbay.zoom;
+    assert!(zoom < 1.0, "zoomed out, got {zoom}");
+    let moved = h.get(Role::Group, "Desktop").center();
+    assert!((moved.0 - at.0).abs() < 40.0 && (moved.1 - at.1).abs() < 40.0);
+
+    // Clicks still land on what is drawn at the new zoom.
+    h.hold_shift(true);
+    h.click(Role::Group, "Music");
+    h.hold_shift(false);
+    assert_eq!(h.app.state.patchbay.selection.len(), 1);
+
+    // Plain wheel still pans, and Center resets zoom too.
+    h.scroll_at(at, 0.0, 40.0);
+    assert!((h.app.state.patchbay.zoom - zoom).abs() < 1e-6);
+    h.click(Role::Button, "Center");
+    assert!((h.app.state.patchbay.zoom - 1.0).abs() < 1e-6);
+}
+
+#[test]
 fn patchbay_folds_an_effect_chain_into_one_card_and_back() {
     let mut state = UiState::demo_console();
     state.view = ActiveView::Patchbay;

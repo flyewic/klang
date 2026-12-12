@@ -83,6 +83,11 @@ pub const SCENES: &[(&str, SceneFn)] = &[
             group.panel_size = (560.0, 360.0);
         }
     }),
+    ("patchbay-zoomed-out", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Patchbay;
+        s.patchbay.zoom = 0.6;
+    }),
     ("patchbay-folded", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Patchbay;
