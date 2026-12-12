@@ -14,8 +14,8 @@ use clap::Parser;
 use cpui_desktop::{Acquired, SingleInstance};
 use klang_protocol::{resolve_control_socket_path, resolve_telemetry_socket_path};
 use klang_ui::{
-    APP_ID, KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, UiState, WindowChrome,
-    builtin_theme_toml, record_story, render_scene,
+    APP_ID, KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, ThemeCatalog, UiState,
+    WindowChrome, builtin_theme_toml, record_story, render_scene,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -100,6 +100,42 @@ struct Args {
     height: f32,
 }
 
+/// Renders `scene` without a window: a PNG and tree snapshot, or with `--record` a story's
+/// frames.
+fn render_offline(args: &Args, scene: &str, themes: &ThemeCatalog) -> Result<()> {
+    if let Some(out) = args.record.as_deref() {
+        if !args.scale.is_finite() || !(0.5..=4.0).contains(&args.scale) {
+            bail!("--scale must be in 0.5..=4");
+        }
+        let (w, h) = record_story(&RecordOptions {
+            story: scene,
+            theme: args.theme.as_deref().unwrap_or("dark"),
+            themes: Some(themes),
+            width: args.width,
+            height: args.height,
+            scale: args.scale,
+            fps: args.fps,
+            out,
+        })?;
+        writeln!(
+            std::io::stderr().lock(),
+            "recorded {w}x{h} rgba at {} fps",
+            args.fps
+        )?;
+        return Ok(());
+    }
+    render_scene(&SnapOptions {
+        scene,
+        theme: args.theme.as_deref().unwrap_or("dark"),
+        themes: Some(themes),
+        width: args.width,
+        height: args.height,
+        snap_path: args.snap.as_deref(),
+        tree_path: args.tree.as_deref(),
+    })?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -132,37 +168,7 @@ fn main() -> Result<()> {
     let themes = local.load_themes();
 
     if let Some(scene) = args.scene.as_deref() {
-        if let Some(out) = args.record.as_deref() {
-            if !args.scale.is_finite() || !(0.5..=4.0).contains(&args.scale) {
-                bail!("--scale must be in 0.5..=4");
-            }
-            let (w, h) = record_story(&RecordOptions {
-                story: scene,
-                theme: args.theme.as_deref().unwrap_or("dark"),
-                themes: Some(&themes),
-                width: args.width,
-                height: args.height,
-                scale: args.scale,
-                fps: args.fps,
-                out,
-            })?;
-            writeln!(
-                std::io::stderr().lock(),
-                "recorded {w}x{h} rgba at {} fps",
-                args.fps
-            )?;
-            return Ok(());
-        }
-        render_scene(&SnapOptions {
-            scene,
-            theme: args.theme.as_deref().unwrap_or("dark"),
-            themes: Some(&themes),
-            width: args.width,
-            height: args.height,
-            snap_path: args.snap.as_deref(),
-            tree_path: args.tree.as_deref(),
-        })?;
-        return Ok(());
+        return render_offline(&args, scene, &themes);
     }
 
     let control_socket = resolve_control_socket_path(args.socket);

@@ -217,7 +217,14 @@ impl DesktopApp {
                 self.save_geometry();
                 app.quit();
             }
-            Some(MenuPick::Command(cmd)) => self.app.state.push_command(cmd),
+            Some(MenuPick::Profile(name)) => {
+                self.app.state.push_command(UiCommand::LoadProfile { name });
+            }
+            Some(MenuPick::Mute(target)) => {
+                self.app
+                    .state
+                    .push_command(UiCommand::ToggleMute { target });
+            }
             None => warn!(id, "unknown tray menu item"),
         }
     }
@@ -228,7 +235,10 @@ impl DesktopApp {
 enum MenuPick {
     Show,
     Quit,
-    Command(UiCommand),
+    /// Load the profile with this name.
+    Profile(String),
+    /// Mute or unmute this channel or device.
+    Mute(String),
 }
 
 impl MenuPick {
@@ -238,15 +248,10 @@ impl MenuPick {
         } else if id == MENU_QUIT {
             Some(Self::Quit)
         } else if let Some(name) = id.strip_prefix(MENU_PROFILE) {
-            Some(Self::Command(UiCommand::LoadProfile {
-                name: name.to_owned(),
-            }))
+            Some(Self::Profile(name.to_owned()))
         } else {
-            id.strip_prefix(MENU_MUTE).map(|target| {
-                Self::Command(UiCommand::ToggleMute {
-                    target: target.to_owned(),
-                })
-            })
+            id.strip_prefix(MENU_MUTE)
+                .map(|target| Self::Mute(target.to_owned()))
         }
     }
 }
@@ -543,11 +548,11 @@ mod tests {
         // A profile name may itself hold the separator.
         assert!(matches!(
             MenuPick::parse("profile:music:loud"),
-            Some(MenuPick::Command(UiCommand::LoadProfile { name })) if name == "music:loud"
+            Some(MenuPick::Profile(name)) if name == "music:loud"
         ));
         assert!(matches!(
             MenuPick::parse(&format!("{MENU_MUTE}{channel}")),
-            Some(MenuPick::Command(UiCommand::ToggleMute { target })) if target == channel
+            Some(MenuPick::Mute(target)) if target == channel
         ));
         assert!(MenuPick::parse("bogus").is_none());
     }
