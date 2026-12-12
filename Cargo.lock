@@ -919,6 +919,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpui-desktop"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b954297c7a2dd1e84eb113a11a77ddcb5d260f8c79bb892cb94a27e3c5c1c647"
+dependencies = [
+ "async-channel",
+ "cpui",
+ "futures-lite",
+ "libc",
+ "objc2 0.6.5",
+ "windows",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
 name = "cpui-icons"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -957,6 +973,16 @@ dependencies = [
  "winit",
  "yeslogic-fontconfig-sys",
  "zeno",
+]
+
+[[package]]
+name = "cpui-test"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a51cfb538addd115e9aa87e008e071295d605fdc262d76d9aa9500a05c61403d"
+dependencies = [
+ "cpui",
+ "cpui-render",
 ]
 
 [[package]]
@@ -1681,6 +1707,8 @@ dependencies = [
  "anyhow",
  "clap",
  "cpui",
+ "cpui-desktop",
+ "cpui-test",
  "klang-client",
  "klang-config",
  "klang-protocol",
@@ -1732,6 +1760,7 @@ name = "klang-ui"
 version = "0.1.0"
 dependencies = [
  "cpui",
+ "cpui-test",
  "klang-dsp",
  "klang-protocol",
  "png",

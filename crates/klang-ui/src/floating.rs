@@ -2,7 +2,7 @@
 //!
 //! Any view in `klang-ui` (Mixer, Patchbay, MIDI, Plugins, Settings) can host a draggable,
 //! resizable floating pane by storing a [`FloatingPane<T>`] in `UiState` and rendering it with
-//! [`floating_pane`]:
+//! [`floating_pane`] (or [`floating_fill_pane`] for a body that fills the pane):
 //!
 //! ```ignore
 //! if let Some(target) = state.my_pane.target.clone() {
@@ -134,7 +134,39 @@ pub(crate) fn floating_pane(
     root_ui: &mut Ui<'_>,
     id: impl Hash,
     title: &str,
+    geom: PaneGeometry,
+    body: impl FnOnce(&mut Ui<'_>),
+) -> PaneOutcome {
+    render_pane(root_ui, id, title, geom, PaneBody::Flow, body)
+}
+
+/// Like [`floating_pane`], but the body fills the pane instead of sizing to its content, for
+/// canvases and editors that lay out to the space they get (a node graph, an EQ curve).
+pub(crate) fn floating_fill_pane(
+    root_ui: &mut Ui<'_>,
+    id: impl Hash,
+    title: &str,
+    geom: PaneGeometry,
+    body: impl FnOnce(&mut Ui<'_>),
+) -> PaneOutcome {
+    render_pane(root_ui, id, title, geom, PaneBody::Fill, body)
+}
+
+/// How a pane's body is sized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneBody {
+    /// As tall as its content; the pane scrolls past what does not fit.
+    Flow,
+    /// Exactly the pane's size.
+    Fill,
+}
+
+fn render_pane(
+    root_ui: &mut Ui<'_>,
+    id: impl Hash,
+    title: &str,
     mut geom: PaneGeometry,
+    sizing: PaneBody,
     body: impl FnOnce(&mut Ui<'_>),
 ) -> PaneOutcome {
     geom.size.0 = geom.size.0.max(geom.min_size.0);
@@ -150,7 +182,11 @@ pub(crate) fn floating_pane(
             .min_size(geom.min_size.0, geom.min_size.1);
 
         let ((), resp) = panel.children_with_response(|panel_ui| {
-            panel_ui.column().w_fill().gap(10).p(2).children(body);
+            let column = panel_ui.column().w_fill().gap(10).p(2);
+            match sizing {
+                PaneBody::Flow => column.children(body),
+                PaneBody::Fill => column.h_fill().children(body),
+            }
         });
         closed = resp.closed();
     });

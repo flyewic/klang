@@ -32,6 +32,12 @@ pub(crate) enum MixerAction {
     OpenEffects(String),
     OpenDeviceFx(String),
     CloseEffects,
+    /// Float the effects panel over the patchbay, or dock it back under the graph.
+    ToggleFxFloating,
+    /// Open the effects panel on a chain (`dsp.*` target).
+    OpenChain(String),
+    /// Draw a chain as one card on the patchbay, or as a node per effect again.
+    ToggleChainFold(String),
     SelectSlot(usize),
     SelectBand(usize),
     CreateStrip(VirtualNodeKind),
@@ -103,6 +109,11 @@ pub(crate) fn apply_actions(state: &mut UiState, actions: Vec<MixerAction>) {
                 state.patchbay.reveal = Some(name);
             }
             MixerAction::CloseEffects => state.close_dsp_drawer(),
+            MixerAction::ToggleFxFloating => {
+                state.patchbay.fx_floating = !state.patchbay.fx_floating;
+            }
+            MixerAction::OpenChain(target) => state.open_chain(&target),
+            MixerAction::ToggleChainFold(target) => state.toggle_chain_folded(&target),
             MixerAction::SelectSlot(idx) => {
                 state.selected_dsp_slot = idx;
                 state.selected_eq_band = 0;

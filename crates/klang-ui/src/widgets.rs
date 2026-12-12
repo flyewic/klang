@@ -153,6 +153,8 @@ pub(crate) fn pill(
                 fg,
             );
         });
+    // The label is a short code (`A1`) or truncated: the tooltip says what the pill does.
+    ui.tooltip(&resp, aria);
     resp.clicked() || ui.key_pressed_on(&resp, Key::Enter) || ui.key_pressed_on(&resp, Key::Space)
 }
 

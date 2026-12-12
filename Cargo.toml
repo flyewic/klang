@@ -43,6 +43,8 @@ clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "
 clack-host = "0.2"
 clap = { version = "4.5", features = ["derive"] }
 cpui = { version = "0.3.0", features = ["jpeg", "webp"] }
+cpui-desktop = "0.3.0"
+cpui-test = "0.3.0"
 livi = "0.9"
 mlua = { version = "0.10", features = ["luau", "send", "serialize"] }
 nnnoiseless = { version = "0.5", default-features = false }

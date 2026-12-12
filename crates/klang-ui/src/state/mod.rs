@@ -1,6 +1,11 @@
 //! Pure protocol-backed UI state and outbound command queue for `klang-ui`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod groups;
+mod layout;
+
+pub use layout::LayoutPrefs;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use klang_protocol::{
     AddMidiBindingParams, AppStreamInfo, DaemonSnapshot, Decibels, DspEffectParams,
@@ -12,6 +17,7 @@ use klang_protocol::{
 };
 
 use crate::engine::EngineState;
+use crate::floating::FloatingPane;
 use crate::routing::{ChannelPickerState, InstalledApp, SettingsRuleDraft};
 use crate::theme::{DEFAULT_THEME_ID, KlangTheme, ThemeCatalog};
 use crate::transfer::{TransferCommand, TransferState};
@@ -80,16 +86,80 @@ pub enum PortGrouping {
 }
 
 /// Presentation-only patchbay state: node positions, viewport pan, and port grouping.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PatchbayState {
     /// Top-left canvas position per node, assigned by auto-layout and moved by dragging.
     pub positions: HashMap<NodeId, (f32, f32)>,
     /// Viewport pan offset in logical pixels (where world origin `(0, 0)` sits in the viewport).
     pub pan: (f32, f32),
+    /// Zoom: 1.0 draws the graph at its natural size.
+    pub zoom: f32,
     /// Port display mode.
     pub grouping: PortGrouping,
     /// Chain (`dsp.*` target) to pan into view on the next patchbay frame.
     pub reveal: Option<String>,
+    /// Node groups, each drawn as one node on the graph.
+    pub groups: Vec<NodeGroup>,
+    /// Effect chains (`dsp.*` targets) drawn as one card instead of a node per effect.
+    pub folded_chains: BTreeSet<String>,
+    /// Nodes picked with Shift+click, to group.
+    pub selection: Vec<NodeId>,
+    /// Whether the effects panel floats over the graph instead of docking under it.
+    pub fx_floating: bool,
+    /// Where the floating effects panel sits and how large it is. Whether it floats is
+    /// `fx_floating`; its close button closes the effects.
+    pub fx_pane: FloatingPane,
+}
+
+impl Default for PatchbayState {
+    fn default() -> Self {
+        Self {
+            positions: HashMap::new(),
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+            grouping: PortGrouping::default(),
+            reveal: None,
+            groups: Vec::new(),
+            folded_chains: BTreeSet::new(),
+            selection: Vec::new(),
+            fx_floating: false,
+            fx_pane: FloatingPane::new((72.0, 120.0), (760.0, 380.0), (520.0, 260.0)),
+        }
+    }
+}
+
+/// Nodes the patchbay draws as one card, opened in a floating panel to edit what is inside.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeGroup {
+    /// Display name.
+    pub name: String,
+    /// PipeWire `node.name` of each member: stable across sessions, unlike node IDs.
+    pub members: Vec<String>,
+    /// Top-left of the group card on the graph, or `None` for auto-layout.
+    pub pos: Option<(f32, f32)>,
+    /// Its floating panel: open, where, and how large.
+    pub pane: FloatingPane,
+    /// Pan of the graph inside the panel.
+    pub pan: (f32, f32),
+    /// Zoom of the graph inside the panel.
+    pub zoom: f32,
+    /// Whether `pan` has been fitted to the members since the panel opened.
+    pub framed: bool,
+}
+
+impl NodeGroup {
+    /// A closed group of `members` named `name`.
+    pub fn new(name: String, members: Vec<String>) -> Self {
+        Self {
+            name,
+            members,
+            pos: None,
+            pane: FloatingPane::new((120.0, 120.0), (640.0, 420.0), (360.0, 240.0)),
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+            framed: false,
+        }
+    }
 }
 
 /// Outbound user intent emitted by UI widgets and dispatched over `klang-client` by `klang-gui`.
@@ -494,12 +564,33 @@ const INPUT_LABELS: [&str; 8] = ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"]
 /// Local work the UI asks `klang-gui` to do (file I/O stays out of `klang-ui`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalRequest {
-    /// Write `gui.toml` with the active theme.
+    /// Write the active theme and tray preference to `gui.toml`.
     SaveGuiState,
     /// Reread theme files and call [`UiState::install_themes`].
     ReloadThemes,
     /// Open Klang's releases page ([`crate::RELEASES_URL`]) in the default browser.
     OpenReleasesPage,
+}
+
+/// Tray icon state, owned by `klang-gui` and shown in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayPrefs {
+    /// The user wants a tray icon, and Klang to keep running in it when the window closes.
+    pub enabled: bool,
+    /// Why the desktop gave no tray icon, once creating one failed.
+    pub unavailable: Option<String>,
+    /// Whether this build runs a tray at all (`false` in headless scenes and tests).
+    pub supported: bool,
+}
+
+impl Default for TrayPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            unavailable: None,
+            supported: false,
+        }
+    }
 }
 
 /// Complete client-side UI state rendered by [`crate::KlangApp`].
@@ -554,6 +645,8 @@ pub struct UiState {
     pub local_requests: Vec<LocalRequest>,
     /// User themes directory shown in Settings (set by `klang-gui`).
     pub theme_dir: Option<String>,
+    /// Tray icon preference and availability.
+    pub tray: TrayPrefs,
     /// Currently selected virtual node ID (strip highlight and effects drawer target).
     pub selected_virtual_id: Option<String>,
     /// Whether the docked effects drawer is open.
@@ -714,6 +807,7 @@ impl Default for UiState {
             themes: builtin_themes,
             local_requests: Vec::new(),
             theme_dir: None,
+            tray: TrayPrefs::default(),
             selected_virtual_id: None,
             dsp_drawer_open: false,
             fx_device: None,
@@ -779,6 +873,12 @@ impl UiState {
         if self.set_theme(id) {
             self.local_requests.push(LocalRequest::SaveGuiState);
         }
+    }
+
+    /// Flips the tray icon preference and asks `klang-gui` to remember it.
+    pub fn toggle_tray(&mut self) {
+        self.tray.enabled = !self.tray.enabled;
+        self.local_requests.push(LocalRequest::SaveGuiState);
     }
 
     /// Replaces the loaded themes (startup or reload), keeping the active theme when it still

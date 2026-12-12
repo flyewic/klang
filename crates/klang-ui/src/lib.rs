@@ -32,8 +32,9 @@ pub use headless::{SCENES, SceneFn, SnapOptions, TreeNode, dump_tree, render_sce
 pub use routing::{ChannelPickerState, InstalledApp, SettingsRuleDraft};
 pub use shell::{FrameHook, KlangApp, WindowChrome};
 pub use state::{
-    ActiveView, Fetch, FormatFilter, LocalRequest, PatchbayState, PluginKey, PluginLibrary,
-    PluginUsage, PortGrouping, RenameDraft, StripDensity, UiCommand, UiState,
+    ActiveView, Fetch, FormatFilter, LayoutPrefs, LocalRequest, NodeGroup, PatchbayState,
+    PluginKey, PluginLibrary, PluginUsage, PortGrouping, RenameDraft, StripDensity, TrayPrefs,
+    UiCommand, UiState,
 };
 pub use story::{RecordOptions, STORIES, record_story};
 pub use theme::{
@@ -79,19 +80,23 @@ pub enum UiError {
 /// Convenience result alias for `klang-ui`.
 pub type Result<T> = std::result::Result<T, UiError>;
 
-/// Launches the live Klang CPUI desktop window.
-///
-/// # Errors
-/// Returns [`UiError::Cpui`] if CPUI fails to initialize the native window or fonts.
-pub fn run_window(app: KlangApp) -> Result<()> {
-    let chrome = WindowChrome::detect();
-    let app = app.with_window_chrome(chrome);
+/// Desktop application ID: the `.desktop` file stem, Wayland `app_id`, and tray icon ID.
+pub const APP_ID: &str = "dev.klang.Klang";
+/// Main window size on first launch, in logical pixels.
+pub const DEFAULT_WINDOW_SIZE: (u32, u32) = (1360, 860);
+/// Smallest main window size, in logical pixels.
+pub const MIN_WINDOW_SIZE: (u32, u32) = (820, 540);
+
+/// Options for the main Klang window with `chrome` decorations, at the default size. The caller
+/// adds a remembered size, position, or maximized state and runs it with the app built with the
+/// same `chrome` ([`KlangApp::with_window_chrome`]).
+pub fn window_options(chrome: WindowChrome) -> Options {
     let options = Options::new("Klang")
-        .app_id("dev.klang.Klang")
-        .size(1360, 860)
-        .min_size(820, 540)
+        .app_id(APP_ID)
+        .size(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+        .min_size(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1)
         .themes(light_theme(), dark_theme());
-    let options = match chrome {
+    match chrome {
         WindowChrome::System => options,
         WindowChrome::Integrated => options.integrated_title_bar(true),
         WindowChrome::ClientSide { .. } => {
@@ -102,7 +107,5 @@ pub fn run_window(app: KlangApp) -> Result<()> {
                 options
             }
         }
-    };
-
-    cpui::run(options, app).map_err(|err| UiError::Cpui(err.to_string()))
+    }
 }

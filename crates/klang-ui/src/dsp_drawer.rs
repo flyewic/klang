@@ -116,12 +116,18 @@ pub(crate) fn render_dsp_drawer(
     let slots = node.dsp_chain;
     let current = slots.get(state.selected_dsp_slot);
 
+    // Docked it keeps a fixed height under the graph; floating it fills its panel.
+    let (height, min_h, pad): (Sizing, f32, f32) = if state.patchbay.fx_floating {
+        (Sizing::FILL, 0.0, 0.0)
+    } else {
+        (320.0.into(), 220.0, 6.0)
+    };
     ui.column()
         .w_fill()
-        .h(320)
-        .min_h(220)
-        .px(6)
-        .pb(6)
+        .h(height)
+        .min_h(min_h)
+        .px(pad)
+        .pb(pad)
         .children(|ui| {
             ui.column()
                 .fill()
@@ -210,14 +216,32 @@ fn render_toolbar(
                     }));
                 }
             }
+            let (label, icon) = if state.patchbay.fx_floating {
+                ("Dock effects", IconName::PanelBottom)
+            } else {
+                ("Pop out effects", IconName::ExternalLink)
+            };
             if ui
-                .button("Close effects")
-                .icon(IconName::Close)
+                .button(label)
+                .icon(icon)
                 .ghost()
                 .small()
                 .icon_only()
-                .tooltip("Close (Esc)")
+                .tooltip(label)
                 .clicked()
+            {
+                actions.push(MixerAction::ToggleFxFloating);
+            }
+            // The floating panel has its own close button in its title bar.
+            if !state.patchbay.fx_floating
+                && ui
+                    .button("Close effects")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip("Close (Esc)")
+                    .clicked()
             {
                 actions.push(MixerAction::CloseEffects);
             }

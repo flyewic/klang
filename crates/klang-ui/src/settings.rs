@@ -190,6 +190,25 @@ fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
                 }
             },
         );
+        if state.tray.supported {
+            ui.separator();
+            render_tray(state, theme, ui);
+        }
+    });
+}
+
+fn render_tray(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    let description = match &state.tray.unavailable {
+        Some(reason) if state.tray.enabled => {
+            format!("This desktop has no place for status icons: {reason}")
+        }
+        _ => "Shows Klang in the panel, and keeps it there when the window closes.".to_owned(),
+    };
+    setting_row(theme, ui, "Tray icon", &description, |ui| {
+        let mut on = state.tray.enabled;
+        if ui.switch(&mut on, "").aria_label("Tray icon").changed() {
+            state.toggle_tray();
+        }
     });
 }
 

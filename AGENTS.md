@@ -24,7 +24,7 @@ Klang is a daemon-first Linux PipeWire audio router, virtual device manager, and
 
 Load these when the task touches their area (each `SKILL.md` says when):
 
-- [Testing Conventions](.agents/skills/testing-conventions/SKILL.md): deterministic headless tests, wait-for-condition instead of sleeps, fork/fd races, Offscreen visual tests, debugging flakes
+- [Testing Conventions](.agents/skills/testing-conventions/SKILL.md): deterministic headless tests, wait-for-condition instead of sleeps, fork/fd races, `cpui-test` GUI tests, debugging flakes
 - [Security Conventions](.agents/skills/security-conventions/SKILL.md): socket and runtime-dir hardening, untrusted input limits, atomic and read-only config, subprocess isolation, `unsafe`/FFI, supply chain
 
 ## Non-Negotiable Rules

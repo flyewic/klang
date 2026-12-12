@@ -1,22 +1,27 @@
 //! `klang-gui`: thin CPUI desktop client for `klangd`.
 
 mod bridge;
+mod desktop;
 mod desktop_apps;
 mod local;
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use cpui_desktop::{Acquired, SingleInstance};
 use klang_protocol::{resolve_control_socket_path, resolve_telemetry_socket_path};
 use klang_ui::{
-    KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, UiState, builtin_theme_toml,
-    record_story, render_scene, run_window,
+    APP_ID, KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, ThemeCatalog, UiState,
+    WindowChrome, builtin_theme_toml, record_story, render_scene,
 };
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::bridge::GuiBridge;
+use crate::desktop::{BackgroundSync, DesktopApp};
 use crate::local::{LocalStore, ThemeWatcher};
 
 /// Native CPUI desktop client for the `klangd` PipeWire audio daemon.
@@ -51,6 +56,11 @@ struct Args {
     /// Launch with offline demo console data instead of connecting to `klangd`.
     #[arg(long)]
     demo: bool,
+
+    /// Open another window even if klang-gui already runs for this `klangd` (by default a
+    /// second launch brings the running window forward and exits).
+    #[arg(long)]
+    new_instance: bool,
 
     /// List built-in headless visual test scenes and exit.
     #[arg(long)]
@@ -90,6 +100,42 @@ struct Args {
     height: f32,
 }
 
+/// Renders `scene` without a window: a PNG and tree snapshot, or with `--record` a story's
+/// frames.
+fn render_offline(args: &Args, scene: &str, themes: &ThemeCatalog) -> Result<()> {
+    if let Some(out) = args.record.as_deref() {
+        if !args.scale.is_finite() || !(0.5..=4.0).contains(&args.scale) {
+            bail!("--scale must be in 0.5..=4");
+        }
+        let (w, h) = record_story(&RecordOptions {
+            story: scene,
+            theme: args.theme.as_deref().unwrap_or("dark"),
+            themes: Some(themes),
+            width: args.width,
+            height: args.height,
+            scale: args.scale,
+            fps: args.fps,
+            out,
+        })?;
+        writeln!(
+            std::io::stderr().lock(),
+            "recorded {w}x{h} rgba at {} fps",
+            args.fps
+        )?;
+        return Ok(());
+    }
+    render_scene(&SnapOptions {
+        scene,
+        theme: args.theme.as_deref().unwrap_or("dark"),
+        themes: Some(themes),
+        width: args.width,
+        height: args.height,
+        snap_path: args.snap.as_deref(),
+        tree_path: args.tree.as_deref(),
+    })?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -122,83 +168,111 @@ fn main() -> Result<()> {
     let themes = local.load_themes();
 
     if let Some(scene) = args.scene.as_deref() {
-        if let Some(out) = args.record.as_deref() {
-            if !args.scale.is_finite() || !(0.5..=4.0).contains(&args.scale) {
-                bail!("--scale must be in 0.5..=4");
-            }
-            let (w, h) = record_story(&RecordOptions {
-                story: scene,
-                theme: args.theme.as_deref().unwrap_or("dark"),
-                themes: Some(&themes),
-                width: args.width,
-                height: args.height,
-                scale: args.scale,
-                fps: args.fps,
-                out,
-            })?;
-            writeln!(
-                std::io::stderr().lock(),
-                "recorded {w}x{h} rgba at {} fps",
-                args.fps
-            )?;
-            return Ok(());
-        }
-        render_scene(&SnapOptions {
-            scene,
-            theme: args.theme.as_deref().unwrap_or("dark"),
-            themes: Some(&themes),
-            width: args.width,
-            height: args.height,
-            snap_path: args.snap.as_deref(),
-            tree_path: args.tree.as_deref(),
-        })?;
-        return Ok(());
+        return render_offline(&args, scene, &themes);
     }
 
+    let control_socket = resolve_control_socket_path(args.socket);
+    // Before anything opens a window: a second launch brings the running window forward.
+    let instance = if args.new_instance {
+        None
+    } else {
+        match claim_instance(&instance_id(
+            (!args.demo).then_some(control_socket.as_path()),
+        )) {
+            ControlFlow::Continue(instance) => instance,
+            ControlFlow::Break(()) => return Ok(()),
+        }
+    };
+
+    let gui_state = local.gui_state();
     let mut state = if args.demo {
         UiState::demo_console()
     } else {
         UiState::default()
     };
     state.install_themes(themes);
-    let preferred = args.theme.clone().or_else(|| local.saved_theme());
+    let preferred = args.theme.clone().or(gui_state.theme);
     state.apply_startup_theme(preferred.as_deref());
     state.theme_dir = Some(local.theme_dir().display().to_string());
     if !args.demo {
         state.installed_apps = desktop_apps::discover_installed_apps();
     }
+    state.tray.enabled = gui_state.tray.unwrap_or(true);
 
     let theme_watcher = ThemeWatcher::spawn(local.theme_dir());
-    let app = if args.demo {
+    let hook_local = local.clone();
+    let (app, background): (KlangApp, BackgroundSync) = if args.demo {
         // Drain pending commands each frame in offline demo mode so they never accumulate.
-        KlangApp::new(state).with_after_frame_hook(Box::new(move |ui_state, ui| {
+        let app = KlangApp::new(state).with_after_frame_hook(Box::new(move |ui_state, ui| {
             drop(ui_state.drain_commands());
-            let changed = theme_watcher.poll(&local, ui_state, &ui.waker()) | local.serve(ui_state);
+            let changed =
+                theme_watcher.poll(&hook_local, ui_state, &ui.waker()) | hook_local.serve(ui_state);
             if changed {
                 ui.waker().wake();
             }
-        }))
+        }));
+        (app, Box::new(|ui_state, _| drop(ui_state.drain_commands())))
     } else {
-        let control_socket = resolve_control_socket_path(args.socket);
         let telemetry_socket = resolve_telemetry_socket_path(args.telemetry_socket);
         let poll_bridge = GuiBridge::spawn(control_socket, telemetry_socket);
         let flush_bridge = poll_bridge.clone();
-        KlangApp::new(state)
+        let background_bridge = poll_bridge.clone();
+        let app = KlangApp::new(state)
             .with_frame_hook(Box::new(move |ui_state, ui| {
                 poll_bridge.poll_updates(ui_state, ui.waker());
             }))
             .with_after_frame_hook(Box::new(move |ui_state, ui| {
                 flush_bridge.flush_commands(ui_state);
-                let changed =
-                    theme_watcher.poll(&local, ui_state, &ui.waker()) | local.serve(ui_state);
+                let changed = theme_watcher.poll(&hook_local, ui_state, &ui.waker())
+                    | hook_local.serve(ui_state);
                 if changed {
                     ui.waker().wake();
                 }
-            }))
+            }));
+        // With the window closed to the tray, menu picks still reach klangd and the menu
+        // still follows its state.
+        let background: BackgroundSync = Box::new(move |ui_state, waker| {
+            background_bridge.poll_updates(ui_state, waker.clone());
+            background_bridge.flush_commands(ui_state);
+        });
+        (app, background)
     };
 
-    run_window(app)?;
+    let chrome = WindowChrome::detect();
+    let desktop = DesktopApp::new(app, chrome, local, instance, background);
+    cpui::run(desktop.main_options(), desktop)?;
     Ok(())
+}
+
+/// Makes this process the running instance `id`. Breaks when another one runs and took this
+/// launch, so there is nothing left to do; continues with `None` when that cannot be told, so
+/// we run anyway without the guarantee.
+fn claim_instance(id: &str) -> ControlFlow<(), Option<SingleInstance>> {
+    match SingleInstance::acquire(id) {
+        Ok(Acquired::Held(instance)) => ControlFlow::Continue(Some(instance)),
+        Ok(Acquired::Forwarded) => {
+            info!("klang-gui is already running, brought it forward");
+            ControlFlow::Break(())
+        }
+        Err(err) => {
+            warn!(%err, "cannot tell whether klang-gui already runs, starting anyway");
+            ControlFlow::Continue(None)
+        }
+    }
+}
+
+/// Names the running instance after the daemon it talks to (`None` for the offline demo), so a
+/// GUI pointed at another `klangd` with `--socket`, or the demo, runs beside the usual one.
+fn instance_id(control_socket: Option<&Path>) -> String {
+    let Some(control_socket) = control_socket else {
+        return format!("{APP_ID}.demo");
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in control_socket.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{APP_ID}.{hash:016x}")
 }
 
 #[cfg(test)]
@@ -227,6 +301,21 @@ mod tests {
         );
         assert_eq!(args.theme.as_deref(), Some("slate-dark"));
         assert_eq!(args.scene.as_deref(), Some("mixer"));
+    }
+
+    #[test]
+    fn instance_follows_the_daemon_socket() {
+        let sock = Path::new("/run/user/1000/klang/control.sock");
+        let usual = instance_id(Some(sock));
+        assert_eq!(usual, instance_id(Some(sock)));
+        assert_ne!(usual, instance_id(Some(Path::new("/tmp/other.sock"))));
+        assert_eq!(instance_id(None), "dev.klang.Klang.demo");
+        assert!(usual.starts_with("dev.klang.Klang."));
+        assert!(
+            Args::try_parse_from(["klang-gui", "--new-instance"])
+                .unwrap()
+                .new_instance
+        );
     }
 
     #[test]

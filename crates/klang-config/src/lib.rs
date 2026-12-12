@@ -60,5 +60,6 @@ pub use resume::{
 };
 pub use store::{ConfigStore, default_config_dir, resolve_config_dir};
 pub use theme::{
-    DiscoveredThemeFile, GuiStateConfig, THEMES_DIR, ThemeOrigin, discover_theme_files,
+    DiscoveredThemeFile, GuiStateConfig, NodeGroupConfig, THEMES_DIR, ThemeOrigin, WindowGeometry,
+    discover_theme_files,
 };

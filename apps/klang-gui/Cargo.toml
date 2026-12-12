@@ -10,6 +10,7 @@ publish = false
 anyhow.workspace = true
 clap.workspace = true
 cpui.workspace = true
+cpui-desktop.workspace = true
 klang-client.workspace = true
 klang-config.workspace = true
 klang-protocol.workspace = true
@@ -20,6 +21,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+cpui-test.workspace = true
 tempfile.workspace = true
 
 [lints]
