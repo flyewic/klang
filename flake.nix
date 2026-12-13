@@ -340,7 +340,7 @@
               clang
               llvmPackages.libclang
               rustPlatform.bindgenHook
-              just
+              gnumake
               cargo-nextest
               cargo-deny
               cargo-shear
@@ -356,7 +356,7 @@
 
             shellHook = ''
               echo "klang-dev shell ready (rustc $(rustc --version | cut -d' ' -f2))"
-              echo "Socket tools available: socat, jq | Build tools: just, cargo-nextest, cargo-deny, cargo-shear"
+              echo "Socket tools available: socat, jq | Build tools: make, cargo-nextest, cargo-deny, cargo-shear"
             '';
           };
         }

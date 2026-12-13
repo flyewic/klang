@@ -20,7 +20,7 @@ Klang is built around a single headless daemon (**`klangd`**) that owns your Pip
 nix develop
 ```
 
-This drops you into a reproducible shell with the pinned Rust toolchain, `pipewire`, `libclang`, `pkg-config`, `just`, `cargo-nextest`, `cargo-deny`, and all native build libraries.
+This drops you into a reproducible shell with the pinned Rust toolchain, `pipewire`, `libclang`, `pkg-config`, `gnumake`, `cargo-nextest`, `cargo-deny`, and all native build libraries.
 
 ### NixOS / Home Manager
 
