@@ -13,13 +13,34 @@ use klang_protocol::{MeterRecord, NodeId, TelemetryFrame};
 
 const MIN_FFT_RECOMPUTE_INTERVAL: Duration = Duration::from_millis(8);
 
-struct TelemetryNodeEntry {
-    meter: Arc<AtomicMeterSnapshot>,
-    tap: AudioTapConsumer,
+struct FftState {
     analyzer: SpectrumAnalyzer,
     scratch_samples: Vec<f32>,
     cached_fft: Vec<f32>,
     last_fft_at: Option<Instant>,
+}
+
+impl FftState {
+    fn new(sample_rate_hz: f32) -> Self {
+        Self {
+            analyzer: SpectrumAnalyzer::new(
+                DEFAULT_FFT_SIZE,
+                sample_rate_hz,
+                DEFAULT_SPECTRUM_BINS,
+            ),
+            scratch_samples: Vec::with_capacity(DEFAULT_FFT_SIZE),
+            cached_fft: Vec::with_capacity(DEFAULT_SPECTRUM_BINS),
+            last_fft_at: None,
+        }
+    }
+}
+
+struct TelemetryNodeEntry {
+    meter: Arc<AtomicMeterSnapshot>,
+    tap: AudioTapConsumer,
+    sample_rate_hz: f32,
+    /// Allocated lazily only while an FFT subscriber is inspecting this node.
+    fft: Option<FftState>,
 }
 
 #[derive(Default)]
@@ -69,14 +90,8 @@ impl TelemetryHub {
                 TelemetryNodeEntry {
                     meter,
                     tap,
-                    analyzer: SpectrumAnalyzer::new(
-                        DEFAULT_FFT_SIZE,
-                        sample_rate_hz,
-                        DEFAULT_SPECTRUM_BINS,
-                    ),
-                    scratch_samples: Vec::with_capacity(DEFAULT_FFT_SIZE),
-                    cached_fft: Vec::with_capacity(DEFAULT_SPECTRUM_BINS),
-                    last_fft_at: None,
+                    sample_rate_hz,
+                    fft: None,
                 },
             );
         }
@@ -87,10 +102,10 @@ impl TelemetryHub {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(entry) = guard.nodes.get_mut(&node_id)
         {
-            entry.analyzer =
-                SpectrumAnalyzer::new(DEFAULT_FFT_SIZE, sample_rate_hz, DEFAULT_SPECTRUM_BINS);
-            entry.cached_fft.clear();
-            entry.last_fft_at = None;
+            entry.sample_rate_hz = sample_rate_hz;
+            if entry.fft.is_some() {
+                entry.fft = Some(FftState::new(sample_rate_hz));
+            }
         }
     }
 
@@ -125,8 +140,9 @@ impl TelemetryHub {
             };
             if remaining == 0 {
                 guard.fft_counts.remove(&node_id);
-                if let Some(entry) = guard.nodes.get(&node_id) {
+                if let Some(entry) = guard.nodes.get_mut(&node_id) {
                     entry.tap.disable();
+                    entry.fft = None;
                 }
             }
         }
@@ -155,25 +171,27 @@ impl TelemetryHub {
             if let Some(target_id) = fft_node_id
                 && let Some(entry) = guard.nodes.get_mut(&target_id)
             {
+                let sr = entry.sample_rate_hz;
+                let fft = entry.fft.get_or_insert_with(|| FftState::new(sr));
                 let now = Instant::now();
-                let should_recompute = entry.last_fft_at.is_none_or(|last| {
+                let should_recompute = fft.last_fft_at.is_none_or(|last| {
                     now.saturating_duration_since(last) >= MIN_FFT_RECOMPUTE_INTERVAL
                 });
                 if should_recompute {
-                    entry.scratch_samples.clear();
-                    let drained = entry.tap.drain_into(&mut entry.scratch_samples);
+                    fft.scratch_samples.clear();
+                    let drained = entry.tap.drain_into(&mut fft.scratch_samples);
                     if drained > 0 {
-                        entry.analyzer.push_samples(&entry.scratch_samples);
+                        fft.analyzer.push_samples(&fft.scratch_samples);
                     } else {
                         // Advance rolling FFT window with silence when audio stops so bars decay
                         // cleanly to the noise floor instead of freezing on stale spectra.
-                        entry.scratch_samples.resize(DEFAULT_FFT_SIZE / 4, 0.0);
-                        entry.analyzer.push_samples(&entry.scratch_samples);
+                        fft.scratch_samples.resize(DEFAULT_FFT_SIZE / 4, 0.0);
+                        fft.analyzer.push_samples(&fft.scratch_samples);
                     }
-                    entry.analyzer.compute_bins(&mut entry.cached_fft);
-                    entry.last_fft_at = Some(now);
+                    fft.analyzer.compute_bins(&mut fft.cached_fft);
+                    fft.last_fft_at = Some(now);
                 }
-                fft_bins.clone_from(&entry.cached_fft);
+                fft_bins.clone_from(&fft.cached_fft);
             }
         }
 

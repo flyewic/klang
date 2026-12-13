@@ -43,7 +43,7 @@ Before writing code, read [docs/architecture.md](docs/architecture.md) and [docs
 
 Klang enforces strict inward crate dependencies via `cargo xtask deps`:
 
-1. **Core** (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`): zero dependencies on each other or on upper layers.
+1. **Core** (`klang-alloc`, `klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`): zero dependencies on each other or on upper layers.
 2. **Client** (`klang-client`): depends only on `klang-protocol`.
 3. **Effects** (`klang-effects`, `klang-plugin-host`): depend only on `klang-dsp`.
 4. **Engine** (`klang-engine`): depends only on `Core` and `Effects` crates. Must remain 100% headless and testable via `MockPipeWire` without a running PipeWire daemon.

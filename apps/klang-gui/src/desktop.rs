@@ -110,8 +110,17 @@ impl DesktopApp {
             self.local.save_layout(layout);
             self.saved_layout = layout;
         }
-        let groups = self.app.state.group_prefs();
-        if groups != self.saved_groups {
+        let groups_changed = self.app.state.patchbay.groups.len() != self.saved_groups.len()
+            || self
+                .app
+                .state
+                .patchbay
+                .groups
+                .iter()
+                .zip(&self.saved_groups)
+                .any(|(g, (name, members))| g.name != *name || g.members != *members);
+        if groups_changed {
+            let groups = self.app.state.group_prefs();
             self.local.save_groups(&groups);
             self.saved_groups = groups;
         }
@@ -191,10 +200,14 @@ impl DesktopApp {
         let Some(tray) = &self.tray else {
             return;
         };
-        let view = TrayView::of(&self.app.state);
-        if self.tray_view.as_ref() == Some(&view) {
+        if self
+            .tray_view
+            .as_ref()
+            .is_some_and(|cur| cur.matches(&self.app.state))
+        {
             return;
         }
+        let view = TrayView::of(&self.app.state);
         tray.set_tooltip(&view.tooltip());
         tray.set_menu(&view.menu());
         self.tray_view = Some(view);
@@ -318,6 +331,25 @@ struct TrayView {
 }
 
 impl TrayView {
+    fn matches(&self, state: &UiState) -> bool {
+        self.connected == state.connected
+            && self.active_profile == state.active_profile
+            && self.profiles.len() == state.profiles.len()
+            && self
+                .profiles
+                .iter()
+                .zip(&state.profiles)
+                .all(|(a, b)| a == &b.name)
+            && self.channels.len() == state.virtual_nodes.len()
+            && self
+                .channels
+                .iter()
+                .zip(&state.virtual_nodes)
+                .all(|((id, label, muted), v)| {
+                    id == &v.id && label == &v.label && *muted == v.muted
+                })
+    }
+
     fn of(state: &UiState) -> Self {
         Self {
             connected: state.connected,

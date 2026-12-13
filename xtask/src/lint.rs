@@ -94,6 +94,7 @@ fn find_em_dashes(label: &str, content: &str, violations: &mut Vec<String>) {
 /// they carry a copy; this keeps every copy identical apart from that one lint.
 fn check_pw_lints_mirror_workspace(violations: &mut Vec<String>) -> Result<()> {
     const FFI_MANIFESTS: &[&str] = &[
+        "crates/klang-alloc/Cargo.toml",
         "crates/klang-pw/Cargo.toml",
         "crates/klang-plugin-host/Cargo.toml",
     ];

@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 
 use base64::Engine as _;
@@ -138,7 +138,7 @@ struct LiveClapInstance {
 
 /// Thread-safe handle to the CLAP main-thread actor.
 pub(crate) struct ClapHost {
-    tx: Mutex<mpsc::Sender<MainThreadCmd>>,
+    tx: OnceLock<mpsc::Sender<MainThreadCmd>>,
 }
 
 impl fmt::Debug for ClapHost {
@@ -148,25 +148,29 @@ impl fmt::Debug for ClapHost {
 }
 
 impl ClapHost {
-    pub(crate) fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<MainThreadCmd>();
-        let spawn_res = thread::Builder::new()
-            .name("klang-clap-main".to_owned())
-            .spawn(move || run_clap_main_thread(&rx));
-        if let Err(err) = spawn_res {
-            warn!(error = %err, "failed to spawn CLAP main thread");
+    pub(crate) const fn new() -> Self {
+        Self {
+            tx: OnceLock::new(),
         }
-        Self { tx: Mutex::new(tx) }
     }
 
-    fn sender(&self) -> Option<mpsc::Sender<MainThreadCmd>> {
-        self.tx.lock().ok().map(|guard| guard.clone())
+    fn sender(&self) -> mpsc::Sender<MainThreadCmd> {
+        self.tx
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<MainThreadCmd>();
+                let spawn_res = thread::Builder::new()
+                    .name("klang-clap-main".to_owned())
+                    .spawn(move || run_clap_main_thread(&rx));
+                if let Err(err) = spawn_res {
+                    warn!(error = %err, "failed to spawn CLAP main thread");
+                }
+                tx
+            })
+            .clone()
     }
 
     pub(crate) fn discover(&self) -> Vec<ExternalPluginDescriptor> {
-        let Some(tx) = self.sender() else {
-            return Vec::new();
-        };
+        let tx = self.sender();
         let (reply_tx, reply_rx) = mpsc::channel();
         if tx
             .send(MainThreadCmd::Discover { reply: reply_tx })
@@ -181,9 +185,7 @@ impl ClapHost {
         &self,
         plugin_id: &str,
     ) -> Result<Vec<ExternalParamDescriptor>, ExternalPluginError> {
-        let tx = self
-            .sender()
-            .ok_or_else(|| ExternalPluginError::HostUnavailable("CLAP host unavailable".into()))?;
+        let tx = self.sender();
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(MainThreadCmd::InspectParams {
             plugin_id: plugin_id.to_owned(),
@@ -204,9 +206,7 @@ impl ClapHost {
         max_block_size: usize,
     ) -> Result<Box<dyn ExternalAudioProcessor>, ExternalPluginError> {
         validate_sample_rate(sample_rate_hz)?;
-        let tx = self
-            .sender()
-            .ok_or_else(|| ExternalPluginError::HostUnavailable("CLAP host unavailable".into()))?;
+        let tx = self.sender();
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(MainThreadCmd::Instantiate {
             state: state.clone(),

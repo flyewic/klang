@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+klang-alloc.workspace = true
 klang-client.workspace = true
 klang-config.workspace = true
 klang-protocol.workspace = true

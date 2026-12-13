@@ -177,6 +177,25 @@ const fn action_mode(action: &MidiAction) -> Option<MidiButtonMode> {
 }
 
 /// Selectable targets for `set` as `(id, label)` pairs.
+/// Zero-allocation check for whether `target_options(state, set)` would be non-empty.
+pub(crate) fn has_targets(state: &UiState, set: TargetSet) -> bool {
+    match set {
+        TargetSet::Channels => !state.virtual_nodes.is_empty(),
+        TargetSet::ChannelsAndDevices => {
+            !state.virtual_nodes.is_empty()
+                || state.nodes.iter().any(|n| {
+                    !n.klang_managed
+                        && matches!(
+                            n.kind,
+                            klang_protocol::NodeKind::Sink | klang_protocol::NodeKind::Source
+                        )
+                })
+        }
+        TargetSet::Profiles => !state.profiles.is_empty(),
+        TargetSet::None => false,
+    }
+}
+
 pub(crate) fn target_options(state: &UiState, set: TargetSet) -> Vec<(String, String)> {
     match set {
         TargetSet::Channels => state
@@ -1122,7 +1141,7 @@ fn render_binding_row(
                             .filter(|k| {
                                 **k == kind
                                     || k.targets() == TargetSet::None
-                                    || !target_options(state, k.targets()).is_empty()
+                                    || has_targets(state, k.targets())
                             })
                             .map(|k| (*k, k.label()))
                             .collect();

@@ -2,6 +2,9 @@
 //! (ALSA MIDI with soft-takeover pickup & MIDI Learn, OSC 1.0 UDP listener, and hotkey
 //! dispatch via `--trigger <combo>`) speaking to `klangd` over `control.sock`.
 
+#[global_allocator]
+static GLOBAL: klang_alloc::MiMalloc = klang_alloc::MiMalloc;
+
 mod config;
 mod dispatch;
 mod midi_service;
@@ -18,7 +21,9 @@ use klang_config::ConfigStore;
 use klang_protocol::{ClientSource, resolve_control_socket_path};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
 
 const ACTION_CHANNEL_CAPACITY: usize = 256;
 
@@ -67,13 +72,21 @@ struct Args {
     trigger: Option<String>,
 }
 
+fn init_tracing() {
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|raw| raw.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    klang_alloc::tune_for_low_rss();
+    init_tracing();
 
     let args = Args::parse();
     let presence = if args.config.is_some() {
@@ -145,7 +158,8 @@ async fn main() -> Result<()> {
         }))
     };
 
-    if !args.no_osc && cfg.osc.enabled {
+    let osc_active = !args.no_osc && cfg.osc.enabled;
+    if osc_active {
         let bind_addr = args.osc_bind.unwrap_or(cfg.osc.bind);
         let osc_tx = action_tx.clone();
         tokio::spawn(async move {
@@ -162,9 +176,17 @@ async fn main() -> Result<()> {
         );
     }
 
-    tokio::select! {
-        () = run_dispatcher(socket_path, action_rx) => {}
-        _ = tokio::signal::ctrl_c() => {
+    if osc_active {
+        tokio::select! {
+            () = run_dispatcher(socket_path, action_rx) => {}
+            _ = tokio::signal::ctrl_c() => {
+                info!("klang-control shutting down");
+            }
+        }
+    } else {
+        drop(action_tx);
+        drop(action_rx);
+        if tokio::signal::ctrl_c().await.is_ok() {
             info!("klang-control shutting down");
         }
     }

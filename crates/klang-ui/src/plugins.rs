@@ -388,8 +388,11 @@ fn render_plugin_list(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>,
                                 .text_color(theme.muted_foreground.alpha(0.7));
                         });
                     for p in plugins {
-                        let key = PluginKey::of(p);
-                        let selected = if lib.selected.as_ref() == Some(&key) {
+                        let is_selected = lib
+                            .selected
+                            .as_ref()
+                            .is_some_and(|k| k.format == p.format && k.id == p.id);
+                        let selected = if is_selected {
                             RowSelection::Selected
                         } else {
                             RowSelection::Unselected
@@ -400,7 +403,7 @@ fn render_plugin_list(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>,
                             .unwrap_or(0);
                         ui.key(("plugin", format_label(p.format), p.id.as_str()), |ui| {
                             if plugin_row(ui, theme, p, selected, uses) {
-                                acts.push(PluginAct::Select(key));
+                                acts.push(PluginAct::Select(PluginKey::of(p)));
                             }
                         });
                     }

@@ -48,7 +48,7 @@ type Slot = Option<Box<dyn AudioProcessor>>;
 const MAX_FILTER_CHANNELS: usize = 8;
 /// Scratch length for the right channel of mono nodes; also the largest chunk handed to a
 /// processor in one call.
-const SCRATCH_FRAMES: usize = 8_192;
+const SCRATCH_FRAMES: usize = 2_048;
 /// Pending processor swaps (main loop to data thread).
 const TO_RT_CAPACITY: usize = 4;
 /// Replaced processors awaiting drop (data thread to main loop).
@@ -259,7 +259,7 @@ impl LiveFilter {
                 incoming,
                 retired,
                 current: None,
-                scratch: vec![0.0; SCRATCH_FRAMES * MAX_FILTER_CHANNELS].into_boxed_slice(),
+                scratch: vec![0.0; SCRATCH_FRAMES * labels.len().max(1)].into_boxed_slice(),
                 xruns,
                 observed_rate,
             }),

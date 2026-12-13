@@ -7,13 +7,13 @@ Concise, project-specific conventions for Rust 2024 in this workspace. Everythin
 ## 1. `unsafe` Policy
 
 - Workspace default is `unsafe_code = "forbid"`.
-- **Narrow FFI exceptions:** `crates/klang-pw` (`src/live/filter.rs` for `pw_filter` DSP inserts) and `crates/klang-plugin-host` (native CLAP/LV2 FFI hosting) may use `unsafe_code = "deny"` with item-level `#[expect(unsafe_code, reason = "...")]` only where C FFI strictly requires it.
-  - Because Cargo cannot override one inherited lint, those two crate manifests carry a copy of the workspace lint tables with `unsafe_code = "deny"`; `cargo xtask lint` fails if either copy drifts.
+- **Narrow FFI exceptions:** `crates/klang-alloc` (`mimalloc` option FFI and `.init_array` low-RSS tuning), `crates/klang-pw` (`src/live/filter.rs` for `pw_filter` DSP inserts), and `crates/klang-plugin-host` (native CLAP/LV2 FFI hosting) may use `unsafe_code = "deny"` with item-level `#[expect(unsafe_code, reason = "...")]` only where C FFI strictly requires it.
+  - Because Cargo cannot override one inherited lint, those three crate manifests carry a copy of the workspace lint tables with `unsafe_code = "deny"`; `cargo xtask lint` fails if any copy drifts.
 - Every `unsafe` block must have a `// SAFETY:` comment stating the exact invariant and why it holds. Zero `unsafe` anywhere else.
 
 ## 2. Async vs Sync Boundary
 
-- **Core crates (`klang-protocol`, `klang-dsp`, `klang-config`, `klang-pw`) are pure sync (`std` only, no Tokio).**
+- **Core crates (`klang-alloc`, `klang-protocol`, `klang-dsp`, `klang-config`, `klang-pw`) are pure sync (`std` only, no Tokio).**
   - Keeps core crates fast to compile, runtime-agnostic, and trivial to test.
   - `klang-pw` runs its own dedicated PipeWire `MainLoop` thread and communicates via channels.
 - **Tokio async lives only in `klangd` (socket server/engine loop) and `klang-client` (with an optional blocking/sync wrapper for simple CLI/scripts).**

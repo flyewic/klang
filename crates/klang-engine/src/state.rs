@@ -1,6 +1,7 @@
 //! Authoritative in-memory state and bounded undo/redo history for `klang-engine`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use klang_config::ProfileConfig;
@@ -60,8 +61,8 @@ pub(crate) enum ProfileDiskOp {
 #[derive(Debug, Clone)]
 pub(crate) struct UndoRecord {
     pub(crate) entry: HistoryEntry,
-    pub(crate) before: EngineState,
-    pub(crate) after: EngineState,
+    pub(crate) before: Arc<EngineState>,
+    pub(crate) after: Arc<EngineState>,
     pub(crate) coalesce_key: Option<String>,
     pub(crate) committed_at: Instant,
     pub(crate) disk_op: Option<ProfileDiskOp>,
@@ -118,18 +119,26 @@ impl HistoryStack {
             && now.duration_since(last.committed_at) <= COALESCE_WINDOW
         {
             last.entry = entry.clone();
-            last.after = after;
+            last.after = Arc::new(after);
             last.committed_at = now;
             return entry;
         }
+
+        // Reuse the previous record's `after` Arc when states match, halving retained history
+        // memory across consecutive transactions.
+        let before_arc = self
+            .undo
+            .back()
+            .filter(|last| *last.after == before)
+            .map_or_else(|| Arc::new(before), |last| Arc::clone(&last.after));
 
         if self.undo.len() >= self.limit {
             self.undo.pop_front();
         }
         self.undo.push_back(UndoRecord {
             entry: entry.clone(),
-            before,
-            after,
+            before: before_arc,
+            after: Arc::new(after),
             coalesce_key,
             committed_at: now,
             disk_op,

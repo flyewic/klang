@@ -22,6 +22,9 @@ impl UiState {
 
     /// Group index of each present node that belongs to a group.
     pub fn grouped_nodes(&self) -> HashMap<NodeId, usize> {
+        if self.patchbay.groups.is_empty() {
+            return HashMap::new();
+        }
         let ids = self
             .virtual_nodes
             .iter()
@@ -56,7 +59,7 @@ impl UiState {
 
     /// Whether the selection holds enough nodes to group.
     pub fn can_group_selection(&self) -> bool {
-        self.selection_names().len() >= 2
+        self.patchbay.selection.len() >= 2 && self.selection_names().len() >= 2
     }
 
     fn selection_names(&self) -> Vec<String> {

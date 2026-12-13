@@ -5,6 +5,9 @@
 //! renews, and releases TTL-bounded `profile.leases.*` overrides. Also supports one-shot
 //! `--hold <profile> -- <command...>` wrapping for GameMode or launcher hooks.
 
+#[global_allocator]
+static GLOBAL: klang_alloc::MiMalloc = klang_alloc::MiMalloc;
+
 mod config;
 
 use std::collections::HashMap;
@@ -26,7 +29,9 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
 
 use crate::config::{DesktopConfig, rule_matches_any_stream};
 
@@ -69,10 +74,14 @@ struct Args {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    klang_alloc::tune_for_low_rss();
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|raw| raw.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
         .init();
 
     let args = Args::parse();
@@ -211,10 +220,12 @@ async fn run_hold_command(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker.tick().await;
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     let status = loop {
         tokio::select! {
             res = child.wait() => break Some(res.context("waiting for wrapped command")?),
-            () = shutdown_signal() => {
+            () = &mut shutdown => {
                 drop(child.start_kill());
                 break child.wait().await.ok();
             }
@@ -278,9 +289,11 @@ async fn run_daemon(client: &KlangClient, cfg: &DesktopConfig) -> Result<DaemonE
     let mut held: HashMap<String, String> = HashMap::new();
     reconcile_rules(client, cfg, ttl, &mut held).await;
 
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     let exit = loop {
         tokio::select! {
-            () = shutdown_signal() => break DaemonExit::Shutdown,
+            () = &mut shutdown => break DaemonExit::Shutdown,
             _ = heartbeat.tick() => {
                 let mut expired_rules = Vec::new();
                 for (rule_name, token) in &held {
@@ -302,8 +315,13 @@ async fn run_daemon(client: &KlangClient, cfg: &DesktopConfig) -> Result<DaemonE
             }
             evt = events.recv() => {
                 match evt {
-                    Ok(_) => reconcile_rules(client, cfg, ttl, &mut held).await,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        while matches!(
+                            events.try_recv(),
+                            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+                        ) {
+                            // Drain queued burst events before reconciling once.
+                        }
                         reconcile_rules(client, cfg, ttl, &mut held).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break DaemonExit::Disconnected,

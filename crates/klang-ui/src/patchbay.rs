@@ -1651,9 +1651,17 @@ fn prepare_scope(
         .pointer
         .filter(|&p| !overlays.cover_for(scope, p));
 
+    let dragging_before = it.moving.is_some() || it.fx_drag.is_some();
+    let input = ui.input();
+    let pointer_active = input.down || input.pressed || input.released;
     handle_pointer(state, &before, window_pointer, &mut it, actions, ui);
-    // Rebuild so a node moved this frame is drawn at its new position.
-    let graph = Graph::build(state, it.fx_drag.as_ref(), scope);
+    let dragging_after = it.moving.is_some() || it.fx_drag.is_some();
+    // Rebuild only when pointer interaction could have moved a node or effect this frame.
+    let graph = if dragging_before || dragging_after || pointer_active {
+        Graph::build(state, it.fx_drag.as_ref(), scope)
+    } else {
+        before
+    };
     let drawer_docked = scope == Scope::Main
         && state.dsp_drawer_open
         && state.fx_target().is_some()
@@ -2501,7 +2509,7 @@ fn render_wires(
             while y < h {
                 let mut x = start_x;
                 while x < w {
-                    p.rounded(Rect::new(x - 1.0, y - 1.0, 2.0, 2.0), 1.0, grid);
+                    p.rect(Rect::new(x - 1.0, y - 1.0, 2.0, 2.0), grid);
                     x += step;
                 }
                 y += step;
