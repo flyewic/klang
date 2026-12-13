@@ -247,7 +247,7 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
     let mut reader = BufReader::new(read_half);
     let (writer_tx, flushed_rx, writer_task) = spawn_connection_writer(write_half);
 
-    let mut events_rx = ctx.events_tx.subscribe();
+    let mut events_rx: Option<broadcast::Receiver<EventNotification>> = None;
     let mut subscribed: HashSet<EventTopic> = HashSet::new();
     let mut client_source = ClientSource::Script;
 
@@ -294,7 +294,8 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
                             &mut subscribed,
                         )
                         .await;
-                        buf.clear();
+                        reset_line_buf(&mut buf);
+                        sync_event_subscription(&mut events_rx, &subscribed, &ctx.events_tx);
                         match action {
                             LineAction::None => {}
                             LineAction::Respond(response) => {
@@ -318,7 +319,7 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
                     }
                 }
             }
-            event_res = events_rx.recv() => {
+            event_res = recv_subscribed_event(&mut events_rx), if events_rx.is_some() => {
                 match event_res {
                     Ok(event) if subscribed.contains(&event.topic) => {
                         if let Ok(notif) = RpcNotification::new(method::EVENTS_NOTIFY, &event)
@@ -343,6 +344,34 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
     ctx.broker.disconnect(conn_id);
     drop(writer_tx);
     drop(writer_task.await);
+}
+
+fn reset_line_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > 64 * 1024 {
+        buf.shrink_to(8 * 1024);
+    }
+}
+
+fn sync_event_subscription(
+    events_rx: &mut Option<broadcast::Receiver<EventNotification>>,
+    subscribed: &HashSet<EventTopic>,
+    events_tx: &broadcast::Sender<EventNotification>,
+) {
+    if subscribed.is_empty() {
+        *events_rx = None;
+    } else if events_rx.is_none() {
+        *events_rx = Some(events_tx.subscribe());
+    }
+}
+
+async fn recv_subscribed_event(
+    events_rx: &mut Option<broadcast::Receiver<EventNotification>>,
+) -> Result<EventNotification, RecvError> {
+    match events_rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn spawn_connection_writer(

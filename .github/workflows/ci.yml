@@ -17,7 +17,7 @@ env:
 jobs:
   ci:
     name: Rust check & tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
@@ -54,7 +54,7 @@ jobs:
   commit-lint:
     name: Commit message lint
     if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:

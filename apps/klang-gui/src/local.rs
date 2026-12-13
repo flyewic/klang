@@ -16,7 +16,7 @@ use klang_config::{
 use klang_ui::{LayoutPrefs, LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
 use tracing::{info, warn};
 
-const THEME_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+const THEME_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_HASHED_THEME_BYTES: u64 = 64 * 1024;
 
 /// Reads themes and remembers GUI choices under the Klang config directory.

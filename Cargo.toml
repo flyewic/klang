@@ -6,6 +6,7 @@ members = [
   "apps/klang-desktop",
   "apps/klang-gui",
   "apps/klangd",
+  "crates/klang-alloc",
   "crates/klang-client",
   "crates/klang-config",
   "crates/klang-dsp",
@@ -25,6 +26,7 @@ license = "Apache-2.0"
 repository = "https://github.com/flyewic/klang"
 
 [workspace.dependencies]
+klang-alloc = { path = "crates/klang-alloc" }
 klang-client = { path = "crates/klang-client" }
 klang-config = { path = "crates/klang-config" }
 klang-dsp = { path = "crates/klang-dsp" }
@@ -42,10 +44,12 @@ cargo_metadata = "0.23"
 clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "latency", "params", "state"] }
 clack-host = "0.2"
 clap = { version = "4.5", features = ["derive"] }
-cpui = { version = "0.3.0", features = ["jpeg", "webp"] }
+cpui = "0.3.0"
 cpui-desktop = "0.3.0"
 cpui-test = "0.3.0"
 livi = "0.9"
+libmimalloc-sys = "0.1"
+mimalloc = "0.1"
 mlua = { version = "0.10", features = ["luau", "send", "serialize"] }
 nnnoiseless = { version = "0.5", default-features = false }
 pipewire = "0.10.1"
@@ -61,7 +65,7 @@ thiserror = "2.0"
 tokio = { version = "1.50", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 toml = "0.8"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 
 # Suppress with `#[expect(lint, reason = "...")]` on the smallest item;
 # warnings fail `cargo xtask check` (clippy runs with -D warnings).

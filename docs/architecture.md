@@ -27,6 +27,7 @@ apps/
   klang-desktop/     (App)    Optional Tier 1 desktop session bridge (active-app rules & --hold wrapper over profile.leases.*)
 
 crates/
+  klang-alloc/       (Core)   Thin `mimalloc` global allocator wrapper with pre-main low-RSS defaults for long-running daemons
   klang-protocol/    (Core)   Wire types, JSON-RPC 2.0 NDJSON framing, binary telemetry frames, JSON Schema export
   klang-client/      (Client) Typed async/sync Unix socket client SDK used by CLI, GUI, and third-party Rust tools
   klang-dsp/         (Core)    RT-safe DSP interface (`AudioEffect`, `AudioBuffer`, `EffectDescriptor`, `DspChain`, metering/FFT)
@@ -44,7 +45,7 @@ xtask/               (Tool)   Workspace checks: fmt, crate layering, clippy (-D 
 
 Enforced automatically by `cargo xtask deps`:
 
-- **Core** (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other or on any upper layer.
+- **Core** (`klang-alloc`, `klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other or on any upper layer.
 - **Client** (`klang-client`) depends only on `klang-protocol`.
 - **Effects** (`klang-effects`, `klang-plugin-host`) depend only on `klang-dsp` (enforces a clean, portable `AudioEffect` / `ExternalPluginHost` contract).
 - **Engine** (`klang-engine`) depends only on `Core` and `Effects` crates (100% headless, testable without PipeWire via `MockPipeWire`).

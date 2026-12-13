@@ -1,5 +1,8 @@
 //! `klang-gui`: thin CPUI desktop client for `klangd`.
 
+#[global_allocator]
+static GLOBAL: klang_alloc::MiMalloc = klang_alloc::MiMalloc;
+
 mod bridge;
 mod desktop;
 mod desktop_apps;
@@ -18,7 +21,9 @@ use klang_ui::{
     WindowChrome, builtin_theme_toml, record_story, render_scene,
 };
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
 
 use crate::bridge::GuiBridge;
 use crate::desktop::{BackgroundSync, DesktopApp};
@@ -136,12 +141,38 @@ fn render_offline(args: &Args, scene: &str, themes: &ThemeCatalog) -> Result<()>
     Ok(())
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+fn init_tracing() {
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|raw| raw.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
         .init();
+}
+
+fn sync_bridge_modes(bridge: &GuiBridge, ui_state: &UiState) {
+    let telemetry = if ui_state.view == klang_ui::ActiveView::Mixer
+        || (ui_state.view == klang_ui::ActiveView::Patchbay && ui_state.dsp_drawer_open)
+        || (ui_state.view == klang_ui::ActiveView::Midi && !ui_state.midi.surfaces.is_empty())
+    {
+        bridge::TelemetryMode::Active
+    } else {
+        bridge::TelemetryMode::Paused
+    };
+    bridge.set_telemetry_mode(telemetry);
+    let polling = if ui_state.view == klang_ui::ActiveView::Settings {
+        bridge::MetricsPolling::Active
+    } else {
+        bridge::MetricsPolling::Paused
+    };
+    bridge.set_metrics_polling(polling);
+}
+
+fn main() -> Result<()> {
+    klang_alloc::tune_for_low_rss();
+    init_tracing();
 
     let args = Args::parse();
 
@@ -222,12 +253,7 @@ fn main() -> Result<()> {
                 poll_bridge.poll_updates(ui_state, ui.waker());
             }))
             .with_after_frame_hook(Box::new(move |ui_state, ui| {
-                let polling = if ui_state.view == klang_ui::ActiveView::Settings {
-                    bridge::MetricsPolling::Active
-                } else {
-                    bridge::MetricsPolling::Paused
-                };
-                flush_bridge.set_metrics_polling(polling);
+                sync_bridge_modes(&flush_bridge, ui_state);
                 flush_bridge.flush_commands(ui_state);
                 let changed = theme_watcher.poll(&hook_local, ui_state, &ui.waker())
                     | hook_local.serve(ui_state);
@@ -238,6 +264,7 @@ fn main() -> Result<()> {
         // With the window closed to the tray, menu picks still reach klangd and the menu
         // still follows its state.
         let background: BackgroundSync = Box::new(move |ui_state, waker| {
+            background_bridge.set_telemetry_mode(bridge::TelemetryMode::Paused);
             background_bridge.set_metrics_polling(bridge::MetricsPolling::Paused);
             background_bridge.poll_updates(ui_state, waker.clone());
             background_bridge.flush_commands(ui_state);

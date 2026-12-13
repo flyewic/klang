@@ -404,6 +404,9 @@ async fn writer_task(mut writer: OwnedWriteHalf, mut rx: mpsc::Receiver<String>)
             break;
         }
     }
+    // Signal EOF to the server so `reader_task` unblocks and exits when all `KlangClient`
+    // handles are dropped.
+    drop(writer.shutdown().await);
 }
 
 async fn reader_task(
@@ -419,6 +422,9 @@ async fn reader_task(
 
     loop {
         buf.clear();
+        if buf.capacity() > 64 * 1024 {
+            buf.shrink_to(16 * 1024);
+        }
         let read_result = (&mut reader)
             .take(max_read)
             .read_until(b'\n', &mut buf)
@@ -447,8 +453,9 @@ async fn reader_task(
                     WireMessage::Notification(notification)
                         if notification.method == method::EVENTS_NOTIFY =>
                     {
-                        if let Ok(event) =
-                            serde_json::from_value::<EventNotification>(notification.params)
+                        if events_tx.receiver_count() > 0
+                            && let Ok(event) =
+                                serde_json::from_value::<EventNotification>(notification.params)
                         {
                             drop(events_tx.send(event));
                         }

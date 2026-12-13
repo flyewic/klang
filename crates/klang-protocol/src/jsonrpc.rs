@@ -110,12 +110,11 @@ impl RpcRequest {
     /// # Errors
     /// Returns [`RpcError`] with [`RpcErrorCode::INVALID_PARAMS`] if deserialization fails.
     pub fn parse_params<T: DeserializeOwned>(&self) -> std::result::Result<T, RpcError> {
-        let raw = self
-            .params
-            .clone()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        serde_json::from_value(raw)
-            .map_err(|err| RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()))
+        let res = match self.params.as_ref() {
+            Some(val) => T::deserialize(val),
+            None => T::deserialize(Value::Object(serde_json::Map::new())),
+        };
+        res.map_err(|err| RpcError::new(RpcErrorCode::INVALID_PARAMS, err.to_string()))
     }
 
     /// Validates that the `jsonrpc` version field equals `"2.0"`.

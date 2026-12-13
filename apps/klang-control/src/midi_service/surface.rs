@@ -22,18 +22,23 @@ const BUILTIN_TEMPLATE_TOMLS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Built-in declarative TOML templates embedded into `klang-control`.
+/// Built-in declarative TOML templates embedded into `klang-control` (parsed once).
 pub(crate) fn builtin_templates() -> Vec<MidiSurfaceTemplate> {
-    BUILTIN_TEMPLATE_TOMLS
-        .iter()
-        .filter_map(|&(id, raw)| match toml::from_str::<MidiSurfaceConfig>(raw) {
-            Ok(cfg) => Some(template_from_config(&cfg)),
-            Err(err) => {
-                warn!(template = id, error = %err, "failed to parse built-in MIDI surface template");
-                None
-            }
+    static CACHE: std::sync::OnceLock<Vec<MidiSurfaceTemplate>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            BUILTIN_TEMPLATE_TOMLS
+                .iter()
+                .filter_map(|&(id, raw)| match toml::from_str::<MidiSurfaceConfig>(raw) {
+                    Ok(cfg) => Some(template_from_config(&cfg)),
+                    Err(err) => {
+                        warn!(template = id, error = %err, "failed to parse built-in MIDI surface template");
+                        None
+                    }
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }
 
 /// Built-in templates merged with user/system TOML templates from

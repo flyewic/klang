@@ -328,7 +328,7 @@ impl PipeWireBackend for LivePipeWire {
     }
 
     fn snapshot(&self) -> Result<GraphSnapshot> {
-        let mut view = fold_inserts(&self.raw_snapshot()?, &self.inserts);
+        let mut view = fold_inserts(self.raw_snapshot()?, &self.inserts);
         fold_devices(&mut view, &self.device_folds());
         Ok(view)
     }

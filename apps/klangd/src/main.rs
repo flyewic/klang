@@ -1,5 +1,8 @@
 //! `klangd` headless PipeWire audio routing and real-time DSP daemon.
 
+#[global_allocator]
+static GLOBAL: klang_alloc::MiMalloc = klang_alloc::MiMalloc;
+
 mod broker;
 mod engine_actor;
 mod lifecycle;
@@ -29,7 +32,9 @@ use lifecycle::{Lifecycle, Startup};
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    filter::Targets, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
 
 const LIVE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -98,22 +103,34 @@ fn build_dsp_host(
     Arc::new(klang_plugin_host::NativePluginHost::new())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "top-level daemon startup and shutdown wiring"
-)]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<ExitCode> {
+fn main() -> Result<ExitCode> {
+    klang_alloc::tune_for_low_rss();
     let args = Args::parse();
     if let Some(worker_sock) = args.dsp_worker {
         klang_plugin_host::run_dsp_worker(&worker_sock).map_err(|msg| anyhow::anyhow!("{msg}"))?;
         return Ok(ExitCode::SUCCESS);
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .context("creating klangd tokio runtime")?
+        .block_on(run_daemon(args))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level daemon startup and shutdown wiring"
+)]
+async fn run_daemon(args: Args) -> Result<ExitCode> {
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|raw| raw.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
         .init();
 
     let socket_path = resolve_control_socket_path(args.socket);

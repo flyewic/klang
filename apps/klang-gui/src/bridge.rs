@@ -87,6 +87,15 @@ enum InfoAnswer {
     Unsupported,
 }
 
+/// Whether `klang-gui` should subscribe to 60 Hz `telemetry.sock` frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TelemetryMode {
+    /// Active view renders live meters or FFT (Mixer, or Patchbay with DSP drawer open).
+    Active,
+    /// Static view or window hidden in tray: disconnect telemetry completely.
+    Paused,
+}
+
 /// Whether `klang-gui` should periodically poll `system.metrics`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetricsPolling {
@@ -149,6 +158,7 @@ impl BridgeMailbox {
 #[derive(Clone)]
 pub(crate) struct GuiBridge {
     cmd_tx: async_mpsc::UnboundedSender<UiCommand>,
+    telemetry_mode_tx: watch::Sender<TelemetryMode>,
     metrics_active_tx: watch::Sender<MetricsPolling>,
     mailbox: Arc<Mutex<BridgeMailbox>>,
 }
@@ -158,6 +168,7 @@ impl GuiBridge {
     /// `telemetry.sock`.
     pub(crate) fn spawn(control_socket: PathBuf, telemetry_socket: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = async_mpsc::unbounded_channel();
+        let (telemetry_mode_tx, telemetry_mode_rx) = watch::channel(TelemetryMode::Active);
         let (metrics_active_tx, metrics_active_rx) = watch::channel(MetricsPolling::Paused);
         let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
         let bg_mailbox = Arc::clone(&mailbox);
@@ -173,6 +184,7 @@ impl GuiBridge {
                         control_socket,
                         telemetry_socket,
                         cmd_rx,
+                        telemetry_mode_rx,
                         metrics_active_rx,
                         bg_mailbox,
                     )),
@@ -194,9 +206,22 @@ impl GuiBridge {
 
         Self {
             cmd_tx,
+            telemetry_mode_tx,
             metrics_active_tx,
             mailbox,
         }
+    }
+
+    /// Enables or pauses the 60 Hz `telemetry.sock` subscription.
+    pub(crate) fn set_telemetry_mode(&self, mode: TelemetryMode) {
+        self.telemetry_mode_tx.send_if_modified(|cur| {
+            if *cur == mode {
+                false
+            } else {
+                *cur = mode;
+                true
+            }
+        });
     }
 
     /// Enables or disables `system.metrics` polling (active only while Settings is visible).
@@ -312,6 +337,7 @@ async fn run_bridge(
     control_socket: PathBuf,
     telemetry_socket: PathBuf,
     mut cmd_rx: async_mpsc::UnboundedReceiver<UiCommand>,
+    telemetry_mode_rx: watch::Receiver<TelemetryMode>,
     mut metrics_rx: watch::Receiver<MetricsPolling>,
     mailbox: Arc<Mutex<BridgeMailbox>>,
 ) {
@@ -320,6 +346,7 @@ async fn run_bridge(
     let telemetry_mailbox = Arc::clone(&mailbox);
     tokio::spawn(run_telemetry_loop(
         telemetry_socket,
+        telemetry_mode_rx,
         fft_rx,
         telemetry_mailbox,
     ));
@@ -643,22 +670,43 @@ fn coalesce_key(cmd: &UiCommand) -> Option<CoalesceKey> {
 
 async fn run_telemetry_loop(
     telemetry_socket: PathBuf,
+    mut mode_rx: watch::Receiver<TelemetryMode>,
     mut fft_rx: watch::Receiver<Option<NodeId>>,
     mailbox: Arc<Mutex<BridgeMailbox>>,
 ) {
     loop {
+        if *mode_rx.borrow_and_update() == TelemetryMode::Paused {
+            if mode_rx.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
         let fft_node_id = *fft_rx.borrow_and_update();
         let sub = TelemetrySubscribe {
             fps: TELEMETRY_FPS,
             fft_node_id,
         };
         let Ok(mut client) = TelemetryClient::connect(&telemetry_socket, sub).await else {
-            tokio::time::sleep(RECONNECT_DELAY).await;
+            tokio::select! {
+                () = tokio::time::sleep(RECONNECT_DELAY) => {}
+                changed = mode_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
             continue;
         };
 
+        let mut last_pushed: Option<TelemetryFrame> = None;
         loop {
             tokio::select! {
+                changed = mode_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    break;
+                }
                 changed = fft_rx.changed() => {
                     if changed.is_err() {
                         return;
@@ -667,6 +715,13 @@ async fn run_telemetry_loop(
                 }
                 frame = client.next_frame() => {
                     if let Ok(f) = frame {
+                        if last_pushed
+                            .as_ref()
+                            .is_some_and(|prev| !telemetry_visually_changed(prev, &f))
+                        {
+                            continue;
+                        }
+                        last_pushed = Some(f.clone());
                         if let Ok(mut guard) = mailbox.lock() {
                             guard.latest_telemetry = Some(f);
                             guard.wake();
@@ -679,6 +734,34 @@ async fn run_telemetry_loop(
             }
         }
     }
+}
+
+/// Returns `true` when `next` differs visibly from `prev` (meters above the `-60 dB` display
+/// floor or FFT bins above the `-90 dB` EQ canvas floor changed by at least `0.1 dB`). Returning
+/// `false` during silence lets CPUI hit its idle framebuffer release timer.
+fn telemetry_visually_changed(prev: &TelemetryFrame, next: &TelemetryFrame) -> bool {
+    const METER_FLOOR_DB: f32 = -60.0;
+    const FFT_FLOOR_DB: f32 = -90.0;
+    const EPS_DB: f32 = 0.1;
+    let db_diff = |a: f32, b: f32, floor: f32| (a.max(floor) - b.max(floor)).abs() >= EPS_DB;
+    if prev.meters.len() != next.meters.len() || prev.fft_bins.len() != next.fft_bins.len() {
+        return true;
+    }
+    for (a, b) in prev.meters.iter().zip(&next.meters) {
+        if a.node_id != b.node_id
+            || db_diff(a.peak_l_db, b.peak_l_db, METER_FLOOR_DB)
+            || db_diff(a.peak_r_db, b.peak_r_db, METER_FLOOR_DB)
+            || db_diff(a.rms_l_db, b.rms_l_db, METER_FLOOR_DB)
+            || db_diff(a.rms_r_db, b.rms_r_db, METER_FLOOR_DB)
+            || (a.gr_db - b.gr_db).abs() >= EPS_DB
+        {
+            return true;
+        }
+    }
+    prev.fft_bins
+        .iter()
+        .zip(&next.fft_bins)
+        .any(|(&a, &b)| db_diff(a, b, FFT_FLOOR_DB))
 }
 
 async fn fetch_and_push_snapshot(
@@ -1400,26 +1483,23 @@ async fn run_transfer(
 /// Largest file the GUI reads for an import (safely below `klang-protocol`'s 4 MiB line limit).
 const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
 
+#[expect(clippy::unused_async, reason = "called inside async transfer match")]
 async fn read_file(path: &Path) -> Result<String, String> {
     let shown = path.display();
-    let meta = tokio::fs::metadata(path)
-        .await
-        .map_err(|err| format!("Could not read {shown}: {err}"))?;
+    let meta = std::fs::metadata(path).map_err(|err| format!("Could not read {shown}: {err}"))?;
     if meta.len() > MAX_IMPORT_BYTES {
         return Err(format!(
             "{shown} is too large to import ({} bytes).",
             meta.len()
         ));
     }
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|err| format!("Could not read {shown}: {err}"))?;
+    let bytes = std::fs::read(path).map_err(|err| format!("Could not read {shown}: {err}"))?;
     String::from_utf8(bytes).map_err(|err| format!("{shown} is not a UTF-8 text file: {err}"))
 }
 
+#[expect(clippy::unused_async, reason = "called inside async transfer match")]
 async fn write_file(path: &Path, contents: &str) -> Result<(), String> {
-    tokio::fs::write(path, contents)
-        .await
+    std::fs::write(path, contents)
         .map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 

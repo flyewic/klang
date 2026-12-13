@@ -371,7 +371,7 @@ async fn run_connected_loop(
                 }
             }
 
-            _ = idle_interval.tick() => {
+            _ = idle_interval.tick(), if last_continuous_at.is_some() => {
                 if last_continuous_at.is_some_and(|t| t.elapsed() >= IDLE_DEADBAND_TIMEOUT) {
                     state.router.mark_all_idle();
                     last_continuous_at = None;
@@ -390,12 +390,10 @@ async fn run_connected_loop(
                 }
             }
 
-            _ = monitor_interval.tick() => {
-                if monitor_dirty {
-                    monitor_dirty = false;
-                    if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "input" })).await {
-                        debug!(error = %err, "failed to publish midi input event");
-                    }
+            _ = monitor_interval.tick(), if monitor_dirty => {
+                monitor_dirty = false;
+                if let Err(err) = lease.publish_event(EventTopic::Midi, json!({ "action": "input" })).await {
+                    debug!(error = %err, "failed to publish midi input event");
                 }
             }
         }

@@ -11,11 +11,12 @@ anyhow.workspace = true
 clap.workspace = true
 cpui.workspace = true
 cpui-desktop.workspace = true
+klang-alloc.workspace = true
 klang-client.workspace = true
 klang-config.workspace = true
 klang-protocol.workspace = true
 klang-ui.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

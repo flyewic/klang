@@ -70,9 +70,8 @@ fn fold_node_side(
     true
 }
 
-/// Rewrites `raw` so every insert filter appears as part of its virtual node.
-pub(super) fn fold_inserts(raw: &GraphSnapshot, inserts: &InsertMap) -> GraphSnapshot {
-    let mut view = raw.clone();
+/// Rewrites `view` so every insert filter appears as part of its virtual node.
+pub(super) fn fold_inserts(mut view: GraphSnapshot, inserts: &InsertMap) -> GraphSnapshot {
     for (&virtual_id, &filter_id) in inserts {
         let Some(side) = view.node(virtual_id).and_then(|n| facing(n.media_class)) else {
             continue;
@@ -213,7 +212,7 @@ mod tests {
             ],
             vec![link(1, (10, 12), (20, 21)), link(2, (20, 22), (30, 31))],
         );
-        let view = fold_inserts(&raw, &InsertMap::from([(NodeId(10), NodeId(20))]));
+        let view = fold_inserts(raw, &InsertMap::from([(NodeId(10), NodeId(20))]));
 
         let mut ports: Vec<(u32, u32)> = view.ports.iter().map(|p| (p.id.0, p.node_id.0)).collect();
         ports.sort_unstable();
@@ -243,7 +242,7 @@ mod tests {
             ],
             vec![link(1, (20, 22), (10, 11)), link(2, (30, 32), (20, 21))],
         );
-        let view = fold_inserts(&raw, &InsertMap::from([(NodeId(10), NodeId(20))]));
+        let view = fold_inserts(raw, &InsertMap::from([(NodeId(10), NodeId(20))]));
 
         let mut ports: Vec<(u32, u32)> = view.ports.iter().map(|p| (p.id.0, p.node_id.0)).collect();
         ports.sort_unstable();
@@ -330,7 +329,7 @@ mod tests {
             vec![port(11, 10, Input, "FL"), port(12, 10, Output, "FL")],
             Vec::new(),
         );
-        let view = fold_inserts(&raw, &InsertMap::from([(NodeId(10), NodeId(20))]));
+        let view = fold_inserts(raw.clone(), &InsertMap::from([(NodeId(10), NodeId(20))]));
         assert_eq!(view, raw);
     }
 }

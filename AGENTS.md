@@ -30,7 +30,7 @@ Load these when the task touches their area (each `SKILL.md` says when):
 ## Non-Negotiable Rules
 
 1. **Respect crate layering** (enforced by `cargo xtask deps`):
-   - `Core` (`klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other or upper layers.
+   - `Core` (`klang-alloc`, `klang-protocol`, `klang-dsp`, `klang-pw`, `klang-config`) never depend on each other or upper layers.
    - `Client` (`klang-client`) depends only on `klang-protocol`.
    - `Effects` (`klang-effects`, `klang-plugin-host`) depend only on `klang-dsp` (all built-in effects and external plugin hosts implement `klang_dsp::AudioEffect` / `ExternalPluginHost`).
    - `Engine` (`klang-engine`) depends only on `Core` and `Effects` crates and stays 100% headless (testable via `MockPipeWire`).

@@ -33,9 +33,16 @@ use crate::audio::{
 const DEFAULT_ATOM_CAPACITY: usize = 4096;
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Native LV2 plugin host backed by `livi` with an off-RT background worker thread.
+struct Lv2WorkerState {
+    workers: Vec<Arc<WorkerManager>>,
+    shutdown: bool,
+}
+
+/// Native LV2 plugin host backed by `livi` with an off-RT background worker thread spawned
+/// lazily on first LV2 plugin that requests worker support.
 pub(crate) struct Lv2Host {
-    workers: Arc<Mutex<Vec<Arc<WorkerManager>>>>,
+    state: Arc<(Mutex<Lv2WorkerState>, std::sync::Condvar)>,
+    worker_thread: std::sync::OnceLock<()>,
 }
 
 impl fmt::Debug for Lv2Host {
@@ -44,17 +51,40 @@ impl fmt::Debug for Lv2Host {
     }
 }
 
+impl Drop for Lv2Host {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 impl Lv2Host {
     pub(crate) fn new() -> Self {
-        let workers: Arc<Mutex<Vec<Arc<WorkerManager>>>> = Arc::new(Mutex::new(Vec::new()));
-        let bg = Arc::clone(&workers);
-        let spawn_res = thread::Builder::new()
-            .name("klang-lv2-worker".to_owned())
-            .spawn(move || run_lv2_worker_thread(&bg));
-        if let Err(err) = spawn_res {
-            warn!(error = %err, "failed to spawn LV2 worker thread");
+        Self {
+            state: Arc::new((
+                Mutex::new(Lv2WorkerState {
+                    workers: Vec::new(),
+                    shutdown: false,
+                }),
+                std::sync::Condvar::new(),
+            )),
+            worker_thread: std::sync::OnceLock::new(),
         }
-        Self { workers }
+    }
+
+    fn ensure_worker_thread(&self) {
+        self.worker_thread.get_or_init(|| {
+            let bg = Arc::clone(&self.state);
+            let spawn_res = thread::Builder::new()
+                .name("klang-lv2-worker".to_owned())
+                .spawn(move || run_lv2_worker_thread(&bg));
+            if let Err(err) = spawn_res {
+                warn!(error = %err, "failed to spawn LV2 worker thread");
+            }
+        });
     }
 
     pub(crate) fn discover() -> Vec<ExternalPluginDescriptor> {
@@ -173,10 +203,13 @@ impl Lv2Host {
                 })?;
 
         let wm = features.worker_manager();
-        if wm.workers_count() > 0
-            && let Ok(mut list) = self.workers.lock()
-        {
-            list.push(Arc::clone(wm));
+        if wm.workers_count() > 0 {
+            self.ensure_worker_thread();
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut guard) = lock.lock() {
+                guard.workers.push(Arc::clone(wm));
+                cvar.notify_one();
+            }
         }
 
         if let Some(blob_b64) = &state.state_blob_b64 {
@@ -243,19 +276,30 @@ fn restore_lv2_state(
     }
 }
 
-fn run_lv2_worker_thread(workers: &Arc<Mutex<Vec<Arc<WorkerManager>>>>) {
+fn run_lv2_worker_thread(state: &Arc<(Mutex<Lv2WorkerState>, std::sync::Condvar)>) {
+    let (lock, cvar) = &**state;
     loop {
-        thread::sleep(WORKER_POLL_INTERVAL);
-        let active: Vec<Arc<WorkerManager>> = match workers.lock() {
-            Ok(mut list) => {
-                list.retain(|wm| wm.workers_count() > 0);
-                list.iter().map(Arc::clone).collect()
+        let active: Vec<Arc<WorkerManager>> = {
+            let Ok(mut guard) = lock.lock() else {
+                break;
+            };
+            guard.workers.retain(|wm| wm.workers_count() > 0);
+            while guard.workers.is_empty() && !guard.shutdown {
+                let Ok(next) = cvar.wait(guard) else {
+                    return;
+                };
+                guard = next;
+                guard.workers.retain(|wm| wm.workers_count() > 0);
             }
-            Err(_poisoned) => break,
+            if guard.shutdown {
+                break;
+            }
+            guard.workers.iter().map(Arc::clone).collect()
         };
         for wm in active {
             wm.run_workers();
         }
+        thread::sleep(WORKER_POLL_INTERVAL);
     }
 }
 

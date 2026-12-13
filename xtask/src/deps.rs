@@ -28,7 +28,7 @@ fn classify(relative: &Path) -> Option<Layer> {
     match parts.as_slice() {
         [
             "crates",
-            "klang-protocol" | "klang-dsp" | "klang-pw" | "klang-config",
+            "klang-alloc" | "klang-protocol" | "klang-dsp" | "klang-pw" | "klang-config",
         ] => Some(Layer::Core),
         ["crates", "klang-client"] => Some(Layer::Client),
         ["crates", "klang-effects" | "klang-plugin-host"] => Some(Layer::Effects),
