@@ -6,6 +6,8 @@ mod convert;
 mod devices_rpc;
 mod dispatch;
 mod dsp_runtime;
+#[cfg(test)]
+pub(crate) use dsp_runtime::PW_ECHO_WINDOW;
 mod history;
 mod ops;
 mod query;
@@ -179,7 +181,7 @@ impl KlangEngine {
     ) -> Self {
         let mut engine = Self::init_empty(backend, store, plugin_host);
         engine.load_default_profile();
-        engine.sync_all_virtual_dsp();
+        drop(engine.sync_all_virtual_dsp());
         engine
     }
 
@@ -220,7 +222,7 @@ impl KlangEngine {
                 false
             }
         };
-        engine.sync_all_virtual_dsp();
+        drop(engine.sync_all_virtual_dsp());
         (engine, restored)
     }
 
@@ -278,7 +280,7 @@ impl KlangEngine {
         let mut engine = Self::init_empty(backend, store, plugin_host);
         let profile = engine.store.load_profile(name).map_err(map_cfg_err)?;
         engine.apply_profile_config(Some(name.to_owned()), &profile, GainCeilingPolicy::Clamp)?;
-        engine.sync_all_virtual_dsp();
+        drop(engine.sync_all_virtual_dsp());
         Ok(engine)
     }
 
@@ -377,19 +379,19 @@ impl KlangEngine {
         &mut self,
     ) -> Result<(usize, Vec<EventNotification>), RpcError> {
         // Expire stale profile leases first so any reverted profile is reconciled below.
-        let lease_events = self
+        let mut events = self
             .reconcile_profile_leases(ClientSource::Internal)
             .unwrap_or_default();
         // Devices come and go (hotplug, profile switches) and PipeWire's clock rate can change;
         // keep virtual DSP, device FX, and send links in sync.
-        self.sync_virtual_dsp_nodes();
+        events.extend(self.sync_virtual_dsp_nodes());
         self.sync_device_dsp();
         self.sync_passive_taps();
         self.sync_virtual_sends();
         self.flush_autosave_if_due();
         let patchbay_changes = self.apply_patchbay_rules().unwrap_or(0);
         let stream_changes = self.apply_routing_rules()?;
-        Ok((stream_changes + patchbay_changes, lease_events))
+        Ok((stream_changes + patchbay_changes, events))
     }
 
     /// Marks the active profile as having unsaved mutations (when `global.auto_save` is enabled).
@@ -529,7 +531,7 @@ impl KlangEngine {
 
         let prev_revision = self.revision;
         let params = req.params.clone().unwrap_or(Value::Null);
-        let outcome = match self.dispatch_method(source, req.method.as_str(), params) {
+        let mut outcome = match self.dispatch_method(source, req.method.as_str(), params) {
             Ok((value, events)) => DispatchOutcome {
                 response: RpcResponse::ok_value(req.id.clone(), value),
                 events,
@@ -540,7 +542,7 @@ impl KlangEngine {
             },
         };
         if self.revision != prev_revision {
-            self.sync_all_virtual_dsp();
+            outcome.events.extend(self.sync_all_virtual_dsp());
         }
         outcome
     }

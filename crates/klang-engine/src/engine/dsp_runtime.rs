@@ -1,7 +1,8 @@
 //! Bridges [`KlangEngine`] virtual node state to live RT [`DspNodeProcessor`] chains
 //! attached to [`klang_pw::PipeWireBackend`] and [`crate::TelemetryHub`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use klang_dsp::{
     AudioEffect, BiquadKind, BypassState, DspChain, DspCommand, DspNodeController,
@@ -15,13 +16,19 @@ use klang_effects::{
     SignalGeneratorEffect, SignalKind, StereoToolsEffect,
 };
 use klang_protocol::{
-    Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, NodeId, TestSignalKind,
-    VirtualNodeKind,
+    ClientSource, Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, EventNotification,
+    EventTopic, NodeId, TestSignalKind, VirtualNodeKind,
 };
 use klang_pw::{AudioProcessor, MediaClass, NodeId as PwNodeId};
 use tracing::warn;
 
-use super::KlangEngine;
+use super::{KlangEngine, convert::make_event};
+
+/// Grace window during which PipeWire `Props` values matching Klang's own recent writes
+/// are treated as late echoes rather than external edits (e.g. `wpctl` or media keys).
+pub(crate) const PW_ECHO_WINDOW: Duration = Duration::from_millis(500);
+/// Cap on remembered recent gain writes per virtual sink.
+const MAX_RECENT_PW_GAINS: usize = 32;
 
 /// Thin adapter exposing [`DspNodeProcessor`] behind `klang_pw::AudioProcessor` without
 /// coupling `klang-pw` to `klang-dsp`.
@@ -64,6 +71,33 @@ pub(super) struct ManagedNodeDsp {
     last_muted: bool,
     last_pw_gain_db: f32,
     last_pw_muted: bool,
+    /// Recent gain values Klang wrote to PipeWire (and the pre-write graph value) that may
+    /// still arrive as stale or late `Props` echoes during fast writes such as MIDI fader sweeps.
+    recent_pw_gains: VecDeque<(f32, Instant)>,
+    /// Deadline until which the opposite mute state in PipeWire is treated as a stale echo of a
+    /// mute toggle Klang just wrote.
+    pending_pw_mute_until: Option<Instant>,
+}
+
+impl ManagedNodeDsp {
+    fn record_recent_pw_gain(&mut self, gain_db: f32, now: Instant) {
+        self.recent_pw_gains
+            .retain(|&(prev, _)| (prev - gain_db).abs() > 1e-4);
+        if self.recent_pw_gains.len() >= MAX_RECENT_PW_GAINS {
+            self.recent_pw_gains.pop_front();
+        }
+        self.recent_pw_gains.push_back((gain_db, now));
+    }
+
+    fn prune_recent_pw_gains(&mut self, now: Instant) {
+        while let Some(&(_, ts)) = self.recent_pw_gains.front() {
+            if now.saturating_duration_since(ts) > PW_ECHO_WINDOW {
+                self.recent_pw_gains.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 /// Passive input-only telemetry tap attached to a hardware sink or source without Device FX.
@@ -907,23 +941,31 @@ impl KlangEngine {
     ///   attached to PipeWire and registered in `self.telemetry`.
     /// - Removed virtual nodes are unregistered from `self.telemetry` and dropped.
     /// - Modified DSP chains, bypasses, gains, or mutes are pushed lock-free via `rtrb`.
-    pub(super) fn sync_all_virtual_dsp(&mut self) {
-        self.sync_virtual_dsp_nodes();
+    pub(super) fn sync_all_virtual_dsp(&mut self) -> Vec<EventNotification> {
+        let events = self.sync_virtual_dsp_nodes();
         // A committed change may have fixed whatever made a device insert or send trim fail.
         self.failed_device_inserts.clear();
         self.failed_send_trims.clear();
         self.sync_device_dsp();
         self.sync_passive_taps();
         self.sync_virtual_sends();
+        events
     }
 
     /// Reconciles inline DSP processors for virtual nodes without clearing failed device insert
     /// backoff (used by both committed mutations and periodic reconciliation ticks).
+    ///
+    /// Returns any `EventTopic::Mixer` notifications emitted when external PipeWire `Props`
+    /// volume/mute edits on virtual sinks are pulled back into engine state.
+    pub(super) fn sync_virtual_dsp_nodes(&mut self) -> Vec<EventNotification> {
+        self.sync_virtual_dsp_nodes_at(Instant::now())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "reconciles virtual node DSP chains, sample rates, gain, pan, mono, and solo state"
     )]
-    pub(super) fn sync_virtual_dsp_nodes(&mut self) {
+    pub(crate) fn sync_virtual_dsp_nodes_at(&mut self, now: Instant) -> Vec<EventNotification> {
         let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
 
         let active_ids: HashSet<NodeId> = self
@@ -953,7 +995,13 @@ impl KlangEngine {
         // On live PipeWire, external tools (wpctl, media keys, pavucontrol) write PipeWire Props
         // on our virtual sinks. Since sink faders run post-DSP inside DspNodeProcessor with
         // `monitor.channel-volumes = false`, pull any external Props changes into engine state.
-        if is_live && let Ok(snap) = self.backend.snapshot() {
+        let mut external_mixer_targets: Vec<String> = Vec::new();
+        let live_snap = if is_live {
+            self.backend.snapshot().ok()
+        } else {
+            None
+        };
+        if let Some(snap) = live_snap.as_ref() {
             let max_gain = self.global.max_gain_db.min(Decibels::HARD_MAX_GAIN.get());
             for v in &mut self.state.virtual_nodes {
                 if v.kind != VirtualNodeKind::Sink {
@@ -968,24 +1016,58 @@ impl KlangEngine {
                 let Some(pw_node) = snap.node(PwNodeId(node_id.0)) else {
                     continue;
                 };
+                entry.prune_recent_pw_gains(now);
+                let mut changed = false;
                 if (v.gain_db.get() - entry.last_pw_gain_db).abs() <= 1e-4 {
-                    if (pw_node.gain_db - entry.last_pw_gain_db).abs() > 0.05 {
+                    if (pw_node.gain_db - entry.last_pw_gain_db).abs() <= 0.05 {
+                        // PipeWire has caught up to our latest write.
+                        entry.recent_pw_gains.clear();
+                    } else if !entry
+                        .recent_pw_gains
+                        .iter()
+                        .any(|&(db, _)| (pw_node.gain_db - db).abs() <= 0.05)
+                    {
                         let clamped = pw_node.gain_db.clamp(Decibels::MIN_FLOOR.get(), max_gain);
-                        if let Ok(db) = Decibels::new(clamped) {
+                        if (clamped - v.gain_db.get()).abs() > 1e-4
+                            && let Ok(db) = Decibels::new(clamped)
+                        {
                             v.gain_db = db;
                             entry.last_pw_gain_db = clamped;
+                            entry.recent_pw_gains.clear();
+                            changed = true;
                         }
                     }
                 } else {
+                    // Klang just wrote a new gain. If PipeWire already reflects it and no earlier
+                    // writes are still in flight, don't retain the old gain as an echo guard.
+                    if (pw_node.gain_db - v.gain_db.get()).abs() <= 0.05
+                        && entry.recent_pw_gains.is_empty()
+                    {
+                        entry.recent_pw_gains.clear();
+                    } else {
+                        entry.record_recent_pw_gain(entry.last_pw_gain_db, now);
+                        entry.record_recent_pw_gain(pw_node.gain_db, now);
+                        entry.record_recent_pw_gain(v.gain_db.get(), now);
+                    }
                     entry.last_pw_gain_db = v.gain_db.get();
                 }
                 if v.muted == entry.last_pw_muted {
-                    if pw_node.muted != entry.last_pw_muted {
+                    if pw_node.muted == entry.last_pw_muted {
+                        entry.pending_pw_mute_until = None;
+                    } else if entry.pending_pw_mute_until.is_none_or(|until| now >= until) {
                         v.muted = pw_node.muted;
                         entry.last_pw_muted = pw_node.muted;
+                        entry.pending_pw_mute_until = None;
+                        changed = true;
                     }
                 } else {
+                    let still_pending = entry.pending_pw_mute_until.is_some_and(|u| now < u);
                     entry.last_pw_muted = v.muted;
+                    entry.pending_pw_mute_until =
+                        (pw_node.muted != v.muted || still_pending).then(|| now + PW_ECHO_WINDOW);
+                }
+                if changed {
+                    external_mixer_targets.push(v.id.clone());
                 }
             }
         }
@@ -1120,6 +1202,21 @@ impl KlangEngine {
 
                 self.telemetry
                     .register_node(node_id, meter, tap, sample_rate_hz);
+                let mut recent_pw_gains = VecDeque::new();
+                let mut pending_pw_mute_until = None;
+                if is_live && v.kind == VirtualNodeKind::Sink {
+                    let pw_node = live_snap
+                        .as_ref()
+                        .and_then(|snap| snap.node(PwNodeId(node_id.0)));
+                    let pw_gain = pw_node.map_or(0.0, |n| n.gain_db);
+                    if (pw_gain - v.gain_db.get()).abs() > 0.05 {
+                        recent_pw_gains.push_back((pw_gain, now));
+                    }
+                    let pw_muted = pw_node.is_some_and(|n| n.muted);
+                    if pw_muted != v.muted {
+                        pending_pw_mute_until = Some(now + PW_ECHO_WINDOW);
+                    }
+                }
                 self.dsp_nodes.insert(
                     node_id,
                     ManagedNodeDsp {
@@ -1132,9 +1229,27 @@ impl KlangEngine {
                         last_muted: muted,
                         last_pw_gain_db: v.gain_db.get(),
                         last_pw_muted: v.muted,
+                        recent_pw_gains,
+                        pending_pw_mute_until,
                     },
                 );
             }
+        }
+
+        if external_mixer_targets.is_empty() {
+            Vec::new()
+        } else {
+            self.mark_profile_dirty();
+            let rev = self.bump_revision();
+            vec![make_event(
+                rev,
+                EventTopic::Mixer,
+                ClientSource::Internal,
+                serde_json::json!({
+                    "action": "external_pw_volume",
+                    "targets": external_mixer_targets,
+                }),
+            )]
         }
     }
 
