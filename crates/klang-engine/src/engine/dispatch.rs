@@ -119,7 +119,7 @@ impl KlangEngine {
         self.backend
             .set_clock(p.sample_rate, p.quantum)
             .map_err(map_pw_err)?;
-        self.sync_virtual_dsp_nodes();
+        let mut events = self.sync_virtual_dsp_nodes();
         self.sync_device_dsp();
         let rev = self.bump_revision();
         let status = self.build_status()?;
@@ -129,7 +129,8 @@ impl KlangEngine {
             source,
             serde_json::to_value(&status).unwrap_or(Value::Null),
         );
-        to_ok(&status, vec![evt])
+        events.push(evt);
+        to_ok(&status, events)
     }
 
     fn dispatch_graph(
