@@ -1,0 +1,210 @@
+# Behringer X-Touch Mini declarative surface template (Standard Mode, Layer A).
+# Copy to $XDG_CONFIG_HOME/klang/midi-templates/<name>.toml to customize or add your own board.
+
+id = "behringer-xtouch-mini"
+name = "Behringer X-Touch Mini"
+description = "8 rotary encoders, 16 illuminated buttons, and master fader"
+port_match = "*X-TOUCH MINI*"
+
+# 8 strips (cols 0..8): encoder on top, 2 rows of buttons below
+[[control]]
+id = "enc-1"
+label = "E1"
+kind = "encoder"
+col = 0
+row = 0
+matcher = { type = "cc", channel = 10, controller = 1 }
+
+[[control]]
+id = "btn-1a"
+label = "1"
+kind = "button"
+col = 0
+row = 1
+matcher = { type = "note", channel = 10, note = 8 }
+
+[[control]]
+id = "btn-1b"
+label = "9"
+kind = "button"
+col = 0
+row = 2
+matcher = { type = "note", channel = 10, note = 16 }
+
+[[control]]
+id = "enc-2"
+label = "E2"
+kind = "encoder"
+col = 1
+row = 0
+matcher = { type = "cc", channel = 10, controller = 2 }
+
+[[control]]
+id = "btn-2a"
+label = "2"
+kind = "button"
+col = 1
+row = 1
+matcher = { type = "note", channel = 10, note = 9 }
+
+[[control]]
+id = "btn-2b"
+label = "10"
+kind = "button"
+col = 1
+row = 2
+matcher = { type = "note", channel = 10, note = 17 }
+
+[[control]]
+id = "enc-3"
+label = "E3"
+kind = "encoder"
+col = 2
+row = 0
+matcher = { type = "cc", channel = 10, controller = 3 }
+
+[[control]]
+id = "btn-3a"
+label = "3"
+kind = "button"
+col = 2
+row = 1
+matcher = { type = "note", channel = 10, note = 10 }
+
+[[control]]
+id = "btn-3b"
+label = "11"
+kind = "button"
+col = 2
+row = 2
+matcher = { type = "note", channel = 10, note = 18 }
+
+[[control]]
+id = "enc-4"
+label = "E4"
+kind = "encoder"
+col = 3
+row = 0
+matcher = { type = "cc", channel = 10, controller = 4 }
+
+[[control]]
+id = "btn-4a"
+label = "4"
+kind = "button"
+col = 3
+row = 1
+matcher = { type = "note", channel = 10, note = 11 }
+
+[[control]]
+id = "btn-4b"
+label = "12"
+kind = "button"
+col = 3
+row = 2
+matcher = { type = "note", channel = 10, note = 19 }
+
+[[control]]
+id = "enc-5"
+label = "E5"
+kind = "encoder"
+col = 4
+row = 0
+matcher = { type = "cc", channel = 10, controller = 5 }
+
+[[control]]
+id = "btn-5a"
+label = "5"
+kind = "button"
+col = 4
+row = 1
+matcher = { type = "note", channel = 10, note = 12 }
+
+[[control]]
+id = "btn-5b"
+label = "13"
+kind = "button"
+col = 4
+row = 2
+matcher = { type = "note", channel = 10, note = 20 }
+
+[[control]]
+id = "enc-6"
+label = "E6"
+kind = "encoder"
+col = 5
+row = 0
+matcher = { type = "cc", channel = 10, controller = 6 }
+
+[[control]]
+id = "btn-6a"
+label = "6"
+kind = "button"
+col = 5
+row = 1
+matcher = { type = "note", channel = 10, note = 13 }
+
+[[control]]
+id = "btn-6b"
+label = "14"
+kind = "button"
+col = 5
+row = 2
+matcher = { type = "note", channel = 10, note = 21 }
+
+[[control]]
+id = "enc-7"
+label = "E7"
+kind = "encoder"
+col = 6
+row = 0
+matcher = { type = "cc", channel = 10, controller = 7 }
+
+[[control]]
+id = "btn-7a"
+label = "7"
+kind = "button"
+col = 6
+row = 1
+matcher = { type = "note", channel = 10, note = 14 }
+
+[[control]]
+id = "btn-7b"
+label = "15"
+kind = "button"
+col = 6
+row = 2
+matcher = { type = "note", channel = 10, note = 22 }
+
+[[control]]
+id = "enc-8"
+label = "E8"
+kind = "encoder"
+col = 7
+row = 0
+matcher = { type = "cc", channel = 10, controller = 8 }
+
+[[control]]
+id = "btn-8a"
+label = "8"
+kind = "button"
+col = 7
+row = 1
+matcher = { type = "note", channel = 10, note = 15 }
+
+[[control]]
+id = "btn-8b"
+label = "16"
+kind = "button"
+col = 7
+row = 2
+matcher = { type = "note", channel = 10, note = 23 }
+
+# Master fader (col 8, spans all 3 rows)
+[[control]]
+id = "master-fader"
+label = "Master"
+kind = "fader"
+col = 8
+row = 0
+row_span = 3
+matcher = { type = "cc", channel = 10, controller = 9 }

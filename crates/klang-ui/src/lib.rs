@@ -6,6 +6,7 @@ mod engine;
 mod floating;
 mod headless;
 mod midi;
+mod midi_layout;
 mod midi_surface;
 mod mixer;
 mod patchbay;

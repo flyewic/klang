@@ -202,6 +202,9 @@ impl App for KlangApp {
                 if self.state.view != ActiveView::Settings {
                     self.state.settings_rule.text_focused = false;
                 }
+                if self.state.view != ActiveView::Midi {
+                    self.state.midi_ui.label_focused = false;
+                }
                 match self.state.view {
                     ActiveView::Mixer => view_mixer(&mut self.state, main),
                     ActiveView::Patchbay => view_patchbay(&mut self.state, main),

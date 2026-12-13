@@ -17,12 +17,17 @@ use cpui::{
 };
 use klang_protocol::{
     MidiAction, MidiBinding, MidiControl, MidiControlAssignment, MidiControlKind, MidiFeedback,
-    MidiInputMode, MidiRelativeEncoding, MidiSurface, MidiTaper,
+    MidiInputMode, MidiMatcher, MidiRelativeEncoding, MidiSurface, MidiTaper,
 };
 
 use crate::midi::{
     ActionKind, MidiAct, ParamsLayout, TargetSet, action_target, convert_action, describe_action,
     render_params, section_header, set_action_target, target_options,
+};
+use crate::midi_layout::{
+    FormFactorPreset, MAX_EDITOR_COL, MAX_EDITOR_ROW, add_control_at, append_strip,
+    build_preset_surface, cell_occupied, delete_control, duplicate_control, move_control_to,
+    rect_free,
 };
 use crate::state::{SurfaceBuilder, UiCommand, UiState, walk_order};
 use crate::widgets::{caption, fit_text, meter_pos, well};
@@ -188,6 +193,8 @@ fn render_surface(
             acts,
             ui,
         );
+    } else if state.midi_ui.editing_layout {
+        render_layout_editor_bar(theme, surface, acts, ui);
     }
     let selected_control = state
         .midi_ui
@@ -205,7 +212,17 @@ fn render_surface(
                 .p(24)
                 .children(|ui| {
                     render_drawing(state, theme, surface, acts, ui);
-                    if selected_control.is_none() && capturing.is_none() {
+                    if state.midi_ui.editing_layout && capturing.is_none() {
+                        ui.text(if selected_control.is_some() {
+                            "Click any + cell to move the selected control there, or edit its \
+                             label, position, and span in the inspector."
+                        } else {
+                            "Click a control to edit it, click any + cell to add one, or use the \
+                             buttons above."
+                        })
+                        .text_size(11)
+                        .text_color(theme.muted_foreground);
+                    } else if selected_control.is_none() && capturing.is_none() {
                         ui.text(
                             "Click any control on the board, or move it on your controller, to \
                              inspect and assign it.",
@@ -309,10 +326,34 @@ fn render_surface_toolbar(
                     .tooltip("Move every control once, in any order: Klang adds and lays them out")
                     .clicked()
                 {
+                    acts.push(MidiAct::SetEditingLayout(false));
                     acts.push(MidiAct::Command(UiCommand::StartMidiCapture {
                         surface_id: surface.id.clone(),
                         control_id: None,
                     }));
+                }
+                let editing = state.midi_ui.editing_layout;
+                if ui
+                    .button(if editing {
+                        "Done editing"
+                    } else {
+                        "Edit layout"
+                    })
+                    .icon(if editing {
+                        IconName::Check
+                    } else {
+                        IconName::Edit
+                    })
+                    .small()
+                    .variant(if editing {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .tooltip("Add, remove, rename, move, or duplicate controls on the board")
+                    .clicked()
+                {
+                    acts.push(MidiAct::SetEditingLayout(!editing));
                 }
             }
             if ui
@@ -360,6 +401,60 @@ fn render_surface_toolbar(
         });
 }
 
+/// Toolbar strip for adding controls and strips while in interactive layout editing mode.
+fn render_layout_editor_bar(
+    theme: &Theme,
+    surface: &MidiSurface,
+    acts: &mut Vec<MidiAct>,
+    ui: &mut Ui<'_>,
+) {
+    ui.row()
+        .w_fill()
+        .px(16)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .bg(theme.accent.alpha(0.08))
+        .children(|ui| {
+            ui.text("Layout editor")
+                .text_size(11)
+                .font_semibold()
+                .text_color(theme.foreground);
+            for kind in [
+                MidiControlKind::Fader,
+                MidiControlKind::Knob,
+                MidiControlKind::Encoder,
+                MidiControlKind::Button,
+                MidiControlKind::Pad,
+            ] {
+                let label = format!("+ {}", kind.label());
+                if ui
+                    .button(&label)
+                    .small()
+                    .outline()
+                    .aria_label(format!("Add {}", kind.label()))
+                    .clicked()
+                    && let Some((next, id)) = add_control_at(surface, kind, None)
+                {
+                    acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+                    acts.push(MidiAct::SelectControl(Some(id)));
+                }
+            }
+            if ui
+                .button("+ Strip")
+                .small()
+                .outline()
+                .tooltip("Duplicate the rightmost strip into a new column")
+                .clicked()
+                && let Some((next, id)) = append_strip(surface)
+            {
+                acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+                acts.push(MidiAct::SelectControl(Some(id)));
+            }
+        });
+    ui.separator();
+}
+
 /// First control a walk starts on: the first unconfirmed one, else the first of all.
 fn walk_start(surface: &MidiSurface) -> Option<String> {
     let order = walk_order(surface);
@@ -371,6 +466,7 @@ fn walk_start(surface: &MidiSurface) -> Option<String> {
 }
 
 fn start_walk(surface: &MidiSurface, first: &str, acts: &mut Vec<MidiAct>) {
+    acts.push(MidiAct::SetEditingLayout(false));
     acts.push(MidiAct::SetWalking(true));
     acts.push(MidiAct::Command(UiCommand::StartMidiCapture {
         surface_id: surface.id.clone(),
@@ -559,20 +655,40 @@ fn live_value(state: &UiState, binding: Option<&MidiBinding>) -> LiveValue {
     out
 }
 
-/// Unassigned controls follow the raw hardware value, so the drawing moves while learning.
-fn raw_input_value(state: &UiState, control: &MidiControl, live: &mut LiveValue) {
-    let Some(input) = state
-        .midi
-        .last_input
-        .as_ref()
-        .filter(|i| control.matcher == Some(i.matcher))
-    else {
+/// Whether `port_name` belongs to `surface` (`device == None` matches any enabled port).
+fn input_matches_surface(surface: &MidiSurface, port_name: &str) -> bool {
+    surface
+        .device
+        .as_deref()
+        .is_none_or(|d| d.eq_ignore_ascii_case(port_name))
+}
+
+/// Follows raw hardware input whenever a control is unassigned or its binding does not expose
+/// a continuous/lit value, so live movement always animates on the visual board.
+fn raw_input_value(
+    state: &UiState,
+    surface: &MidiSurface,
+    control: &MidiControl,
+    live: &mut LiveValue,
+) {
+    let Some(input) = state.midi.last_input.as_ref().filter(|i| {
+        control.matcher == Some(i.matcher) && input_matches_surface(surface, &i.port_name)
+    }) else {
         return;
     };
-    let norm = (f32::from(input.value) / 127.0).clamp(0.0, 1.0);
+    let norm = match input.matcher {
+        MidiMatcher::PitchBend { .. } => {
+            ((f32::from(input.value) + 8192.0) / 16383.0).clamp(0.0, 1.0)
+        }
+        MidiMatcher::Cc { .. } | MidiMatcher::Note { .. } | MidiMatcher::ProgramChange { .. } => {
+            (f32::from(input.value) / 127.0).clamp(0.0, 1.0)
+        }
+    };
     if control.kind.is_continuous() {
-        live.position = Some(norm);
-    } else {
+        if live.position.is_none() && !matches!(control.input, MidiInputMode::Relative { .. }) {
+            live.position = Some(norm);
+        }
+    } else if live.lit.is_none() {
         live.lit = Some(norm >= 0.5);
     }
 }
@@ -608,33 +724,44 @@ fn render_drawing(
     acts: &mut Vec<MidiAct>,
     ui: &mut Ui<'_>,
 ) {
-    if surface.controls.is_empty() {
+    let editing = state.midi_ui.editing_layout && state.midi.capture.is_none();
+    if surface.controls.is_empty() && !editing {
         ui.column().w(420).gap(10).children(|ui| {
             ui.text("No controls yet")
                 .text_size(14)
                 .font_semibold()
                 .text_color(theme.foreground);
             ui.text(
-                "Choose Discover and move every fader, knob, and button once. Klang adds them \
-                 as they arrive and arranges them into strips.",
+                "Choose Discover and move every fader, knob, and button once, or click Edit \
+                 layout to place controls on the board.",
             )
             .text_size(12)
             .text_color(theme.muted_foreground);
         });
         return;
     }
-    let cols = surface
+    let base_cols = surface
         .controls
         .iter()
         .map(|c| c.col.saturating_add(c.col_span.max(1)))
         .max()
         .unwrap_or(0);
-    let rows = surface
+    let base_rows = surface
         .controls
         .iter()
         .map(|c| c.row.saturating_add(c.row_span.max(1)))
         .max()
         .unwrap_or(0);
+    let cols = if editing {
+        base_cols.saturating_add(1).clamp(1, MAX_EDITOR_COL + 1)
+    } else {
+        base_cols
+    };
+    let rows = if editing {
+        base_rows.saturating_add(1).clamp(1, MAX_EDITOR_ROW + 1)
+    } else {
+        base_rows
+    };
     let row_heights: Vec<f32> = (0..rows)
         .map(|r| {
             surface
@@ -655,7 +782,7 @@ fn render_drawing(
                 .collect();
             let compact = !col_ctls.is_empty()
                 && col_ctls.iter().all(|c| {
-                    !c.kind.is_continuous()
+                    c.kind == MidiControlKind::Button
                         && c.label.as_deref().is_none_or(|l| l.chars().count() <= 5)
                 });
             if compact { COMPACT_CELL_W } else { CELL_W }
@@ -678,8 +805,8 @@ fn render_drawing(
         .midi
         .last_input
         .as_ref()
-        .map(|i| i.matcher)
-        .filter(|_| capture.is_none());
+        .filter(|i| capture.is_none() && input_matches_surface(surface, &i.port_name))
+        .map(|i| i.matcher);
     let layer = state.midi_ui.layer;
     let has_col_span = surface.controls.iter().any(|c| c.col_span > 1);
 
@@ -705,7 +832,13 @@ fn render_drawing(
                                     .iter()
                                     .find(|c| c.row == row && c.col == col)
                                 else {
-                                    ui.row().w(cw).h(h).children(|_| {});
+                                    if editing && !cell_occupied(surface, col, row, None) {
+                                        empty_edit_cell(
+                                            state, theme, surface, col, row, cw, h, acts, ui,
+                                        );
+                                    } else {
+                                        ui.row().w(cw).h(h).children(|_| {});
+                                    }
                                     continue;
                                 };
                                 let span = control.col_span.max(1);
@@ -729,9 +862,7 @@ fn render_drawing(
                                 };
                                 let label = cell_label(state, surface, control, binding);
                                 let mut live = live_value(state, binding);
-                                if binding.is_none() {
-                                    raw_input_value(state, control, &mut live);
-                                }
+                                raw_input_value(state, surface, control, &mut live);
                                 let clicked = ui.key(("midi-cell", &control.id), |ui| {
                                     control_cell(theme, control, &label, live, look, cell_w, h, ui)
                                 });
@@ -793,7 +924,13 @@ fn render_drawing(
                                 continue;
                             }
                             let Some(control) = column.iter().find(|c| c.row == row) else {
-                                ui.row().w(col_w).h(h).children(|_| {});
+                                if editing && !cell_occupied(surface, col, row, None) {
+                                    empty_edit_cell(
+                                        state, theme, surface, col, row, col_w, h, acts, ui,
+                                    );
+                                } else {
+                                    ui.row().w(col_w).h(h).children(|_| {});
+                                }
                                 continue;
                             };
                             let span = control.row_span.max(1);
@@ -815,9 +952,7 @@ fn render_drawing(
                             };
                             let label = cell_label(state, surface, control, binding);
                             let mut live = live_value(state, binding);
-                            if binding.is_none() {
-                                raw_input_value(state, control, &mut live);
-                            }
+                            raw_input_value(state, surface, control, &mut live);
                             let clicked = ui.key(("midi-cell", &control.id), |ui| {
                                 control_cell(theme, control, &label, live, look, col_w, cell_h, ui)
                             });
@@ -835,6 +970,73 @@ fn render_drawing(
                 });
             }
         });
+}
+
+/// Clickable `+` grid slot shown in Edit layout mode to move the selected control or add one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grid slot renderer receives cell coordinates, dimensions, and action sink"
+)]
+fn empty_edit_cell(
+    state: &UiState,
+    theme: &Theme,
+    surface: &MidiSurface,
+    col: u8,
+    row: u8,
+    w: f32,
+    h: f32,
+    acts: &mut Vec<MidiAct>,
+    ui: &mut Ui<'_>,
+) {
+    let selected_id = state.midi_ui.control.as_deref();
+    let aria = if selected_id.is_some() {
+        format!(
+            "Move selected control to column {} row {}",
+            col + 1,
+            row + 1
+        )
+    } else {
+        format!("Add control at column {} row {}", col + 1, row + 1)
+    };
+    let clicked = ui.key(("midi-empty-cell", col, row), |ui| {
+        ui.canvas(w, h)
+            .aria_role(Role::Button)
+            .aria_label(aria)
+            .paint(|p| {
+                let (cw, ch) = p.size();
+                let inset = 4.0;
+                let rect = Rect::new(
+                    inset,
+                    inset,
+                    (cw - inset * 2.0).max(8.0),
+                    (ch - LABEL_H - inset).max(8.0),
+                );
+                p.stroke_path(
+                    &rounded_path(rect, 6.0),
+                    StrokeStyle::new(1.0),
+                    theme.border.alpha(0.65),
+                );
+                let cx = rect.x + rect.w / 2.0;
+                let cy = rect.y + rect.h / 2.0;
+                let arm = 4.0;
+                let plus = theme.muted_foreground.alpha(0.6);
+                p.line((cx - arm, cy), (cx + arm, cy), 1.2, plus);
+                p.line((cx, cy - arm), (cx, cy + arm), 1.2, plus);
+            })
+            .clicked()
+    });
+    if clicked {
+        if let Some(id) = selected_id {
+            if let Some(next) = move_control_to(surface, id, col, row) {
+                acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+            }
+        } else if let Some((next, id)) =
+            add_control_at(surface, MidiControlKind::Button, Some((col, row)))
+        {
+            acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+            acts.push(MidiAct::SelectControl(Some(id)));
+        }
+    }
 }
 
 /// Text under a control: its target, or its name when unassigned.
@@ -940,10 +1142,15 @@ fn control_cell(
                         1.0,
                         theme.warning.alpha(0.35 * (1.0 - phase)),
                     );
-                } else if look.selected {
-                    ring(hp, 2.5, 1.8, theme.accent);
-                } else if look.touched {
-                    ring(hp, 2.0, 1.5, theme.success.alpha(0.8));
+                } else {
+                    if look.selected {
+                        ring(hp, 2.5, 1.8, theme.accent);
+                    }
+                    if look.touched {
+                        let grow = if look.selected { 5.0 } else { 2.0 };
+                        ring(hp, grow, 2.0, theme.success.alpha(0.9));
+                        ring(hp, grow + 2.5, 1.2, theme.success.alpha(0.35));
+                    }
                 }
             };
             match control.kind {
@@ -1401,6 +1608,10 @@ fn render_control_inspector(
         }
     });
 
+    if state.midi_ui.editing_layout && state.midi.capture.is_none() {
+        render_control_layout_section(theme, surface, control, acts, ui);
+    }
+
     // Action ---------------------------------------------------------------
     if is_shift {
         well(theme, ui, |ui| {
@@ -1527,6 +1738,150 @@ fn render_control_inspector(
     });
 }
 
+/// Inspector section for renaming, repositioning, resizing, duplicating, and deleting one control.
+#[expect(
+    clippy::too_many_lines,
+    reason = "label, grid position, span, and actions"
+)]
+fn render_control_layout_section(
+    theme: &Theme,
+    surface: &MidiSurface,
+    control: &MidiControl,
+    acts: &mut Vec<MidiAct>,
+    ui: &mut Ui<'_>,
+) {
+    let save = |out: &mut Vec<MidiAct>, next: MidiControl| {
+        let mut s = surface.clone();
+        if let Some(slot) = s.controls.iter_mut().find(|c| c.id == next.id) {
+            *slot = next;
+        }
+        out.push(MidiAct::Command(UiCommand::SaveMidiSurface(s)));
+    };
+    let board_has_row_span = surface.controls.iter().any(|c| c.row_span > 1);
+    let board_has_col_span = surface.controls.iter().any(|c| c.col_span > 1);
+    ui.column().w_fill().gap(8).children(|ui| {
+        caption(theme, ui, "LAYOUT");
+        inspector_row(theme, ui, "Label", |ui| {
+            let mut label = control.label.clone().unwrap_or_default();
+            let resp = ui
+                .text_input(&mut label)
+                .small()
+                .w_fill()
+                .placeholder(&control.id)
+                .aria_label("Control label")
+                .response();
+            if resp.focused() {
+                acts.push(MidiAct::SetLabelFocused(true));
+            }
+            if resp.changed() {
+                let mut next = control.clone();
+                next.label = (!label.trim().is_empty()).then_some(label);
+                save(acts, next);
+            }
+        });
+        inspector_row(theme, ui, "Column", |ui| {
+            let mut col = control.col;
+            if ui
+                .number_input(&mut col, 0..=MAX_EDITOR_COL)
+                .small()
+                .w(76)
+                .aria_label("Control column")
+                .changed()
+                && let Some(next) = move_control_to(surface, &control.id, col, control.row)
+            {
+                acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+            }
+        });
+        inspector_row(theme, ui, "Row", |ui| {
+            let mut row = control.row;
+            if ui
+                .number_input(&mut row, 0..=MAX_EDITOR_ROW)
+                .small()
+                .w(76)
+                .aria_label("Control row")
+                .changed()
+                && let Some(next) = move_control_to(surface, &control.id, control.col, row)
+            {
+                acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+            }
+        });
+        inspector_row(theme, ui, "Col span", |ui| {
+            let mut col_span = control.col_span.max(1);
+            let max_col_span = if board_has_row_span { 1 } else { 4 };
+            if ui
+                .number_input(&mut col_span, 1..=max_col_span)
+                .small()
+                .w(76)
+                .aria_label("Column span")
+                .tooltip("Columns spanned (e.g. 3 for a horizontal crossfader)")
+                .changed()
+                && rect_free(
+                    surface,
+                    control.col,
+                    control.row,
+                    col_span,
+                    control.row_span,
+                    Some(&control.id),
+                )
+            {
+                let mut next = control.clone();
+                next.col_span = col_span;
+                save(acts, next);
+            }
+        });
+        inspector_row(theme, ui, "Row span", |ui| {
+            let mut row_span = control.row_span.max(1);
+            let max_row_span = if board_has_col_span { 1 } else { 4 };
+            if ui
+                .number_input(&mut row_span, 1..=max_row_span)
+                .small()
+                .w(76)
+                .aria_label("Row span")
+                .tooltip("Rows spanned (e.g. 3 for a tall fader beside stacked buttons)")
+                .changed()
+                && rect_free(
+                    surface,
+                    control.col,
+                    control.row,
+                    control.col_span,
+                    row_span,
+                    Some(&control.id),
+                )
+            {
+                let mut next = control.clone();
+                next.row_span = row_span;
+                save(acts, next);
+            }
+        });
+        ui.row().w_fill().gap(6).children(|ui| {
+            if ui
+                .button("Duplicate")
+                .icon(IconName::Copy)
+                .small()
+                .outline()
+                .aria_label("Duplicate control")
+                .clicked()
+                && let Some((next, dup_id)) = duplicate_control(surface, &control.id)
+            {
+                acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+                acts.push(MidiAct::SelectControl(Some(dup_id)));
+            }
+            if ui
+                .button("Delete")
+                .icon(IconName::Trash)
+                .small()
+                .danger()
+                .aria_label("Delete control")
+                .clicked()
+            {
+                let next = delete_control(surface, &control.id);
+                acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(next)));
+                acts.push(MidiAct::SelectControl(None));
+            }
+        });
+    });
+}
+
 // Setup page -----------------------------------------------------------------------------------
 
 /// A lowercase slug from `name`, unique among existing surfaces.
@@ -1618,6 +1973,15 @@ fn active_port_name(state: &UiState) -> Option<String> {
                 .find(|p| p.enabled)
                 .map(|p| p.name.clone())
         })
+}
+
+/// Saves a new surface, selects it, and opens the interactive layout editor.
+fn create_and_edit(state: &UiState, mut surface: MidiSurface, acts: &mut Vec<MidiAct>) {
+    surface.id = unique_surface_id(state, &surface.name);
+    let id = surface.id.clone();
+    acts.push(MidiAct::Command(UiCommand::SaveMidiSurface(surface)));
+    acts.push(MidiAct::SelectSurface(id));
+    acts.push(MidiAct::SetEditingLayout(true));
 }
 
 fn create_and_walk(state: &UiState, mut surface: MidiSurface, acts: &mut Vec<MidiAct>) {
@@ -1730,9 +2094,36 @@ fn render_setup(state: &UiState, theme: &Theme, acts: &mut Vec<MidiAct>, ui: &mu
                     }
                 });
                 setup_card(theme, ui, "2", "Build my own", |ui| {
-                    ui.text("Describe one channel strip; Klang repeats it. You'll learn each control next.")
-                        .text_size(11)
+                    ui.text(
+                        "Pick a quick form factor or build repeating channel strips, then \
+                         customize controls directly on the board.",
+                    )
+                    .text_size(11)
+                    .text_color(theme.muted_foreground);
+                    ui.text("Quick presets")
+                        .text_size(10)
+                        .font_semibold()
                         .text_color(theme.muted_foreground);
+                    ui.flow().w_fill().gap(6).children(|ui| {
+                        for preset in FormFactorPreset::ALL {
+                            if ui
+                                .button(preset.label())
+                                .small()
+                                .outline()
+                                .aria_label(format!("Create {} board", preset.label()))
+                                .clicked()
+                            {
+                                let name = active_port_name(state)
+                                    .unwrap_or_else(|| preset.default_name().to_owned());
+                                create_and_edit(
+                                    state,
+                                    build_preset_surface(String::new(), name, preset),
+                                    acts,
+                                );
+                            }
+                        }
+                    });
+                    ui.separator();
                     let mut b = state.midi_ui.builder.clone();
                     let mut changed = false;
                     builder_field(theme, ui, "Strips", |ui| {

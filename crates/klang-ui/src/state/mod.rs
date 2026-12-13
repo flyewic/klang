@@ -748,6 +748,10 @@ impl Default for SurfaceBuilder {
 }
 
 /// Browsing state of the MIDI view.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent MIDI view mode and focus flags"
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiUi {
     /// Active right-hand pane.
@@ -762,6 +766,10 @@ pub struct MidiUi {
     pub walking: bool,
     /// Whether the new-surface page is open (it also shows when no surface exists).
     pub creating: bool,
+    /// Whether the interactive board layout editor is active on the current surface.
+    pub editing_layout: bool,
+    /// Whether the inline control-label text input in the layout editor currently has focus.
+    pub label_focused: bool,
     /// "Build my own" form.
     pub builder: SurfaceBuilder,
     /// Last capture sequence number handled, so each capture advances the walk once.
@@ -1022,6 +1030,8 @@ impl UiState {
                     self.midi_ui.surface = None;
                     self.midi_ui.control = None;
                     self.midi_ui.walking = false;
+                    self.midi_ui.editing_layout = false;
+                    self.midi_ui.label_focused = false;
                 }
             }
             UiCommand::StartMidiCapture {
@@ -1372,6 +1382,8 @@ impl UiState {
         {
             self.midi_ui.surface = self.midi.surfaces.first().map(|s| s.id.clone());
             self.midi_ui.control = None;
+            self.midi_ui.editing_layout = false;
+            self.midi_ui.label_focused = false;
         }
         // Holding shift on the device flips the drawing to the shift layer too.
         if layer_moved {
@@ -1438,6 +1450,10 @@ impl UiState {
             device_ok.then(|| (s.id.clone(), c.id.clone()))
         });
         if let Some((surface, control)) = hit {
+            if self.midi_ui.surface.as_deref() != Some(surface.as_str()) {
+                self.midi_ui.editing_layout = false;
+                self.midi_ui.label_focused = false;
+            }
             self.midi_ui.surface = Some(surface);
             self.midi_ui.control = Some(control);
         }
@@ -1491,6 +1507,7 @@ impl UiState {
             || self.transfer.create_draft.is_some()
             || self.channel_picker.text_focused
             || self.settings_rule.text_focused
+            || self.midi_ui.label_focused
     }
 
     /// Updates the active FFT subscription target when it changes, clearing stale bins.

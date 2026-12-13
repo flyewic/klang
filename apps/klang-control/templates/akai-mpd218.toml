@@ -1,0 +1,185 @@
+# Akai MPD218 declarative surface template.
+# Copy to $XDG_CONFIG_HOME/klang/midi-templates/<name>.toml to customize or add your own board.
+
+id = "akai-mpd218"
+name = "Akai MPD218"
+description = "6 rotary knobs + 4x4 velocity pad grid"
+port_match = "*MPD218*"
+
+# Left knob section (2x3, cols 0..2)
+[[control]]
+id = "knob-1"
+label = "K1"
+kind = "knob"
+col = 0
+row = 0
+matcher = { type = "cc", channel = 0, controller = 3 }
+
+[[control]]
+id = "knob-2"
+label = "K2"
+kind = "knob"
+col = 1
+row = 0
+matcher = { type = "cc", channel = 0, controller = 9 }
+
+[[control]]
+id = "knob-3"
+label = "K3"
+kind = "knob"
+col = 0
+row = 1
+matcher = { type = "cc", channel = 0, controller = 12 }
+
+[[control]]
+id = "knob-4"
+label = "K4"
+kind = "knob"
+col = 1
+row = 1
+matcher = { type = "cc", channel = 0, controller = 13 }
+
+[[control]]
+id = "knob-5"
+label = "K5"
+kind = "knob"
+col = 0
+row = 2
+matcher = { type = "cc", channel = 0, controller = 14 }
+
+[[control]]
+id = "knob-6"
+label = "K6"
+kind = "knob"
+col = 1
+row = 2
+matcher = { type = "cc", channel = 0, controller = 15 }
+
+# 4x4 Pad matrix (cols 2..6, top row pads 13..16 down to bottom row pads 1..4)
+[[control]]
+id = "pad-13"
+label = "P13"
+kind = "pad"
+col = 2
+row = 0
+matcher = { type = "note", channel = 9, note = 48 }
+
+[[control]]
+id = "pad-14"
+label = "P14"
+kind = "pad"
+col = 3
+row = 0
+matcher = { type = "note", channel = 9, note = 49 }
+
+[[control]]
+id = "pad-15"
+label = "P15"
+kind = "pad"
+col = 4
+row = 0
+matcher = { type = "note", channel = 9, note = 50 }
+
+[[control]]
+id = "pad-16"
+label = "P16"
+kind = "pad"
+col = 5
+row = 0
+matcher = { type = "note", channel = 9, note = 51 }
+
+[[control]]
+id = "pad-9"
+label = "P9"
+kind = "pad"
+col = 2
+row = 1
+matcher = { type = "note", channel = 9, note = 44 }
+
+[[control]]
+id = "pad-10"
+label = "P10"
+kind = "pad"
+col = 3
+row = 1
+matcher = { type = "note", channel = 9, note = 45 }
+
+[[control]]
+id = "pad-11"
+label = "P11"
+kind = "pad"
+col = 4
+row = 1
+matcher = { type = "note", channel = 9, note = 46 }
+
+[[control]]
+id = "pad-12"
+label = "P12"
+kind = "pad"
+col = 5
+row = 1
+matcher = { type = "note", channel = 9, note = 47 }
+
+[[control]]
+id = "pad-5"
+label = "P5"
+kind = "pad"
+col = 2
+row = 2
+matcher = { type = "note", channel = 9, note = 40 }
+
+[[control]]
+id = "pad-6"
+label = "P6"
+kind = "pad"
+col = 3
+row = 2
+matcher = { type = "note", channel = 9, note = 41 }
+
+[[control]]
+id = "pad-7"
+label = "P7"
+kind = "pad"
+col = 4
+row = 2
+matcher = { type = "note", channel = 9, note = 42 }
+
+[[control]]
+id = "pad-8"
+label = "P8"
+kind = "pad"
+col = 5
+row = 2
+matcher = { type = "note", channel = 9, note = 43 }
+
+[[control]]
+id = "pad-1"
+label = "P1"
+kind = "pad"
+col = 2
+row = 3
+matcher = { type = "note", channel = 9, note = 36 }
+
+[[control]]
+id = "pad-2"
+label = "P2"
+kind = "pad"
+col = 3
+row = 3
+matcher = { type = "note", channel = 9, note = 37 }
+
+[[control]]
+id = "pad-3"
+label = "P3"
+kind = "pad"
+col = 4
+row = 3
+matcher = { type = "note", channel = 9, note = 38 }
+
+[[control]]
+id = "pad-4"
+label = "P4"
+kind = "pad"
+col = 5
+row = 3
+matcher = { type = "note", channel = 9, note = 39 }

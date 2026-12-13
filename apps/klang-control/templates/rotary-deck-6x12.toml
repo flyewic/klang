@@ -1,0 +1,203 @@
+# Loupedeck / rotary + button console declarative surface template.
+# Copy to $XDG_CONFIG_HOME/klang/midi-templates/<name>.toml to customize or add your own board.
+
+id = "rotary-deck-6x12"
+name = "Loupedeck / Rotary Console"
+description = "Left & right rotary encoder rails flanking a 4x3 pad grid"
+port_match = "*Loupedeck*"
+
+# Left encoder rail (col 0, rows 0..3)
+[[control]]
+id = "left-enc-1"
+label = "L1"
+kind = "encoder"
+col = 0
+row = 0
+matcher = { type = "cc", channel = 0, controller = 1 }
+
+[[control]]
+id = "left-enc-2"
+label = "L2"
+kind = "encoder"
+col = 0
+row = 1
+matcher = { type = "cc", channel = 0, controller = 2 }
+
+[[control]]
+id = "left-enc-3"
+label = "L3"
+kind = "encoder"
+col = 0
+row = 2
+matcher = { type = "cc", channel = 0, controller = 3 }
+
+# Center 4x3 pad grid (cols 1..5, rows 0..3)
+[[control]]
+id = "pad-1"
+label = "1"
+kind = "pad"
+col = 1
+row = 0
+matcher = { type = "note", channel = 0, note = 36 }
+
+[[control]]
+id = "pad-2"
+label = "2"
+kind = "pad"
+col = 2
+row = 0
+matcher = { type = "note", channel = 0, note = 37 }
+
+[[control]]
+id = "pad-3"
+label = "3"
+kind = "pad"
+col = 3
+row = 0
+matcher = { type = "note", channel = 0, note = 38 }
+
+[[control]]
+id = "pad-4"
+label = "4"
+kind = "pad"
+col = 4
+row = 0
+matcher = { type = "note", channel = 0, note = 39 }
+
+[[control]]
+id = "pad-5"
+label = "5"
+kind = "pad"
+col = 1
+row = 1
+matcher = { type = "note", channel = 0, note = 40 }
+
+[[control]]
+id = "pad-6"
+label = "6"
+kind = "pad"
+col = 2
+row = 1
+matcher = { type = "note", channel = 0, note = 41 }
+
+[[control]]
+id = "pad-7"
+label = "7"
+kind = "pad"
+col = 3
+row = 1
+matcher = { type = "note", channel = 0, note = 42 }
+
+[[control]]
+id = "pad-8"
+label = "8"
+kind = "pad"
+col = 4
+row = 1
+matcher = { type = "note", channel = 0, note = 43 }
+
+[[control]]
+id = "pad-9"
+label = "9"
+kind = "pad"
+col = 1
+row = 2
+matcher = { type = "note", channel = 0, note = 44 }
+
+[[control]]
+id = "pad-10"
+label = "10"
+kind = "pad"
+col = 2
+row = 2
+matcher = { type = "note", channel = 0, note = 45 }
+
+[[control]]
+id = "pad-11"
+label = "11"
+kind = "pad"
+col = 3
+row = 2
+matcher = { type = "note", channel = 0, note = 46 }
+
+[[control]]
+id = "pad-12"
+label = "12"
+kind = "pad"
+col = 4
+row = 2
+matcher = { type = "note", channel = 0, note = 47 }
+
+# Right encoder rail (col 5, rows 0..3)
+[[control]]
+id = "right-enc-1"
+label = "R1"
+kind = "encoder"
+col = 5
+row = 0
+matcher = { type = "cc", channel = 0, controller = 4 }
+
+[[control]]
+id = "right-enc-2"
+label = "R2"
+kind = "encoder"
+col = 5
+row = 1
+matcher = { type = "cc", channel = 0, controller = 5 }
+
+[[control]]
+id = "right-enc-3"
+label = "R3"
+kind = "encoder"
+col = 5
+row = 2
+matcher = { type = "cc", channel = 0, controller = 6 }
+
+# Bottom button strip (row 3, cols 0..6)
+[[control]]
+id = "fn-1"
+label = "F1"
+kind = "button"
+col = 0
+row = 3
+matcher = { type = "note", channel = 0, note = 48 }
+
+[[control]]
+id = "fn-2"
+label = "F2"
+kind = "button"
+col = 1
+row = 3
+matcher = { type = "note", channel = 0, note = 49 }
+
+[[control]]
+id = "fn-3"
+label = "F3"
+kind = "button"
+col = 2
+row = 3
+matcher = { type = "note", channel = 0, note = 50 }
+
+[[control]]
+id = "fn-4"
+label = "F4"
+kind = "button"
+col = 3
+row = 3
+matcher = { type = "note", channel = 0, note = 51 }
+
+[[control]]
+id = "fn-5"
+label = "F5"
+kind = "button"
+col = 4
+row = 3
+matcher = { type = "note", channel = 0, note = 52 }
+
+[[control]]
+id = "fn-6"
+label = "F6"
+kind = "button"
+col = 5
+row = 3
+matcher = { type = "note", channel = 0, note = 53 }
