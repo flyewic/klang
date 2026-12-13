@@ -20,6 +20,30 @@ const BUILTIN_TEMPLATE_TOMLS: &[(&str, &str)] = &[
         "nanokontrol2",
         include_str!("../../templates/nanokontrol2.toml"),
     ),
+    (
+        "akai-midimix",
+        include_str!("../../templates/akai-midimix.toml"),
+    ),
+    (
+        "akai-mpd218",
+        include_str!("../../templates/akai-mpd218.toml"),
+    ),
+    (
+        "behringer-xtouch-mini",
+        include_str!("../../templates/behringer-xtouch-mini.toml"),
+    ),
+    (
+        "novation-launch-control-xl",
+        include_str!("../../templates/novation-launch-control-xl.toml"),
+    ),
+    (
+        "arturia-beatstep",
+        include_str!("../../templates/arturia-beatstep.toml"),
+    ),
+    (
+        "rotary-deck-6x12",
+        include_str!("../../templates/rotary-deck-6x12.toml"),
+    ),
 ];
 
 /// Built-in declarative TOML templates embedded into `klang-control` (parsed once).
@@ -445,5 +469,50 @@ mod tests {
             "p",
             detected(1, MidiControlKind::Knob)
         ));
+    }
+
+    #[test]
+    fn all_builtin_templates_parse_validate_and_have_unique_ids() {
+        let mut seen_ids = HashSet::new();
+        for &(file_id, raw) in BUILTIN_TEMPLATE_TOMLS {
+            let cfg: MidiSurfaceConfig = toml::from_str(raw)
+                .unwrap_or_else(|err| panic!("built-in template {file_id} failed to parse: {err}"));
+            cfg.validate().unwrap_or_else(|err| {
+                panic!("built-in template {file_id} failed validation: {err}")
+            });
+            assert_eq!(cfg.id, file_id);
+            assert!(
+                seen_ids.insert(cfg.id.clone()),
+                "duplicate template id {}",
+                cfg.id
+            );
+            assert!(
+                !cfg.controls.is_empty(),
+                "built-in template {file_id} has no controls"
+            );
+            assert!(
+                cfg.port_match.as_deref().is_some_and(|p| !p.is_empty()),
+                "built-in template {file_id} is missing port_match"
+            );
+            let mut occupied: HashSet<(u8, u8)> = HashSet::new();
+            for c in &cfg.controls {
+                let cs = c.col_span.max(1);
+                let rs = c.row_span.max(1);
+                for dc in 0..cs {
+                    for dr in 0..rs {
+                        let cell = (c.col + dc, c.row + dr);
+                        assert!(
+                            occupied.insert(cell),
+                            "built-in template {file_id} has overlapping controls at {cell:?} (control {})",
+                            c.id
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            builtin_templates().len() >= 8,
+            "expected at least 8 built-in templates"
+        );
     }
 }

@@ -1,0 +1,424 @@
+# Akai MIDIMix declarative surface template.
+# Copy to $XDG_CONFIG_HOME/klang/midi-templates/<name>.toml to customize or add your own board.
+
+id = "akai-midimix"
+name = "Akai MIDIMix"
+description = "8 strips (3 knobs, mute, rec, fader) + master fader and bank buttons"
+port_match = "*MIDI Mix*"
+
+# Strip 1 (col 0)
+[[control]]
+id = "knob-1a"
+label = "K1A"
+kind = "knob"
+col = 0
+row = 0
+matcher = { type = "cc", channel = 0, controller = 16 }
+
+[[control]]
+id = "knob-1b"
+label = "K1B"
+kind = "knob"
+col = 0
+row = 1
+matcher = { type = "cc", channel = 0, controller = 17 }
+
+[[control]]
+id = "knob-1c"
+label = "K1C"
+kind = "knob"
+col = 0
+row = 2
+matcher = { type = "cc", channel = 0, controller = 18 }
+
+[[control]]
+id = "mute-1"
+label = "M"
+kind = "button"
+col = 0
+row = 3
+matcher = { type = "note", channel = 0, note = 1 }
+
+[[control]]
+id = "rec-1"
+label = "R"
+kind = "button"
+col = 0
+row = 4
+matcher = { type = "note", channel = 0, note = 3 }
+
+[[control]]
+id = "fader-1"
+kind = "fader"
+col = 0
+row = 5
+matcher = { type = "cc", channel = 0, controller = 19 }
+
+# Strip 2 (col 1)
+[[control]]
+id = "knob-2a"
+label = "K2A"
+kind = "knob"
+col = 1
+row = 0
+matcher = { type = "cc", channel = 0, controller = 20 }
+
+[[control]]
+id = "knob-2b"
+label = "K2B"
+kind = "knob"
+col = 1
+row = 1
+matcher = { type = "cc", channel = 0, controller = 21 }
+
+[[control]]
+id = "knob-2c"
+label = "K2C"
+kind = "knob"
+col = 1
+row = 2
+matcher = { type = "cc", channel = 0, controller = 22 }
+
+[[control]]
+id = "mute-2"
+label = "M"
+kind = "button"
+col = 1
+row = 3
+matcher = { type = "note", channel = 0, note = 4 }
+
+[[control]]
+id = "rec-2"
+label = "R"
+kind = "button"
+col = 1
+row = 4
+matcher = { type = "note", channel = 0, note = 6 }
+
+[[control]]
+id = "fader-2"
+kind = "fader"
+col = 1
+row = 5
+matcher = { type = "cc", channel = 0, controller = 23 }
+
+# Strip 3 (col 2)
+[[control]]
+id = "knob-3a"
+label = "K3A"
+kind = "knob"
+col = 2
+row = 0
+matcher = { type = "cc", channel = 0, controller = 24 }
+
+[[control]]
+id = "knob-3b"
+label = "K3B"
+kind = "knob"
+col = 2
+row = 1
+matcher = { type = "cc", channel = 0, controller = 25 }
+
+[[control]]
+id = "knob-3c"
+label = "K3C"
+kind = "knob"
+col = 2
+row = 2
+matcher = { type = "cc", channel = 0, controller = 26 }
+
+[[control]]
+id = "mute-3"
+label = "M"
+kind = "button"
+col = 2
+row = 3
+matcher = { type = "note", channel = 0, note = 7 }
+
+[[control]]
+id = "rec-3"
+label = "R"
+kind = "button"
+col = 2
+row = 4
+matcher = { type = "note", channel = 0, note = 9 }
+
+[[control]]
+id = "fader-3"
+kind = "fader"
+col = 2
+row = 5
+matcher = { type = "cc", channel = 0, controller = 27 }
+
+# Strip 4 (col 3)
+[[control]]
+id = "knob-4a"
+label = "K4A"
+kind = "knob"
+col = 3
+row = 0
+matcher = { type = "cc", channel = 0, controller = 28 }
+
+[[control]]
+id = "knob-4b"
+label = "K4B"
+kind = "knob"
+col = 3
+row = 1
+matcher = { type = "cc", channel = 0, controller = 29 }
+
+[[control]]
+id = "knob-4c"
+label = "K4C"
+kind = "knob"
+col = 3
+row = 2
+matcher = { type = "cc", channel = 0, controller = 30 }
+
+[[control]]
+id = "mute-4"
+label = "M"
+kind = "button"
+col = 3
+row = 3
+matcher = { type = "note", channel = 0, note = 10 }
+
+[[control]]
+id = "rec-4"
+label = "R"
+kind = "button"
+col = 3
+row = 4
+matcher = { type = "note", channel = 0, note = 12 }
+
+[[control]]
+id = "fader-4"
+kind = "fader"
+col = 3
+row = 5
+matcher = { type = "cc", channel = 0, controller = 31 }
+
+# Strip 5 (col 4)
+[[control]]
+id = "knob-5a"
+label = "K5A"
+kind = "knob"
+col = 4
+row = 0
+matcher = { type = "cc", channel = 0, controller = 46 }
+
+[[control]]
+id = "knob-5b"
+label = "K5B"
+kind = "knob"
+col = 4
+row = 1
+matcher = { type = "cc", channel = 0, controller = 47 }
+
+[[control]]
+id = "knob-5c"
+label = "K5C"
+kind = "knob"
+col = 4
+row = 2
+matcher = { type = "cc", channel = 0, controller = 48 }
+
+[[control]]
+id = "mute-5"
+label = "M"
+kind = "button"
+col = 4
+row = 3
+matcher = { type = "note", channel = 0, note = 13 }
+
+[[control]]
+id = "rec-5"
+label = "R"
+kind = "button"
+col = 4
+row = 4
+matcher = { type = "note", channel = 0, note = 15 }
+
+[[control]]
+id = "fader-5"
+kind = "fader"
+col = 4
+row = 5
+matcher = { type = "cc", channel = 0, controller = 49 }
+
+# Strip 6 (col 5)
+[[control]]
+id = "knob-6a"
+label = "K6A"
+kind = "knob"
+col = 5
+row = 0
+matcher = { type = "cc", channel = 0, controller = 50 }
+
+[[control]]
+id = "knob-6b"
+label = "K6B"
+kind = "knob"
+col = 5
+row = 1
+matcher = { type = "cc", channel = 0, controller = 51 }
+
+[[control]]
+id = "knob-6c"
+label = "K6C"
+kind = "knob"
+col = 5
+row = 2
+matcher = { type = "cc", channel = 0, controller = 52 }
+
+[[control]]
+id = "mute-6"
+label = "M"
+kind = "button"
+col = 5
+row = 3
+matcher = { type = "note", channel = 0, note = 16 }
+
+[[control]]
+id = "rec-6"
+label = "R"
+kind = "button"
+col = 5
+row = 4
+matcher = { type = "note", channel = 0, note = 18 }
+
+[[control]]
+id = "fader-6"
+kind = "fader"
+col = 5
+row = 5
+matcher = { type = "cc", channel = 0, controller = 53 }
+
+# Strip 7 (col 6)
+[[control]]
+id = "knob-7a"
+label = "K7A"
+kind = "knob"
+col = 6
+row = 0
+matcher = { type = "cc", channel = 0, controller = 54 }
+
+[[control]]
+id = "knob-7b"
+label = "K7B"
+kind = "knob"
+col = 6
+row = 1
+matcher = { type = "cc", channel = 0, controller = 55 }
+
+[[control]]
+id = "knob-7c"
+label = "K7C"
+kind = "knob"
+col = 6
+row = 2
+matcher = { type = "cc", channel = 0, controller = 56 }
+
+[[control]]
+id = "mute-7"
+label = "M"
+kind = "button"
+col = 6
+row = 3
+matcher = { type = "note", channel = 0, note = 19 }
+
+[[control]]
+id = "rec-7"
+label = "R"
+kind = "button"
+col = 6
+row = 4
+matcher = { type = "note", channel = 0, note = 21 }
+
+[[control]]
+id = "fader-7"
+kind = "fader"
+col = 6
+row = 5
+matcher = { type = "cc", channel = 0, controller = 57 }
+
+# Strip 8 (col 7)
+[[control]]
+id = "knob-8a"
+label = "K8A"
+kind = "knob"
+col = 7
+row = 0
+matcher = { type = "cc", channel = 0, controller = 58 }
+
+[[control]]
+id = "knob-8b"
+label = "K8B"
+kind = "knob"
+col = 7
+row = 1
+matcher = { type = "cc", channel = 0, controller = 59 }
+
+[[control]]
+id = "knob-8c"
+label = "K8C"
+kind = "knob"
+col = 7
+row = 2
+matcher = { type = "cc", channel = 0, controller = 60 }
+
+[[control]]
+id = "mute-8"
+label = "M"
+kind = "button"
+col = 7
+row = 3
+matcher = { type = "note", channel = 0, note = 22 }
+
+[[control]]
+id = "rec-8"
+label = "R"
+kind = "button"
+col = 7
+row = 4
+matcher = { type = "note", channel = 0, note = 24 }
+
+[[control]]
+id = "fader-8"
+kind = "fader"
+col = 7
+row = 5
+matcher = { type = "cc", channel = 0, controller = 61 }
+
+# Master section (col 8)
+[[control]]
+id = "bank-left"
+label = "◀ Bnk"
+kind = "button"
+col = 8
+row = 0
+matcher = { type = "note", channel = 0, note = 25 }
+
+[[control]]
+id = "bank-right"
+label = "Bnk ▶"
+kind = "button"
+col = 8
+row = 1
+matcher = { type = "note", channel = 0, note = 26 }
+
+[[control]]
+id = "solo-shift"
+label = "Solo"
+kind = "button"
+col = 8
+row = 3
+matcher = { type = "note", channel = 0, note = 27 }
+
+[[control]]
+id = "master-fader"
+label = "Master"
+kind = "fader"
+col = 8
+row = 5
+matcher = { type = "cc", channel = 0, controller = 62 }

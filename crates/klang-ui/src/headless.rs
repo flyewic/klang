@@ -152,19 +152,100 @@ pub const SCENES: &[(&str, SceneFn)] = &[
         *s = UiState::demo_console();
         s.view = ActiveView::Midi;
         s.midi.surfaces.clear();
-        s.midi.surface_templates = vec![klang_protocol::MidiSurfaceTemplate {
-            id: "sz-minicontrol".to_owned(),
-            name: "SubZero MiniControl".to_owned(),
-            description: "9 strips: knob, button, fader".to_owned(),
-            surface: klang_protocol::MidiSurface {
-                port_match: Some("SZ-MINICONTROL*".to_owned()),
-                ..crate::midi_surface::build_surface(
-                    "sz-minicontrol".to_owned(),
-                    "SubZero MiniControl".to_owned(),
-                    &crate::state::SurfaceBuilder::default(),
-                )
+        let preset_surface =
+            |id: &str, name: &str, glob: &str, preset| klang_protocol::MidiSurface {
+                port_match: Some(glob.to_owned()),
+                ..crate::midi_layout::build_preset_surface(id.to_owned(), name.to_owned(), preset)
+            };
+        s.midi.surface_templates = vec![
+            klang_protocol::MidiSurfaceTemplate {
+                id: "sz-minicontrol".to_owned(),
+                name: "SubZero MiniControl".to_owned(),
+                description: "Left deck + crossfader, 9 strips, bottom transport".to_owned(),
+                surface: klang_protocol::MidiSurface {
+                    port_match: Some("SZ-MINICONTROL*".to_owned()),
+                    ..crate::midi_surface::build_surface(
+                        "sz-minicontrol".to_owned(),
+                        "SubZero MiniControl".to_owned(),
+                        &crate::state::SurfaceBuilder::default(),
+                    )
+                },
             },
-        }];
+            klang_protocol::MidiSurfaceTemplate {
+                id: "akai-midimix".to_owned(),
+                name: "Akai MIDIMix".to_owned(),
+                description: "8 strips (3 knobs, mute, rec, fader) + master fader".to_owned(),
+                surface: preset_surface(
+                    "akai-midimix",
+                    "Akai MIDIMix",
+                    "*MIDI Mix*",
+                    crate::midi_layout::FormFactorPreset::FaderBank8,
+                ),
+            },
+            klang_protocol::MidiSurfaceTemplate {
+                id: "akai-mpd218".to_owned(),
+                name: "Akai MPD218".to_owned(),
+                description: "6 rotary knobs + 4x4 velocity pad grid".to_owned(),
+                surface: preset_surface(
+                    "akai-mpd218",
+                    "Akai MPD218",
+                    "*MPD218*",
+                    crate::midi_layout::FormFactorPreset::PadGrid4x4,
+                ),
+            },
+            klang_protocol::MidiSurfaceTemplate {
+                id: "behringer-xtouch-mini".to_owned(),
+                name: "Behringer X-Touch Mini".to_owned(),
+                description: "8 rotary encoders, 16 buttons, and master fader".to_owned(),
+                surface: preset_surface(
+                    "behringer-xtouch-mini",
+                    "Behringer X-Touch Mini",
+                    "*X-TOUCH MINI*",
+                    crate::midi_layout::FormFactorPreset::RotaryDeck2x4,
+                ),
+            },
+            klang_protocol::MidiSurfaceTemplate {
+                id: "novation-launch-control-xl".to_owned(),
+                name: "Novation Launch Control XL".to_owned(),
+                description: "8 strips (3 knobs, fader, 2 buttons) + mode buttons".to_owned(),
+                surface: preset_surface(
+                    "novation-launch-control-xl",
+                    "Novation Launch Control XL",
+                    "*Launch Control XL*",
+                    crate::midi_layout::FormFactorPreset::FaderBank8,
+                ),
+            },
+            klang_protocol::MidiSurfaceTemplate {
+                id: "arturia-beatstep".to_owned(),
+                name: "Arturia BeatStep".to_owned(),
+                description: "Master encoder + transport, 16 encoders, 16 pads".to_owned(),
+                surface: preset_surface(
+                    "arturia-beatstep",
+                    "Arturia BeatStep",
+                    "*BeatStep*",
+                    crate::midi_layout::FormFactorPreset::KnobsAndTransport,
+                ),
+            },
+        ];
+    }),
+    ("midi-surface-layout-editor", |s| {
+        *s = UiState::demo_console();
+        s.view = ActiveView::Midi;
+        let base = crate::midi_layout::build_preset_surface(
+            "custom-pad-deck".to_owned(),
+            "Custom Pad Deck".to_owned(),
+            crate::midi_layout::FormFactorPreset::PadGrid4x4,
+        );
+        let (surface, added_id) = crate::midi_layout::add_control_at(
+            &base,
+            klang_protocol::MidiControlKind::Fader,
+            Some((4, 1)),
+        )
+        .unwrap_or((base, "pad-1".to_owned()));
+        s.midi.surfaces = vec![surface];
+        s.midi_ui.surface = Some("custom-pad-deck".to_owned());
+        s.midi_ui.control = Some(added_id);
+        s.midi_ui.editing_layout = true;
     }),
     ("midi-surface-discover", |s| {
         *s = UiState::demo_console();

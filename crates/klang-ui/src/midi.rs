@@ -48,6 +48,8 @@ pub(crate) enum MidiAct {
     SetLayer(u8),
     SetWalking(bool),
     SetCreating(bool),
+    SetEditingLayout(bool),
+    SetLabelFocused(bool),
     UpdateBuilder(SurfaceBuilder),
 }
 
@@ -381,6 +383,7 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
         });
     });
 
+    state.midi_ui.label_focused = false;
     for act in acts {
         match act {
             MidiAct::Command(cmd) => state.push_command(cmd),
@@ -396,6 +399,8 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
             MidiAct::SelectSurface(id) => {
                 if state.midi_ui.surface.as_deref() != Some(id.as_str()) {
                     state.midi_ui.control = None;
+                    state.midi_ui.editing_layout = false;
+                    state.midi_ui.label_focused = false;
                 }
                 state.midi_ui.surface = Some(id);
                 state.midi_ui.tab = MidiTab::Surface;
@@ -408,8 +413,17 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
                 state.midi_ui.creating = on;
                 if on {
                     state.midi_ui.tab = MidiTab::Surface;
+                    state.midi_ui.editing_layout = false;
+                    state.midi_ui.label_focused = false;
                 }
             }
+            MidiAct::SetEditingLayout(on) => {
+                state.midi_ui.editing_layout = on;
+                if !on {
+                    state.midi_ui.label_focused = false;
+                }
+            }
+            MidiAct::SetLabelFocused(on) => state.midi_ui.label_focused = on,
             MidiAct::UpdateBuilder(b) => state.midi_ui.builder = b,
         }
     }

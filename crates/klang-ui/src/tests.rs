@@ -541,3 +541,116 @@ fn settings_performance_card_shows_latency_and_service_memory() {
     assert!(labels.iter().any(|n| n == "klang-control"));
     assert!(labels.iter().any(|n| n == "klang-gui"));
 }
+
+#[test]
+fn midi_setup_picker_lists_user_and_builtin_templates() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Midi;
+    state.midi.surfaces.clear();
+    state.midi.surface_templates = vec![
+        klang_protocol::MidiSurfaceTemplate {
+            id: "akai-midimix".to_owned(),
+            name: "Akai MIDIMix".to_owned(),
+            description: "8 strips + master fader".to_owned(),
+            surface: midi_layout::build_preset_surface(
+                "akai-midimix".to_owned(),
+                "Akai MIDIMix".to_owned(),
+                midi_layout::FormFactorPreset::FaderBank8,
+            ),
+        },
+        klang_protocol::MidiSurfaceTemplate {
+            id: "my-custom-deck".to_owned(),
+            name: "My Custom Deck".to_owned(),
+            description: "User TOML template".to_owned(),
+            surface: midi_layout::build_preset_surface(
+                "my-custom-deck".to_owned(),
+                "My Custom Deck".to_owned(),
+                midi_layout::FormFactorPreset::RotaryDeck2x4,
+            ),
+        },
+    ];
+    let mut h = harness(state, 1440, 960);
+    h.get(Role::Button, "Use the Akai MIDIMix template");
+    h.click(Role::Button, "Use the My Custom Deck template");
+    let created = h
+        .app
+        .state
+        .midi
+        .surfaces
+        .iter()
+        .find(|s| s.name == "My Custom Deck")
+        .expect("clicking user template creates surface");
+    assert_eq!(created.controls.len(), 8);
+}
+
+#[test]
+fn midi_layout_editor_creates_preset_and_edits_controls_on_board() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Midi;
+    state.midi.surfaces.clear();
+    state.midi.ports.clear();
+    let mut h = harness(state, 1440, 960);
+
+    // Quick-start preset creates a 4x4 pad grid and opens Edit layout mode.
+    h.click(Role::Button, "Create 4x4 Pad Grid board");
+    assert!(h.app.state.midi_ui.editing_layout);
+    assert_eq!(h.app.state.midi.surfaces.len(), 1);
+    assert_eq!(h.app.state.midi.surfaces[0].controls.len(), 16);
+
+    // Add a fader via the layout editor toolbar.
+    h.click(Role::Button, "Add Fader");
+    assert_eq!(h.app.state.midi.surfaces[0].controls.len(), 17);
+    let added_id = h
+        .app
+        .state
+        .midi_ui
+        .control
+        .clone()
+        .expect("newly added fader is selected");
+    assert_eq!(
+        h.app.state.midi.surfaces[0]
+            .control(&added_id)
+            .unwrap()
+            .kind,
+        klang_protocol::MidiControlKind::Fader
+    );
+
+    // Rename the selected control inline with a multi-word label (spaces must survive).
+    h.click(Role::TextInput, "Control label");
+    assert!(
+        h.app.state.editing_text(),
+        "focusing Control label must suppress global shortcuts via editing_text()"
+    );
+    h.type_text("Mic Gain");
+    assert!(
+        h.app.state.midi.surfaces[0]
+            .control(&added_id)
+            .unwrap()
+            .label
+            .as_deref()
+            .is_some_and(|l| l.contains("Mic Gain")),
+        "multi-word label must keep spaces while typing"
+    );
+
+    // Move the selected fader by clicking an open + cell (col 4, row 1 -> column 5 row 2).
+    h.click(Role::Button, "Move selected control to column 5 row 2");
+    let moved = h.app.state.midi.surfaces[0].control(&added_id).unwrap();
+    assert_eq!((moved.col, moved.row), (4, 1));
+
+    // Duplicate the selected control from the inspector.
+    h.click(Role::Button, "Duplicate control");
+    assert_eq!(h.app.state.midi.surfaces[0].controls.len(), 18);
+
+    // Delete the duplicated control.
+    h.click(Role::Button, "Delete control");
+    assert_eq!(h.app.state.midi.surfaces[0].controls.len(), 17);
+
+    // Append a new strip column on the right.
+    let before = h.app.state.midi.surfaces[0].controls.len();
+    h.click(Role::Button, "+ Strip");
+    assert!(h.app.state.midi.surfaces[0].controls.len() > before);
+
+    // Starting Walk exits layout editing mode cleanly.
+    h.click(Role::Button, "Walk the board");
+    assert!(!h.app.state.midi_ui.editing_layout);
+}
