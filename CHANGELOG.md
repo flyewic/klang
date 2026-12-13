@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+### Added
+- **On-demand performance metrics (`system.metrics`):** `klangd` now exposes `system.metrics` (`SystemMetrics`, `ProcessMetrics`, `ProcessKind`) reporting audio latency, sample rate, quantum, DSP CPU %, xruns, and per-process RSS (`VmRSS` from `/proc/<pid>/status`) for `klangd`, registered services, supervised plugins, and connected clients via `SO_PEERCRED` with zero background polling.
+- **Settings Performance card (`klang-gui`, `klang-ui`):** added a live **PERFORMANCE** card in Settings showing audio latency and per-process memory usage, polled every 2 s only while Settings is visible.
+
+### Fixed
+- **Patchbay toolbar overflow (`klang-ui`):** clipped the 40 px patchbay toolbar and truncated the hint and counts labels (with a hover tooltip for the full hint) so narrow viewports no longer wrap text into the patchbay canvas.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
@@ -53,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nix flake (`flake.nix`):** Crane-cached `klangd` and `klang` packages, `devShell`, overlays, and declarative `nixosModules.klangd` + `homeManagerModules.klangd` with `settings` (`config.toml`), `profiles.<name>` (`profiles/<name>.toml`), and module evaluation checks in `nix flake check`.
 - **Documentation & tooling:** `docs/architecture.md`, `docs/protocol.md`, `docs/roadmap.md`, `docs/plugins.md`, `docs/design.md`, `xtask` (`check`, `deps`, `schema`, `commit-msg`), GitHub Actions CI, and tag-triggered Linux `x86_64`/`aarch64` release builds.
 
-[Unreleased]: https://github.com/flyewic/klang/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/flyewic/klang/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/flyewic/klang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/flyewic/klang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/flyewic/klang/releases/tag/v0.1.0
