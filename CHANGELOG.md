@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+### Changed
+- **Global allocator (`klang-alloc`):** wired `mimalloc` with pre-main `.init_array` low-RSS defaults (`arena_eager_commit = 0`, `purge_delay = 0`) into `klangd`, `klang-gui`, `klang-control`, and `klang-desktop`, cutting steady-state private heap (`RssAnon`) roughly in half with zero env vars.
+- **Dependencies & runtime diet:** replaced `tracing-subscriber` `EnvFilter` (`regex-automata`) with `Targets` across all four daemons, dropped unused `cpui` `jpeg`/`webp` features and `klang-gui`'s Tokio `fs` blocking pool, capped `klangd` blocking threads, and dispatched `--dsp-worker` before building Tokio.
+
+### Fixed
+- **GUI idle CPU & framebuffer RSS (`klang-gui`, `klang-ui`):** gated 60 Hz `telemetry.sock` streaming by active view and window visibility (disconnecting in tray and on static tabs), skipped waking CPUI when meters (`-60 dB`) and EQ FFT (`-90 dB`) are unchanged so `cpui-render` can release its idle framebuffer, and removed redundant per-frame `Graph::build` and tray/group/MIDI/plugin allocations.
+- **Daemon & client memory/CPU (`klangd`, `klang-pw`, `klang-engine`, `klang-plugin-host`, `klang-client`, `klang-control`, `klang-desktop`):**
+  - Shrunk `LiveFilter` scratch buffers from `256 KiB` to `16 KiB` (stereo), made `SpectrumAnalyzer` + FFT scratch lazy (freed on `release_fft`), and spawned CLAP/LV2 host threads lazily (replacing the 200 Hz idle LV2 poll with a `Condvar`).
+  - Fixed `KlangClient` drop leak (`writer.shutdown().await`), shrank 4 MiB socket line buffers after bursts, made `klangd` event subscriptions lazy, shared `HistoryStack` snapshots via `Arc`, moved `GraphSnapshot` by value into `fold_inserts`, skipped `klang-control`'s second client when OSC is disabled, gated `klang-control` idle timers, cached built-in MIDI templates, and drained burst events in `klang-desktop`.
+
 ## [0.2.1] - 2026-12-13
 
 ### Added
@@ -62,7 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nix flake (`flake.nix`):** Crane-cached `klangd` and `klang` packages, `devShell`, overlays, and declarative `nixosModules.klangd` + `homeManagerModules.klangd` with `settings` (`config.toml`), `profiles.<name>` (`profiles/<name>.toml`), and module evaluation checks in `nix flake check`.
 - **Documentation & tooling:** `docs/architecture.md`, `docs/protocol.md`, `docs/roadmap.md`, `docs/plugins.md`, `docs/design.md`, `xtask` (`check`, `deps`, `schema`, `commit-msg`), GitHub Actions CI, and tag-triggered Linux `x86_64`/`aarch64` release builds.
 
-[Unreleased]: https://github.com/flyewic/klang/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/flyewic/klang/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/flyewic/klang/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/flyewic/klang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/flyewic/klang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/flyewic/klang/releases/tag/v0.1.0
