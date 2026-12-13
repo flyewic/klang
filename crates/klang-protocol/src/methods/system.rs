@@ -216,6 +216,49 @@ pub struct SetClockParams {
     pub quantum: Option<u32>,
 }
 
+/// Role of a process reported by `system.metrics`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessKind {
+    /// The central `klangd` daemon.
+    Daemon,
+    /// An external service registered via `services.register` (e.g. `klang-control`).
+    Service,
+    /// A Tier 1 integration plugin supervised by `klangd`.
+    Plugin,
+    /// A connected `control.sock` client (e.g. `klang-gui`, `klang-desktop`).
+    Client,
+}
+
+/// On-demand resource snapshot for one Klang process returned by `system.metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessMetrics {
+    /// Human-readable process or service name (e.g. `"klangd"`, `"klang-control"`, `"klang-gui"`).
+    pub name: String,
+    /// Process role within Klang.
+    pub kind: ProcessKind,
+    /// OS process ID.
+    pub pid: u32,
+    /// Resident set size (RSS) in bytes, read from `/proc/<pid>/status` (`VmRSS`).
+    pub rss_bytes: u64,
+}
+
+/// On-demand audio latency and per-process memory metrics returned by `system.metrics`.
+///
+/// Collected lazily when requested (zero background polling when no client asks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SystemMetrics {
+    /// Live audio engine health, latency, xruns, and DSP CPU utilization.
+    pub audio: AudioStatus,
+    /// Sum of `rss_bytes` across all unique reported Klang processes.
+    pub total_rss_bytes: u64,
+    /// Unique running Klang processes (daemon, registered services, supervised plugins, and
+    /// connected clients), deduplicated by PID.
+    pub processes: Vec<ProcessMetrics>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +311,40 @@ mod tests {
             UpdateState::EngineOutdated
         );
         assert_eq!(info("weird").update_state("0.3.0"), UpdateState::Current);
+    }
+
+    #[test]
+    fn system_metrics_json_roundtrips() {
+        let metrics = SystemMetrics {
+            audio: AudioStatus {
+                pipewire_connected: true,
+                sample_rate: 48_000,
+                quantum: 256,
+                latency_ms: 5.333,
+                xruns: 1,
+                dsp_cpu_percent: 2.5,
+                active_profile: Some("default".to_owned()),
+                revision: Revision(12),
+            },
+            total_rss_bytes: 28 * 1024 * 1024,
+            processes: vec![
+                ProcessMetrics {
+                    name: "klangd".to_owned(),
+                    kind: ProcessKind::Daemon,
+                    pid: 1001,
+                    rss_bytes: 18 * 1024 * 1024,
+                },
+                ProcessMetrics {
+                    name: "klang-control".to_owned(),
+                    kind: ProcessKind::Service,
+                    pid: 1002,
+                    rss_bytes: 10 * 1024 * 1024,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&metrics).unwrap();
+        let back: SystemMetrics = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, metrics);
     }
 
     proptest::proptest! {

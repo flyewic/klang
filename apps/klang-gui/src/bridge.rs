@@ -18,9 +18,9 @@ use klang_protocol::{
     NodeId, Pan, PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams,
     ReorderEffectsParams, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetPanParams, SettingsImportParams, StartMidiCaptureParams, StartMidiLearnParams,
-    TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction, ToggleTargetParams,
-    UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateGlobalSettingsParams,
-    UpdateVirtualParams,
+    SystemMetrics, TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
+    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    UpdateGlobalSettingsParams, UpdateVirtualParams,
 };
 use klang_ui::{PluginKey, TransferCommand, TransferResult, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
@@ -30,6 +30,8 @@ const TELEMETRY_FPS: u8 = 60;
 const RECONNECT_DELAY: Duration = Duration::from_millis(750);
 /// How often `system.info` is re-read, so a package upgrade under a running engine shows up.
 const INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// How often `system.metrics` is polled while Settings is visible.
+const METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Coalesced latest-only mailbox shared between the background Tokio thread and the UI thread.
 ///
@@ -85,6 +87,22 @@ enum InfoAnswer {
     Unsupported,
 }
 
+/// Whether `klang-gui` should periodically poll `system.metrics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetricsPolling {
+    /// Settings view is visible: fetch immediately and refresh on a timer.
+    Active,
+    /// Any other view or window hidden: do not poll.
+    Paused,
+}
+
+/// A `system.metrics` answer.
+enum MetricsAnswer {
+    Ready(SystemMetrics),
+    /// The daemon predates `system.metrics`.
+    Unsupported,
+}
+
 #[derive(Default)]
 struct BridgeMailbox {
     waker: Option<Waker>,
@@ -101,6 +119,8 @@ struct BridgeMailbox {
     transfers: Vec<TransferResult>,
     /// Latest `system.info` answer.
     latest_info: Option<InfoAnswer>,
+    /// Latest `system.metrics` answer.
+    latest_metrics: Option<MetricsAnswer>,
     /// `klangd` announced it is restarting (`status` event with `action: "restarting"`).
     engine_restarting: bool,
     /// `system.restart` was refused, with the error text.
@@ -129,6 +149,7 @@ impl BridgeMailbox {
 #[derive(Clone)]
 pub(crate) struct GuiBridge {
     cmd_tx: async_mpsc::UnboundedSender<UiCommand>,
+    metrics_active_tx: watch::Sender<MetricsPolling>,
     mailbox: Arc<Mutex<BridgeMailbox>>,
 }
 
@@ -137,6 +158,7 @@ impl GuiBridge {
     /// `telemetry.sock`.
     pub(crate) fn spawn(control_socket: PathBuf, telemetry_socket: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = async_mpsc::unbounded_channel();
+        let (metrics_active_tx, metrics_active_rx) = watch::channel(MetricsPolling::Paused);
         let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
         let bg_mailbox = Arc::clone(&mailbox);
 
@@ -151,6 +173,7 @@ impl GuiBridge {
                         control_socket,
                         telemetry_socket,
                         cmd_rx,
+                        metrics_active_rx,
                         bg_mailbox,
                     )),
                     Err(rt_err) => {
@@ -169,7 +192,23 @@ impl GuiBridge {
             }
         }
 
-        Self { cmd_tx, mailbox }
+        Self {
+            cmd_tx,
+            metrics_active_tx,
+            mailbox,
+        }
+    }
+
+    /// Enables or disables `system.metrics` polling (active only while Settings is visible).
+    pub(crate) fn set_metrics_polling(&self, mode: MetricsPolling) {
+        self.metrics_active_tx.send_if_modified(|cur| {
+            if *cur == mode {
+                false
+            } else {
+                *cur = mode;
+                true
+            }
+        });
     }
 
     /// Registers `waker` (once) and applies any coalesced snapshots or telemetry into `state`.
@@ -209,6 +248,12 @@ impl GuiBridge {
             state.apply_daemon_info(match answer {
                 InfoAnswer::Ready(info) => Some(info),
                 InfoAnswer::Unsupported => None,
+            });
+        }
+        if let Some(answer) = guard.latest_metrics.take() {
+            state.apply_system_metrics(match answer {
+                MetricsAnswer::Ready(metrics) => Some(metrics),
+                MetricsAnswer::Unsupported => None,
             });
         }
         if let Some(err) = guard.restart_failed.take() {
@@ -267,6 +312,7 @@ async fn run_bridge(
     control_socket: PathBuf,
     telemetry_socket: PathBuf,
     mut cmd_rx: async_mpsc::UnboundedReceiver<UiCommand>,
+    mut metrics_rx: watch::Receiver<MetricsPolling>,
     mailbox: Arc<Mutex<BridgeMailbox>>,
 ) {
     let (fft_tx, fft_rx) = watch::channel::<Option<NodeId>>(None);
@@ -309,62 +355,115 @@ async fn run_bridge(
             }
         };
 
-        let daemon_version = client.hello().daemon_version.clone();
-
-        if let Err(err) = client.subscribe(EventTopic::ALL.to_vec()).await {
-            warn!(error = %err, "events.subscribe failed; reconnecting");
-            push_disconnected(&mailbox);
-            tokio::time::sleep(RECONNECT_DELAY).await;
-            continue;
+        if run_connected_session(&client, &mut cmd_rx, &fft_tx, &mut metrics_rx, &mailbox).await {
+            return;
         }
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
 
-        if let Err(err) =
-            fetch_and_push_snapshot(&client, &daemon_version, &mailbox, MidiFetch::Include).await
-        {
-            warn!(error = %err, "initial system.snapshot failed; reconnecting");
-            push_disconnected(&mailbox);
-            tokio::time::sleep(RECONNECT_DELAY).await;
-            continue;
-        }
-        if let Err(err) = fetch_and_push_info(&client, &mailbox).await {
-            warn!(error = %err, "initial system.info failed; reconnecting");
-            push_disconnected(&mailbox);
-            tokio::time::sleep(RECONNECT_DELAY).await;
-            continue;
-        }
+/// Runs one connected `control.sock` session; returns `true` when the UI command channel closed.
+async fn run_connected_session(
+    client: &KlangClient,
+    cmd_rx: &mut async_mpsc::UnboundedReceiver<UiCommand>,
+    fft_tx: &watch::Sender<Option<NodeId>>,
+    metrics_rx: &mut watch::Receiver<MetricsPolling>,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> bool {
+    let daemon_version = client.hello().daemon_version.clone();
 
-        let mut events = client.events();
-        let mut info_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + INFO_REFRESH_INTERVAL,
-            INFO_REFRESH_INTERVAL,
-        );
-        info_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                maybe_cmd = cmd_rx.recv() => {
-                    let Some(cmd) = maybe_cmd else {
-                        return;
-                    };
-                    if !handle_client_command(&client, &daemon_version, cmd, &mut cmd_rx, &fft_tx, &mailbox).await {
-                        break;
-                    }
+    if let Err(err) = client.subscribe(EventTopic::ALL.to_vec()).await {
+        warn!(error = %err, "events.subscribe failed; reconnecting");
+        push_disconnected(mailbox);
+        return false;
+    }
+
+    if let Err(err) =
+        fetch_and_push_snapshot(client, &daemon_version, mailbox, MidiFetch::Include).await
+    {
+        warn!(error = %err, "initial system.snapshot failed; reconnecting");
+        push_disconnected(mailbox);
+        return false;
+    }
+    if let Err(err) = fetch_and_push_info(client, mailbox).await {
+        warn!(error = %err, "initial system.info failed; reconnecting");
+        push_disconnected(mailbox);
+        return false;
+    }
+    let mut metrics_polling = *metrics_rx.borrow_and_update();
+    let mut metrics_supported = true;
+    if metrics_polling == MetricsPolling::Active {
+        match fetch_and_push_metrics(client, mailbox).await {
+            Ok(supported) => metrics_supported = supported,
+            Err(err) => {
+                warn!(error = %err, "initial system.metrics failed; reconnecting");
+                push_disconnected(mailbox);
+                return false;
+            }
+        }
+    }
+
+    let mut events = client.events();
+    let mut info_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + INFO_REFRESH_INTERVAL,
+        INFO_REFRESH_INTERVAL,
+    );
+    info_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut metrics_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + METRICS_REFRESH_INTERVAL,
+        METRICS_REFRESH_INTERVAL,
+    );
+    metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    return true;
+                };
+                if !handle_client_command(client, &daemon_version, cmd, cmd_rx, fft_tx, mailbox).await {
+                    return false;
                 }
-                ev = events.recv() => {
-                    if !handle_event(&client, &daemon_version, ev, &mut events, &mailbox).await {
-                        break;
-                    }
+            }
+            ev = events.recv() => {
+                if !handle_event(client, &daemon_version, ev, &mut events, mailbox).await {
+                    return false;
                 }
-                _ = info_tick.tick() => {
-                    if let Err(err) = fetch_and_push_info(&client, &mailbox).await {
-                        warn!(error = %err, "system.info refresh failed; reconnecting");
-                        push_disconnected(&mailbox);
-                        break;
+            }
+            _ = info_tick.tick() => {
+                if let Err(err) = fetch_and_push_info(client, mailbox).await {
+                    warn!(error = %err, "system.info refresh failed; reconnecting");
+                    push_disconnected(mailbox);
+                    return false;
+                }
+            }
+            changed = metrics_rx.changed() => {
+                if changed.is_err() {
+                    return true;
+                }
+                metrics_polling = *metrics_rx.borrow_and_update();
+                if metrics_polling == MetricsPolling::Active && metrics_supported {
+                    match fetch_and_push_metrics(client, mailbox).await {
+                        Ok(supported) => metrics_supported = supported,
+                        Err(err) => {
+                            warn!(error = %err, "system.metrics fetch failed; reconnecting");
+                            push_disconnected(mailbox);
+                            return false;
+                        }
+                    }
+                    metrics_tick.reset();
+                }
+            }
+            _ = metrics_tick.tick(), if metrics_supported && metrics_polling == MetricsPolling::Active => {
+                match fetch_and_push_metrics(client, mailbox).await {
+                    Ok(supported) => metrics_supported = supported,
+                    Err(err) => {
+                        warn!(error = %err, "system.metrics refresh failed; reconnecting");
+                        push_disconnected(mailbox);
+                        return false;
                     }
                 }
             }
         }
-
-        tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
@@ -716,6 +815,36 @@ fn push_info(mailbox: &Arc<Mutex<BridgeMailbox>>, answer: InfoAnswer) {
     }
 }
 
+/// Reads `system.metrics`. Returns `Ok(false)` for older daemons (`METHOD_NOT_FOUND` or
+/// unparseable answer) so the caller stops polling until the next reconnect.
+async fn fetch_and_push_metrics(
+    client: &KlangClient,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> Result<bool, ClientError> {
+    let (answer, supported) = match client.system_metrics().await {
+        Ok(metrics) => (MetricsAnswer::Ready(metrics), true),
+        Err(ClientError::Rpc(err))
+            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND =>
+        {
+            (MetricsAnswer::Unsupported, false)
+        }
+        Err(ClientError::Json(err)) => {
+            debug!(error = %err, "system.metrics answer did not parse; treating as unsupported");
+            (MetricsAnswer::Unsupported, false)
+        }
+        Err(ClientError::Rpc(err)) => {
+            warn!(code = err.code.0, error = %err.message, "system.metrics failed");
+            return Ok(true);
+        }
+        Err(err) => return Err(err),
+    };
+    if let Ok(mut guard) = mailbox.lock() {
+        guard.latest_metrics = Some(answer);
+        guard.wake();
+    }
+    Ok(supported)
+}
+
 /// Whether `ev` is `klangd` announcing a `system.restart`.
 fn is_restarting_event(ev: &EventNotification) -> bool {
     ev.topic == EventTopic::Status
@@ -780,6 +909,7 @@ fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
         guard.plugin_params.clear();
         guard.transfers.clear();
         guard.latest_info = None;
+        guard.latest_metrics = None;
         guard.restart_failed = None;
         guard.connection_gen = guard.connection_gen.wrapping_add(1);
         guard.scan_gen = guard.scan_gen.wrapping_add(1);

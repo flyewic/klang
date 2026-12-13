@@ -957,3 +957,54 @@ async fn service_broker_timeout_and_eof_fail_inflight_calls() {
     shutdown_tx.send(()).unwrap();
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn system_metrics_reports_audio_and_process_rss() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("control.sock");
+    let (events_tx, _) = broadcast::channel(64);
+    let ctx = test_ctx(dir.path(), events_tx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+    let sock_clone = sock.clone();
+    let server_task = tokio::spawn(async move {
+        serve_control_socket(&sock_clone, ctx, shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    for _ in 0..500 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sock.exists(), "control socket never appeared");
+
+    let client = KlangClient::connect(
+        ClientConfig::new("metrics-test/0.1.0", ClientSource::Gui).with_socket_path(sock),
+    )
+    .await
+    .unwrap();
+
+    let metrics = client.system_metrics().await.unwrap();
+    assert!(metrics.audio.sample_rate > 0);
+    assert!(metrics.audio.quantum > 0);
+    assert!(metrics.total_rss_bytes > 0);
+    assert!(
+        metrics
+            .processes
+            .iter()
+            .any(|p| p.kind == klang_protocol::ProcessKind::Daemon
+                && p.name == "klangd"
+                && p.rss_bytes > 0),
+        "expected klangd daemon entry, got {:?}",
+        metrics.processes
+    );
+    let sum: u64 = metrics.processes.iter().map(|p| p.rss_bytes).sum();
+    assert_eq!(metrics.total_rss_bytes, sum);
+
+    drop(client);
+    shutdown_tx.send(()).unwrap();
+    server_task.await.unwrap();
+}

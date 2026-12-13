@@ -3338,6 +3338,63 @@
         ],
         "type": "object"
       },
+      "ProcessKind": {
+        "description": "Role of a process reported by `system.metrics`.",
+        "oneOf": [
+          {
+            "const": "daemon",
+            "description": "The central `klangd` daemon.",
+            "type": "string"
+          },
+          {
+            "const": "service",
+            "description": "An external service registered via `services.register` (e.g. `klang-control`).",
+            "type": "string"
+          },
+          {
+            "const": "plugin",
+            "description": "A Tier 1 integration plugin supervised by `klangd`.",
+            "type": "string"
+          },
+          {
+            "const": "client",
+            "description": "A connected `control.sock` client (e.g. `klang-gui`, `klang-desktop`).",
+            "type": "string"
+          }
+        ]
+      },
+      "ProcessMetrics": {
+        "description": "On-demand resource snapshot for one Klang process returned by `system.metrics`.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ProcessKind",
+            "description": "Process role within Klang."
+          },
+          "name": {
+            "description": "Human-readable process or service name (e.g. `\"klangd\"`, `\"klang-control\"`, `\"klang-gui\"`).",
+            "type": "string"
+          },
+          "pid": {
+            "description": "OS process ID.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rss_bytes": {
+            "description": "Resident set size (RSS) in bytes, read from `/proc/<pid>/status` (`VmRSS`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "pid",
+          "rss_bytes"
+        ],
+        "type": "object"
+      },
       "ProfileLeaseInfo": {
         "description": "Active profile override lease returned by `profile.leases.*`.",
         "properties": {
@@ -3831,6 +3888,34 @@
           }
         ]
       },
+      "SystemMetrics": {
+        "description": "On-demand audio latency and per-process memory metrics returned by `system.metrics`.\n\nCollected lazily when requested (zero background polling when no client asks).",
+        "properties": {
+          "audio": {
+            "$ref": "#/components/schemas/AudioStatus",
+            "description": "Live audio engine health, latency, xruns, and DSP CPU utilization."
+          },
+          "processes": {
+            "description": "Unique running Klang processes (daemon, registered services, supervised plugins, and\nconnected clients), deduplicated by PID.",
+            "items": {
+              "$ref": "#/components/schemas/ProcessMetrics"
+            },
+            "type": "array"
+          },
+          "total_rss_bytes": {
+            "description": "Sum of `rss_bytes` across all unique reported Klang processes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "audio",
+          "total_rss_bytes",
+          "processes"
+        ],
+        "type": "object"
+      },
       "TestSignalKind": {
         "description": "Waveform type for [`DspEffectParams::SignalGenerator`].",
         "oneOf": [
@@ -4136,6 +4221,23 @@
         }
       },
       "summary": "Return the running daemon version, install source, supervisor, and whether its binary was replaced on disk.",
+      "tags": [
+        {
+          "name": "system"
+        }
+      ]
+    },
+    {
+      "name": "system.metrics",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SystemMetrics"
+        }
+      },
+      "summary": "Return on-demand audio latency, DSP CPU utilization, and memory usage (RSS) for running Klang processes.",
       "tags": [
         {
           "name": "system"

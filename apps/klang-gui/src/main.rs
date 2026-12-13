@@ -222,6 +222,12 @@ fn main() -> Result<()> {
                 poll_bridge.poll_updates(ui_state, ui.waker());
             }))
             .with_after_frame_hook(Box::new(move |ui_state, ui| {
+                let polling = if ui_state.view == klang_ui::ActiveView::Settings {
+                    bridge::MetricsPolling::Active
+                } else {
+                    bridge::MetricsPolling::Paused
+                };
+                flush_bridge.set_metrics_polling(polling);
                 flush_bridge.flush_commands(ui_state);
                 let changed = theme_watcher.poll(&hook_local, ui_state, &ui.waker())
                     | hook_local.serve(ui_state);
@@ -232,6 +238,7 @@ fn main() -> Result<()> {
         // With the window closed to the tray, menu picks still reach klangd and the menu
         // still follows its state.
         let background: BackgroundSync = Box::new(move |ui_state, waker| {
+            background_bridge.set_metrics_polling(bridge::MetricsPolling::Paused);
             background_bridge.poll_updates(ui_state, waker.clone());
             background_bridge.flush_commands(ui_state);
         });

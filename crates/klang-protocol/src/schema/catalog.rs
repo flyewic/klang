@@ -27,8 +27,8 @@ use crate::methods::{
     SetDeviceProfileParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
     SettingsImportResult, StartMidiCaptureParams, StartMidiLearnParams, SubscribeParams,
-    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, method,
+    SystemMetrics, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, method,
 };
 
 fn schema_value<T: JsonSchema>() -> Value {
@@ -102,6 +102,12 @@ fn system_methods() -> Vec<MethodSchema> {
             "Return the running daemon version, install source, supervisor, and whether its binary was replaced on disk.",
             None,
             Some(schema_value::<DaemonInfo>()),
+        ),
+        entry(
+            method::SYSTEM_METRICS,
+            "Return on-demand audio latency, DSP CPU utilization, and memory usage (RSS) for running Klang processes.",
+            None,
+            Some(schema_value::<SystemMetrics>()),
         ),
         entry(
             method::SYSTEM_RESTART,
