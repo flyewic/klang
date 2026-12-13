@@ -61,6 +61,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 | `system.snapshot` | Full authoritative state snapshot at the current `revision` (PipeWire graph, `default_sink`/`default_source`, virtual nodes, routes, mixer strips/buses, DSP chains, profiles). |
 | `system.set_clock` | Override or reset (`0` for auto) PipeWire `clock.force-rate` / `clock.force-quantum` via `settings` metadata and re-prepare live DSP chains (`SetClockParams` -> `AudioStatus`). |
 | `system.info` | Return running daemon version, protocol version, PID, uptime, executable path, detected install source (`nix`, `flatpak`, `system_package`, `manual`, `development`, `unknown`), supervisor (`systemd` or `none`), whether the binary was replaced on disk, and whether live state was restored from a restart hand-over (`DaemonInfo`). |
+| `system.metrics` | Return on-demand audio latency, DSP CPU %, xruns, and memory usage (`VmRSS` in bytes) for `klangd`, registered services, supervised plugins, and connected clients (`SystemMetrics`). Collected lazily on request with zero background polling. |
 | `system.restart` | Save live state to `resume.toml` in the private runtime directory, broadcast a `status` event (`{"action":"restarting","mode":"systemd"|"exec"}`), reply with `RestartResult`, and restart `klangd` (exit `75` under systemd with `RestartForceExitStatus=75`, or `exec` the on-disk binary when unsupervised). |
 
 ### 2. `graph.*` — PipeWire-Native Graph Inspection & Control

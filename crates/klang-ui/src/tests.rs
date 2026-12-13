@@ -483,3 +483,61 @@ fn patchbay_folds_an_effect_chain_into_one_card_and_back() {
     assert_eq!(h.app.state.patchbay.folded_chains.len(), 0);
     h.get(Role::Button, "Gate effect");
 }
+
+#[test]
+fn patchbay_toolbar_hint_stays_inside_toolbar_on_narrow_viewports() {
+    for width in [900, 720, 600] {
+        let mut state = UiState::demo_console();
+        state.view = ActiveView::Patchbay;
+        let h = harness(state, width, 600);
+        let refresh = h.get(Role::Button, "Refresh").rect();
+        for prefix in ["Drag background or middle-drag", "Patchbay"] {
+            let label = h
+                .all(Role::Label)
+                .into_iter()
+                .find(|l| l.name().is_some_and(|n| n.starts_with(prefix)))
+                .unwrap_or_else(|| panic!("width {width}: missing label starting with {prefix:?}"));
+            let lr = label.rect();
+            assert!(
+                lr.h <= 24.0,
+                "width {width}: {prefix:?} wrapped to height {} (expected single line)",
+                lr.h
+            );
+            assert!(
+                lr.y + lr.h <= refresh.y + refresh.h + 12.0,
+                "width {width}: {prefix:?} bottom {} overflowed below toolbar (refresh bottom {})",
+                lr.y + lr.h,
+                refresh.y + refresh.h
+            );
+        }
+        let counts = h
+            .all(Role::Label)
+            .into_iter()
+            .find(|l| l.name().is_some_and(|n| n.contains("nodes ·")))
+            .expect("patchbay toolbar counts label");
+        assert!(
+            counts.rect().h <= 24.0,
+            "width {width}: counts wrapped to height {}",
+            counts.rect().h
+        );
+    }
+}
+
+#[test]
+fn settings_performance_card_shows_latency_and_service_memory() {
+    let mut state = UiState::demo_console();
+    state.demo_engine("0.3.2", "0.3.2");
+    state.view = ActiveView::Settings;
+    let h = harness(state, 1280, 1400);
+    let labels: Vec<String> = h
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|l| l.name().map(str::to_owned))
+        .collect();
+    assert!(labels.iter().any(|n| n == "PERFORMANCE"));
+    assert!(labels.iter().any(|n| n == "Audio latency"));
+    assert!(labels.iter().any(|n| n == "Memory"));
+    assert!(labels.iter().any(|n| n == "klangd"));
+    assert!(labels.iter().any(|n| n == "klang-control"));
+    assert!(labels.iter().any(|n| n == "klang-gui"));
+}

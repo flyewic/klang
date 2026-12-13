@@ -71,8 +71,9 @@ pub use services::{
     RegisteredServiceResult, ServiceHeartbeatResult, ServiceInfo, ServiceLeaseParams,
 };
 pub use system::{
-    AudioStatus, DaemonInfo, DaemonSnapshot, HelloParams, HelloResult, InstallSource, RestartMode,
-    RestartResult, SetClockParams, Supervisor, UpdateState, parse_version,
+    AudioStatus, DaemonInfo, DaemonSnapshot, HelloParams, HelloResult, InstallSource, ProcessKind,
+    ProcessMetrics, RestartMode, RestartResult, SetClockParams, Supervisor, SystemMetrics,
+    UpdateState, parse_version,
 };
 pub use virtual_node::{
     CreateVirtualParams, DeleteVirtualParams, UpdateVirtualParams, VirtualNodeInfo,
@@ -92,6 +93,8 @@ pub mod method {
     pub const SYSTEM_SET_CLOCK: &str = "system.set_clock";
     /// `system.info`
     pub const SYSTEM_INFO: &str = "system.info";
+    /// `system.metrics`
+    pub const SYSTEM_METRICS: &str = "system.metrics";
     /// `system.restart`
     pub const SYSTEM_RESTART: &str = "system.restart";
 

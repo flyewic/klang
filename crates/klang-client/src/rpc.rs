@@ -22,8 +22,9 @@ use klang_protocol::{
     SetDeviceProfileParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
     SetNodeVolumeParams, SetPanParams, SetSendParams, SettingsExportResult, SettingsImportParams,
     SettingsImportResult, StartMidiCaptureParams, StartMidiLearnParams, SubscribeParams,
-    TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
-    UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo, methods::method,
+    SystemMetrics, TargetNodeParams, ToggleTargetParams, UndoRedoParams, UnlinkParams,
+    UpdateEffectParams, UpdateGlobalSettingsParams, UpdateVirtualParams, VirtualNodeInfo,
+    methods::method,
 };
 
 use crate::control::KlangClient;
@@ -92,6 +93,8 @@ impl KlangClient {
         pub async fn status(&self) -> Result<AudioStatus> => method::SYSTEM_STATUS;
         /// Queries `system.info`.
         pub async fn daemon_info(&self) -> Result<DaemonInfo> => method::SYSTEM_INFO;
+        /// Queries `system.metrics`.
+        pub async fn system_metrics(&self) -> Result<SystemMetrics> => method::SYSTEM_METRICS;
         /// Invokes `system.restart` (the daemon disconnects right after replying).
         pub async fn restart_daemon(&self) -> Result<RestartResult> => method::SYSTEM_RESTART;
         /// Queries `system.snapshot`.

@@ -32,6 +32,7 @@ pub(crate) fn view_settings(state: &mut UiState, ui: &mut Ui<'_>) {
                     crate::settings_transfer::render_easyeffects(state, &theme, ui);
                     render_rules(state, &theme, &mut commands, ui);
                     render_history(state, &theme, &mut commands, ui);
+                    render_performance(state, &theme, ui);
                     render_engine(state, &theme, &mut commands, ui);
                 });
             });
@@ -486,6 +487,98 @@ fn render_history(state: &UiState, theme: &Theme, commands: &mut Vec<UiCommand>,
                     }
                 });
             });
+        }
+    });
+}
+
+/// Performance card: live audio latency, DSP CPU, xruns, and per-process RSS.
+fn render_performance(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    card(theme, ui, "PERFORMANCE", |ui| match &state.engine.metrics {
+        Fetch::Idle | Fetch::Loading => {
+            let msg = if state.connected {
+                "Reading latency and memory stats..."
+            } else {
+                "Connect to klangd to see live performance stats."
+            };
+            setting_row(theme, ui, "Performance", msg, |_| {});
+        }
+        Fetch::Failed(err) => {
+            setting_row(theme, ui, "Performance unavailable", err, |_| {});
+        }
+        Fetch::Ready(metrics) => {
+            let audio = &metrics.audio;
+            let xrun_label = if audio.xruns == 1 { "xrun" } else { "xruns" };
+            setting_row(
+                theme,
+                ui,
+                "Audio latency",
+                &format!(
+                    "{} Hz · {} frames · {:.1}% DSP CPU · {} {xrun_label}",
+                    audio.sample_rate, audio.quantum, audio.dsp_cpu_percent, audio.xruns
+                ),
+                |ui| {
+                    ui.text(format!("{:.1} ms", audio.latency_ms))
+                        .mono()
+                        .text_size(12)
+                        .font_semibold()
+                        .truncate()
+                        .tabular_nums(true)
+                        .text_color(theme.foreground);
+                },
+            );
+            ui.separator();
+            setting_row(
+                theme,
+                ui,
+                "Memory",
+                &format!(
+                    "{} running Klang {}",
+                    metrics.processes.len(),
+                    if metrics.processes.len() == 1 {
+                        "process"
+                    } else {
+                        "processes"
+                    }
+                ),
+                |ui| {
+                    ui.text(crate::engine::format_bytes(metrics.total_rss_bytes))
+                        .mono()
+                        .text_size(12)
+                        .font_semibold()
+                        .truncate()
+                        .tabular_nums(true)
+                        .text_color(theme.foreground);
+                },
+            );
+            if !metrics.processes.is_empty() {
+                ui.separator();
+                ui.column().w_fill().px(16).py(12).gap(6).children(|ui| {
+                    for proc in &metrics.processes {
+                        ui.row().w_fill().gap(12).items_center().children(|ui| {
+                            ui.text(&proc.name)
+                                .text_size(11)
+                                .truncate()
+                                .text_color(theme.foreground);
+                            ui.text(format!(
+                                "{} · PID {}",
+                                crate::engine::process_kind_label(proc.kind),
+                                proc.pid
+                            ))
+                            .text_size(11)
+                            .truncate()
+                            .tabular_nums(true)
+                            .text_color(theme.muted_foreground);
+                            ui.spacer();
+                            ui.text(crate::engine::format_bytes(proc.rss_bytes))
+                                .mono()
+                                .text_size(11)
+                                .truncate()
+                                .tabular_nums(true)
+                                .text_color(theme.foreground);
+                        });
+                    }
+                });
+            }
         }
     });
 }

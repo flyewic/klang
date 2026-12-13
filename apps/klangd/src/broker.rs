@@ -69,11 +69,24 @@ struct PendingCall {
     reply: oneshot::Sender<RpcResponse>,
 }
 
+struct ConnectedPeer {
+    pid: Option<u32>,
+    client: Option<String>,
+}
+
+/// Snapshot of registered services and named clients with their OS PIDs.
+pub(crate) struct PeerSnapshot {
+    pub(crate) services: Vec<(String, u32)>,
+    pub(crate) clients: Vec<(String, u32)>,
+}
+
 struct BrokerState {
     /// Active services keyed by namespace.
     by_namespace: BTreeMap<String, RegisteredService>,
     /// Pending proxied calls keyed by `(service_conn_id, proxy_request_id)`.
     pending: HashMap<(u64, i64), PendingCall>,
+    /// Connected `control.sock` peers keyed by `conn_id` (used by `system.metrics`).
+    peers: BTreeMap<u64, ConnectedPeer>,
     next_lease_seq: u64,
     next_proxy_id: i64,
 }
@@ -92,6 +105,7 @@ impl ServiceBroker {
             state: Arc::new(Mutex::new(BrokerState {
                 by_namespace: BTreeMap::new(),
                 pending: HashMap::new(),
+                peers: BTreeMap::new(),
                 next_lease_seq: 1,
                 next_proxy_id: 1,
             })),
@@ -338,6 +352,52 @@ impl ServiceBroker {
         drop(pending.reply.send(resp));
     }
 
+    /// Records a newly accepted `control.sock` connection and its peer PID (from `SO_PEERCRED`).
+    pub(crate) fn connect(&self, conn_id: u64, pid: Option<u32>) {
+        let Ok(mut guard) = self.lock_state() else {
+            return;
+        };
+        guard
+            .peers
+            .insert(conn_id, ConnectedPeer { pid, client: None });
+    }
+
+    /// Associates a client name from `system.hello` with connection `conn_id`.
+    pub(crate) fn set_client_name(&self, conn_id: u64, client: &str) {
+        let Ok(mut guard) = self.lock_state() else {
+            return;
+        };
+        if let Some(peer) = guard.peers.get_mut(&conn_id) {
+            peer.client = Some(client.to_owned());
+        }
+    }
+
+    /// Returns registered services and named clients with their OS PIDs for `system.metrics`.
+    pub(crate) fn snapshot_peers(&self) -> PeerSnapshot {
+        let Ok(guard) = self.lock_state() else {
+            return PeerSnapshot {
+                services: Vec::new(),
+                clients: Vec::new(),
+            };
+        };
+        let now = Instant::now();
+        let services = guard
+            .by_namespace
+            .values()
+            .filter(|svc| svc.expires_at > now)
+            .filter_map(|svc| {
+                let pid = guard.peers.get(&svc.conn_id)?.pid?;
+                Some((svc.id.clone(), pid))
+            })
+            .collect();
+        let clients = guard
+            .peers
+            .values()
+            .filter_map(|peer| Some((peer.client.clone()?, peer.pid?)))
+            .collect();
+        PeerSnapshot { services, clients }
+    }
+
     /// Cleans up all services and in-flight calls bound to `conn_id` when its socket closes.
     pub(crate) fn disconnect(&self, conn_id: u64) {
         let removed: Vec<(String, String)> = {
@@ -357,6 +417,7 @@ impl ServiceBroker {
                 }
             }
             guard.pending.retain(|(cid, _), _| *cid != conn_id);
+            guard.peers.remove(&conn_id);
             out
         };
 

@@ -1,7 +1,10 @@
 //! Engine (`klangd`) build info, update detection, and the restart flow behind the restart
 //! banner and Settings → Engine.
 
-use klang_protocol::{DaemonInfo, InstallSource, Supervisor, UpdateState, parse_version};
+use klang_protocol::{
+    AudioStatus, DaemonInfo, InstallSource, ProcessKind, ProcessMetrics, Supervisor, SystemMetrics,
+    UpdateState, parse_version,
+};
 
 use crate::state::{Fetch, UiState};
 
@@ -108,6 +111,8 @@ pub enum RestartPhase {
 pub struct EngineState {
     /// `system.info` answer: `Failed` when the daemon is too old to answer it.
     pub info: Fetch<DaemonInfo>,
+    /// Latest `system.metrics` answer, refreshed only while Settings is open.
+    pub metrics: Fetch<SystemMetrics>,
     /// Version of this GUI build (overridable for tests and scenes).
     pub gui_version: String,
     /// Restart progress.
@@ -120,6 +125,7 @@ impl Default for EngineState {
     fn default() -> Self {
         Self {
             info: Fetch::Idle,
+            metrics: Fetch::Idle,
             gui_version: env!("CARGO_PKG_VERSION").to_owned(),
             restart: RestartPhase::Idle,
             dismissed: None,
@@ -164,6 +170,7 @@ impl UiState {
 
     /// Records that the connection to `klangd` dropped.
     pub fn engine_connection_lost(&mut self) {
+        self.engine.metrics = Fetch::Idle;
         if let RestartPhase::Requested { from } = &mut self.engine.restart {
             self.engine.restart = RestartPhase::Down { from: from.take() };
         }
@@ -188,6 +195,14 @@ impl UiState {
             self.engine.restart = RestartPhase::Idle;
             self.set_toast(toast);
         }
+    }
+
+    /// Applies a `system.metrics` answer; `None` means the daemon does not support it.
+    pub fn apply_system_metrics(&mut self, metrics: Option<SystemMetrics>) {
+        self.engine.metrics = metrics.map_or_else(
+            || Fetch::Failed("This klangd version does not report performance metrics.".to_owned()),
+            Fetch::Ready,
+        );
     }
 
     /// A restart request was refused; drops back to idle with a toast.
@@ -236,6 +251,34 @@ pub(crate) const fn update_guidance(source: InstallSource) -> &'static str {
     }
 }
 
+/// Human-readable role label for a process in `system.metrics`.
+pub(crate) const fn process_kind_label(kind: ProcessKind) -> &'static str {
+    match kind {
+        ProcessKind::Daemon => "Daemon",
+        ProcessKind::Service => "Service",
+        ProcessKind::Plugin => "Plugin",
+        ProcessKind::Client => "Client",
+    }
+}
+
+/// Formats a byte count cleanly with binary units (`512 B`, `840 KiB`, `18.4 MiB`, `1.2 GiB`).
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        let tenths = bytes.saturating_mul(10) / GIB;
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    } else if bytes >= MIB {
+        let tenths = bytes.saturating_mul(10) / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Coarse uptime: `45 s`, `12 min`, `3 h 12 min`, `2 d 4 h`.
 pub(crate) fn format_uptime(secs: u64) -> String {
     let (days, hours, mins) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
@@ -265,6 +308,42 @@ impl UiState {
             supervisor: Supervisor::Systemd,
             binary_replaced: false,
             resumed: false,
+        });
+        let daemon_rss = 18 * 1024 * 1024 + 400 * 1024;
+        let control_rss = 6 * 1024 * 1024 + 200 * 1024;
+        let gui_rss = 34 * 1024 * 1024 + 800 * 1024;
+        self.engine.metrics = Fetch::Ready(SystemMetrics {
+            audio: AudioStatus {
+                pipewire_connected: self.connected,
+                sample_rate: self.sample_rate_hz,
+                quantum: self.quantum,
+                latency_ms: 5.333,
+                xruns: 0,
+                dsp_cpu_percent: 1.8,
+                active_profile: self.active_profile.clone(),
+                revision: self.revision,
+            },
+            total_rss_bytes: daemon_rss + control_rss + gui_rss,
+            processes: vec![
+                ProcessMetrics {
+                    name: "klangd".to_owned(),
+                    kind: ProcessKind::Daemon,
+                    pid: 4242,
+                    rss_bytes: daemon_rss,
+                },
+                ProcessMetrics {
+                    name: "klang-control".to_owned(),
+                    kind: ProcessKind::Service,
+                    pid: 4310,
+                    rss_bytes: control_rss,
+                },
+                ProcessMetrics {
+                    name: "klang-gui".to_owned(),
+                    kind: ProcessKind::Client,
+                    pid: 4388,
+                    rss_bytes: gui_rss,
+                },
+            ],
         });
     }
 }
@@ -415,5 +494,13 @@ mod tests {
         assert_eq!(format_uptime(12 * 60 + 5), "12 min");
         assert_eq!(format_uptime(3 * 3_600 + 12 * 60), "3 h 12 min");
         assert_eq!(format_uptime(2 * 86_400 + 4 * 3_600 + 59), "2 d 4 h");
+    }
+
+    #[test]
+    fn formats_bytes_with_binary_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(840 * 1024), "840 KiB");
+        assert_eq!(format_bytes(18 * 1024 * 1024 + 410 * 1024), "18.4 MiB");
+        assert_eq!(format_bytes(1_288_490_189), "1.2 GiB");
     }
 }

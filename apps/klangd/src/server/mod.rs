@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context as _, Result, bail};
 use klang_dsp::ExternalPluginHost;
 use klang_protocol::{
-    ClientSource, EventNotification, EventTopic, HelloParams, HelloResult, MAX_LINE_BYTES,
-    RestartMode, RestartResult, Revision, RpcError, RpcErrorCode, RpcNotification, RpcOutcome,
-    RpcRequest, RpcResponse, SubscribeParams, WireMessage, default_runtime_dir, encode_line,
-    methods::method,
+    AudioStatus, ClientSource, EventNotification, EventTopic, HelloParams, HelloResult,
+    MAX_LINE_BYTES, RestartMode, RestartResult, Revision, RpcError, RpcErrorCode, RpcNotification,
+    RpcOutcome, RpcRequest, RpcResponse, SubscribeParams, WireMessage, default_runtime_dir,
+    encode_line, methods::method,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -231,8 +231,18 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
     }
 }
 
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    stream
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+}
+
 async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    ctx.broker.connect(conn_id, peer_pid(&stream));
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let (writer_tx, flushed_rx, writer_task) = spawn_connection_writer(write_half);
@@ -469,7 +479,9 @@ async fn handle_incoming_line(
         return handle_restart(req.id, ctx, *client_source).await;
     }
 
-    LineAction::Respond(dispatch_builtin_request(req, ctx, client_source, subscribed).await)
+    LineAction::Respond(
+        dispatch_builtin_request(req, conn_id, ctx, client_source, subscribed).await,
+    )
 }
 
 fn is_proxied_namespace(method_name: &str, broker: &ServiceBroker) -> bool {
@@ -495,6 +507,7 @@ async fn process_line(
 
 async fn dispatch_builtin_request(
     req: RpcRequest,
+    conn_id: u64,
     ctx: &ConnectionCtx,
     client_source: &mut ClientSource,
     subscribed: &mut HashSet<EventTopic>,
@@ -512,6 +525,7 @@ async fn dispatch_builtin_request(
                 && let Ok(hello) = serde_json::from_value::<HelloParams>(params.clone())
             {
                 *client_source = hello.source;
+                ctx.broker.set_client_name(conn_id, &hello.client);
             }
             let mut outcome = ctx.engine.handle_request(*client_source, req).await;
             if let RpcOutcome::Result(ref mut val) = outcome.response.outcome
@@ -530,6 +544,9 @@ async fn dispatch_builtin_request(
         }
         method::SYSTEM_INFO => {
             return RpcResponse::from_serializable(req.id, &ctx.lifecycle.daemon_info());
+        }
+        method::SYSTEM_METRICS => {
+            return handle_system_metrics(req.id, *client_source, ctx).await;
         }
         _ => {}
     }
@@ -553,6 +570,47 @@ async fn dispatch_builtin_request(
         drop(ctx.events_tx.send(event));
     }
     outcome.response
+}
+
+async fn handle_system_metrics(
+    req_id: klang_protocol::RequestId,
+    client_source: ClientSource,
+    ctx: &ConnectionCtx,
+) -> RpcResponse {
+    let status_req = RpcRequest::without_params(req_id.clone(), method::SYSTEM_STATUS);
+    let status_outcome = ctx.engine.handle_request(client_source, status_req).await;
+    let audio: AudioStatus = match status_outcome.response.outcome {
+        RpcOutcome::Result(val) => match serde_json::from_value(val) {
+            Ok(status) => status,
+            Err(err) => {
+                return RpcResponse::err(
+                    Some(req_id),
+                    RpcError::new(
+                        RpcErrorCode::INTERNAL_ERROR,
+                        format!("decoding audio status failed: {err}"),
+                    ),
+                );
+            }
+        },
+        RpcOutcome::Error(err) => return RpcResponse::err(Some(req_id), err),
+    };
+
+    let peers = ctx.broker.snapshot_peers();
+    let plugins = ctx.plugins.list();
+    match tokio::task::spawn_blocking(move || {
+        crate::metrics::collect_system_metrics(audio, peers.services, &plugins, peers.clients)
+    })
+    .await
+    {
+        Ok(metrics) => RpcResponse::from_serializable(req_id, &metrics),
+        Err(err) => RpcResponse::err(
+            Some(req_id),
+            RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("metrics task failed: {err}"),
+            ),
+        ),
+    }
 }
 
 /// The restart hand-over lives next to `control.sock` in the private runtime directory.

@@ -2240,6 +2240,7 @@ fn render_toolbar(
         .items_center()
         .gap(10)
         .bg(theme.surface)
+        .overflow_hidden()
         .children(|ui| {
             ui.text("Patchbay").font_semibold();
             let links: usize = graph.wires.iter().map(|w| w.links.len()).sum();
@@ -2247,6 +2248,7 @@ fn render_toolbar(
             let effects = graph.nodes.len().saturating_sub(nodes);
             ui.text(format!("{nodes} nodes · {effects} effects · {links} links"))
                 .text_size(11)
+                .truncate()
                 .text_color(theme.muted_foreground);
             ui.row().w(8).children(|_| {});
             let mut grouping = state.patchbay.grouping;
@@ -2312,7 +2314,11 @@ fn render_toolbar(
             }
             ui.spacer();
             let (hint, color) = toolbar_hint(graph, it, &state.patchbay.selection, theme);
-            ui.text(hint).text_size(11).text_color(color);
+            ui.text(&hint)
+                .text_size(11)
+                .truncate()
+                .text_color(color)
+                .tooltip(&hint);
         });
 }
 

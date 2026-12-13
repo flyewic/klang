@@ -3,6 +3,7 @@
 mod broker;
 mod engine_actor;
 mod lifecycle;
+mod metrics;
 mod plugins;
 mod scripts;
 mod server;

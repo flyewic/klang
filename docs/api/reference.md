@@ -8,7 +8,7 @@ Machine-readable spec: [openrpc.json](openrpc.json).
 
 ## Namespaces
 
-- [`system.*`](#system) (7 methods)
+- [`system.*`](#system) (8 methods)
 - [`graph.*`](#graph) (7 methods)
 - [`virtual.*`](#virtual) (4 methods)
 - [`route.*`](#route) (8 methods)
@@ -88,6 +88,14 @@ Return the running daemon version, install source, supervisor, and whether its b
 **Parameters:** None
 
 **Result:** [`DaemonInfo`](#type-daemoninfo)
+
+### `system.metrics`
+
+Return on-demand audio latency, DSP CPU utilization, and memory usage (RSS) for running Klang processes.
+
+**Parameters:** None
+
+**Result:** [`SystemMetrics`](#type-systemmetrics)
 
 ### `system.restart`
 
@@ -2602,6 +2610,28 @@ Explicit port-to-port pair for `graph.link`.
 | `input_port` | [`PortId`](#type-portid) | yes | Input port ID. |
 | `output_port` | [`PortId`](#type-portid) | yes | Output port ID. |
 
+### `ProcessKind` <a id="type-processkind"></a>
+
+Role of a process reported by `system.metrics`.
+
+**Variants:**
+
+- `"daemon"`: The central `klangd` daemon.
+- `"service"`: An external service registered via `services.register` (e.g. `klang-control`).
+- `"plugin"`: A Tier 1 integration plugin supervised by `klangd`.
+- `"client"`: A connected `control.sock` client (e.g. `klang-gui`, `klang-desktop`).
+
+### `ProcessMetrics` <a id="type-processmetrics"></a>
+
+On-demand resource snapshot for one Klang process returned by `system.metrics`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `kind` | [`ProcessKind`](#type-processkind) | yes | Process role within Klang. |
+| `name` | `string` | yes | Human-readable process or service name (e.g. `"klangd"`, `"klang-control"`, `"klang-gui"`). |
+| `pid` | `uint32` (`>= 0`) | yes | OS process ID. |
+| `rss_bytes` | `uint64` (`>= 0`) | yes | Resident set size (RSS) in bytes, read from `/proc/<pid>/status` (`VmRSS`). |
+
 ### `ProfileLeaseInfo` <a id="type-profileleaseinfo"></a>
 
 Active profile override lease returned by `profile.leases.*`.
@@ -2801,6 +2831,18 @@ Process supervisor that will bring `klangd` back after `system.restart`.
 - `"systemd"`: Running as a systemd unit (`INVOCATION_ID` set); restarts exit with code `75` and let
 systemd start the unit's current `ExecStart`.
 - `"none"`: Started by hand or by a non-systemd launcher; restarts re-execute the binary in place.
+
+### `SystemMetrics` <a id="type-systemmetrics"></a>
+
+On-demand audio latency and per-process memory metrics returned by `system.metrics`.
+
+Collected lazily when requested (zero background polling when no client asks).
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `audio` | [`AudioStatus`](#type-audiostatus) | yes | Live audio engine health, latency, xruns, and DSP CPU utilization. |
+| `processes` | array&lt;[`ProcessMetrics`](#type-processmetrics)&gt; | yes | Unique running Klang processes (daemon, registered services, supervised plugins, and connected clients), deduplicated by PID. |
+| `total_rss_bytes` | `uint64` (`>= 0`) | yes | Sum of `rss_bytes` across all unique reported Klang processes. |
 
 ### `TestSignalKind` <a id="type-testsignalkind"></a>
 
