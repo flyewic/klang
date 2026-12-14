@@ -63,9 +63,14 @@
           lib = pkgs.lib;
           craneLib = (crane.mkLib pkgs).overrideToolchain mkBuildRustToolchain;
           luauFilter = path: _type: lib.hasSuffix ".luau" path;
+          iconFilter = path: _type: lib.hasInfix "/assets/icons/" path && lib.hasSuffix ".png" path;
           src = lib.cleanSourceWith {
             src = ./.;
-            filter = path: type: (luauFilter path type) || (craneLib.filterCargoSources path type);
+            filter =
+              path: type:
+              (luauFilter path type)
+              || (iconFilter path type)
+              || (craneLib.filterCargoSources path type);
           };
 
           pipewireNativeBuildInputs = with pkgs; [
