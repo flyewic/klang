@@ -2,57 +2,19 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-    EffectCategory, EffectDescriptor, EnvelopeFollower, ParameterDescriptor, ParameterUnit,
-    db_to_linear, linear_to_db, sanitize_sample, sanitize_sample_rate,
+    EffectDescriptor, EnvelopeFollower, ParameterDescriptor, db_to_linear, sanitize_sample,
+    sanitize_sample_rate,
 };
 
-const PARAM_FREQ_HZ: ParameterDescriptor = ParameterDescriptor {
-    id: "freq_hz",
-    name: "Frequency",
-    min: 2_000.0,
-    max: 12_000.0,
-    default: 6_500.0,
-    unit: ParameterUnit::Hertz,
-};
-const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "threshold_db",
-    name: "Threshold",
-    min: -60.0,
-    max: 0.0,
-    default: -24.0,
-    unit: ParameterUnit::Decibels,
-};
-const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
-    id: "ratio",
-    name: "Ratio",
-    min: 1.0,
-    max: 12.0,
-    default: 4.0,
-    unit: ParameterUnit::Ratio,
-};
-const PARAM_MAX_REDUCTION_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "max_reduction_db",
-    name: "Max Reduction",
-    min: 0.0,
-    max: 24.0,
-    default: 10.0,
-    unit: ParameterUnit::Decibels,
-};
+use crate::fast_math::{fast_db_to_linear, fast_linear_to_db};
 
-const PARAMETERS: &[ParameterDescriptor] = &[
-    PARAM_FREQ_HZ,
-    PARAM_THRESHOLD_DB,
-    PARAM_RATIO,
-    PARAM_MAX_REDUCTION_DB,
-];
+const PARAM_FREQ_HZ: ParameterDescriptor = klang_dsp::builtin::DE_ESSER_FREQ_HZ;
+const PARAM_THRESHOLD_DB: ParameterDescriptor = klang_dsp::builtin::DE_ESSER_THRESHOLD_DB;
+const PARAM_RATIO: ParameterDescriptor = klang_dsp::builtin::DE_ESSER_RATIO;
+const PARAM_MAX_REDUCTION_DB: ParameterDescriptor = klang_dsp::builtin::DE_ESSER_MAX_REDUCTION_DB;
 
 /// Static descriptor for [`DeEsserEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "de_esser",
-    name: "De-Esser",
-    category: EffectCategory::Dynamics,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::DE_ESSER_DESCRIPTOR;
 
 /// Real-time safe split-band de-esser using a stereo sidechain sibilance bandpass detector,
 /// linear peak envelope follower, and a phase-coherent 2nd-order Linkwitz-Riley
@@ -61,8 +23,10 @@ pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
 pub struct DeEsserEffect {
     freq_hz: f32,
     threshold_db: f32,
+    threshold_linear: f32,
+    inv_threshold_linear: f32,
     ratio: f32,
-    inv_ratio: f32,
+    slope: f32,
     max_reduction_db: f32,
     sample_rate_hz: f32,
     detector_bp: BiquadFilter,
@@ -90,8 +54,10 @@ impl DeEsserEffect {
         let mut de = Self {
             freq_hz: PARAM_FREQ_HZ.sanitize(freq_hz),
             threshold_db: PARAM_THRESHOLD_DB.sanitize(threshold_db),
+            threshold_linear: 1.0,
+            inv_threshold_linear: 1.0,
             ratio,
-            inv_ratio: 1.0 / ratio,
+            slope: 0.0,
             max_reduction_db: PARAM_MAX_REDUCTION_DB.sanitize(max_reduction_db),
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             detector_bp: BiquadFilter::default(),
@@ -101,7 +67,15 @@ impl DeEsserEffect {
             last_gr_db: 0.0,
         };
         de.update_filters();
+        de.update_gain_consts();
         de
+    }
+
+    fn update_gain_consts(&mut self) {
+        let threshold_linear = db_to_linear(self.threshold_db);
+        self.threshold_linear = threshold_linear;
+        self.inv_threshold_linear = 1.0 / threshold_linear.max(1e-12);
+        self.slope = 1.0 / self.ratio - 1.0;
     }
 
     fn update_filters(&mut self) {
@@ -140,6 +114,7 @@ impl AudioEffect for DeEsserEffect {
     fn prepare(&mut self, sample_rate_hz: f32, _max_block_size: usize) {
         self.sample_rate_hz = sanitize_sample_rate(sample_rate_hz);
         self.update_filters();
+        self.update_gain_consts();
     }
 
     fn reset(&mut self) {
@@ -154,8 +129,9 @@ impl AudioEffect for DeEsserEffect {
         if buffer.is_empty() {
             return;
         }
-        let thresh = self.threshold_db;
-        let slope = self.inv_ratio - 1.0;
+        let threshold_linear = self.threshold_linear;
+        let inv_threshold_linear = self.inv_threshold_linear;
+        let slope = self.slope;
         let max_red = -self.max_reduction_db;
         let mut env = self.envelope;
         let mut min_gr = 0.0_f32;
@@ -178,13 +154,9 @@ impl AudioEffect for DeEsserEffect {
             }
             let env_lin = env.process_sample(sib_peak);
 
-            let gr_db = if env_lin > 1e-6 {
-                let sib_db = linear_to_db(env_lin);
-                if sib_db > thresh {
-                    ((sib_db - thresh) * slope).clamp(max_red, 0.0)
-                } else {
-                    0.0
-                }
+            let gr_db = if env_lin > threshold_linear {
+                let over_db = fast_linear_to_db(env_lin * inv_threshold_linear);
+                (over_db * slope).clamp(max_red, 0.0)
             } else {
                 0.0
             };
@@ -193,7 +165,7 @@ impl AudioEffect for DeEsserEffect {
             }
 
             let hi_gain = if gr_db < -1e-4 {
-                db_to_linear(gr_db)
+                fast_db_to_linear(gr_db)
             } else {
                 1.0
             };
@@ -224,10 +196,13 @@ impl AudioEffect for DeEsserEffect {
                 self.freq_hz = PARAM_FREQ_HZ.clamp(value);
                 self.update_filters();
             }
-            "threshold_db" => self.threshold_db = PARAM_THRESHOLD_DB.clamp(value),
+            "threshold_db" => {
+                self.threshold_db = PARAM_THRESHOLD_DB.clamp(value);
+                self.update_gain_consts();
+            }
             "ratio" => {
                 self.ratio = PARAM_RATIO.clamp(value);
-                self.inv_ratio = 1.0 / self.ratio;
+                self.update_gain_consts();
             }
             "max_reduction_db" => self.max_reduction_db = PARAM_MAX_REDUCTION_DB.clamp(value),
             _ => return false,

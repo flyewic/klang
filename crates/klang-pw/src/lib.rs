@@ -18,8 +18,8 @@ pub use error::{PwError, Result};
 pub use live::LivePipeWire;
 pub use mock::MockPipeWire;
 pub use model::{
-    GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwCardProfile, PwDevice,
-    PwLink, PwNode, PwPort, VirtualNodeKind, VirtualNodeSpec,
+    GraphIndex, GraphSnapshot, LinkId, MediaClass, NodeId, PortDirection, PortId, PwCardProfile,
+    PwDevice, PwLink, PwNode, PwPort, VirtualNodeKind, VirtualNodeSpec,
 };
 pub use reconcile::{DesiredLink, DesiredTopology, ReconcileReport, reconcile_topology};
 pub use routing::{MatchRule, RuleField, glob_matches_ignore_case, match_stream_to_target};

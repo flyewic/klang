@@ -6,7 +6,7 @@
 
 ## Transports & Socket Paths
 
-All sockets live in `$XDG_RUNTIME_DIR/klang/` (with `0700` directory permissions so only the owning user can connect):
+All sockets live in `$XDG_RUNTIME_DIR/klang/` (when `XDG_RUNTIME_DIR` is unset, the per-user fallback is `/tmp/klang-<user>-<uid>/`). `klangd` requires the socket parent to be a real `0700` directory owned by the daemon UID (custom `--socket` parents must also be private), binds sockets `0600`, and verifies peer credentials (`SO_PEERCRED`) before serving:
 
 | Socket | Format | Purpose |
 |---|---|---|
@@ -41,7 +41,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 <- {"jsonrpc":"2.0","id":1,"result":{"protocol":"1.0","daemon_version":"0.1.0","revision":42,"capabilities":["pipewire.live","history.undo"]}}
 ```
 
-- **Semantic protocol versioning:** `major.minor`. Breaking changes increment `major`; additive methods/fields increment `minor`.
+- **Semantic protocol versioning:** `major.minor`. Breaking changes increment `major`; additive methods/fields increment `minor`. `klangd` rejects an incompatible hello major version with `INVALID_PARAMS`, and `klang-client` refuses to return a client whose negotiated major differs from its own.
 - **Capability flags:** `klangd` advertises its built-in capabilities (`history.undo`, `telemetry.v1`, and `pipewire.live` when connected to a live PipeWire daemon) merged with capability flags from live external services registered via `services.register` (for example, `midi.v1` while `klang-control` is connected).
 - **`source` attribution:** Clients declare their `source` (`cli`, `agent`, `gui`, `control`, `script`) so undo history and audit logs record who made each change.
 
@@ -71,7 +71,7 @@ Clients should begin with `system.hello` (one-shot CLI/script calls may omit it 
 | `graph.list_nodes` | List all PipeWire nodes (filterable by `kind`: `sink`, `source`, `stream_out`, `stream_in`, `virtual_sink`, `virtual_source`, and optional `klang_managed_only: true`). |
 | `graph.list_ports` | List ports for a node or the entire graph. |
 | `graph.list_links` | List active PipeWire links. |
-| `graph.link` | Create a channel-matched link between `output_node` and `input_node` (explicit `port_pairs` is currently rejected unless empty). |
+| `graph.link` | Create a channel-matched link between `output_node` and `input_node`, or explicit port links when `port_pairs` is provided. |
 | `graph.unlink` | Remove links between two nodes or by `link_id`. |
 | `graph.set_default` | Set the system default hardware/virtual sink or source (via PipeWire `default` metadata). |
 | `graph.set_node_volume` | Set volume (`gain_db`) and/or `mute` on any PipeWire node. |
@@ -104,7 +104,7 @@ Built cleanly on top of virtual/hardware nodes:
 
 | Method | Description |
 |---|---|
-| `mixer.set_gain` | Set node gain in dB (clamped to safety ceiling, default `+12.0 dB`). |
+| `mixer.set_gain` | Set node gain in dB (rejected with `SAFETY_LIMIT` when above the configured safety ceiling, default `+12.0 dB`). |
 | `mixer.set_pan` | Set stereo balance (`-1.0..=1.0`). |
 | `mixer.set_mute` | Set or toggle mute state. |
 | `mixer.set_solo` | Set or toggle solo state. |

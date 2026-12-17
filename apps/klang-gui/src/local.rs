@@ -11,13 +11,15 @@ use std::time::{Duration, SystemTime};
 
 use cpui::Waker;
 use klang_config::{
-    ConfigStore, GuiStateConfig, NodeGroupConfig, THEMES_DIR, ThemeOrigin, WindowGeometry,
+    ConfigStore, DiscoveredThemeFile, GuiStateConfig, NodeGroupConfig, THEMES_DIR, ThemeOrigin,
+    WindowGeometry,
 };
 use klang_ui::{LayoutPrefs, LocalRequest, ThemeCatalog, ThemeSource, ThemeSourceFile, UiState};
 use tracing::{info, warn};
 
 const THEME_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_HASHED_THEME_BYTES: u64 = 64 * 1024;
+const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Reads themes and remembers GUI choices under the Klang config directory.
 #[derive(Debug, Clone)]
@@ -41,9 +43,7 @@ impl LocalStore {
 
     /// Built-in themes plus every theme file found, logging what had to be skipped.
     pub(crate) fn load_themes(&self) -> ThemeCatalog {
-        let files = self
-            .store
-            .discover_themes()
+        let files = discover_themes_bounded(&self.store)
             .into_iter()
             .map(|found| ThemeSourceFile {
                 id: found.id,
@@ -331,6 +331,82 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn read_theme_file(path: &Path) -> Result<String, String> {
+    match klang_config::read_bounded_string(path, MAX_THEME_FILE_BYTES) {
+        Ok(raw) => Ok(raw),
+        Err(klang_config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err("file disappeared or is a dangling symlink".to_owned())
+        }
+        Err(err) => Err(format!("cannot read file: {err}")),
+    }
+}
+
+fn list_theme_stems(dir: &Path) -> Result<Vec<String>, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("toml")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// User-first theme discovery using the bounded regular-file reader (never blocks on FIFOs or
+/// reads oversized user-supplied files).
+fn discover_themes_bounded(store: &ConfigStore) -> Vec<DiscoveredThemeFile> {
+    let user_dir = store.root().join(THEMES_DIR);
+    let system_dir = store.fallback_root().map(|root| root.join(THEMES_DIR));
+    let mut found = Vec::new();
+    for (dir, origin) in [
+        (Some(user_dir), ThemeOrigin::User),
+        (system_dir, ThemeOrigin::System),
+    ] {
+        let Some(dir) = dir else {
+            continue;
+        };
+        let stems = match list_theme_stems(&dir) {
+            Ok(stems) => stems,
+            Err(err) => {
+                found.push(DiscoveredThemeFile {
+                    id: String::new(),
+                    path: dir,
+                    origin,
+                    source: Err(err),
+                });
+                continue;
+            }
+        };
+        for id in stems {
+            if found.iter().any(|f| f.id == id) {
+                continue;
+            }
+            let path = dir.join(format!("{id}.toml"));
+            let source = klang_config::validate_slug("theme", &id)
+                .map_err(|err| err.to_string())
+                .and_then(|()| read_theme_file(&path));
+            found.push(DiscoveredThemeFile {
+                id,
+                path,
+                origin,
+                source,
+            });
+        }
+    }
+    found
+}
+
 fn theme_dir_fingerprint(dir: &Path) -> Vec<ThemeFileStamp> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -339,6 +415,13 @@ fn theme_dir_fingerprint(dir: &Path) -> Vec<ThemeFileStamp> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        // Refuse non-regular files before opening so a FIFO/device never blocks the watcher.
+        let Ok(pre_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !pre_meta.is_file() {
             continue;
         }
         let Ok(file) = fs::File::open(&path) else {

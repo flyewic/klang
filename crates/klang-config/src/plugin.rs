@@ -1,19 +1,16 @@
 //! Manifest parsing and discovery for Tier 1 out-of-process integration plugins (`plugin.toml`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Read as _;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigError, Result};
+use crate::fs::{MAX_MANIFEST_FILE_BYTES, read_bounded_string};
 
 /// Supported Klang integration plugin manifest API version.
 pub const PLUGIN_API_VERSION: &str = "1";
-
-/// Maximum `plugin.toml` manifest size accepted during discovery (64 KiB).
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// Top-level `plugin.toml` manifest schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,18 +217,10 @@ pub fn default_plugin_search_dirs() -> Vec<PathBuf> {
 
 fn read_bounded_manifest(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let file = File::open(path).ok()?;
-    let mut buf = String::new();
-    file.take(MAX_MANIFEST_BYTES + 1)
-        .read_to_string(&mut buf)
-        .ok()?;
-    if u64::try_from(buf.len()).ok()? > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    Some(buf)
+    read_bounded_string(path, MAX_MANIFEST_FILE_BYTES).ok()
 }
 
 /// Scans `search_dirs` (highest priority first) for `<dir>/<id>/plugin.toml` manifests.
@@ -302,5 +291,15 @@ max_restarts = 3
         let wrong_dir = dir.path().join("other-name");
         fs::create_dir(&wrong_dir).unwrap();
         assert!(PluginManifest::parse_and_validate(valid, &wrong_dir).is_err());
+    }
+
+    #[test]
+    fn discovery_skips_oversized_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = dir.path().join("huge");
+        fs::create_dir(&plugin_dir).unwrap();
+        let body = "x".repeat(usize::try_from(MAX_MANIFEST_FILE_BYTES).unwrap() + 1);
+        fs::write(plugin_dir.join("plugin.toml"), body).unwrap();
+        assert_eq!(discover_plugins(&[dir.path().to_path_buf()]).len(), 0);
     }
 }

@@ -1,16 +1,18 @@
 //! Binary `telemetry.sock` Unix-domain socket server streaming 30/60 Hz Peak/RMS/GR meters
 //! and on-demand off-RT FFT spectrum bins from [`TelemetryHub`].
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use klang_engine::TelemetryHub;
+use klang_engine::{TelemetryHub, TelemetrySample};
 use klang_protocol::{
-    NodeId, TELEMETRY_SUBSCRIBE_BYTES, TelemetrySubscribe, encode_telemetry_frame,
+    NodeId, TELEMETRY_SUBSCRIBE_BYTES, TelemetryFrame, TelemetrySubscribe, encode_telemetry_frame,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -50,6 +52,196 @@ impl Drop for SocketUnlinkGuard {
     }
 }
 
+/// Tracks active subscriber frame rates so one shared sampler ticks at the highest requested
+/// rate instead of sampling independently per subscriber.
+struct SubscriberRegistry {
+    next_id: AtomicU64,
+    subscribers: Mutex<BTreeMap<u64, u8>>,
+    max_fps_tx: watch::Sender<u8>,
+}
+
+impl SubscriberRegistry {
+    fn new() -> Self {
+        let (max_fps_tx, _max_fps_rx) = watch::channel(0);
+        Self {
+            next_id: AtomicU64::new(1),
+            subscribers: Mutex::new(BTreeMap::new()),
+            max_fps_tx,
+        }
+    }
+
+    fn lock_subscribers(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, u8>> {
+        match self.subscribers.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn register(self: &Arc<Self>, fps: u8) -> SubscriberGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let max_fps = {
+            let mut guard = self.lock_subscribers();
+            guard.insert(id, fps);
+            guard.values().copied().max().unwrap_or(0)
+        };
+        self.max_fps_tx.send_replace(max_fps);
+        SubscriberGuard {
+            registry: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        let max_fps = {
+            let mut guard = self.lock_subscribers();
+            guard.remove(&id);
+            guard.values().copied().max().unwrap_or(0)
+        };
+        self.max_fps_tx.send_replace(max_fps);
+    }
+
+    fn max_fps_rx(&self) -> watch::Receiver<u8> {
+        self.max_fps_tx.subscribe()
+    }
+}
+
+struct SubscriberGuard {
+    registry: Arc<SubscriberRegistry>,
+    id: u64,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(self.id);
+    }
+}
+
+/// One globally-sampled telemetry tick with pre-encoded frames per FFT target.
+struct SampledTick {
+    seq: u32,
+    frames: HashMap<Option<NodeId>, Vec<u8>>,
+}
+
+impl SampledTick {
+    fn frame_for(&self, fft_node_id: Option<NodeId>) -> Option<&[u8]> {
+        self.frames
+            .get(&fft_node_id)
+            .or_else(|| self.frames.get(&None))
+            .map(Vec::as_slice)
+    }
+}
+
+fn encode_sampled_tick(sample: &TelemetrySample, seq: u32) -> SampledTick {
+    let mut frames = HashMap::with_capacity(sample.fft.len() + 1);
+    let encode = |_fft_node_id: Option<NodeId>, fft_bins: Vec<f32>| -> Option<Vec<u8>> {
+        let frame = TelemetryFrame {
+            seq,
+            meters: sample.meters.clone(),
+            fft_bins,
+        };
+        let mut buf = Vec::with_capacity(1024);
+        match encode_telemetry_frame(&frame, &mut buf) {
+            Ok(()) => Some(buf),
+            Err(err) => {
+                warn!(error = %err, "failed to encode telemetry frame");
+                None
+            }
+        }
+    };
+    if let Some(bytes) = encode(None, Vec::new()) {
+        frames.insert(None, bytes);
+    }
+    for (&node_id, bins) in &sample.fft {
+        if let Some(bytes) = encode(Some(node_id), bins.clone()) {
+            frames.insert(Some(node_id), bytes);
+        }
+    }
+    SampledTick { seq, frames }
+}
+
+async fn run_sampler(
+    hub: Arc<TelemetryHub>,
+    registry: Arc<SubscriberRegistry>,
+    latest_tx: watch::Sender<Option<Arc<SampledTick>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut max_fps_rx = registry.max_fps_rx();
+    let mut seq = 0_u32;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let fps = *max_fps_rx.borrow();
+        if fps == 0 {
+            tokio::select! {
+                changed = max_fps_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let period = Duration::from_secs_f64(1.0 / f64::from(fps));
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            changed = max_fps_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(period) => {
+                seq = seq.wrapping_add(1);
+                let sample = hub.sample_tick(seq);
+                let tick = Arc::new(encode_sampled_tick(&sample, seq));
+                drop(latest_tx.send(Some(tick)));
+            }
+        }
+    }
+}
+
+async fn wait_for_tick(
+    latest_rx: &mut watch::Receiver<Option<Arc<SampledTick>>>,
+    last_seq: Option<u32>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<Arc<SampledTick>> {
+    loop {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        let current = {
+            let borrowed = latest_rx.borrow_and_update();
+            borrowed.clone()
+        };
+        if let Some(tick) = current
+            && last_seq.is_none_or(|last| tick.seq != last)
+        {
+            return Some(tick);
+        }
+        tokio::select! {
+            changed = latest_rx.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Binds `telemetry.sock` and streams binary telemetry frames to subscribers until `shutdown_rx`
 /// becomes `true`.
 pub(crate) async fn serve_telemetry_socket(
@@ -74,6 +266,14 @@ pub(crate) async fn serve_telemetry_socket(
     info!(path = %socket_path.display(), "klangd telemetry socket listening");
 
     let permits = Arc::new(Semaphore::new(MAX_TELEMETRY_SUBSCRIBERS));
+    let registry = Arc::new(SubscriberRegistry::new());
+    let (latest_tx, latest_rx) = watch::channel::<Option<Arc<SampledTick>>>(None);
+    let sampler_handle = tokio::spawn(run_sampler(
+        Arc::clone(&hub),
+        Arc::clone(&registry),
+        latest_tx,
+        shutdown_rx.clone(),
+    ));
 
     loop {
         if *shutdown_rx.borrow() {
@@ -99,9 +299,19 @@ pub(crate) async fn serve_telemetry_socket(
                         };
                         let hub_clone = Arc::clone(&hub);
                         let sub_shutdown = shutdown_rx.clone();
+                        let sub_registry = Arc::clone(&registry);
+                        let sub_latest = latest_rx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            handle_subscriber(stream, hub_clone, daemon_uid, sub_shutdown).await;
+                            handle_subscriber(
+                                stream,
+                                hub_clone,
+                                daemon_uid,
+                                sub_shutdown,
+                                sub_registry,
+                                sub_latest,
+                            )
+                            .await;
                         });
                     }
                     Err(err) => {
@@ -112,6 +322,8 @@ pub(crate) async fn serve_telemetry_socket(
         }
     }
 
+    sampler_handle.abort();
+    drop(sampler_handle.await);
     Ok(())
 }
 
@@ -120,6 +332,8 @@ async fn handle_subscriber(
     hub: Arc<TelemetryHub>,
     daemon_uid: u32,
     mut shutdown_rx: watch::Receiver<bool>,
+    registry: Arc<SubscriberRegistry>,
+    mut latest_rx: watch::Receiver<Option<Arc<SampledTick>>>,
 ) {
     if !stream
         .peer_cred()
@@ -158,13 +372,12 @@ async fn handle_subscriber(
             node_id,
         }
     });
+    let _sub_guard = registry.register(fps);
 
     let period = Duration::from_secs_f64(1.0 / f64::from(fps));
     let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-    let mut seq = 0_u32;
-    let mut wire_buf = Vec::with_capacity(1024);
+    let mut last_seq: Option<u32> = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -177,27 +390,15 @@ async fn handle_subscriber(
                 }
             }
             _ = ticker.tick() => {
-                seq = seq.wrapping_add(1);
-                let frame = if sub.fft_node_id.is_some() {
-                    let hub_bg = Arc::clone(&hub);
-                    let target = sub.fft_node_id;
-                    let Ok(frame) = tokio::task::spawn_blocking(move || {
-                        hub_bg.sample_frame(seq, target)
-                    })
-                    .await
-                    else {
-                        break;
-                    };
-                    frame
-                } else {
-                    hub.sample_frame(seq, None)
-                };
-                wire_buf.clear();
-                if let Err(err) = encode_telemetry_frame(&frame, &mut wire_buf) {
-                    warn!(error = %err, "failed to encode telemetry frame");
+                let Some(tick) = wait_for_tick(&mut latest_rx, last_seq, &mut shutdown_rx).await
+                else {
                     break;
-                }
-                match timeout(WRITE_FRAME_TIMEOUT, stream.write_all(&wire_buf)).await {
+                };
+                last_seq = Some(tick.seq);
+                let Some(bytes) = tick.frame_for(sub.fft_node_id) else {
+                    continue;
+                };
+                match timeout(WRITE_FRAME_TIMEOUT, stream.write_all(bytes)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => break,
                 }
@@ -224,7 +425,10 @@ mod tests {
     #[tokio::test]
     async fn telemetry_socket_streams_live_meters_and_on_demand_fft() {
         let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("telemetry.sock");
+        let runtime = dir.path().join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = runtime.join("telemetry.sock");
 
         let mut engine = KlangEngine::new(
             Box::new(MockPipeWire::seeded_desktop()),
@@ -323,6 +527,46 @@ mod tests {
         shutdown_tx.send(true).unwrap();
         server_task.await.unwrap();
         assert!(!sock.exists(), "telemetry.sock should be unlinked on exit");
+    }
+
+    #[test]
+    fn subscriber_registry_tracks_max_fps_and_encoded_tick_frames() {
+        use klang_protocol::{MeterRecord, decode_telemetry_frame};
+
+        let registry = Arc::new(SubscriberRegistry::new());
+        let mut max_fps_rx = registry.max_fps_rx();
+        let first = registry.register(30);
+        assert_eq!(*max_fps_rx.borrow_and_update(), 30);
+        let second = registry.register(60);
+        assert_eq!(*max_fps_rx.borrow_and_update(), 60);
+        drop(second);
+        assert_eq!(*max_fps_rx.borrow_and_update(), 30);
+        drop(first);
+        assert_eq!(*max_fps_rx.borrow_and_update(), 0);
+
+        let sample = TelemetrySample {
+            meters: vec![MeterRecord {
+                node_id: NodeId(3),
+                peak_l_db: -1.0,
+                peak_r_db: -2.0,
+                rms_l_db: -10.0,
+                rms_r_db: -11.0,
+                gr_db: 0.0,
+            }],
+            fft: BTreeMap::from([(NodeId(3), vec![-20.0, -40.0])]),
+        };
+        let tick = encode_sampled_tick(&sample, 9);
+        let with_fft = tick.frame_for(Some(NodeId(3))).unwrap();
+        let decoded = decode_telemetry_frame(with_fft).unwrap();
+        assert_eq!(decoded.seq, 9);
+        assert_eq!(decoded.meters, sample.meters);
+        assert_eq!(decoded.fft_bins, vec![-20.0, -40.0]);
+
+        // Unknown FFT targets fall back to the meters-only frame.
+        let fallback = tick.frame_for(Some(NodeId(99))).unwrap();
+        let decoded_fallback = decode_telemetry_frame(fallback).unwrap();
+        assert_eq!(decoded_fallback.meters, sample.meters);
+        assert_eq!(decoded_fallback.fft_bins.len(), 0);
     }
 
     fn pump_sine_blocks(engine: &mut KlangEngine, node_id: NodeId, freq_hz: f32, blocks: usize) {

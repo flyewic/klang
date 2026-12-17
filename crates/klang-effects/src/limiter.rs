@@ -1,39 +1,17 @@
 //! Lookahead brickwall output limiter implementing [`AudioEffect`].
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    ParameterDescriptor, ParameterUnit, db_to_linear, exp_decay_coeff, linear_to_db,
-    sanitize_sample, sanitize_sample_rate,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, ParameterDescriptor,
+    db_to_linear, exp_decay_coeff, linear_to_db, sanitize_sample, sanitize_sample_rate,
 };
 
 const LOOKAHEAD_MS: f32 = 2.0;
 
-const PARAM_CEILING_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "ceiling_db",
-    name: "Ceiling",
-    min: -24.0,
-    max: 0.0,
-    default: -1.0,
-    unit: ParameterUnit::Decibels,
-};
-const PARAM_RELEASE_MS: ParameterDescriptor = ParameterDescriptor {
-    id: "release_ms",
-    name: "Release",
-    min: 1.0,
-    max: 500.0,
-    default: 50.0,
-    unit: ParameterUnit::Milliseconds,
-};
-
-const PARAMETERS: &[ParameterDescriptor] = &[PARAM_CEILING_DB, PARAM_RELEASE_MS];
+const PARAM_CEILING_DB: ParameterDescriptor = klang_dsp::builtin::LIMITER_CEILING_DB;
+const PARAM_RELEASE_MS: ParameterDescriptor = klang_dsp::builtin::LIMITER_RELEASE_MS;
 
 /// Static descriptor for [`LimiterEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "limiter",
-    name: "Limiter",
-    category: EffectCategory::Dynamics,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::LIMITER_DESCRIPTOR;
 
 /// Fixed-capacity O(1) amortized sliding-window maximum deque (zero RT allocations).
 #[derive(Debug, Clone, Default)]

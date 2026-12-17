@@ -66,6 +66,7 @@ pub(crate) struct UndoRecord {
     pub(crate) coalesce_key: Option<String>,
     pub(crate) committed_at: Instant,
     pub(crate) disk_op: Option<ProfileDiskOp>,
+    pub(crate) recorded_during_lease: bool,
 }
 
 /// Bounded undo/redo ring buffer shared across all connected clients.
@@ -89,6 +90,10 @@ impl HistoryStack {
         clippy::too_many_arguments,
         reason = "internal history record constructor capturing before/after state and optional disk op"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "history record carries the lease tag alongside before/after state"
+    )]
     pub(crate) fn record(
         &mut self,
         revision: Revision,
@@ -98,6 +103,7 @@ impl HistoryStack {
         after: EngineState,
         coalesce_key: Option<String>,
         disk_op: Option<ProfileDiskOp>,
+        recorded_during_lease: bool,
     ) -> HistoryEntry {
         let now = Instant::now();
         let entry = HistoryEntry {
@@ -115,6 +121,7 @@ impl HistoryStack {
             && last.disk_op.is_none()
             && last.entry.source == source
             && last.entry.revision.next() == revision
+            && last.recorded_during_lease == recorded_during_lease
             && last.coalesce_key.as_deref() == Some(key.as_str())
             && now.duration_since(last.committed_at) <= COALESCE_WINDOW
         {
@@ -142,6 +149,7 @@ impl HistoryStack {
             coalesce_key,
             committed_at: now,
             disk_op,
+            recorded_during_lease,
         });
         entry
     }
@@ -163,6 +171,25 @@ impl HistoryStack {
             self.undo.pop_front();
         }
         self.undo.push_back(record);
+    }
+
+    /// Updates the maximum history depth and trims existing undo/redo entries to fit.
+    pub(crate) fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+        while self.undo.len() > self.limit {
+            self.undo.pop_front();
+        }
+        if self.redo.len() > self.limit {
+            let excess = self.redo.len() - self.limit;
+            drop(self.redo.drain(..excess));
+        }
+    }
+
+    /// Drops undo/redo entries recorded while an external profile lease was active so undoing
+    /// after a lease release cannot restore the leased profile state without a lease.
+    pub(crate) fn prune_during_lease(&mut self) {
+        self.undo.retain(|record| !record.recorded_during_lease);
+        self.redo.retain(|record| !record.recorded_during_lease);
     }
 
     pub(crate) fn entries(&self) -> Vec<HistoryEntry> {

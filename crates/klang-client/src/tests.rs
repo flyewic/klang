@@ -204,6 +204,44 @@ async fn event_receivers_close_when_daemon_disconnects() {
 }
 
 #[tokio::test]
+async fn connect_rejects_incompatible_daemon_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("control.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let req: RpcRequest = decode_line(&line).unwrap();
+        let res = RpcResponse::ok(
+            req.id,
+            &HelloResult {
+                protocol: "2.0".to_owned(),
+                daemon_version: "0.1.0-test".to_owned(),
+                revision: Revision(1),
+                capabilities: Vec::new(),
+            },
+        )
+        .unwrap();
+        write_half
+            .write_all(encode_line(&res).unwrap().as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+    });
+
+    let config = ClientConfig::new("test-cli", ClientSource::Cli)
+        .with_socket_path(&sock)
+        .with_timeout(Duration::from_secs(2));
+    let err = KlangClient::connect(config).await.unwrap_err();
+    assert!(matches!(err, ClientError::Protocol(_)));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn telemetry_client_subscribes_and_streams_frames() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("telemetry.sock");

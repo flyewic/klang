@@ -1,5 +1,6 @@
 //! PipeWire graph domain model (nodes, ports, links, virtual node specs, snapshots).
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::error::{PwError, Result};
@@ -269,7 +270,156 @@ pub struct GraphSnapshot {
     pub devices: Vec<PwDevice>,
 }
 
+/// Precomputed lookup maps over a [`GraphSnapshot`] for repeated reconciliation queries.
+///
+/// Building this index once per snapshot replaces nested linear scans (by node ID, node name,
+/// port ID, and node-to-node link pair) while the snapshot is read.
+#[derive(Debug, Clone)]
+pub struct GraphIndex<'a> {
+    nodes: &'a [PwNode],
+    nodes_by_id: HashMap<NodeId, &'a PwNode>,
+    nodes_by_name: HashMap<&'a str, &'a PwNode>,
+    ports_by_id: HashMap<PortId, &'a PwPort>,
+    ports_by_node: HashMap<NodeId, NodePorts<'a>>,
+    links_by_nodes: HashMap<(NodeId, NodeId), Vec<&'a PwLink>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct NodePorts<'a> {
+    inputs: Vec<&'a PwPort>,
+    outputs: Vec<&'a PwPort>,
+}
+
+impl<'a> GraphIndex<'a> {
+    /// Returns all nodes in snapshot order.
+    pub fn nodes(&self) -> &'a [PwNode] {
+        self.nodes
+    }
+
+    /// Looks up a node by its [`NodeId`].
+    pub fn node(&self, id: NodeId) -> Option<&'a PwNode> {
+        self.nodes_by_id.get(&id).copied()
+    }
+
+    /// Looks up a node by its stable `node.name` (first matching node in snapshot order).
+    pub fn node_by_name(&self, name: &str) -> Option<&'a PwNode> {
+        self.nodes_by_name.get(name).copied()
+    }
+
+    /// Looks up a port by its [`PortId`].
+    pub fn port(&self, id: PortId) -> Option<&'a PwPort> {
+        self.ports_by_id.get(&id).copied()
+    }
+
+    /// Returns all ports of `node_id` with the given direction, in snapshot order.
+    pub fn ports(&self, node_id: NodeId, direction: PortDirection) -> &[&'a PwPort] {
+        self.ports_by_node
+            .get(&node_id)
+            .map_or(&[], |ports| match direction {
+                PortDirection::Input => ports.inputs.as_slice(),
+                PortDirection::Output => ports.outputs.as_slice(),
+            })
+    }
+
+    /// Returns all links between `output_node` and `input_node`, in snapshot order.
+    pub fn links_between(&self, output_node: NodeId, input_node: NodeId) -> &[&'a PwLink] {
+        self.links_by_nodes
+            .get(&(output_node, input_node))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns whether an exact port-to-port link exists between the two nodes.
+    pub fn has_link(
+        &self,
+        output_node: NodeId,
+        output_port: PortId,
+        input_node: NodeId,
+        input_port: PortId,
+    ) -> bool {
+        self.links_between(output_node, input_node)
+            .iter()
+            .any(|link| link.output_port == output_port && link.input_port == input_port)
+    }
+
+    /// Computes channel-matched `(output_port, input_port)` pairs between two nodes using the
+    /// precomputed port lookup, with mono-to-stereo fan-out when the source has 1 output port.
+    pub fn match_port_pairs(
+        &self,
+        output_node: NodeId,
+        input_node: NodeId,
+    ) -> Vec<(PortId, PortId)> {
+        let outs = self.ports(output_node, PortDirection::Output);
+        let ins = self.ports(input_node, PortDirection::Input);
+
+        if outs.is_empty() || ins.is_empty() {
+            return Vec::new();
+        }
+
+        if let [only_out] = outs
+            && ins.len() == 2
+        {
+            return ins.iter().map(|i| (only_out.id, i.id)).collect();
+        }
+
+        let mut pairs = Vec::new();
+        for out_port in outs {
+            if let Some(ch) = &out_port.channel
+                && let Some(in_port) = ins
+                    .iter()
+                    .find(|i| i.channel.as_deref() == Some(ch.as_str()))
+            {
+                pairs.push((out_port.id, in_port.id));
+            }
+        }
+        let matched_outs: Vec<PortId> = pairs.iter().map(|(out, _)| *out).collect();
+        let matched_ins: Vec<PortId> = pairs.iter().map(|(_, input)| *input).collect();
+        let unmatched_outs = outs.iter().filter(|out| !matched_outs.contains(&out.id));
+        let unmatched_ins = ins.iter().filter(|input| !matched_ins.contains(&input.id));
+        pairs.extend(
+            unmatched_outs
+                .zip(unmatched_ins)
+                .map(|(out, input)| (out.id, input.id)),
+        );
+        pairs
+    }
+}
+
 impl GraphSnapshot {
+    /// Builds a [`GraphIndex`] for repeated lookups against this snapshot.
+    pub fn index(&self) -> GraphIndex<'_> {
+        let mut nodes_by_id = HashMap::with_capacity(self.nodes.len());
+        let mut nodes_by_name = HashMap::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            nodes_by_id.insert(node.id, node);
+            nodes_by_name.entry(node.name.as_str()).or_insert(node);
+        }
+        let mut ports_by_id = HashMap::with_capacity(self.ports.len());
+        let mut ports_by_node: HashMap<NodeId, NodePorts<'_>> = HashMap::new();
+        for port in &self.ports {
+            ports_by_id.insert(port.id, port);
+            let entry = ports_by_node.entry(port.node_id).or_default();
+            match port.direction {
+                PortDirection::Input => entry.inputs.push(port),
+                PortDirection::Output => entry.outputs.push(port),
+            }
+        }
+        let mut links_by_nodes: HashMap<(NodeId, NodeId), Vec<&PwLink>> = HashMap::new();
+        for link in &self.links {
+            links_by_nodes
+                .entry((link.output_node, link.input_node))
+                .or_default()
+                .push(link);
+        }
+        GraphIndex {
+            nodes: self.nodes.as_slice(),
+            nodes_by_id,
+            nodes_by_name,
+            ports_by_id,
+            ports_by_node,
+            links_by_nodes,
+        }
+    }
+
     /// Returns the estimated buffer latency in milliseconds (`quantum / sample_rate * 1000`).
     pub fn latency_ms(&self) -> f32 {
         if self.sample_rate == 0 {
@@ -493,5 +643,9 @@ mod tests {
             pairs,
             vec![(PortId(10), PortId(20)), (PortId(11), PortId(21))]
         );
+        let index = snap.index();
+        assert_eq!(index.match_port_pairs(out_node, in_node), pairs);
+        assert!(index.port(PortId(10)).is_some());
+        assert_eq!(index.ports(out_node, PortDirection::Output).len(), 2);
     }
 }

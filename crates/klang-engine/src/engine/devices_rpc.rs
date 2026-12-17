@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use klang_config::{DeviceBindingConfig, VirtualNodeKindConfig, validate_slug};
 use klang_protocol::{
-    ClientSource, DeviceBindingInfo, DspSlot, EventNotification, EventTopic, NodeId,
-    RemoveDeviceBindingParams, RpcError, RpcErrorCode, SetDeviceBindingParams, VirtualNodeKind,
-    methods::method,
+    ClientSource, Decibels, DeviceBindingInfo, DspEffectParams, DspSlot, EventNotification,
+    EventTopic, NodeId, RemoveDeviceBindingParams, RpcError, RpcErrorCode, SetDeviceBindingParams,
+    VirtualNodeKind, methods::method,
 };
 use klang_pw::{GraphSnapshot, MediaClass, NodeId as PwNodeId, PwNode, glob_matches_ignore_case};
 use serde_json::Value;
@@ -124,9 +124,7 @@ impl KlangEngine {
                 let mut converted = Vec::with_capacity(slots.len());
                 for slot in &slots {
                     validate_dsp_effect(&slot.effect)?;
-                    if let klang_protocol::DspEffectParams::ParametricEq { preamp_db, .. } =
-                        &slot.effect
-                    {
+                    if let DspEffectParams::ParametricEq { preamp_db, .. } = &slot.effect {
                         self.check_gain_ceiling(*preamp_db)?;
                     }
                     converted.push(dsp_slot_to_config(slot)?);
@@ -339,6 +337,17 @@ impl KlangEngine {
             }
         }
         effective.retain(|_, chain| !chain.is_empty());
+        let ceiling = self.gain_ceiling();
+        let ceiling_db = Decibels::new(ceiling).unwrap_or(Decibels::ZERO);
+        for chain in effective.values_mut() {
+            for slot in chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                }
+            }
+        }
         effective
     }
 
@@ -347,31 +356,63 @@ impl KlangEngine {
     ///
     /// Unity (`0.0 dB`) sends link directly (`src -> dest`); non-unity sends insert a lightweight
     /// hidden trim node (`klang.send.<src>.<dest>`) applying smoothed RT `gain_db` in-place.
+    pub(super) fn sync_virtual_sends(&mut self) {
+        if !self.sync_virtual_sends_needed() {
+            return;
+        }
+        let Ok(snap) = self.backend.snapshot() else {
+            return;
+        };
+        self.sync_virtual_sends_with_snapshot(&snap);
+    }
+
+    fn sync_virtual_sends_needed(&self) -> bool {
+        self.state.virtual_nodes.iter().any(|v| !v.sends.is_empty())
+            || !self.managed_send_links.is_empty()
+            || !self.managed_send_trims.is_empty()
+            || !self.failed_send_trims.is_empty()
+    }
+
+    /// Snapshot-backed send reconciliation used by shared reconcile/DSP passes.
     #[expect(
         clippy::too_many_lines,
         reason = "reconciles direct links and hidden trim nodes for all virtual sends"
     )]
-    pub(super) fn sync_virtual_sends(&mut self) {
-        let Ok(snap) = self.backend.snapshot() else {
+    pub(super) fn sync_virtual_sends_with_snapshot(&mut self, snap: &GraphSnapshot) {
+        if !self.sync_virtual_sends_needed() {
             return;
-        };
+        }
+        self.refresh_dsp_frame_config_from(snap);
+        let index = snap.index();
 
         let mut desired: BTreeMap<(String, String), (PwNodeId, PwNodeId, f32, u16)> =
             BTreeMap::new();
+        let gain_ceiling = self.gain_ceiling();
+        let virtual_ids = self.patchbay_virtual_id_map();
         for v in &self.state.virtual_nodes {
             let Some(src_id) = v.node_id else {
                 continue;
             };
             let src_pw_id = PwNodeId(src_id.0);
             for (dest, gain) in &v.sends {
-                if let Some((pw_name, _)) = self.resolve_target_pw_info_opt(dest, &snap)
-                    && let Some(dest_node) = snap.node_by_name(&pw_name)
+                if let Some((pw_name, _)) = self.resolve_target_pw_info_opt(dest, snap)
+                    && let Some(dest_node) = index.node_by_name(&pw_name)
                     && dest_node.id != src_pw_id
-                    && !self.is_node_pair_blocked_by_patchbay(&snap, src_pw_id, dest_node.id)
+                    && !self.is_node_pair_blocked_by_patchbay_indexed(
+                        &index,
+                        &virtual_ids,
+                        src_pw_id,
+                        dest_node.id,
+                    )
                 {
                     desired.insert(
                         (v.id.clone(), dest.clone()),
-                        (src_pw_id, dest_node.id, gain.get(), v.channels),
+                        (
+                            src_pw_id,
+                            dest_node.id,
+                            gain.get().min(gain_ceiling),
+                            v.channels,
+                        ),
                     );
                 }
             }
@@ -528,10 +569,7 @@ impl KlangEngine {
                 continue;
             }
 
-            let already_linked = snap
-                .links
-                .iter()
-                .any(|l| l.output_node == src_id && l.input_node == dest_id);
+            let already_linked = !index.links_between(src_id, dest_id).is_empty();
             if already_linked {
                 self.managed_send_links.insert(key, (src_id, dest_id));
                 continue;

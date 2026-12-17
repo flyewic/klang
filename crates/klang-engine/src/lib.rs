@@ -11,7 +11,7 @@ pub use engine::{
     DispatchOutcome, KlangEngine, inspect_external_dsp_plugin_params, list_external_dsp_plugins,
 };
 pub use state::{EngineState, StreamTargetRecord};
-pub use telemetry::TelemetryHub;
+pub use telemetry::{TelemetryHub, TelemetrySample};
 
 /// Summary of the core subsystem identifiers wired into `klang-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

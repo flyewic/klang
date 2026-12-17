@@ -206,10 +206,11 @@ pub(crate) enum Command {
         /// Optional optimistic concurrency revision guard.
         #[arg(long)]
         expected_revision: Option<u64>,
-        /// Read JSON operations array from a file instead of positional arg or stdin.
-        #[arg(long, conflicts_with = "operations")]
+        /// Read JSON operations array from a file instead of positional arg or stdin (`-` reads stdin).
+        #[arg(long, conflicts_with = "operations", allow_hyphen_values = true)]
         file: Option<PathBuf>,
-        /// Inline JSON array of `{"method": "...", "params": {...}}` operations (reads stdin if omitted).
+        /// Inline JSON array of `{"method": "...", "params": {...}}` operations, or `-` to read stdin.
+        #[arg(allow_hyphen_values = true)]
         operations: Option<String>,
     },
 
@@ -329,8 +330,12 @@ pub(crate) enum RouteCommand {
         #[arg(long)]
         remember: bool,
     },
-    /// List persistent auto-routing rules.
-    Rules,
+    /// List persistent auto-routing rules, or run an `add`/`remove` rule subcommand.
+    Rules {
+        /// Optional rule action; omit to list persistent rules.
+        #[command(subcommand)]
+        action: Option<RulesCommand>,
+    },
     /// Add a persistent auto-routing rule.
     AddRule {
         /// Metadata field to match (`binary`, `app-name`, or `media-role`).
@@ -697,6 +702,10 @@ mod tests {
         ));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single CLI parse regression covering the documented command surface"
+    )]
     #[test]
     fn parses_skill_source_link_unlink_default_rules_and_batch() {
         let skill = Cli::try_parse_from(["klang", "--skill"]).unwrap();
@@ -748,6 +757,66 @@ mod tests {
             Some(Command::Rules {
                 action: RulesCommand::Add { .. }
             })
+        ));
+
+        let route_rules = Cli::try_parse_from(["klang", "route", "rules"]).unwrap();
+        assert!(matches!(
+            route_rules.command,
+            Some(Command::Route {
+                action: RouteCommand::Rules { action: None }
+            })
+        ));
+        let route_rules_list = Cli::try_parse_from(["klang", "route", "rules", "list"]).unwrap();
+        assert!(matches!(
+            route_rules_list.command,
+            Some(Command::Route {
+                action: RouteCommand::Rules {
+                    action: Some(RulesCommand::List)
+                }
+            })
+        ));
+        let route_rules_add = Cli::try_parse_from([
+            "klang", "route", "rules", "add", "binary", "discord*", "comms",
+        ])
+        .unwrap();
+        assert!(matches!(
+            route_rules_add.command,
+            Some(Command::Route {
+                action: RouteCommand::Rules {
+                    action: Some(RulesCommand::Add { .. })
+                }
+            })
+        ));
+        let route_add_rule =
+            Cli::try_parse_from(["klang", "route", "add-rule", "binary", "discord*", "comms"])
+                .unwrap();
+        assert!(matches!(
+            route_add_rule.command,
+            Some(Command::Route {
+                action: RouteCommand::AddRule { .. }
+            })
+        ));
+
+        let batch_stdin_file =
+            Cli::try_parse_from(["klang", "batch", "--label", "Duck music", "--file", "-"])
+                .unwrap();
+        assert!(matches!(
+            batch_stdin_file.command,
+            Some(Command::Batch {
+                file: Some(path),
+                operations: None,
+                ..
+            }) if path == std::path::Path::new("-")
+        ));
+        let batch_stdin_positional =
+            Cli::try_parse_from(["klang", "batch", "--label", "Duck music", "-"]).unwrap();
+        assert!(matches!(
+            batch_stdin_positional.command,
+            Some(Command::Batch {
+                file: None,
+                operations: Some(ops),
+                ..
+            }) if ops == "-"
         ));
 
         let batch = Cli::try_parse_from([

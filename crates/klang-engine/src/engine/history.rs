@@ -41,16 +41,24 @@ impl KlangEngine {
             }
         };
         self.prune_device_chains();
-        let mut after = self.state.clone();
+        let mut after = self.capture_post_mutation_state();
         before.stream_targets = mem::take(&mut self.tx_log.before_streams);
         before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
         after.stream_targets = mem::take(&mut self.tx_log.after_streams);
         after.hardware_volumes = mem::take(&mut self.tx_log.after_hw);
 
         let rev = self.bump_revision();
-        let entry = self
-            .history
-            .record(rev, source, label, before, after, coalesce_key, None);
+        let recorded_during_lease = self.lease_base_state.is_some();
+        let entry = self.history.record(
+            rev,
+            source,
+            label,
+            before,
+            after,
+            coalesce_key,
+            None,
+            recorded_during_lease,
+        );
         self.mark_profile_dirty();
         let events = vec![
             make_event(rev, topic, source, value.clone()),
@@ -61,6 +69,32 @@ impl KlangEngine {
                 serde_json::to_value(&entry).unwrap_or(Value::Null),
             ),
         ];
+        Ok((value, events))
+    }
+
+    /// Applies an automatic state transition (e.g. a profile lease apply/restore) without
+    /// recording it in user undo/redo history.
+    pub(super) fn mutate_automatic<F>(
+        &mut self,
+        source: ClientSource,
+        topic: EventTopic,
+        op: F,
+    ) -> Result<(Value, Vec<EventNotification>), RpcError>
+    where
+        F: FnOnce(&mut Self) -> Result<Value, RpcError>,
+    {
+        self.tx_log.clear();
+        let before = self.snapshot_engine_state();
+        let value = match op(self) {
+            Ok(v) => v,
+            Err(err) => {
+                self.reconcile_rollback(&before);
+                return Err(err);
+            }
+        };
+        self.prune_device_chains();
+        let rev = self.bump_revision();
+        let events = vec![make_event(rev, topic, source, value.clone())];
         Ok((value, events))
     }
 
@@ -91,7 +125,7 @@ impl KlangEngine {
         }
 
         self.prune_device_chains();
-        let mut after = self.state.clone();
+        let mut after = self.capture_post_mutation_state();
         before.stream_targets = mem::take(&mut self.tx_log.before_streams);
         before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
         after.stream_targets = mem::take(&mut self.tx_log.after_streams);
@@ -99,9 +133,17 @@ impl KlangEngine {
 
         let affected_topics = diff_state_topics(&before, &after);
         let rev = self.bump_revision();
-        let entry = self
-            .history
-            .record(rev, source, batch.label, before, after, None, None);
+        let recorded_during_lease = self.lease_base_state.is_some();
+        let entry = self.history.record(
+            rev,
+            source,
+            batch.label,
+            before,
+            after,
+            None,
+            None,
+            recorded_during_lease,
+        );
         self.mark_profile_dirty();
         let val = to_json_value(&entry)?;
         let mut events: Vec<EventNotification> = affected_topics

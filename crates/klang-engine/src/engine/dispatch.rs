@@ -65,7 +65,8 @@ impl KlangEngine {
     ) -> RpcResult {
         match method_name {
             method::SYSTEM_HELLO => {
-                let _hello: HelloParams = parse_params(params)?;
+                let hello: HelloParams = parse_params(params)?;
+                check_protocol_compatible(&hello.protocol)?;
                 let mut caps = vec!["history.undo".to_owned(), "telemetry.v1".to_owned()];
                 if self.backend.is_live() {
                     caps.push("pipewire.live".to_owned());
@@ -119,10 +120,13 @@ impl KlangEngine {
         self.backend
             .set_clock(p.sample_rate, p.quantum)
             .map_err(map_pw_err)?;
-        let mut events = self.sync_virtual_dsp_nodes();
-        self.sync_device_dsp();
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        self.refresh_dsp_frame_config_from(&snap);
+        let mut events =
+            self.sync_virtual_dsp_nodes_at_snapshot(std::time::Instant::now(), Some(&snap));
+        self.sync_device_dsp_with_snapshot(&snap);
         let rev = self.bump_revision();
-        let status = self.build_status()?;
+        let status = self.build_status_from_snap(&snap);
         let evt = make_event(
             rev,
             EventTopic::Status,
@@ -317,11 +321,12 @@ impl KlangEngine {
             );
             None
         };
-        let mut after = self.state.clone();
+        let mut after = self.capture_post_mutation_state();
         before.hardware_volumes = std::mem::take(&mut self.tx_log.before_hw);
         after.hardware_volumes = std::mem::take(&mut self.tx_log.after_hw);
 
         let rev = self.bump_revision();
+        let recorded_during_lease = self.lease_base_state.is_some();
         let entry = self.history.record(
             rev,
             source,
@@ -330,7 +335,9 @@ impl KlangEngine {
             after,
             Some(format!("graph.volume:{}", p.node_id.0)),
             None,
+            recorded_during_lease,
         );
+        self.mark_profile_dirty();
         let mut events = vec![make_event(
             rev,
             EventTopic::Graph,
@@ -706,6 +713,7 @@ impl KlangEngine {
             method::DSP_PRESETS_SAVE => {
                 let p: SavePresetParams = parse_params(params)?;
                 validate_dsp_effect(&p.params)?;
+                self.check_dsp_effect_gain_ceiling(&p.params)?;
                 let (kind, table) = dsp_effect_to_table(&p.params)?;
                 if kind != p.effect {
                     return Err(RpcError::new(
@@ -828,6 +836,9 @@ impl KlangEngine {
                 format!("no A/B snapshot stored for target {target:?}"),
             ));
         };
+        for slot in &stored {
+            self.check_dsp_effect_gain_ceiling(&slot.effect)?;
+        }
         let active_chain = self.dsp_chain_mut(target)?;
         let previous = std::mem::replace(active_chain, stored);
         self.state.ab_chains.insert(target.to_string(), previous);
@@ -930,9 +941,11 @@ impl KlangEngine {
                 self.handle_profile_lease_release(source, &p)
             }
             method::PROFILE_LEASES_LIST => {
-                drop(self.reconcile_profile_leases(ClientSource::Internal));
+                let events = self
+                    .reconcile_profile_leases(ClientSource::Internal)
+                    .unwrap_or_default();
                 let list = self.list_profile_lease_infos();
-                to_ok(&list, Vec::new())
+                to_ok(&list, events)
             }
             method::PROFILE_DELETE => {
                 let p: ProfileNameParams = parse_params(params)?;
@@ -943,13 +956,14 @@ impl KlangEngine {
                     self.state.active_profile = None;
                 }
                 self.profile_leases.retain(|l| l.profile != p.name);
-                if let Some(ref mut base) = self.lease_base_state
+                if let Some(base) = &mut self.lease_base_state
                     && base.active_profile.as_deref() == Some(p.name.as_str())
                 {
                     base.active_profile = None;
                 }
-                let after = self.state.clone();
+                let after = self.capture_post_mutation_state();
                 let rev = self.bump_revision();
+                let recorded_during_lease = self.lease_base_state.is_some();
                 let entry = self.history.record(
                     rev,
                     source,
@@ -961,6 +975,7 @@ impl KlangEngine {
                         name: p.name.clone(),
                         config: Box::new(deleted_config),
                     }),
+                    recorded_during_lease,
                 );
                 Ok((
                     Value::Null,
@@ -1067,28 +1082,15 @@ impl KlangEngine {
                 .store
                 .load_profile(&target_profile)
                 .map_err(map_cfg_err)?;
-            let (_val, mut events) = self.mutate(
-                source,
-                format!("Apply leased profile {target_profile:?}"),
-                None,
-                EventTopic::Profile,
-                |engine| {
-                    engine.apply_profile_config(
-                        Some(target_profile.clone()),
-                        &cfg,
-                        GainCeilingPolicy::Reject,
-                    )?;
-                    Ok(serde_json::json!({ "leased_profile": target_profile }))
-                },
-            )?;
+            let (_val, events) = self.mutate_automatic(source, EventTopic::Profile, |engine| {
+                engine.apply_profile_config(
+                    Some(target_profile.clone()),
+                    &cfg,
+                    GainCeilingPolicy::Reject,
+                )?;
+                Ok(serde_json::json!({ "leased_profile": target_profile }))
+            })?;
             self.dirty_profile = false;
-            let rev = self.revision();
-            events.push(make_event(
-                rev,
-                EventTopic::Profile,
-                source,
-                serde_json::json!({ "leased_profile": target_profile }),
-            ));
             return Ok(events);
         }
 
@@ -1096,34 +1098,22 @@ impl KlangEngine {
         // edits and whether or not a named profile was active).
         if let Some(base_state) = self.lease_base_state.clone() {
             let restored_profile = base_state.active_profile.clone();
-            let (_val, mut events) = self.mutate(
-                source,
-                "Restore pre-lease state".to_owned(),
-                None,
-                EventTopic::Profile,
-                |engine| {
-                    let current = engine.state.clone();
-                    engine.reconcile_transition(
-                        &current,
-                        &base_state,
-                        super::ReconcileErrorMode::BestEffort,
-                    )?;
-                    engine
-                        .state
-                        .active_profile
-                        .clone_from(&base_state.active_profile);
-                    Ok(serde_json::json!({ "leased_profile": restored_profile }))
-                },
-            )?;
+            let (_val, events) = self.mutate_automatic(source, EventTopic::Profile, |engine| {
+                let current = engine.state.clone();
+                engine.reconcile_transition(
+                    &current,
+                    &base_state,
+                    super::ReconcileErrorMode::BestEffort,
+                )?;
+                engine
+                    .state
+                    .active_profile
+                    .clone_from(&base_state.active_profile);
+                Ok(serde_json::json!({ "leased_profile": restored_profile }))
+            })?;
             self.dirty_profile = false;
             self.lease_base_state = None;
-            let rev = self.revision();
-            events.push(make_event(
-                rev,
-                EventTopic::Profile,
-                source,
-                serde_json::json!({ "leased_profile": restored_profile }),
-            ));
+            self.history.prune_during_lease();
             return Ok(events);
         }
 
@@ -1148,7 +1138,7 @@ impl KlangEngine {
         let had_leases = !self.profile_leases.is_empty();
         let prev_base_state = self.lease_base_state.clone();
         if !had_leases {
-            self.lease_base_state = Some(self.snapshot_engine_state());
+            self.lease_base_state = Some(self.snapshot_live_state());
         }
         let seq = self.next_lease_seq;
         self.next_lease_seq += 1;
@@ -1338,6 +1328,36 @@ impl KlangEngine {
             _ => unknown_method(method_name),
         }
     }
+}
+
+fn check_protocol_compatible(version: &str) -> Result<(), RpcError> {
+    fn major(value: &str) -> Option<&str> {
+        let first = value.split('.').next()?;
+        (!first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit())).then_some(first)
+    }
+    let Some(client_major) = major(version) else {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!(
+                "invalid protocol version {version:?}; expected semantic version like {PROTOCOL_VERSION}"
+            ),
+        ));
+    };
+    let Some(daemon_major) = major(PROTOCOL_VERSION) else {
+        return Err(RpcError::new(
+            RpcErrorCode::INTERNAL_ERROR,
+            "daemon protocol version is malformed",
+        ));
+    };
+    if client_major != daemon_major {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!(
+                "incompatible protocol version {version:?}; daemon supports {PROTOCOL_VERSION} (major {daemon_major})"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Lists all external CLAP/LV2 plugins discovered by `plugin_host`, mapped to wire protocol types.

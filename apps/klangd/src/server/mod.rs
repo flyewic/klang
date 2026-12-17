@@ -6,24 +6,27 @@ mod tests;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use klang_dsp::ExternalPluginHost;
 use klang_protocol::{
     AudioStatus, ClientSource, EventNotification, EventTopic, HelloParams, HelloResult,
     MAX_LINE_BYTES, RestartMode, RestartResult, Revision, RpcError, RpcErrorCode, RpcNotification,
-    RpcOutcome, RpcRequest, RpcResponse, SubscribeParams, WireMessage, default_runtime_dir,
-    encode_line, methods::method,
+    RpcOutcome, RpcRequest, RpcResponse, SubscribeParams, WireMessage, encode_line,
+    methods::method,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
@@ -35,7 +38,15 @@ use crate::scripts::ScriptHost;
 
 pub(crate) const EVENT_BROADCAST_CAPACITY: usize = 256;
 const CONNECTION_WRITER_CAPACITY: usize = 64;
+const MAX_CONTROL_CONNECTIONS: usize = 128;
+const MAX_CONCURRENT_BLOCKING_RPCS: usize = 32;
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_HELLO_CLIENT_NAME_BYTES: usize = 128;
+const MAX_HELLO_PROTOCOL_BYTES: usize = 64;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static BLOCKING_RPC_LIMIT: Semaphore = Semaphore::const_new(MAX_CONCURRENT_BLOCKING_RPCS);
 
 #[derive(Clone)]
 pub(crate) struct ConnectionCtx {
@@ -50,10 +61,10 @@ pub(crate) struct ConnectionCtx {
 
 /// Binds `control.sock` and serves clients until `shutdown_rx` resolves.
 ///
-/// Ensures the parent directory exists (applying `0700` only to newly created directories or the
-/// dedicated Klang runtime directory), refuses startup if another `klangd` is already listening,
-/// removes stale socket files before binding, calls [`KlangEngine::shutdown`] on exit, and unlinks
-/// the socket.
+/// Ensures the parent directory exists as a private `0700` directory owned by the current user
+/// (creating missing components with `0700`, refusing non-private existing parents), refuses
+/// startup if another `klangd` is already listening, removes stale socket files before binding,
+/// calls [`KlangEngine::shutdown`] on exit, and unlinks the socket.
 pub(crate) async fn serve_control_socket(
     socket_path: &Path,
     ctx: ConnectionCtx,
@@ -61,8 +72,10 @@ pub(crate) async fn serve_control_socket(
 ) -> Result<()> {
     prepare_socket_dir(socket_path)?;
     ensure_socket_path_available(socket_path).await?;
+    let daemon_uid = current_uid()?;
     ctx.lifecycle.set_resume_path(resume_path_for(socket_path));
 
+    let connection_permits = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding control socket at {}", socket_path.display()))?;
     fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
@@ -110,9 +123,18 @@ pub(crate) async fn serve_control_socket(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        let Ok(permit) = Arc::clone(&connection_permits).try_acquire_owned() else {
+                            warn!(
+                                max = MAX_CONTROL_CONNECTIONS,
+                                "rejecting control client: connection cap reached"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let conn_ctx = ctx.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, conn_ctx).await;
+                            let _permit = permit;
+                            handle_connection(stream, conn_ctx, daemon_uid).await;
                         });
                     }
                     Err(err) => {
@@ -146,22 +168,74 @@ pub(crate) fn prepare_socket_dir(socket_path: &Path) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
 
-    let created = !parent.exists();
-    if created {
-        fs::create_dir_all(&parent)
-            .with_context(|| format!("creating runtime dir {}", parent.display()))?;
+    validate_xdg_runtime_dir_if_used(&parent)?;
+    let exists = match fs::symlink_metadata(&parent) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting runtime dir {}", parent.display()));
+        }
+    };
+    if !exists {
+        create_private_dir_all(&parent)?;
     }
+    verify_owned_directory(&parent)
+}
 
-    if created || parent == default_runtime_dir() {
-        verify_owned_directory(&parent)?;
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting 0700 permissions on {}", parent.display()))?;
+fn create_private_dir_all(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut current = dir;
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting runtime dir {}", current.display()));
+            }
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent == current || parent.as_os_str().is_empty() {
+            break;
+        }
+        current = parent;
+    }
+    for path in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("creating runtime dir {}", path.display()));
+            }
+        }
     }
     Ok(())
 }
 
+fn validate_xdg_runtime_dir_if_used(parent: &Path) -> Result<()> {
+    let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let xdg_dir = PathBuf::from(xdg);
+    if parent != xdg_dir.join("klang") {
+        return Ok(());
+    }
+    if !xdg_dir.is_absolute() {
+        bail!("refusing relative XDG_RUNTIME_DIR {}", xdg_dir.display());
+    }
+    verify_owned_directory(&xdg_dir)
+        .with_context(|| format!("refusing insecure XDG_RUNTIME_DIR {}", xdg_dir.display()))
+}
+
 /// Ensures the runtime directory is a real directory owned by the current user (not a symlink
-/// or another user's directory, preventing `/tmp/klang-$USER` pre-creation hijacking).
+/// or another user's directory, preventing `/tmp/klang-$USER-$UID` pre-creation hijacking) and
+/// that it is not accessible by group or other users.
 fn verify_owned_directory(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir)
         .with_context(|| format!("inspecting runtime dir {}", dir.display()))?;
@@ -171,20 +245,33 @@ fn verify_owned_directory(dir: &Path) -> Result<()> {
             dir.display()
         );
     }
-    let self_meta =
-        fs::metadata("/proc/self").context("reading /proc/self to verify runtime dir ownership")?;
-    if meta.uid() != self_meta.uid() {
+    let daemon_uid = current_uid()?;
+    if meta.uid() != daemon_uid {
         bail!(
             "runtime dir {} is owned by uid {}, expected uid {}",
             dir.display(),
             meta.uid(),
-            self_meta.uid()
+            daemon_uid
+        );
+    }
+    if meta.mode() & 0o077 != 0 {
+        bail!(
+            "runtime dir {} has group/other permissions (mode {:o}); expected 0700",
+            dir.display(),
+            meta.mode() & 0o777
         );
     }
     Ok(())
 }
 
+fn current_uid() -> Result<u32> {
+    Ok(fs::metadata("/proc/self")
+        .context("reading /proc/self to determine daemon UID")?
+        .uid())
+}
+
 pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<()> {
+    let daemon_uid = current_uid()?;
     let meta = match fs::symlink_metadata(socket_path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -200,9 +287,19 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
             socket_path.display()
         );
     }
+    if meta.uid() != daemon_uid {
+        bail!(
+            "refusing to touch socket at {} owned by uid {} (expected uid {})",
+            socket_path.display(),
+            meta.uid(),
+            daemon_uid
+        );
+    }
+    let expected_dev = meta.dev();
+    let expected_ino = meta.ino();
 
-    match UnixStream::connect(socket_path).await {
-        Ok(_) => {
+    match tokio::time::timeout(SOCKET_PROBE_TIMEOUT, UnixStream::connect(socket_path)).await {
+        Ok(Ok(_stream)) => {
             bail!(
                 "another klangd instance is already listening at {}",
                 socket_path.display()
@@ -210,7 +307,7 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
         }
         // A reset or abort means the listener went away while we connected (e.g. a copy of
         // its fd lingered in a forked child until `exec`): nobody is serving, so it is stale.
-        Err(err)
+        Ok(Err(err))
             if matches!(
                 err.kind(),
                 io::ErrorKind::ConnectionRefused
@@ -218,6 +315,7 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
                     | io::ErrorKind::ConnectionAborted
             ) =>
         {
+            recheck_removable_socket(socket_path, daemon_uid, expected_dev, expected_ino)?;
             match fs::remove_file(socket_path) {
                 Ok(()) => Ok(()),
                 Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -225,9 +323,40 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
                     .with_context(|| format!("removing stale socket at {}", socket_path.display())),
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err)
+        Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(Err(err)) => Err(err)
             .with_context(|| format!("probing existing socket at {}", socket_path.display())),
+        Err(_elapsed) => bail!(
+            "timed out probing existing socket at {}; refusing to remove it",
+            socket_path.display()
+        ),
+    }
+}
+
+fn recheck_removable_socket(
+    socket_path: &Path,
+    daemon_uid: u32,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<()> {
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket()
+                || meta.uid() != daemon_uid
+                || meta.dev() != expected_dev
+                || meta.ino() != expected_ino
+            {
+                bail!(
+                    "socket path {} changed while probing; refusing to remove it",
+                    socket_path.display()
+                );
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("re-inspecting socket at {}", socket_path.display()))
+        }
     }
 }
 
@@ -240,8 +369,19 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
         .filter(|&p| p > 0)
 }
 
-async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "connection loop multiplexes reads, writes, events, and restart hand-off"
+)]
+async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx, daemon_uid: u32) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    if !stream
+        .peer_cred()
+        .is_ok_and(|cred| cred.uid() == daemon_uid)
+    {
+        warn!(conn_id, "rejecting control client with mismatched peer UID");
+        return;
+    }
     ctx.broker.connect(conn_id, peer_pid(&stream));
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -268,14 +408,18 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
             u64::try_from(max_frame_bytes.saturating_sub(buf.len())).unwrap_or(u64::MAX);
         let mut bounded = (&mut reader).take(remaining);
         tokio::select! {
-            read_res = bounded.read_until(b'\n', &mut buf) => {
+            read_res = tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, bounded.read_until(b'\n', &mut buf)) => {
                 match read_res {
-                    Ok(0) => break,
-                    Err(err) => {
+                    Ok(Ok(0)) => break,
+                    Ok(Err(err)) => {
                         debug!(error = %err, "client socket read error");
                         break;
                     }
-                    Ok(_) => {
+                    Err(_elapsed) => {
+                        debug!(conn_id, "closing idle control client");
+                        break;
+                    }
+                    Ok(Ok(_)) => {
                         if buf.len() > MAX_LINE_BYTES {
                             let resp = RpcResponse::err(
                                 None,
@@ -322,7 +466,13 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx) {
             event_res = recv_subscribed_event(&mut events_rx), if events_rx.is_some() => {
                 match event_res {
                     Ok(event) if subscribed.contains(&event.topic) => {
-                        if let Ok(notif) = RpcNotification::new(method::EVENTS_NOTIFY, &event)
+                        if !event_fits_wire_limit(&event) {
+                            warn!(
+                                topic = ?event.topic,
+                                "dropping oversized event notification before write"
+                            );
+                        } else if let Ok(notif) =
+                            RpcNotification::new(method::EVENTS_NOTIFY, &event)
                             && writer_tx.send(WireMessage::Notification(notif)).await.is_err()
                         {
                             break;
@@ -351,6 +501,55 @@ fn reset_line_buf(buf: &mut Vec<u8>) {
     if buf.capacity() > 64 * 1024 {
         buf.shrink_to(8 * 1024);
     }
+}
+
+/// Returns `true` when an event notification fits in a single wire frame.
+pub(crate) fn event_fits_wire_limit(event: &EventNotification) -> bool {
+    RpcNotification::new(method::EVENTS_NOTIFY, event)
+        .ok()
+        .and_then(|notif| encode_line(&notif).ok())
+        .is_some()
+}
+
+/// Broadcasts an event only if it fits in a single wire frame, so an oversized event cannot
+/// terminate subscriber writers.
+pub(crate) fn send_event_bounded(
+    events_tx: &broadcast::Sender<EventNotification>,
+    event: EventNotification,
+) {
+    if !event_fits_wire_limit(&event) {
+        warn!(
+            topic = ?event.topic,
+            "dropping oversized event notification before broadcast"
+        );
+        return;
+    }
+    drop(events_tx.send(event));
+}
+
+async fn spawn_blocking_limited<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = BLOCKING_RPC_LIMIT
+        .acquire()
+        .await
+        .map_err(|_err| anyhow!("blocking RPC pool is closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| anyhow!("blocking RPC task failed: {err}"))
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let end = value.floor_char_boundary(max_bytes);
+    value.get(..end).unwrap_or("")
 }
 
 fn sync_event_subscription(
@@ -385,12 +584,18 @@ fn spawn_connection_writer(
     let (flushed_tx, flushed_rx) = watch::channel(0_u64);
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = writer_rx.recv().await {
-            let res = match &msg {
-                WireMessage::Response(resp) => write_response_line(&mut write_half, resp).await,
-                WireMessage::Request(req) => write_json_line(&mut write_half, req).await,
-                WireMessage::Notification(notif) => write_json_line(&mut write_half, notif).await,
-            };
-            if res.is_err() {
+            let write_res = tokio::time::timeout(CONNECTION_WRITE_TIMEOUT, async {
+                match &msg {
+                    WireMessage::Response(resp) => write_response_line(&mut write_half, resp).await,
+                    WireMessage::Request(req) => write_json_line(&mut write_half, req).await,
+                    WireMessage::Notification(notif) => {
+                        write_json_line(&mut write_half, notif).await
+                    }
+                }
+            })
+            .await;
+            if !matches!(write_res, Ok(Ok(()))) {
+                debug!("closing control client after write failure or timeout");
                 break;
             }
             flushed_tx.send_modify(|n| *n = n.saturating_add(1));
@@ -406,11 +611,8 @@ fn schedule_restart_after_flush(
 ) {
     tokio::spawn(async move {
         drop(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                flushed_rx.wait_for(|&n| n > before),
-            )
-            .await,
+            tokio::time::timeout(Duration::from_secs(1), flushed_rx.wait_for(|&n| n > before))
+                .await,
         );
         lifecycle.request_restart();
     });
@@ -452,11 +654,8 @@ async fn handle_incoming_line(
     // response immediately without blocking the reader loop.
     if raw_json.get("method").is_none()
         && (raw_json.get("result").is_some() || raw_json.get("error").is_some())
-        && let Ok(resp) = serde_json::from_value::<RpcResponse>(raw_json.clone())
-        && resp.validate().is_ok()
     {
-        ctx.broker.complete_response(conn_id, resp);
-        return LineAction::None;
+        return handle_service_response(raw_json, conn_id, &ctx.broker);
     }
 
     let req: RpcRequest = match serde_json::from_value(raw_json) {
@@ -489,10 +688,11 @@ async fn handle_incoming_line(
     if is_proxied_namespace(&req.method, &ctx.broker) {
         let broker = ctx.broker.clone();
         let reply_tx = writer_tx.clone();
+        let req_id = req.id.clone();
         tokio::spawn(async move {
-            let resp = broker.proxy_if_registered(&req).await.unwrap_or_else(|| {
+            let resp = broker.proxy_if_registered(req).await.unwrap_or_else(|| {
                 RpcResponse::err(
-                    Some(req.id),
+                    Some(req_id),
                     RpcError::new(
                         RpcErrorCode::SERVICE_UNAVAILABLE,
                         "registered service disconnected before dispatch",
@@ -511,6 +711,26 @@ async fn handle_incoming_line(
     LineAction::Respond(
         dispatch_builtin_request(req, conn_id, ctx, client_source, subscribed).await,
     )
+}
+
+fn handle_service_response(raw_json: Value, conn_id: u64, broker: &ServiceBroker) -> LineAction {
+    let resp: RpcResponse = match serde_json::from_value(raw_json) {
+        Ok(resp) => resp,
+        Err(err) => {
+            return LineAction::Respond(RpcResponse::err(
+                None,
+                RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+            ));
+        }
+    };
+    if let Err(err) = resp.validate() {
+        return LineAction::Respond(RpcResponse::err(
+            None,
+            RpcError::new(RpcErrorCode::INVALID_REQUEST, err.to_string()),
+        ));
+    }
+    broker.complete_response(conn_id, resp);
+    LineAction::None
 }
 
 fn is_proxied_namespace(method_name: &str, broker: &ServiceBroker) -> bool {
@@ -550,12 +770,31 @@ async fn dispatch_builtin_request(
             return handle_subscription(&req, subscribed, SubscriptionOp::Unsubscribe);
         }
         method::SYSTEM_HELLO => {
-            if let Some(params) = &req.params
-                && let Ok(hello) = serde_json::from_value::<HelloParams>(params.clone())
-            {
-                *client_source = hello.source;
-                ctx.broker.set_client_name(conn_id, &hello.client);
+            let hello: HelloParams = match req.parse_params() {
+                Ok(hello) => hello,
+                Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
+            };
+            if matches!(hello.source, ClientSource::Internal) {
+                return RpcResponse::err(
+                    Some(req.id.clone()),
+                    RpcError::new(
+                        RpcErrorCode::INVALID_PARAMS,
+                        "system.hello source \"internal\" is reserved for daemon-internal events",
+                    ),
+                );
             }
+            if hello.protocol.len() > MAX_HELLO_PROTOCOL_BYTES {
+                return RpcResponse::err(
+                    Some(req.id.clone()),
+                    RpcError::new(
+                        RpcErrorCode::INVALID_PARAMS,
+                        format!("system.hello protocol exceeds {MAX_HELLO_PROTOCOL_BYTES} bytes"),
+                    ),
+                );
+            }
+            let client_name = truncate_utf8_bytes(&hello.client, MAX_HELLO_CLIENT_NAME_BYTES);
+            *client_source = hello.source;
+            ctx.broker.set_client_name(conn_id, client_name);
             let mut outcome = ctx.engine.handle_request(*client_source, req).await;
             if let RpcOutcome::Result(ref mut val) = outcome.response.outcome
                 && let Ok(mut hello_res) = serde_json::from_value::<HelloResult>(val.clone())
@@ -596,7 +835,7 @@ async fn dispatch_builtin_request(
     let outcome = ctx.engine.handle_request(*client_source, req).await;
 
     for event in outcome.events {
-        drop(ctx.events_tx.send(event));
+        send_event_bounded(&ctx.events_tx, event);
     }
     outcome.response
 }
@@ -626,7 +865,7 @@ async fn handle_system_metrics(
 
     let peers = ctx.broker.snapshot_peers();
     let plugins = ctx.plugins.list();
-    match tokio::task::spawn_blocking(move || {
+    match spawn_blocking_limited(move || {
         crate::metrics::collect_system_metrics(audio, peers.services, &plugins, peers.clients)
     })
     .await
@@ -659,7 +898,7 @@ async fn write_resume_state(ctx: &ConnectionCtx) -> Result<(), RpcError> {
         ));
     };
     let state = ctx.engine.export_resume_state().await?;
-    tokio::task::spawn_blocking(move || klang_config::save_resume_state(&path, &state))
+    spawn_blocking_limited(move || klang_config::save_resume_state(&path, &state))
         .await
         .map_err(|err| {
             RpcError::new(
@@ -702,12 +941,15 @@ async fn handle_restart(
         return LineAction::Respond(RpcResponse::err(Some(id), err));
     }
     info!(?mode, ?source, "restart requested");
-    drop(ctx.events_tx.send(EventNotification {
-        revision: Revision(0),
-        topic: EventTopic::Status,
-        source,
-        payload: serde_json::json!({ "action": "restarting", "mode": mode }),
-    }));
+    send_event_bounded(
+        &ctx.events_tx,
+        EventNotification {
+            revision: Revision(0),
+            topic: EventTopic::Status,
+            source,
+            payload: serde_json::json!({ "action": "restarting", "mode": mode }),
+        },
+    );
     LineAction::RespondAndRestart(RpcResponse::from_serializable(id, &RestartResult { mode }))
 }
 
@@ -715,10 +957,8 @@ async fn handle_dsp_plugins_list(
     id: klang_protocol::RequestId,
     dsp_host: Arc<dyn ExternalPluginHost>,
 ) -> RpcResponse {
-    match tokio::task::spawn_blocking(move || {
-        klang_engine::list_external_dsp_plugins(dsp_host.as_ref())
-    })
-    .await
+    match spawn_blocking_limited(move || klang_engine::list_external_dsp_plugins(dsp_host.as_ref()))
+        .await
     {
         Ok(list) => RpcResponse::from_serializable(id, &list),
         Err(err) => RpcResponse::err(
@@ -740,7 +980,7 @@ async fn handle_dsp_plugins_params(
         Err(err) => return RpcResponse::err(Some(req.id.clone()), err),
     };
     let id = req.id.clone();
-    match tokio::task::spawn_blocking(move || {
+    match spawn_blocking_limited(move || {
         klang_engine::inspect_external_dsp_plugin_params(dsp_host.as_ref(), &parsed)
     })
     .await

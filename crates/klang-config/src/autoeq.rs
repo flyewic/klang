@@ -2,7 +2,8 @@
 //!
 //! Supports standard Parametric EQ lines (`Preamp:`, `Filter N: ON|OFF PK|LSC|HSC|LP|HP|BP|NO ...`),
 //! octave bandwidth (`BW Oct`) conversion to `Q`, and `GraphicEQ:` fixed-band lines (downsampled
-//! cleanly to [`MAX_AUTOEQ_BANDS`] when a file contains more than 32 graphic bands).
+//! cleanly to [`MAX_AUTOEQ_BANDS`] when a file contains more than 32 graphic bands). Files with
+//! more than [`MAX_AUTOEQ_BANDS`] explicit `Filter` lines are rejected.
 
 use std::fmt::Write as _;
 
@@ -109,8 +110,11 @@ impl AutoEqProfile {
 /// - `GraphicEQ: <f1> <g1>; <f2> <g2>; ...` (converted to peaking bands, downsampled to
 ///   [`MAX_AUTOEQ_BANDS`] if more than 32 points are present)
 ///
+/// More than [`MAX_AUTOEQ_BANDS`] `Filter` lines are rejected with the offending line number.
+///
 /// # Errors
-/// Returns [`ConfigError::Validation`] if any directive is malformed or no filter bands are found.
+/// Returns [`ConfigError::Validation`] if any directive is malformed, the filter-band limit is
+/// exceeded, or no filter bands are found.
 pub fn parse_autoeq(contents: &str) -> Result<AutoEqProfile> {
     let mut preamp_db = 0.0_f32;
     let mut bands = Vec::new();
@@ -145,6 +149,12 @@ pub fn parse_autoeq(contents: &str) -> Result<AutoEqProfile> {
             && let Some((_, after_colon)) = line.split_once(':')
             && let Some(band) = parse_filter_line(line_no, after_colon)?
         {
+            if bands.len() >= MAX_AUTOEQ_BANDS {
+                return Err(invalid_line(
+                    line_no,
+                    &format!("exceeds maximum of {MAX_AUTOEQ_BANDS} filter bands"),
+                ));
+            }
             bands.push(band);
         }
     }
@@ -576,6 +586,41 @@ Filter 4: OFF NONE
     }
 
     #[test]
+    fn autoeq_rejects_filter_bands_beyond_maximum() {
+        let mut at_limit = String::new();
+        for idx in 1..=MAX_AUTOEQ_BANDS {
+            writeln!(at_limit, "Filter {idx}: ON PK Fc 1000 Hz Gain 1.0 dB Q 1.0").unwrap();
+        }
+        let at_limit_parsed = parse_autoeq(&at_limit).unwrap();
+        assert_eq!(at_limit_parsed.bands.len(), MAX_AUTOEQ_BANDS);
+
+        let extra_line = MAX_AUTOEQ_BANDS + 1;
+        writeln!(
+            at_limit,
+            "Filter {extra_line}: ON PK Fc 1000 Hz Gain 1.0 dB Q 1.0"
+        )
+        .unwrap();
+        let overflow_err = parse_autoeq(&at_limit).unwrap_err();
+        assert!(
+            matches!(overflow_err, ConfigError::Validation(_)),
+            "{overflow_err}"
+        );
+        assert!(
+            overflow_err
+                .to_string()
+                .contains(&format!("line {extra_line}")),
+            "expected offending line number, got: {overflow_err}"
+        );
+
+        let mut graphic = String::from("GraphicEQ: ");
+        for i in 0..64_u32 {
+            write!(graphic, "{} -1.0; ", 20 + i).unwrap();
+        }
+        let graphic_parsed = parse_autoeq(&graphic).unwrap();
+        assert_eq!(graphic_parsed.bands.len(), MAX_AUTOEQ_BANDS);
+    }
+
+    #[test]
     fn autoeq_converts_to_dsp_slot_and_preset() {
         let sample = "Preamp: -4.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 2.5 dB Q 1.4\n";
         let profile = parse_autoeq(sample).unwrap();
@@ -599,5 +644,20 @@ Filter 4: OFF NONE
         assert!(parse_autoeq("Filter 1: ON PK Fc 100 Hz Gane 1 dB Q 1\n").is_err());
         assert!(parse_autoeq("Filter 1: ON PK Fc 100 Hz BW Hz 50\n").is_err());
         assert!(parse_autoeq("GraphicEQ: 100\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Arbitrary uploaded AutoEQ text never panics the parser.
+        #[test]
+        fn arbitrary_autoeq_text_never_panics(raw in "\\PC{0,300}") {
+            let _parsed = parse_autoeq(&raw);
+        }
     }
 }

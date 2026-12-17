@@ -58,6 +58,20 @@ impl ExternalAudioProcessor for TestWorkerProc {
     }
 }
 
+fn test_param_descriptor(id: String, name: String) -> ExternalParamDescriptor {
+    ExternalParamDescriptor {
+        id,
+        name,
+        min: 0.0,
+        max: 2.0,
+        default: 0.5,
+        current: 0.5,
+        is_toggle: false,
+        is_stepped: false,
+        unit: None,
+    }
+}
+
 impl ExternalPluginHost for TestWorkerHost {
     fn discover(&self) -> Vec<ExternalPluginDescriptor> {
         Vec::new()
@@ -68,20 +82,30 @@ impl ExternalPluginHost for TestWorkerHost {
         _format: ExternalPluginFormat,
         _plugin_id: &str,
     ) -> Result<Vec<ExternalParamDescriptor>, ExternalPluginError> {
-        if self.mode == "crash_inspect" {
-            std::process::abort();
+        match self.mode.as_str() {
+            "crash_inspect" => std::process::abort(),
+            "oversized_inspect" => Ok(vec![test_param_descriptor(
+                "x".repeat(MAX_INSPECT_PARAM_ID_BYTES + 1),
+                "Gain".to_owned(),
+            )]),
+            "many_inspect" => Ok((0..=MAX_INSPECT_PARAMS)
+                .map(|idx| test_param_descriptor(format!("p{idx}"), format!("P{idx}")))
+                .collect()),
+            "huge_inspect" => Ok((0..600)
+                .map(|idx| test_param_descriptor(format!("p{idx}"), "x".repeat(1024)))
+                .collect()),
+            _ => Ok(vec![ExternalParamDescriptor {
+                id: "gain".to_owned(),
+                name: "Gain".to_owned(),
+                min: 0.0,
+                max: 2.0,
+                default: 0.5,
+                current: 0.5,
+                is_toggle: false,
+                is_stepped: false,
+                unit: Some("x".to_owned()),
+            }]),
         }
-        Ok(vec![ExternalParamDescriptor {
-            id: "gain".to_owned(),
-            name: "Gain".to_owned(),
-            min: 0.0,
-            max: 2.0,
-            default: 0.5,
-            current: 0.5,
-            is_toggle: false,
-            is_stepped: false,
-            unit: Some("x".to_owned()),
-        }])
     }
 
     fn instantiate(
@@ -146,19 +170,43 @@ fn isolated_host_processes_audio_params_and_inspect_across_processes() {
         state_blob_b64: None,
     };
     let mut proc = host.instantiate(&state, 48_000.0, 256).unwrap();
-    assert_eq!(proc.latency_samples(), 64);
+    // Worker latency (64) plus the one-block asynchronous IPC pipeline (max_block = 256).
+    assert_eq!(proc.latency_samples(), 64 + 256);
 
-    let mut left = [1.0_f32; 16];
-    let mut right = [-0.5_f32; 16];
-    assert!(proc.process_stereo(&mut left, &mut right));
-    assert!((left[0] - 0.5).abs() < 1e-6);
-    assert!((right[0] + 0.25).abs() < 1e-6);
+    let mut left = [0.0_f32; 16];
+    let mut right = [0.0_f32; 16];
+    let mut saw_gain = false;
+    let gain_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < gain_deadline {
+        left.fill(1.0);
+        right.fill(-0.5);
+        assert!(proc.process_stereo(&mut left, &mut right));
+        if left.iter().all(|&s| (s - 0.5).abs() < 1e-6)
+            && right.iter().all(|&s| (s + 0.25).abs() < 1e-6)
+        {
+            saw_gain = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_gain, "pipeline never emitted processed audio");
 
     assert!(proc.set_parameter("gain", 0.25));
-    left.fill(1.0);
-    right.fill(1.0);
-    assert!(proc.process_stereo(&mut left, &mut right));
-    assert!((left[0] - 0.25).abs() < 1e-6);
+    let mut saw_updated_gain = false;
+    let update_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < update_deadline {
+        left.fill(1.0);
+        right.fill(-0.5);
+        assert!(proc.process_stereo(&mut left, &mut right));
+        if left.iter().all(|&s| (s - 0.25).abs() < 1e-6)
+            && right.iter().all(|&s| (s + 0.125).abs() < 1e-6)
+        {
+            saw_updated_gain = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_updated_gain, "pipeline never applied updated parameter");
 }
 
 #[test]
@@ -173,29 +221,33 @@ fn isolated_host_survives_worker_abort_and_bypasses_cleanly() {
     let proc = host.instantiate(&state, 48_000.0, 128).unwrap();
     let mut bridge = ExternalPluginBridge::new(state, proc);
 
-    // First block succeeds with 0.5x gain.
-    let mut left = [0.8_f32; 32];
-    let mut right = [0.8_f32; 32];
-    let mut buf = AudioBuffer::new(&mut left, &mut right);
-    bridge.process(&mut buf);
-    assert!(!bridge.is_faulted());
-    assert!((left[0] - 0.4).abs() < 1e-6);
+    // Feed blocks until the second processed block aborts the worker asynchronously. Once the
+    // parent observes the fault, dry audio must pass through untouched.
+    let mut left = [0.0_f32; 32];
+    let mut right = [0.0_f32; 32];
+    let mut saw_fault = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        left.fill(0.75);
+        right.fill(-0.25);
+        let mut buf = AudioBuffer::new(&mut left, &mut right);
+        bridge.process(&mut buf);
+        if bridge.is_faulted() {
+            assert!(left.iter().all(|&s| (s - 0.75).abs() < 1e-6));
+            assert!(right.iter().all(|&s| (s + 0.25).abs() < 1e-6));
+            saw_fault = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_fault, "worker abort never marked the bridge faulted");
 
-    // Second block aborts the worker; parent survives and dry audio passes through.
-    left.fill(0.75);
-    right.fill(-0.25);
-    let mut buf2 = AudioBuffer::new(&mut left, &mut right);
-    bridge.process(&mut buf2);
-    assert!(bridge.is_faulted());
-    assert!((left[0] - 0.75).abs() < 1e-6);
-    assert!((right[0] + 0.25).abs() < 1e-6);
-
-    // Third block stays bypassed cleanly.
+    // Subsequent blocks stay bypassed cleanly.
     left.fill(0.6);
     right.fill(0.6);
-    let mut buf3 = AudioBuffer::new(&mut left, &mut right);
-    bridge.process(&mut buf3);
-    assert!((left[0] - 0.6).abs() < 1e-6);
+    let mut bypassed_buf = AudioBuffer::new(&mut left, &mut right);
+    bridge.process(&mut bypassed_buf);
+    assert!(left.iter().all(|&s| (s - 0.6).abs() < 1e-6));
 }
 
 #[test]
@@ -249,8 +301,84 @@ fn isolated_host_survives_inspect_crash_and_process_hang() {
     let mut bridge = ExternalPluginBridge::new(state, proc);
     let mut left = [0.5_f32; 16];
     let mut right = [0.5_f32; 16];
-    let mut buf = AudioBuffer::new(&mut left, &mut right);
-    bridge.process(&mut buf);
-    assert!(bridge.is_faulted());
-    assert!((left[0] - 0.5).abs() < 1e-6);
+    let first_started = Instant::now();
+    let mut first_buf = AudioBuffer::new(&mut left, &mut right);
+    bridge.process(&mut first_buf);
+    assert!(
+        first_started.elapsed() < Duration::from_secs(2),
+        "RT callback blocked on a hung worker"
+    );
+
+    let mut faulted = bridge.is_faulted();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !faulted {
+        left.fill(0.5);
+        right.fill(0.5);
+        let mut buf = AudioBuffer::new(&mut left, &mut right);
+        bridge.process(&mut buf);
+        faulted = bridge.is_faulted();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        faulted,
+        "hung worker timeout never marked the bridge faulted"
+    );
+
+    left.fill(0.6);
+    right.fill(-0.2);
+    let mut dry_buf = AudioBuffer::new(&mut left, &mut right);
+    bridge.process(&mut dry_buf);
+    assert!(left.iter().all(|&s| (s - 0.6).abs() < 1e-6));
+    assert!(right.iter().all(|&s| (s + 0.2).abs() < 1e-6));
+}
+
+#[test]
+fn rt_process_and_set_parameter_do_not_block_on_hung_worker() {
+    let host = make_test_host("hang").with_process_timeout(Duration::from_secs(30));
+    let state = ExternalPluginState {
+        plugin_id: "http://test.example/hang".to_owned(),
+        format: ExternalPluginFormat::Lv2,
+        parameters: BTreeMap::new(),
+        state_blob_b64: None,
+    };
+    let mut proc = host.instantiate(&state, 48_000.0, 64).unwrap();
+    let mut left = [0.5_f32; 16];
+    let mut right = [0.5_f32; 16];
+    let rt_started = Instant::now();
+    for _ in 0..4 {
+        assert!(proc.process_stereo(&mut left, &mut right));
+    }
+    assert!(proc.set_parameter("gain", 0.25));
+    assert!(
+        rt_started.elapsed() < Duration::from_secs(5),
+        "process_stereo/set_parameter blocked on worker socket I/O"
+    );
+
+    let drop_started = Instant::now();
+    drop(proc);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(5),
+        "dropping the processor blocked on a hung worker"
+    );
+}
+
+#[test]
+fn isolated_inspect_rejects_oversized_and_excessive_descriptors() {
+    let oversized_host = make_test_host("oversized_inspect");
+    let oversized_err = oversized_host
+        .inspect_params(ExternalPluginFormat::Lv2, "http://test.example/oversized")
+        .unwrap_err();
+    assert!(matches!(oversized_err, ExternalPluginError::LoadFailed(_)));
+
+    let many_host = make_test_host("many_inspect");
+    let many_err = many_host
+        .inspect_params(ExternalPluginFormat::Lv2, "http://test.example/many")
+        .unwrap_err();
+    assert!(matches!(many_err, ExternalPluginError::LoadFailed(_)));
+
+    let huge_host = make_test_host("huge_inspect");
+    let huge_err = huge_host
+        .inspect_params(ExternalPluginFormat::Lv2, "http://test.example/huge")
+        .unwrap_err();
+    assert!(matches!(huge_err, ExternalPluginError::LoadFailed(_)));
 }

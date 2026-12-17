@@ -32,10 +32,13 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use self::capture::CaptureSession;
-use self::convert::{surface_from_toml, surface_to_toml, validate_surface};
+use self::convert::{
+    surface_from_toml_with_description, surface_to_toml, surface_to_toml_with_description,
+    validate_surface,
+};
 use self::feedback::{MixerSnapshot, feedback_messages};
 use self::router::{
-    MidiDispatch, MidiMessage, MidiRouter, available_presets, build_preset,
+    MidiDispatch, MidiMessage, MidiRouter, RouterSnapshot, available_presets, build_preset,
     push_coalesced_dispatch, validate_action, validate_binding,
 };
 use self::transport::{
@@ -52,29 +55,13 @@ const MIDI_MONITOR_THROTTLE: Duration = Duration::from_millis(16);
 /// Delay before retrying connection / service registration after `klangd` disconnects.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-/// Controls whether the MIDI service opens a real ALSA sequencer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MidiBackendMode {
-    Live,
-}
-
 /// Runs the `klang-control` MIDI service until `shutdown_rx` resolves.
 pub(crate) async fn run_midi_service(
     socket_path: PathBuf,
     store: ConfigStore,
-    mode: MidiBackendMode,
     shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let (transport_tx, transport_rx) = mpsc::unbounded_channel();
-    run_midi_service_inner(
-        socket_path,
-        store,
-        mode,
-        transport_tx,
-        transport_rx,
-        shutdown_rx,
-    )
-    .await;
+    run_midi_service_inner(socket_path, store, shutdown_rx).await;
 }
 
 #[expect(
@@ -84,9 +71,6 @@ pub(crate) async fn run_midi_service(
 async fn run_midi_service_inner(
     socket_path: PathBuf,
     store: ConfigStore,
-    mode: MidiBackendMode,
-    transport_tx: mpsc::UnboundedSender<MidiTransportEvent>,
-    mut transport_rx: mpsc::UnboundedReceiver<MidiTransportEvent>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     let (initial_cfg, config_load_failed) = match store.load_midi() {
@@ -101,26 +85,14 @@ async fn run_midi_service_inner(
     };
 
     let enabled_ports = initial_cfg.enabled_ports.clone();
-    let (transport, discovered_ports, available) = match mode {
-        MidiBackendMode::Live => {
-            match spawn_alsa_transport(PortFilter::Enabled(enabled_ports.clone()), transport_tx) {
-                Ok((handle, ports)) => (Some(handle), ports, true),
-                Err(reason) => {
-                    warn!(reason = %reason, "ALSA MIDI unavailable; MIDI service running in unavailable mode");
-                    (None, Vec::new(), false)
-                }
-            }
-        }
-    };
-
     let mut state = MidiServiceState {
         store,
         config_load_failed,
         router: MidiRouter::from_config(&initial_cfg),
         enabled_ports,
-        discovered_ports,
-        transport,
-        available,
+        discovered_ports: Vec::new(),
+        transport: None,
+        available: false,
         last_input: None,
         dsp_slots: HashMap::new(),
         capture: None,
@@ -129,6 +101,7 @@ async fn run_midi_service_inner(
         capture_seq: 0,
         mixer: MixerSnapshot::default(),
         sent_feedback: HashMap::new(),
+        own_events: HashMap::new(),
     };
 
     loop {
@@ -182,6 +155,9 @@ async fn run_midi_service_inner(
             }
         };
 
+        // Start the ALSA transport only after registration succeeds: a duplicate instance or
+        // an unreachable daemon must not accumulate an unbounded MIDI event queue.
+        let mut transport_rx = state.start_transport();
         info!(
             lease_id = lease.lease_id(),
             available = state.available,
@@ -216,11 +192,11 @@ async fn run_midi_service_inner(
         )
         .await;
 
+        state.shutdown_transport();
         if should_exit {
             if let Err(err) = lease.unregister().await {
                 debug!(error = %err, "midi service unregister on shutdown failed");
             }
-            state.shutdown_transport();
             return;
         }
 
@@ -249,6 +225,7 @@ async fn run_connected_loop(
     transport_rx: &mut mpsc::UnboundedReceiver<MidiTransportEvent>,
     shutdown_rx: &mut oneshot::Receiver<()>,
 ) -> bool {
+    state.own_events.clear();
     let mut idle_interval = tokio::time::interval(IDLE_DEADBAND_TIMEOUT);
     idle_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut monitor_interval = tokio::time::interval(MIDI_MONITOR_THROTTLE);
@@ -280,7 +257,14 @@ async fn run_connected_loop(
                 }
             }
 
-            Some(first_ev) = transport_rx.recv() => {
+            maybe_ev = transport_rx.recv(), if state.transport.is_some() => {
+                let Some(first_ev) = maybe_ev else {
+                    state.shutdown_transport();
+                    state.available = false;
+                    state.discovered_ports.clear();
+                    debug!("MIDI transport exited; continuing without ALSA input");
+                    continue;
+                };
                 let mut batch = vec![first_ev];
                 while let Ok(next_ev) = transport_rx.try_recv() {
                     batch.push(next_ev);
@@ -363,7 +347,7 @@ async fn run_connected_loop(
             }
 
             ev = events.recv() => {
-                let Some(need_sync) = drain_resync_events(ev, events) else {
+                let Some(need_sync) = drain_resync_events(ev, events, &mut state.own_events) else {
                     return false;
                 };
                 if need_sync {
@@ -405,26 +389,29 @@ async fn run_connected_loop(
 fn drain_resync_events(
     first: Result<EventNotification, broadcast::error::RecvError>,
     events: &mut broadcast::Receiver<EventNotification>,
+    own_events: &mut HashMap<EventTopic, u32>,
 ) -> Option<bool> {
     let mut need_sync = match first {
-        Ok(notif) => should_resync_for_event(&notif),
+        Ok(notif) => should_resync_event(&notif, own_events),
         Err(broadcast::error::RecvError::Lagged(skipped)) => {
             debug!(
                 skipped,
                 "MIDI service lagged behind klangd events; resyncing pickup state"
             );
+            own_events.clear();
             true
         }
         Err(broadcast::error::RecvError::Closed) => return None,
     };
     loop {
         match events.try_recv() {
-            Ok(notif) => need_sync |= should_resync_for_event(&notif),
+            Ok(notif) => need_sync |= should_resync_event(&notif, own_events),
             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                 debug!(
                     skipped,
                     "MIDI service lagged behind klangd events; resyncing pickup state"
                 );
+                own_events.clear();
                 need_sync = true;
             }
             Err(broadcast::error::TryRecvError::Empty) => return Some(need_sync),
@@ -433,17 +420,46 @@ fn drain_resync_events(
     }
 }
 
+/// Whether an event warrants a pickup/feedback resync. Control-source events are resynced
+/// too (for example `klang-desktop` profile-lease changes); only this service's own echoed
+/// mixer/DSP dispatches are skipped so fast fader moves don't trigger a snapshot storm.
 fn should_resync_for_event(notif: &EventNotification) -> bool {
-    notif.source != ClientSource::Control
-        && matches!(
-            notif.topic,
-            EventTopic::Mixer
-                | EventTopic::Virtual
-                | EventTopic::Dsp
-                | EventTopic::Graph
-                | EventTopic::Profile
-                | EventTopic::History
-        )
+    matches!(
+        notif.topic,
+        EventTopic::Mixer
+            | EventTopic::Virtual
+            | EventTopic::Dsp
+            | EventTopic::Graph
+            | EventTopic::Profile
+            | EventTopic::History
+    )
+}
+
+fn should_resync_event(
+    notif: &EventNotification,
+    own_events: &mut HashMap<EventTopic, u32>,
+) -> bool {
+    if notif.source == ClientSource::Control
+        && let Some(remaining) = own_events.get_mut(&notif.topic)
+        && *remaining > 0
+    {
+        *remaining -= 1;
+        if *remaining == 0 {
+            own_events.remove(&notif.topic);
+        }
+        return false;
+    }
+    should_resync_for_event(notif)
+}
+
+/// Parses `req` params into `T`, or returns an invalid-params response to the caller.
+macro_rules! parse_params {
+    ($req:expr, $ty:ty) => {
+        match $req.parse_params::<$ty>() {
+            Ok(params) => params,
+            Err(err) => return (RpcResponse::err(Some($req.id.clone()), err), false),
+        }
+    };
 }
 
 struct MidiServiceState {
@@ -466,6 +482,8 @@ struct MidiServiceState {
     mixer: MixerSnapshot,
     /// Last feedback value sent per `(port, matcher)`, so only changes go out.
     sent_feedback: HashMap<(String, MidiMatcher), u8>,
+    /// Events expected from this service's own successful mixer/DSP RPCs, by topic.
+    own_events: HashMap<EventTopic, u32>,
 }
 
 impl MidiServiceState {
@@ -476,6 +494,52 @@ impl MidiServiceState {
                 drop(join.join());
             }
         }
+    }
+
+    /// Opens the ALSA MIDI transport for a newly registered service session. Called only after
+    /// `services.register` succeeds so duplicates or a disconnected daemon never queue events.
+    fn start_transport(&mut self) -> mpsc::UnboundedReceiver<MidiTransportEvent> {
+        self.shutdown_transport();
+        self.sent_feedback.clear();
+        let (transport_tx, transport_rx) = mpsc::unbounded_channel();
+        match spawn_alsa_transport(
+            PortFilter::Enabled(self.enabled_ports.clone()),
+            transport_tx,
+        ) {
+            Ok((handle, ports)) => {
+                self.transport = Some(handle);
+                self.discovered_ports = ports;
+                self.available = true;
+            }
+            Err(reason) => {
+                warn!(
+                    reason = %reason,
+                    "ALSA MIDI unavailable; MIDI service running in unavailable mode"
+                );
+                self.discovered_ports.clear();
+                self.available = false;
+            }
+        }
+        transport_rx
+    }
+
+    fn expect_own_events(&mut self, topics: &[EventTopic]) {
+        for &topic in topics {
+            *self.own_events.entry(topic).or_insert(0) += 1;
+        }
+    }
+
+    /// Starts MIDI Learn, cancelling any active surface-capture session it would compete with.
+    fn begin_learn(
+        &mut self,
+        binding_id: Option<String>,
+        action: Option<MidiAction>,
+    ) -> Result<(), String> {
+        self.router.start_learn(binding_id, action)?;
+        self.capture = None;
+        self.discovered.clear();
+        self.last_capture = None;
+        Ok(())
     }
 
     fn snapshot(&self) -> MidiState {
@@ -563,8 +627,7 @@ impl MidiServiceState {
             self.capture = None;
             return false;
         };
-        let prev_surfaces = self.router.surfaces().to_vec();
-        let prev_bindings = self.router.bindings().to_vec();
+        let prev = self.router.snapshot();
         let control_id = if let Some(id) = target {
             if !surface::apply_capture(&mut surface, &id, &captured.port_name, captured.detected) {
                 self.capture = None;
@@ -588,8 +651,7 @@ impl MidiServiceState {
         self.router.upsert_surface(&surface);
         if let Err(err) = self.persist_config() {
             warn!(error = %err, "failed to persist captured surface control");
-            self.router.replace_surfaces(prev_surfaces);
-            self.router.replace_bindings(prev_bindings);
+            self.router.restore(prev);
             return false;
         }
         self.capture_seq = self.capture_seq.wrapping_add(1);
@@ -773,7 +835,10 @@ impl MidiServiceState {
                     })
                     .await
                 {
-                    Ok(()) => self.router.confirm_gain(&target, gain_db),
+                    Ok(()) => {
+                        self.router.confirm_gain(&target, gain_db);
+                        self.expect_own_events(&[EventTopic::Mixer, EventTopic::History]);
+                    }
                     Err(err) => debug!(target = %target, error = %err, "MIDI set_gain failed"),
                 }
             }
@@ -788,41 +853,47 @@ impl MidiServiceState {
                     })
                     .await
                 {
-                    Ok(()) => self.router.confirm_pan(&target, pan),
+                    Ok(()) => {
+                        self.router.confirm_pan(&target, pan);
+                        self.expect_own_events(&[EventTopic::Mixer, EventTopic::History]);
+                    }
                     Err(err) => debug!(target = %target, error = %err, "MIDI set_pan failed"),
                 }
             }
             MidiDispatch::SetMute { target, action } => {
-                if let Err(err) = client
+                match client
                     .set_mute(&ToggleTargetParams {
                         target: target.clone(),
                         action,
                     })
                     .await
                 {
-                    debug!(target = %target, error = %err, "MIDI set_mute failed");
+                    Ok(()) => self.expect_own_events(&[EventTopic::Mixer, EventTopic::History]),
+                    Err(err) => debug!(target = %target, error = %err, "MIDI set_mute failed"),
                 }
             }
             MidiDispatch::SetSolo { target, action } => {
-                if let Err(err) = client
+                match client
                     .set_solo(&ToggleTargetParams {
                         target: target.clone(),
                         action,
                     })
                     .await
                 {
-                    debug!(target = %target, error = %err, "MIDI set_solo failed");
+                    Ok(()) => self.expect_own_events(&[EventTopic::Mixer, EventTopic::History]),
+                    Err(err) => debug!(target = %target, error = %err, "MIDI set_solo failed"),
                 }
             }
             MidiDispatch::SetMono { target, action } => {
-                if let Err(err) = client
+                match client
                     .set_mono(&ToggleTargetParams {
                         target: target.clone(),
                         action,
                     })
                     .await
                 {
-                    debug!(target = %target, error = %err, "MIDI set_mono failed");
+                    Ok(()) => self.expect_own_events(&[EventTopic::Mixer, EventTopic::History]),
+                    Err(err) => debug!(target = %target, error = %err, "MIDI set_mono failed"),
                 }
             }
             MidiDispatch::SetDspBypass {
@@ -830,7 +901,7 @@ impl MidiServiceState {
                 slot_id,
                 action,
             } => {
-                if let Err(err) = client
+                match client
                     .set_bypass(&SetBypassParams {
                         target: target.clone(),
                         slot_id,
@@ -838,7 +909,8 @@ impl MidiServiceState {
                     })
                     .await
                 {
-                    debug!(target = %target, error = %err, "MIDI set_bypass failed");
+                    Ok(()) => self.expect_own_events(&[EventTopic::Dsp, EventTopic::History]),
+                    Err(err) => debug!(target = %target, error = %err, "MIDI set_bypass failed"),
                 }
             }
             MidiDispatch::SetDspParam {
@@ -871,6 +943,7 @@ impl MidiServiceState {
                         self.dsp_slots.insert(key, effect);
                         self.router
                             .confirm_dsp_param(&target, &slot_id, &param, value);
+                        self.expect_own_events(&[EventTopic::Dsp, EventTopic::History]);
                     }
                     Err(err) => {
                         debug!(target = %target, slot_id = %slot_id, param = %param, error = %err, "MIDI dsp_param update failed");
@@ -909,10 +982,7 @@ impl MidiServiceState {
             ),
 
             method::MIDI_SET_PORT_ENABLED => {
-                let params: SetMidiPortParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
+                let params: SetMidiPortParams = parse_params!(req, SetMidiPortParams);
                 if params.port_id.trim().is_empty() {
                     return (
                         RpcResponse::err(
@@ -963,10 +1033,7 @@ impl MidiServiceState {
             }
 
             method::MIDI_ADD_BINDING => {
-                let params: AddMidiBindingParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
+                let params: AddMidiBindingParams = parse_params!(req, AddMidiBindingParams);
                 let binding = MidiBinding {
                     id: self.router.next_binding_id(),
                     label: params.label,
@@ -1002,10 +1069,7 @@ impl MidiServiceState {
             }
 
             method::MIDI_UPDATE_BINDING => {
-                let binding: MidiBinding = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
+                let binding: MidiBinding = parse_params!(req, MidiBinding);
                 if let Err(err) = validate_binding(&binding) {
                     return (
                         RpcResponse::err(
@@ -1046,10 +1110,7 @@ impl MidiServiceState {
             }
 
             method::MIDI_REMOVE_BINDING => {
-                let params: MidiBindingIdParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
+                let params: MidiBindingIdParams = parse_params!(req, MidiBindingIdParams);
                 let prev = self.router.bindings().to_vec();
                 if !self.router.remove_binding(&params.id) {
                     return (
@@ -1077,29 +1138,14 @@ impl MidiServiceState {
             }
 
             method::MIDI_LEARN_START => {
-                let params: StartMidiLearnParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
-                if let Some(ref action) = params.action
+                let params: StartMidiLearnParams = parse_params!(req, StartMidiLearnParams);
+                if let Some(action) = &params.action
                     && let Err(err) = validate_action(action)
                 {
-                    return (
-                        RpcResponse::err(
-                            Some(req.id),
-                            RpcError::new(RpcErrorCode::INVALID_PARAMS, err),
-                        ),
-                        false,
-                    );
+                    return invalid(req.id, err);
                 }
-                if let Err(err) = self.router.start_learn(params.binding_id, params.action) {
-                    return (
-                        RpcResponse::err(
-                            Some(req.id),
-                            RpcError::new(RpcErrorCode::INVALID_PARAMS, err),
-                        ),
-                        false,
-                    );
+                if let Err(err) = self.begin_learn(params.binding_id, params.action) {
+                    return invalid(req.id, err);
                 }
                 (
                     RpcResponse::from_serializable(req.id, &self.snapshot()),
@@ -1116,10 +1162,7 @@ impl MidiServiceState {
             }
 
             method::MIDI_SET_CONFIG => {
-                let params: SetMidiConfigParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
+                let params: SetMidiConfigParams = parse_params!(req, SetMidiConfigParams);
                 let prev_deadband = self.router.idle_deadband();
                 if let Some(deadband) = params.idle_deadband {
                     if deadband > MAX_MIDI_IDLE_DEADBAND {
@@ -1155,10 +1198,7 @@ impl MidiServiceState {
             }
 
             method::MIDI_LOAD_PRESET => {
-                let params: LoadMidiPresetParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(req.id), err), false),
-                };
+                let params: LoadMidiPresetParams = parse_params!(req, LoadMidiPresetParams);
                 let virtual_channels: Vec<(String, String)> = client
                     .list_virtual()
                     .await
@@ -1221,12 +1261,10 @@ impl MidiServiceState {
     fn commit_or_rollback(
         &mut self,
         id: klang_protocol::RequestId,
-        prev_surfaces: Vec<MidiSurface>,
-        prev_bindings: Vec<MidiBinding>,
+        prev: RouterSnapshot,
     ) -> (RpcResponse, bool) {
         if let Err(err) = self.persist_config() {
-            self.router.replace_surfaces(prev_surfaces);
-            self.router.replace_bindings(prev_bindings);
+            self.router.restore(prev);
             return internal(id, err);
         }
         self.enable_recognised_ports();
@@ -1241,14 +1279,10 @@ impl MidiServiceState {
     )]
     fn handle_surface_rpc(&mut self, req: &RpcRequest) -> (RpcResponse, bool) {
         let id = req.id.clone();
-        let prev_surfaces = self.router.surfaces().to_vec();
-        let prev_bindings = self.router.bindings().to_vec();
+        let prev = self.router.snapshot();
         match req.method.as_str() {
             method::MIDI_SAVE_SURFACE => {
-                let surface: MidiSurface = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
-                };
+                let surface: MidiSurface = parse_params!(req, MidiSurface);
                 if let Err(err) = validate_surface(&surface) {
                     return invalid(id, err);
                 }
@@ -1261,14 +1295,11 @@ impl MidiServiceState {
                     self.capture = None;
                 }
                 self.router.upsert_surface(&surface);
-                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+                self.commit_or_rollback(id, prev)
             }
 
             method::MIDI_REMOVE_SURFACE => {
-                let params: MidiSurfaceIdParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
-                };
+                let params: MidiSurfaceIdParams = parse_params!(req, MidiSurfaceIdParams);
                 if !self.router.remove_surface(&params.id) {
                     return not_found(id, format!("unknown MIDI surface {:?}", params.id));
                 }
@@ -1280,14 +1311,11 @@ impl MidiServiceState {
                     self.capture = None;
                     self.discovered.clear();
                 }
-                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+                self.commit_or_rollback(id, prev)
             }
 
             method::MIDI_CAPTURE_START => {
-                let params: StartMidiCaptureParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
-                };
+                let params: StartMidiCaptureParams = parse_params!(req, StartMidiCaptureParams);
                 let Some(surface) = self
                     .router
                     .surfaces()
@@ -1321,10 +1349,7 @@ impl MidiServiceState {
             }
 
             method::MIDI_ASSIGN_CONTROLS => {
-                let params: AssignMidiControlsParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
-                };
+                let params: AssignMidiControlsParams = parse_params!(req, AssignMidiControlsParams);
                 for a in &params.assignments {
                     if a.layer > MAX_MIDI_LAYER {
                         return invalid(
@@ -1368,19 +1393,22 @@ impl MidiServiceState {
                         a.action,
                     );
                 }
-                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+                self.commit_or_rollback(id, prev)
             }
 
             method::MIDI_EXPORT_SURFACE => {
-                let params: MidiSurfaceIdParams = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
-                };
+                let params: MidiSurfaceIdParams = parse_params!(req, MidiSurfaceIdParams);
                 let Some(surface) = self.router.surfaces().iter().find(|s| s.id == params.id)
                 else {
                     return not_found(id, format!("unknown MIDI surface {:?}", params.id));
                 };
-                match surface_to_toml(surface) {
+                let serialized = match self.router.surface_description(&surface.id) {
+                    Some(description) => {
+                        surface_to_toml_with_description(surface, Some(description))
+                    }
+                    None => surface_to_toml(surface),
+                };
+                match serialized {
                     Ok(toml) => (
                         RpcResponse::from_serializable(id, &MidiSurfaceFile { toml }),
                         false,
@@ -1390,14 +1418,12 @@ impl MidiServiceState {
             }
 
             method::MIDI_IMPORT_SURFACE => {
-                let params: MidiSurfaceFile = match req.parse_params() {
-                    Ok(p) => p,
-                    Err(err) => return (RpcResponse::err(Some(id), err), false),
-                };
-                let mut surface = match surface_from_toml(&params.toml) {
-                    Ok(s) => s,
-                    Err(err) => return invalid(id, err),
-                };
+                let params: MidiSurfaceFile = parse_params!(req, MidiSurfaceFile);
+                let (mut surface, description) =
+                    match surface_from_toml_with_description(&params.toml) {
+                        Ok(parsed) => parsed,
+                        Err(err) => return invalid(id, err),
+                    };
                 // Never overwrite an existing surface on import: pick a free ID.
                 let base = surface.id.clone();
                 let mut n = 2;
@@ -1406,7 +1432,9 @@ impl MidiServiceState {
                     n += 1;
                 }
                 self.router.upsert_surface(&surface);
-                self.commit_or_rollback(id, prev_surfaces, prev_bindings)
+                self.router
+                    .set_surface_description(&surface.id, description);
+                self.commit_or_rollback(id, prev)
             }
 
             other => not_found(id, format!("unknown method: {other}")),
@@ -1451,84 +1479,208 @@ fn internal(id: klang_protocol::RequestId, msg: impl Into<String>) -> (RpcRespon
     )
 }
 
+/// Stable descriptor ID for a built-in effect variant, or `None` for external plugins.
+fn effect_descriptor_id(effect: &DspEffectParams) -> Option<&'static str> {
+    match effect {
+        DspEffectParams::ParametricEq { .. } => Some("parametric_eq"),
+        DspEffectParams::NoiseSuppression { .. } => Some("noise_suppression"),
+        DspEffectParams::NoiseGate { .. } => Some("noise_gate"),
+        DspEffectParams::Compressor { .. } => Some("compressor"),
+        DspEffectParams::Limiter { .. } => Some("limiter"),
+        DspEffectParams::DeEsser { .. } => Some("de_esser"),
+        DspEffectParams::Crossfeed { .. } => Some("crossfeed"),
+        DspEffectParams::StereoTools { .. } => Some("stereo_tools"),
+        DspEffectParams::SignalGenerator { .. } => Some("signal_generator"),
+        DspEffectParams::Loudness { .. } => Some("loudness"),
+        DspEffectParams::MultibandCompressor { .. } => Some("multiband_compressor"),
+        DspEffectParams::Convolver { .. } => Some("convolver"),
+        DspEffectParams::SidechainDucker { .. } => Some("sidechain_ducker"),
+        DspEffectParams::Crossover { .. } => Some("crossover"),
+        DspEffectParams::External { .. } => None,
+    }
+}
+
+fn store_dsp_param(
+    out: &mut HashMap<(String, String, String), f32>,
+    target: &str,
+    slot_id: &str,
+    param: impl Into<String>,
+    value: f32,
+) {
+    out.insert((target.to_owned(), slot_id.to_owned(), param.into()), value);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "collects descriptor-backed current values across all effect variants"
+)]
 fn collect_dsp_param_values(
     target: &str,
     slot_id: &str,
     effect: &DspEffectParams,
     out: &mut HashMap<(String, String, String), f32>,
 ) {
-    let mut put = |param: String, val: f32| {
-        out.insert((target.to_owned(), slot_id.to_owned(), param), val);
+    let put = |out_map: &mut HashMap<(String, String, String), f32>, param: &str, value: f32| {
+        store_dsp_param(out_map, target, slot_id, param, value);
     };
     match effect {
         DspEffectParams::ParametricEq { preamp_db, bands } => {
-            put("preamp_db".to_owned(), preamp_db.get());
+            put(out, "preamp_db", preamp_db.get());
             for (idx, band) in bands.iter().enumerate() {
-                put(format!("band.{idx}.gain_db"), band.gain_db.get());
-                put(format!("band.{idx}.freq_hz"), band.freq_hz);
-                put(format!("band.{idx}.q"), band.q);
+                store_dsp_param(
+                    out,
+                    target,
+                    slot_id,
+                    format!("band.{idx}.gain_db"),
+                    band.gain_db.get(),
+                );
+                store_dsp_param(
+                    out,
+                    target,
+                    slot_id,
+                    format!("band.{idx}.freq_hz"),
+                    band.freq_hz,
+                );
+                store_dsp_param(out, target, slot_id, format!("band.{idx}.q"), band.q);
             }
+        }
+        DspEffectParams::NoiseSuppression { vad_threshold, mix } => {
+            put(out, "vad_threshold", *vad_threshold);
+            put(out, "mix", *mix);
+        }
+        DspEffectParams::NoiseGate {
+            threshold_db,
+            ratio,
+            attack_ms,
+            hold_ms,
+            release_ms,
+        } => {
+            put(out, "threshold_db", threshold_db.get());
+            put(out, "ratio", *ratio);
+            put(out, "attack_ms", *attack_ms);
+            put(out, "hold_ms", *hold_ms);
+            put(out, "release_ms", *release_ms);
         }
         DspEffectParams::Compressor {
             threshold_db,
             ratio,
+            knee_db,
+            attack_ms,
+            release_ms,
             makeup_db,
-            ..
         } => {
-            put("threshold_db".to_owned(), threshold_db.get());
-            put("ratio".to_owned(), *ratio);
-            put("makeup_db".to_owned(), makeup_db.get());
+            put(out, "threshold_db", threshold_db.get());
+            put(out, "ratio", *ratio);
+            put(out, "knee_db", *knee_db);
+            put(out, "attack_ms", *attack_ms);
+            put(out, "release_ms", *release_ms);
+            put(out, "makeup_db", makeup_db.get());
         }
         DspEffectParams::Limiter {
             ceiling_db,
             release_ms,
         } => {
-            put("ceiling_db".to_owned(), ceiling_db.get());
-            put("release_ms".to_owned(), *release_ms);
-        }
-        DspEffectParams::NoiseGate { threshold_db, .. } => {
-            put("threshold_db".to_owned(), threshold_db.get());
+            put(out, "ceiling_db", ceiling_db.get());
+            put(out, "release_ms", *release_ms);
         }
         DspEffectParams::DeEsser {
             threshold_db,
             freq_hz,
-            ..
+            ratio,
+            max_reduction_db,
         } => {
-            put("threshold_db".to_owned(), threshold_db.get());
-            put("freq_hz".to_owned(), *freq_hz);
+            put(out, "threshold_db", threshold_db.get());
+            put(out, "freq_hz", *freq_hz);
+            put(out, "ratio", *ratio);
+            put(out, "max_reduction_db", *max_reduction_db);
         }
         DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
-            put("fcut_hz".to_owned(), *fcut_hz);
-            put("feed_db".to_owned(), *feed_db);
+            put(out, "fcut_hz", *fcut_hz);
+            put(out, "feed_db", *feed_db);
         }
         DspEffectParams::StereoTools { width, .. } => {
-            put("width".to_owned(), *width);
+            put(out, "width", *width);
         }
-        DspEffectParams::Convolver { gain_db, mix, .. } => {
-            put("gain_db".to_owned(), gain_db.get());
-            put("mix".to_owned(), *mix);
+        DspEffectParams::SignalGenerator {
+            freq_hz, level_db, ..
+        } => {
+            put(out, "freq_hz", *freq_hz);
+            put(out, "level_db", level_db.get());
         }
         DspEffectParams::Loudness {
             target_lufs,
             max_boost_db,
         } => {
-            put("target_lufs".to_owned(), *target_lufs);
-            put("max_boost_db".to_owned(), *max_boost_db);
+            put(out, "target_lufs", *target_lufs);
+            put(out, "max_boost_db", *max_boost_db);
+        }
+        DspEffectParams::MultibandCompressor {
+            low_crossover_hz,
+            high_crossover_hz,
+            threshold_db,
+            ratio,
+            makeup_db,
+        } => {
+            put(out, "low_crossover_hz", *low_crossover_hz);
+            put(out, "high_crossover_hz", *high_crossover_hz);
+            put(out, "threshold_db", threshold_db.get());
+            put(out, "ratio", *ratio);
+            put(out, "makeup_db", makeup_db.get());
+        }
+        DspEffectParams::Convolver { gain_db, mix, .. } => {
+            put(out, "gain_db", gain_db.get());
+            put(out, "mix", *mix);
         }
         DspEffectParams::SidechainDucker {
             threshold_db,
             reduction_db,
+            attack_ms,
+            release_ms,
             ..
         } => {
-            put("threshold_db".to_owned(), threshold_db.get());
-            put("reduction_db".to_owned(), reduction_db.get());
+            put(out, "threshold_db", threshold_db.get());
+            put(out, "reduction_db", reduction_db.get());
+            put(out, "attack_ms", *attack_ms);
+            put(out, "release_ms", *release_ms);
         }
-        DspEffectParams::NoiseSuppression { .. }
-        | DspEffectParams::SignalGenerator { .. }
-        | DspEffectParams::MultibandCompressor { .. }
-        | DspEffectParams::Crossover { .. }
-        | DspEffectParams::External { .. } => {}
+        DspEffectParams::Crossover {
+            crossover_hz,
+            low_gain_db,
+            high_gain_db,
+            ..
+        } => {
+            put(out, "crossover_hz", *crossover_hz);
+            put(out, "low_gain_db", low_gain_db.get());
+            put(out, "high_gain_db", high_gain_db.get());
+        }
+        DspEffectParams::External { .. } => {}
     }
+}
+
+fn descriptor_clamped(effect_id: &str, param: &str, value: f32) -> Option<f32> {
+    if !value.is_finite() {
+        return None;
+    }
+    klang_dsp::builtin::parameter(effect_id, param).map(|descriptor| descriptor.clamp(value))
+}
+
+fn set_descriptor_f32(slot: &mut f32, effect_id: &str, param: &str, value: f32) -> bool {
+    let Some(clamped) = descriptor_clamped(effect_id, param, value) else {
+        return false;
+    };
+    *slot = clamped;
+    true
+}
+
+fn set_descriptor_db(slot: &mut Decibels, effect_id: &str, param: &str, value: f32) -> bool {
+    let Some(clamped) = descriptor_clamped(effect_id, param, value) else {
+        return false;
+    };
+    let Ok(db) = Decibels::new(clamped) else {
+        return false;
+    };
+    *slot = db;
+    true
 }
 
 #[expect(
@@ -1539,14 +1691,13 @@ fn apply_dsp_param(effect: &mut DspEffectParams, param: &str, value: f32) -> boo
     if !value.is_finite() {
         return false;
     }
+    let Some(effect_id) = effect_descriptor_id(effect) else {
+        return false;
+    };
     match effect {
         DspEffectParams::ParametricEq { preamp_db, bands } => {
             if param == "preamp_db" {
-                let Ok(db) = Decibels::new(value.clamp(-24.0, 24.0)) else {
-                    return false;
-                };
-                *preamp_db = db;
-                return true;
+                return set_descriptor_db(preamp_db, effect_id, param, value);
             }
             if let Some(rest) = param.strip_prefix("band.")
                 && let Some((idx_str, field)) = rest.split_once('.')
@@ -1574,116 +1725,131 @@ fn apply_dsp_param(effect: &mut DspEffectParams, param: &str, value: f32) -> boo
             }
             false
         }
+        DspEffectParams::NoiseSuppression { vad_threshold, mix } => match param {
+            "vad_threshold" => set_descriptor_f32(vad_threshold, effect_id, param, value),
+            "mix" => set_descriptor_f32(mix, effect_id, param, value),
+            _ => false,
+        },
+        DspEffectParams::NoiseGate {
+            threshold_db,
+            ratio,
+            attack_ms,
+            hold_ms,
+            release_ms,
+        } => match param {
+            "threshold_db" => set_descriptor_db(threshold_db, effect_id, param, value),
+            "ratio" => set_descriptor_f32(ratio, effect_id, param, value),
+            "attack_ms" => set_descriptor_f32(attack_ms, effect_id, param, value),
+            "hold_ms" => set_descriptor_f32(hold_ms, effect_id, param, value),
+            "release_ms" => set_descriptor_f32(release_ms, effect_id, param, value),
+            _ => false,
+        },
         DspEffectParams::Compressor {
             threshold_db,
             ratio,
+            knee_db,
+            attack_ms,
+            release_ms,
             makeup_db,
-            ..
         } => match param {
-            "threshold_db" => Decibels::new(value.clamp(-60.0, 0.0))
-                .map(|db| *threshold_db = db)
-                .is_ok(),
-            "ratio" => {
-                *ratio = value.clamp(1.0, 20.0);
-                true
-            }
-            "makeup_db" => Decibels::new(value.clamp(-12.0, 24.0))
-                .map(|db| *makeup_db = db)
-                .is_ok(),
+            "threshold_db" => set_descriptor_db(threshold_db, effect_id, param, value),
+            "ratio" => set_descriptor_f32(ratio, effect_id, param, value),
+            "knee_db" => set_descriptor_f32(knee_db, effect_id, param, value),
+            "attack_ms" => set_descriptor_f32(attack_ms, effect_id, param, value),
+            "release_ms" => set_descriptor_f32(release_ms, effect_id, param, value),
+            "makeup_db" => set_descriptor_db(makeup_db, effect_id, param, value),
             _ => false,
         },
         DspEffectParams::Limiter {
             ceiling_db,
             release_ms,
         } => match param {
-            "ceiling_db" => Decibels::new(value.clamp(-24.0, 0.0))
-                .map(|db| *ceiling_db = db)
-                .is_ok(),
-            "release_ms" => {
-                *release_ms = value.clamp(5.0, 500.0);
-                true
-            }
-            _ => false,
-        },
-        DspEffectParams::NoiseGate { threshold_db, .. } => match param {
-            "threshold_db" => Decibels::new(value.clamp(-80.0, 0.0))
-                .map(|db| *threshold_db = db)
-                .is_ok(),
+            "ceiling_db" => set_descriptor_db(ceiling_db, effect_id, param, value),
+            "release_ms" => set_descriptor_f32(release_ms, effect_id, param, value),
             _ => false,
         },
         DspEffectParams::DeEsser {
-            threshold_db,
             freq_hz,
-            ..
+            threshold_db,
+            ratio,
+            max_reduction_db,
         } => match param {
-            "threshold_db" => Decibels::new(value.clamp(-60.0, 0.0))
-                .map(|db| *threshold_db = db)
-                .is_ok(),
-            "freq_hz" => {
-                *freq_hz = value.clamp(2_000.0, 12_000.0);
-                true
-            }
+            "freq_hz" => set_descriptor_f32(freq_hz, effect_id, param, value),
+            "threshold_db" => set_descriptor_db(threshold_db, effect_id, param, value),
+            "ratio" => set_descriptor_f32(ratio, effect_id, param, value),
+            "max_reduction_db" => set_descriptor_f32(max_reduction_db, effect_id, param, value),
             _ => false,
         },
         DspEffectParams::Crossfeed { fcut_hz, feed_db } => match param {
-            "fcut_hz" => {
-                *fcut_hz = value.clamp(300.0, 2_000.0);
-                true
-            }
-            "feed_db" => {
-                *feed_db = value.clamp(1.0, 15.0);
-                true
-            }
+            "fcut_hz" => set_descriptor_f32(fcut_hz, effect_id, param, value),
+            "feed_db" => set_descriptor_f32(feed_db, effect_id, param, value),
             _ => false,
         },
         DspEffectParams::StereoTools { width, .. } => match param {
-            "width" => {
-                *width = value.clamp(0.0, 2.0);
-                true
-            }
+            "width" => set_descriptor_f32(width, effect_id, param, value),
             _ => false,
         },
-        DspEffectParams::Convolver { gain_db, mix, .. } => match param {
-            "gain_db" => Decibels::new(value.clamp(-24.0, 24.0))
-                .map(|db| *gain_db = db)
-                .is_ok(),
-            "mix" => {
-                *mix = value.clamp(0.0, 1.0);
-                true
-            }
+        DspEffectParams::SignalGenerator {
+            freq_hz, level_db, ..
+        } => match param {
+            "freq_hz" => set_descriptor_f32(freq_hz, effect_id, param, value),
+            "level_db" => set_descriptor_db(level_db, effect_id, param, value),
             _ => false,
         },
         DspEffectParams::Loudness {
             target_lufs,
             max_boost_db,
         } => match param {
-            "target_lufs" => {
-                *target_lufs = value.clamp(-36.0, -6.0);
-                true
-            }
-            "max_boost_db" => {
-                *max_boost_db = value.clamp(0.0, 18.0);
-                true
-            }
+            "target_lufs" => set_descriptor_f32(target_lufs, effect_id, param, value),
+            "max_boost_db" => set_descriptor_f32(max_boost_db, effect_id, param, value),
+            _ => false,
+        },
+        DspEffectParams::MultibandCompressor {
+            low_crossover_hz,
+            high_crossover_hz,
+            threshold_db,
+            ratio,
+            makeup_db,
+        } => match param {
+            "low_crossover_hz" => set_descriptor_f32(low_crossover_hz, effect_id, param, value),
+            "high_crossover_hz" => set_descriptor_f32(high_crossover_hz, effect_id, param, value),
+            "threshold_db" => set_descriptor_db(threshold_db, effect_id, param, value),
+            "ratio" => set_descriptor_f32(ratio, effect_id, param, value),
+            "makeup_db" => set_descriptor_db(makeup_db, effect_id, param, value),
+            _ => false,
+        },
+        DspEffectParams::Convolver { gain_db, mix, .. } => match param {
+            "gain_db" => set_descriptor_db(gain_db, effect_id, param, value),
+            "mix" => set_descriptor_f32(mix, effect_id, param, value),
             _ => false,
         },
         DspEffectParams::SidechainDucker {
             threshold_db,
             reduction_db,
+            attack_ms,
+            release_ms,
             ..
         } => match param {
-            "threshold_db" => Decibels::new(value.clamp(-60.0, 0.0))
-                .map(|db| *threshold_db = db)
-                .is_ok(),
-            "reduction_db" => Decibels::new(value.clamp(-48.0, 0.0))
-                .map(|db| *reduction_db = db)
-                .is_ok(),
+            "threshold_db" => set_descriptor_db(threshold_db, effect_id, param, value),
+            "reduction_db" => set_descriptor_db(reduction_db, effect_id, param, value),
+            "attack_ms" => set_descriptor_f32(attack_ms, effect_id, param, value),
+            "release_ms" => set_descriptor_f32(release_ms, effect_id, param, value),
             _ => false,
         },
-        DspEffectParams::NoiseSuppression { .. }
-        | DspEffectParams::SignalGenerator { .. }
-        | DspEffectParams::MultibandCompressor { .. }
-        | DspEffectParams::Crossover { .. }
-        | DspEffectParams::External { .. } => false,
+        DspEffectParams::Crossover {
+            crossover_hz,
+            low_gain_db,
+            high_gain_db,
+            ..
+        } => match param {
+            "crossover_hz" => set_descriptor_f32(crossover_hz, effect_id, param, value),
+            "low_gain_db" => set_descriptor_db(low_gain_db, effect_id, param, value),
+            "high_gain_db" => set_descriptor_db(high_gain_db, effect_id, param, value),
+            _ => false,
+        },
+        DspEffectParams::External { .. } => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

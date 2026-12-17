@@ -5,6 +5,7 @@ mod layout;
 
 pub use layout::LayoutPrefs;
 
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use klang_protocol::{
@@ -450,12 +451,53 @@ impl FormatFilter {
     }
 }
 
+/// Lowercased search fields of one discovered plugin, precomputed when the scan lands.
+#[derive(Debug, Clone, Default)]
+struct PluginSearchKey {
+    name: String,
+    id: String,
+    vendor: String,
+}
+
+impl PluginSearchKey {
+    fn new(plugin: &DspPluginInfo) -> Self {
+        Self {
+            name: plugin.name.to_lowercase(),
+            id: plugin.id.to_lowercase(),
+            vendor: plugin
+                .vendor
+                .as_deref()
+                .map_or_else(String::new, str::to_lowercase),
+        }
+    }
+
+    fn matches(&self, needle: &str) -> bool {
+        self.name.contains(needle) || self.id.contains(needle) || self.vendor.contains(needle)
+    }
+}
+
+/// Cached plugin indices passing the current search query and format filter.
+#[derive(Debug, Clone, Default)]
+struct VisibleCache {
+    valid: bool,
+    generation: u64,
+    raw_query: String,
+    filter: FormatFilter,
+    indices: Vec<usize>,
+}
+
 /// Native CLAP/LV2 plugins `klangd` discovered, their parameter metadata, and the Plugins
 /// view's browsing state.
 #[derive(Debug, Clone, Default)]
 pub struct PluginLibrary {
     /// Discovered plugins, sorted by name.
-    pub scan: Fetch<Vec<DspPluginInfo>>,
+    scan: Fetch<Vec<DspPluginInfo>>,
+    /// Lowercased search keys, parallel to the ready scan list.
+    search_keys: Vec<PluginSearchKey>,
+    /// Filtered plugin indices for the last rendered query/filter.
+    visible_cache: RefCell<VisibleCache>,
+    /// Bumped whenever the scan changes, invalidating `visible_cache`.
+    scan_generation: u64,
     /// Whether a scan is in flight (the previous list stays visible meanwhile).
     pub scanning: bool,
     /// Parameter metadata per plugin, fetched on demand.
@@ -473,6 +515,21 @@ pub struct PluginLibrary {
 }
 
 impl PluginLibrary {
+    /// Current state of the plugin scan.
+    pub fn scan(&self) -> &Fetch<Vec<DspPluginInfo>> {
+        &self.scan
+    }
+
+    /// Replaces the scan result and refreshes the precomputed search keys.
+    pub fn set_scan(&mut self, scan: Fetch<Vec<DspPluginInfo>>) {
+        self.search_keys = scan.ready().map_or_else(Vec::new, |list| {
+            list.iter().map(PluginSearchKey::new).collect()
+        });
+        self.scan = scan;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.visible_cache.get_mut().valid = false;
+    }
+
     /// Discovered plugins (empty until a scan has answered).
     pub fn plugins(&self) -> &[DspPluginInfo] {
         self.scan.ready().map_or(&[], Vec::as_slice)
@@ -485,18 +542,45 @@ impl PluginLibrary {
             .find(|p| p.format == format && p.id == id)
     }
 
-    /// Plugins passing the format filter and the search text.
-    pub fn visible(&self) -> impl Iterator<Item = &DspPluginInfo> {
+    /// Recomputes the visible plugin index cache when the scan, query, or filter changed.
+    fn refresh_visible(&self) {
+        {
+            let cache = self.visible_cache.borrow();
+            if cache.valid
+                && cache.generation == self.scan_generation
+                && cache.raw_query == self.query
+                && cache.filter == self.filter
+            {
+                return;
+            }
+        }
+        let plugins = self.plugins();
         let needle = self.query.trim().to_lowercase();
-        self.plugins().iter().filter(move |p| {
-            self.filter.admits(p.format)
-                && (needle.is_empty()
-                    || p.name.to_lowercase().contains(&needle)
-                    || p.id.to_lowercase().contains(&needle)
-                    || p.vendor
-                        .as_deref()
-                        .is_some_and(|v| v.to_lowercase().contains(&needle)))
-        })
+        let empty = needle.is_empty();
+        let mut cache = self.visible_cache.borrow_mut();
+        cache.indices.clear();
+        for (idx, plugin) in plugins.iter().enumerate() {
+            let Some(key) = self.search_keys.get(idx) else {
+                continue;
+            };
+            if self.filter.admits(plugin.format) && (empty || key.matches(&needle)) {
+                cache.indices.push(idx);
+            }
+        }
+        cache.valid = true;
+        cache.generation = self.scan_generation;
+        cache.raw_query.clone_from(&self.query);
+        cache.filter = self.filter;
+    }
+
+    /// Plugins passing the format filter and the search text.
+    pub fn visible(&self) -> impl Iterator<Item = &DspPluginInfo> + '_ {
+        self.refresh_visible();
+        VisiblePlugins {
+            plugins: self.plugins(),
+            cache: self.visible_cache.borrow(),
+            next: 0,
+        }
     }
 
     /// Display name of an external effect: the discovered plugin's name, else the tail of its ID.
@@ -512,6 +596,30 @@ impl PluginLibrary {
         )
     }
 }
+
+/// Iterator over plugins passing the library's current query and format filter.
+struct VisiblePlugins<'a> {
+    plugins: &'a [DspPluginInfo],
+    cache: Ref<'a, VisibleCache>,
+    next: usize,
+}
+
+impl<'a> Iterator for VisiblePlugins<'a> {
+    type Item = &'a DspPluginInfo;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = *self.cache.indices.get(self.next)?;
+        self.next += 1;
+        self.plugins.get(idx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.cache.indices.len().saturating_sub(self.next);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for VisiblePlugins<'_> {}
 
 /// One chain slot that hosts a given plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -713,6 +821,22 @@ pub(crate) fn next_unconfirmed(surface: &MidiSurface, after: &str) -> Option<Str
         .map(|c| c.id.clone())
 }
 
+/// The next control after `after` in walk order (wrapping around), learned or not.
+pub(crate) fn next_in_walk_order(surface: &MidiSurface, after: &str) -> Option<String> {
+    let order = walk_order(surface);
+    let start = order
+        .iter()
+        .position(|c| c.id == after)
+        .map_or(0, |i| i + 1);
+    order
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(order.len())
+        .find(|c| c.id != after)
+        .map(|c| c.id.clone())
+}
+
 /// Which pane the MIDI view shows on the right.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MidiTab {
@@ -764,6 +888,8 @@ pub struct MidiUi {
     pub layer: u8,
     /// Walk-the-board: after each capture, start capturing the next unconfirmed control.
     pub walking: bool,
+    /// Whether the active walk re-visits already learned controls in order (re-walk).
+    pub rewalking: bool,
     /// Whether the new-surface page is open (it also shows when no surface exists).
     pub creating: bool,
     /// Whether the interactive board layout editor is active on the current surface.
@@ -1012,6 +1138,9 @@ impl UiState {
                 }
             }
             UiCommand::StartMidiLearn { binding_id, action } => {
+                self.midi.capture = None;
+                self.midi_ui.walking = false;
+                self.midi_ui.rewalking = false;
                 self.midi.learning = Some(MidiLearnState {
                     binding_id: binding_id.clone(),
                     action: action.clone(),
@@ -1030,6 +1159,7 @@ impl UiState {
                     self.midi_ui.surface = None;
                     self.midi_ui.control = None;
                     self.midi_ui.walking = false;
+                    self.midi_ui.rewalking = false;
                     self.midi_ui.editing_layout = false;
                     self.midi_ui.label_focused = false;
                 }
@@ -1050,12 +1180,13 @@ impl UiState {
             UiCommand::CancelMidiCapture => {
                 self.midi.capture = None;
                 self.midi_ui.walking = false;
+                self.midi_ui.rewalking = false;
             }
             UiCommand::SetMidiDeadband(ticks) => self.midi.idle_deadband = (*ticks).min(16),
             UiCommand::ScanPlugins => {
                 self.plugins.scanning = true;
-                if self.plugins.scan.ready().is_none() {
-                    self.plugins.scan = Fetch::Loading;
+                if self.plugins.scan().ready().is_none() {
+                    self.plugins.set_scan(Fetch::Loading);
                 }
             }
             UiCommand::FetchPluginParams(key) => {
@@ -1240,13 +1371,13 @@ impl UiState {
                 }
                 // Parameters can change when a plugin is updated on disk.
                 lib.params.clear();
-                lib.scan = Fetch::Ready(list);
+                lib.set_scan(Fetch::Ready(list));
             }
             Err(err) => {
-                if self.plugins.scan.ready().is_some() {
+                if self.plugins.scan().ready().is_some() {
                     self.set_toast(format!("Plugin rescan failed: {err}"));
                 } else {
-                    self.plugins.scan = Fetch::Failed(err);
+                    self.plugins.set_scan(Fetch::Failed(err));
                 }
             }
         }
@@ -1279,7 +1410,7 @@ impl UiState {
 
     /// Asks `klangd` for the plugin list once per connection.
     pub fn ensure_plugin_scan(&mut self) {
-        if self.connected && matches!(self.plugins.scan, Fetch::Idle) && !self.plugins.scanning {
+        if self.connected && matches!(self.plugins.scan(), Fetch::Idle) && !self.plugins.scanning {
             self.push_command(UiCommand::ScanPlugins);
         }
     }
@@ -1289,27 +1420,15 @@ impl UiState {
         if !self.dsp_drawer_open {
             return;
         }
-        let wanted =
-            self.fx_target()
-                .and_then(|t| match &t.dsp_chain.get(self.selected_dsp_slot)?.effect {
-                    DspEffectParams::External {
-                        plugin_id, format, ..
-                    } => Some((*format, plugin_id.clone())),
-                    DspEffectParams::ParametricEq { .. }
-                    | DspEffectParams::NoiseSuppression { .. }
-                    | DspEffectParams::NoiseGate { .. }
-                    | DspEffectParams::Compressor { .. }
-                    | DspEffectParams::Limiter { .. }
-                    | DspEffectParams::DeEsser { .. }
-                    | DspEffectParams::Crossfeed { .. }
-                    | DspEffectParams::StereoTools { .. }
-                    | DspEffectParams::SignalGenerator { .. }
-                    | DspEffectParams::Loudness { .. }
-                    | DspEffectParams::MultibandCompressor { .. }
-                    | DspEffectParams::Convolver { .. }
-                    | DspEffectParams::SidechainDucker { .. }
-                    | DspEffectParams::Crossover { .. } => None,
-                });
+        let wanted = self.fx_target().and_then(|t| {
+            let DspEffectParams::External {
+                plugin_id, format, ..
+            } = &t.dsp_chain.get(self.selected_dsp_slot)?.effect
+            else {
+                return None;
+            };
+            Some((*format, plugin_id.clone()))
+        });
         if let Some((format, id)) = wanted {
             self.request_plugin_params(format, &id);
         }
@@ -1356,7 +1475,7 @@ impl UiState {
 
     /// Clears per-connection plugin caches so the next connection rescans.
     pub fn reset_plugin_cache(&mut self) {
-        self.plugins.scan = Fetch::Idle;
+        self.plugins.set_scan(Fetch::Idle);
         self.plugins.scanning = false;
         self.plugins.params.clear();
     }
@@ -1409,12 +1528,19 @@ impl UiState {
         if !self.midi_ui.walking || self.midi.capture.is_some() {
             return;
         }
+        let rewalking = self.midi_ui.rewalking;
         let next = self
             .midi
             .surfaces
             .iter()
             .find(|s| s.id == ev.surface_id)
-            .and_then(|s| next_unconfirmed(s, &ev.control_id));
+            .and_then(|s| {
+                if rewalking {
+                    next_in_walk_order(s, &ev.control_id)
+                } else {
+                    next_unconfirmed(s, &ev.control_id)
+                }
+            });
         if let Some(control_id) = next {
             self.push_command(UiCommand::StartMidiCapture {
                 surface_id: ev.surface_id,
@@ -1422,7 +1548,10 @@ impl UiState {
             });
         } else {
             self.midi_ui.walking = false;
-            self.toast = Some("Every control is learned. Click one to assign it.".to_owned());
+            self.midi_ui.rewalking = false;
+            if !rewalking {
+                self.toast = Some("Every control is learned. Click one to assign it.".to_owned());
+            }
         }
     }
 
@@ -1969,7 +2098,7 @@ mod demo {
                 ..param("algorithm", "Early Algorithm", (0.0, 4.0), 1.0, "")
             },
         ];
-        PluginLibrary {
+        let mut library = PluginLibrary {
             selected: Some(PluginKey {
                 format: Lv2,
                 id: DRAGONFLY_ROOM.to_owned(),
@@ -1981,9 +2110,10 @@ mod demo {
                 },
                 Fetch::Ready(room),
             )]),
-            scan: Fetch::Ready(list),
             ..PluginLibrary::default()
-        }
+        };
+        library.set_scan(Fetch::Ready(list));
+        library
     }
 
     fn slot(id: &str, effect: DspEffectParams) -> DspSlot {

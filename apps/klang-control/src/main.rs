@@ -29,7 +29,7 @@ const ACTION_CHANNEL_CAPACITY: usize = 256;
 
 use crate::config::{ConfigPresence, default_control_config_path, load_config};
 use crate::dispatch::{ControlAction, run_dispatcher, send_action};
-use crate::midi_service::{MidiBackendMode, run_midi_service};
+use crate::midi_service::run_midi_service;
 
 /// External MIDI, OSC, and hotkey control-surface bridge for `klangd`.
 #[derive(Debug, Parser)]
@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
         let store = ConfigStore::from_env_or_default(args.config_dir);
         let midi_sock = socket_path.clone();
         Some(tokio::spawn(async move {
-            run_midi_service(midi_sock, store, MidiBackendMode::Live, midi_shutdown_rx).await;
+            run_midi_service(midi_sock, store, midi_shutdown_rx).await;
         }))
     };
 

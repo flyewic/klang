@@ -660,3 +660,112 @@ fn non_unity_send_applies_rt_gain_trim_and_collapses_at_unity() {
             .any(|link| link.output_node == music_id && link.input_node == hp_id)
     );
 }
+
+#[test]
+fn empty_device_fx_override_survives_unplug_for_description_binding() {
+    const DEVICE_NAME: &str = "bluez_output.AA_BB_CC_DD_EE_FF.1";
+    const DESCRIPTION: &str = "Hotplug USB DAC";
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+    let mut mock = MockPipeWire::seeded_desktop();
+    let device_id = mock.add_hardware_node(DEVICE_NAME, DESCRIPTION, MediaClass::AudioSink, 2);
+    let shared = SharedMockPw(Arc::new(Mutex::new(mock)));
+    let mut engine = KlangEngine::new(Box::new(shared.clone()), store);
+
+    let binding: DeviceBindingInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_SET,
+        json!(SetDeviceBindingParams {
+            alias: "dac".to_owned(),
+            kind: Some(VirtualNodeKind::Sink),
+            node_name: None,
+            device_serial: None,
+            bluetooth_address: None,
+            description: Some(DESCRIPTION.to_owned()),
+            fallback: Vec::new(),
+            dsp_chain: Some(vec![DspSlot {
+                slot_id: "dac-lim".to_owned(),
+                bypassed: false,
+                effect: DspEffectParams::Limiter {
+                    ceiling_db: Decibels::new(-9.0).unwrap(),
+                    release_ms: 40.0,
+                },
+            }]),
+        }),
+    );
+    assert_eq!(binding.matched_node_id, Some(NodeId(device_id.0)));
+    let nodes_with_chain: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        Value::Null,
+    );
+    assert_eq!(
+        nodes_with_chain
+            .iter()
+            .find(|n| n.id == NodeId(device_id.0))
+            .unwrap()
+            .dsp_chain
+            .len(),
+        1
+    );
+
+    // Remove the last slot -> explicit empty profile override for this device.
+    call_ok::<Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_REMOVE_EFFECT,
+        json!({ "target": DEVICE_NAME, "slot_id": "dac-lim" }),
+    );
+    let nodes_after_remove: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        Value::Null,
+    );
+    assert_eq!(
+        nodes_after_remove
+            .iter()
+            .find(|n| n.id == NodeId(device_id.0))
+            .unwrap()
+            .dsp_chain,
+        []
+    );
+
+    // Unplug, run a mutation (which prunes empty chains), then replug.
+    shared.with_mut(|pw| pw.remove_node(device_id));
+    engine.reconcile_streams().unwrap();
+    call_ok::<Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        json!(CreateVirtualParams {
+            id: "dummy".to_owned(),
+            label: "Dummy".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        }),
+    );
+    let new_id = shared
+        .with_mut(|pw| pw.add_hardware_node(DEVICE_NAME, DESCRIPTION, MediaClass::AudioSink, 2));
+    engine.reconcile_streams().unwrap();
+    let nodes_after_replug: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        Value::Null,
+    );
+    let replugged = nodes_after_replug
+        .iter()
+        .find(|n| n.id == NodeId(new_id.0))
+        .unwrap();
+    assert_eq!(
+        replugged.dsp_chain,
+        [],
+        "explicit empty override must keep suppressing the devices.toml chain after unplug"
+    );
+}

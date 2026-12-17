@@ -7,62 +7,18 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-    EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit, db_to_linear,
-    sanitize_param, sanitize_sample, sanitize_sample_rate,
+    EffectDescriptor, ParameterDescriptor, db_to_linear, sanitize_param, sanitize_sample,
+    sanitize_sample_rate,
 };
 
 const BUTTERWORTH_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-const PARAM_CROSSOVER_HZ: ParameterDescriptor = ParameterDescriptor {
-    id: "crossover_hz",
-    name: "Crossover Frequency",
-    min: 40.0,
-    max: 16_000.0,
-    default: 120.0,
-    unit: ParameterUnit::Hertz,
-};
-
-const PARAM_LOW_GAIN_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "low_gain_db",
-    name: "Low Band Gain",
-    min: -24.0,
-    max: 12.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAM_HIGH_GAIN_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "high_gain_db",
-    name: "High Band Gain",
-    min: -24.0,
-    max: 12.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAM_INVERT_HIGH: ParameterDescriptor = ParameterDescriptor {
-    id: "invert_high",
-    name: "Invert High Band",
-    min: 0.0,
-    max: 1.0,
-    default: 0.0,
-    unit: ParameterUnit::Unitless,
-};
-
-const PARAMS: &[ParameterDescriptor] = &[
-    PARAM_CROSSOVER_HZ,
-    PARAM_LOW_GAIN_DB,
-    PARAM_HIGH_GAIN_DB,
-    PARAM_INVERT_HIGH,
-];
+const PARAM_CROSSOVER_HZ: ParameterDescriptor = klang_dsp::builtin::CROSSOVER_CROSSOVER_HZ;
+const PARAM_LOW_GAIN_DB: ParameterDescriptor = klang_dsp::builtin::CROSSOVER_LOW_GAIN_DB;
+const PARAM_HIGH_GAIN_DB: ParameterDescriptor = klang_dsp::builtin::CROSSOVER_HIGH_GAIN_DB;
 
 /// Static descriptor for [`CrossoverEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "crossover",
-    name: "2-Way Crossover",
-    category: EffectCategory::Utility,
-    parameters: PARAMS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::CROSSOVER_DESCRIPTOR;
 
 /// Real-time safe LR4 (24 dB/oct) 2-way active speaker crossover.
 #[derive(Debug, Clone)]
@@ -172,19 +128,22 @@ impl AudioEffect for CrossoverEffect {
         let low_gain = db_to_linear(self.low_gain_db);
         let high_sign = if self.invert_high { -1.0 } else { 1.0 };
         let high_gain = db_to_linear(self.high_gain_db) * high_sign;
-        let frames = buffer.frames();
         let chans = buffer.channels_mut();
 
-        if chans.len() == 4 {
+        if chans.len() >= 4 {
             // Split stereo input (ch 0..2) into low band (ch 0..2) and high band (ch 2..4).
-            let (low_pair, rest) = chans.split_at_mut(2);
-            let Some((ch0, ch1)) = low_pair.split_first_mut() else {
+            let (split, extra) = chans.split_at_mut(4);
+            let (low_pair, high_pair) = split.split_at_mut(2);
+            let Some((ch0, rest0)) = low_pair.split_first_mut() else {
                 return;
             };
-            let Some((ch2, rest2)) = rest.split_first_mut() else {
+            let Some(ch1) = rest0.first_mut() else {
                 return;
             };
-            let (Some(ch1), Some(ch3)) = (ch1.first_mut(), rest2.first_mut()) else {
+            let Some((ch2, rest2)) = high_pair.split_first_mut() else {
+                return;
+            };
+            let Some(ch3) = rest2.first_mut() else {
                 return;
             };
             for (((s0, s1), s2), s3) in ch0
@@ -192,7 +151,6 @@ impl AudioEffect for CrossoverEffect {
                 .zip(ch1.iter_mut())
                 .zip(ch2.iter_mut())
                 .zip(ch3.iter_mut())
-                .take(frames)
             {
                 let xl = sanitize_sample(*s0);
                 let xr = sanitize_sample(*s1);
@@ -210,24 +168,50 @@ impl AudioEffect for CrossoverEffect {
                 *s2 = hi_l * high_gain;
                 *s3 = hi_r * high_gain;
             }
+            for channel in extra {
+                for sample in &mut **channel {
+                    *sample = sanitize_sample(*sample);
+                }
+            }
             return;
         }
 
-        // Stereo fallback: split and re-sum with independent low/high trims.
-        for (l, r) in buffer.iter_frames_mut() {
-            let xl = sanitize_sample(*l);
-            let xr = sanitize_sample(*r);
+        let Some((first, tail)) = chans.split_first_mut() else {
+            return;
+        };
+        if let Some(second) = tail.first_mut() {
+            // Stereo fallback: split and re-sum with independent low/high trims.
+            for (l, r) in first.iter_mut().zip(second.iter_mut()) {
+                let xl = sanitize_sample(*l);
+                let xr = sanitize_sample(*r);
 
-            let (mut lo_l, mut lo_r) = (xl, xr);
-            self.lp1.process_stereo(&mut lo_l, &mut lo_r);
-            self.lp2.process_stereo(&mut lo_l, &mut lo_r);
+                let (mut lo_l, mut lo_r) = (xl, xr);
+                self.lp1.process_stereo(&mut lo_l, &mut lo_r);
+                self.lp2.process_stereo(&mut lo_l, &mut lo_r);
 
-            let (mut hi_l, mut hi_r) = (xl, xr);
-            self.hp1.process_stereo(&mut hi_l, &mut hi_r);
-            self.hp2.process_stereo(&mut hi_l, &mut hi_r);
+                let (mut hi_l, mut hi_r) = (xl, xr);
+                self.hp1.process_stereo(&mut hi_l, &mut hi_r);
+                self.hp2.process_stereo(&mut hi_l, &mut hi_r);
 
-            *l = lo_l * low_gain + hi_l * high_gain;
-            *r = lo_r * low_gain + hi_r * high_gain;
+                *l = lo_l * low_gain + hi_l * high_gain;
+                *r = lo_r * low_gain + hi_r * high_gain;
+            }
+            for extra in tail.iter_mut().skip(1) {
+                for sample in &mut **extra {
+                    *sample = sanitize_sample(*sample);
+                }
+            }
+        } else {
+            // Mono fallback: re-sum the low and high bands on channel 0.
+            for sample in &mut **first {
+                let x = sanitize_sample(*sample);
+                let (mut lo, mut hi) = (x, x);
+                self.lp1.process_channel(0, &mut lo);
+                self.lp2.process_channel(0, &mut lo);
+                self.hp1.process_channel(0, &mut hi);
+                self.hp2.process_channel(0, &mut hi);
+                *sample = lo * low_gain + hi * high_gain;
+            }
         }
     }
 

@@ -787,3 +787,284 @@ fn patchbay_rules_connect_block_and_persist_in_profiles() {
         1
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end patchbay rule teardown across profile switches and undo/redo"
+)]
+fn patchbay_connect_rules_tear_down_links_on_profile_switch_and_undo() {
+    use klang_protocol::{
+        AddPatchbayRuleParams, PatchbayRule, PatchbayRuleAction, ProfileNameParams,
+    };
+
+    let (_dir, mut engine) = test_engine();
+    let synth: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "synth".to_owned(),
+            label: "Synth".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let synth_id = synth.node_id.unwrap();
+    let snap: DaemonSnapshot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::SYSTEM_SNAPSHOT,
+        serde_json::Value::Null,
+    );
+    let headphones_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+
+    let rule: PatchbayRule = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_ADD,
+        serde_json::to_value(AddPatchbayRuleParams {
+            output_node: "synth".to_owned(),
+            output_port: Some("FL".to_owned()),
+            input_node: "alsa_output.usb-headphones".to_owned(),
+            input_port: Some("FL".to_owned()),
+            action: PatchbayRuleAction::Connect,
+            enabled: true,
+        })
+        .unwrap(),
+    );
+    let count_links = |eng: &mut KlangEngine| -> usize {
+        let links: Vec<LinkInfo> = call_ok(
+            eng,
+            ClientSource::Cli,
+            method::GRAPH_LIST_LINKS,
+            serde_json::Value::Null,
+        );
+        links
+            .iter()
+            .filter(|l| l.output_node == synth_id && l.input_node == headphones_id)
+            .count()
+    };
+
+    assert_eq!(count_links(&mut engine), 1);
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "linked".to_owned(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_REMOVE,
+        serde_json::to_value(klang_protocol::RemoveRuleParams { id: rule.id }).unwrap(),
+    );
+    assert_eq!(count_links(&mut engine), 0);
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "plain".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    // Load the profile with the connect rule; switching back to an empty-rule profile must
+    // tear down the link instead of leaving the old rule's link behind.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "linked".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(count_links(&mut engine), 1);
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "plain".to_owned(),
+        })
+        .unwrap(),
+    );
+    let rules_plain: Vec<PatchbayRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_plain, []);
+    assert_eq!(count_links(&mut engine), 0);
+
+    // Undo/redo of the profile switch also reconciles the link in both directions.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let rules_undo: Vec<PatchbayRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_PATCHBAY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_undo.len(), 1);
+    assert_eq!(count_links(&mut engine), 1);
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_REDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    assert_eq!(count_links(&mut engine), 0);
+}
+
+#[test]
+fn undo_after_manual_unlink_does_not_recreate_link() {
+    use klang_protocol::UnlinkParams;
+
+    let (_dir, mut engine) = test_engine();
+    let vnode: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let comms_id = vnode.node_id.unwrap();
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let headphones_id = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+    call_ok::<Vec<LinkInfo>>(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LINK,
+        serde_json::to_value(LinkParams {
+            output_node: comms_id,
+            input_node: headphones_id,
+            port_pairs: Vec::new(),
+        })
+        .unwrap(),
+    );
+
+    // Transaction snapshots must capture the live link both before and after the mutation.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_GAIN,
+        serde_json::to_value(SetGainParams {
+            target: "comms".to_owned(),
+            gain_db: Decibels::new(-3.0).unwrap(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_UNLINK,
+        serde_json::to_value(UnlinkParams::ByNodes {
+            output_node: comms_id,
+            input_node: headphones_id,
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let links: Vec<LinkInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_LINKS,
+        serde_json::Value::Null,
+    );
+    assert!(
+        !links
+            .iter()
+            .any(|l| l.output_node == comms_id && l.input_node == headphones_id),
+        "undoing a transaction that did not change links must not recreate a manually removed link"
+    );
+}
+
+#[test]
+fn graph_set_node_volume_marks_profile_dirty_for_autosave() {
+    let (dir, mut engine) = test_engine();
+    let vnode: VirtualNodeInfo = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "comms".to_owned(),
+            label: "Comms".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(klang_protocol::ProfileNameParams {
+            name: "studio".to_owned(),
+        })
+        .unwrap(),
+    );
+    let node_id = vnode.node_id.unwrap();
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_SET_NODE_VOLUME,
+        serde_json::to_value(SetNodeVolumeParams {
+            node_id,
+            gain_db: Some(Decibels::new(-5.0).unwrap()),
+            mute: Some(ToggleAction::Enable),
+        })
+        .unwrap(),
+    );
+    engine.flush_autosave();
+    let saved = ConfigStore::new(dir.path()).load_profile("studio").unwrap();
+    let saved_node = saved
+        .virtual_nodes
+        .iter()
+        .find(|n| n.id == "comms")
+        .unwrap();
+    assert!((saved_node.gain_db - (-5.0)).abs() < 1e-4);
+    assert!(saved_node.muted);
+}

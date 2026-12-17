@@ -1,3 +1,5 @@
+use klang_protocol::MidiCaptureEvent;
+
 use super::*;
 
 #[test]
@@ -262,7 +264,7 @@ fn plugin_scan_requests_once_and_rescans_keep_the_list() {
     assert!(state.toast.as_deref().is_some_and(|t| t.contains("boom")));
 
     state.reset_plugin_cache();
-    assert!(matches!(state.plugins.scan, Fetch::Idle));
+    assert!(matches!(state.plugins.scan(), Fetch::Idle));
 }
 
 #[test]
@@ -356,6 +358,170 @@ fn selecting_another_strip_resets_drawer_slot() {
     assert_eq!(state.selected_dsp_slot, 0);
     assert!(state.dsp_drawer_open);
     assert_eq!(state.fft_node_id, Some(NodeId(101)));
+}
+
+#[test]
+fn start_midi_learn_clears_active_surface_capture() {
+    let mut state = UiState::demo_console();
+    state.midi_ui.walking = true;
+    state.midi_ui.rewalking = true;
+    state.push_command(UiCommand::StartMidiCapture {
+        surface_id: "sz-minicontrol".to_owned(),
+        control_id: Some("knob-1".to_owned()),
+    });
+    assert!(state.midi.capture.is_some());
+    assert!(state.midi.learning.is_none());
+
+    state.push_command(UiCommand::StartMidiLearn {
+        binding_id: Some("midi-1".to_owned()),
+        action: None,
+    });
+    assert!(state.midi.capture.is_none());
+    assert!(state.midi.learning.is_some());
+    assert!(!state.midi_ui.walking);
+    assert!(!state.midi_ui.rewalking);
+
+    // The symmetric path: starting a capture cancels an in-progress learn.
+    state.push_command(UiCommand::CancelMidiLearn);
+    assert!(state.midi.learning.is_none());
+    state.push_command(UiCommand::StartMidiLearn {
+        binding_id: None,
+        action: None,
+    });
+    state.push_command(UiCommand::StartMidiCapture {
+        surface_id: "sz-minicontrol".to_owned(),
+        control_id: None,
+    });
+    assert!(state.midi.learning.is_none());
+    assert!(state.midi.capture.is_some());
+    state.push_command(UiCommand::CancelMidiCapture);
+    assert!(state.midi.capture.is_none());
+    assert!(!state.midi_ui.walking);
+    assert!(!state.midi_ui.rewalking);
+}
+
+fn capture_event(
+    state: &UiState,
+    surface_id: &str,
+    control_id: &str,
+    seq: u64,
+) -> MidiCaptureEvent {
+    use klang_protocol::MidiDetectedControl;
+
+    let control = state
+        .midi
+        .surfaces
+        .iter()
+        .find(|s| s.id == surface_id)
+        .and_then(|s| s.control(control_id))
+        .expect("captured control exists");
+    MidiCaptureEvent {
+        seq,
+        surface_id: surface_id.to_owned(),
+        control_id: control_id.to_owned(),
+        detected: MidiDetectedControl {
+            matcher: control.matcher.expect("demo control has a matcher"),
+            kind: control.kind,
+            input: control.input,
+        },
+    }
+}
+
+#[test]
+fn rewalk_on_fully_learned_surface_advances_and_wraps_in_walk_order() {
+    let mut state = UiState::demo_console();
+    let mut surface = state.midi.surfaces[0].clone();
+    for control in &mut surface.controls {
+        control.confirmed = true;
+    }
+    state.midi.surfaces[0] = surface.clone();
+    assert!(surface.controls.iter().all(|c| c.confirmed));
+    let order: Vec<String> = walk_order(&surface).iter().map(|c| c.id.clone()).collect();
+    let first = order[0].clone();
+    let second = order[1].clone();
+    let last = order[order.len() - 1].clone();
+    assert!(order.len() > 2);
+
+    state.midi_ui.surface = Some(surface.id.clone());
+    state.midi_ui.walking = true;
+    state.midi_ui.rewalking = true;
+    state.midi.capture = Some(MidiCaptureState {
+        surface_id: surface.id.clone(),
+        control_id: Some(first.clone()),
+    });
+    state.drain_commands();
+
+    // After the first learned control captures, re-walk moves to the next one in walk order.
+    state.midi.capture = None;
+    state.midi.last_capture = Some(capture_event(&state, &surface.id, &first, 1));
+    state.apply_midi(state.midi.clone());
+    assert!(state.midi_ui.walking);
+    assert!(state.midi_ui.rewalking);
+    assert_eq!(
+        state
+            .midi
+            .capture
+            .as_ref()
+            .and_then(|c| c.control_id.as_deref()),
+        Some(second.as_str())
+    );
+    assert!(matches!(
+        state.drain_commands().as_slice(),
+        [UiCommand::StartMidiCapture { control_id: Some(id), .. }] if id == &second
+    ));
+
+    // Capturing the last control wraps back to the first, even though all are confirmed.
+    state.midi.capture = None;
+    state.midi.last_capture = Some(capture_event(&state, &surface.id, &last, 2));
+    state.apply_midi(state.midi.clone());
+    assert_eq!(
+        state
+            .midi
+            .capture
+            .as_ref()
+            .and_then(|c| c.control_id.as_deref()),
+        Some(first.as_str())
+    );
+}
+
+#[test]
+fn initial_walk_still_skips_learned_controls_and_stops_when_all_learned() {
+    let mut state = UiState::demo_console();
+    let mut surface = state.midi.surfaces[0].clone();
+    let order: Vec<String> = walk_order(&surface).iter().map(|c| c.id.clone()).collect();
+    for control in &mut surface.controls {
+        control.confirmed = control.id == order[0] || control.id == order[2];
+    }
+    let first_unconfirmed = order[1].clone();
+    let next_unconfirmed = order[3].clone();
+    state.midi.surfaces[0] = surface.clone();
+    state.midi_ui.surface = Some(surface.id.clone());
+    state.midi_ui.walking = true;
+    state.midi_ui.rewalking = false;
+    state.drain_commands();
+
+    state.midi.capture = None;
+    state.midi.last_capture = Some(capture_event(&state, &surface.id, &first_unconfirmed, 1));
+    state.apply_midi(state.midi.clone());
+    assert_eq!(
+        state
+            .midi
+            .capture
+            .as_ref()
+            .and_then(|c| c.control_id.as_deref()),
+        Some(next_unconfirmed.as_str())
+    );
+
+    // Mark every control learned and capture the last one: initial walking ends.
+    for control in &mut state.midi.surfaces[0].controls {
+        control.confirmed = true;
+    }
+    state.midi.capture = None;
+    state.midi.last_capture = Some(capture_event(&state, &surface.id, &next_unconfirmed, 2));
+    state.apply_midi(state.midi.clone());
+    assert!(state.midi.capture.is_none());
+    assert!(!state.midi_ui.walking);
+    assert!(!state.midi_ui.rewalking);
 }
 
 #[test]

@@ -22,6 +22,7 @@ use serde_json::Value;
 use super::convert::{
     dsp_slot_from_config, make_event, map_cfg_err, parse_optional_params, parse_params, to_ok,
 };
+use super::reconcile::GainClampOutcome;
 use super::{GainCeilingPolicy, KlangEngine};
 
 type RpcResult = Result<(Value, Vec<EventNotification>), RpcError>;
@@ -58,7 +59,7 @@ impl KlangEngine {
             }
             method::CONFIG_EASYEFFECTS_DISCOVER => {
                 let p: DiscoverEasyEffectsParams = parse_optional_params(params)?;
-                handle_easyeffects_discover(&p)
+                self.handle_easyeffects_discover(&p)
             }
             method::CONFIG_EASYEFFECTS_IMPORT_PRESET => {
                 let p: ImportEasyEffectsPresetParams = parse_params(params)?;
@@ -101,18 +102,34 @@ impl KlangEngine {
             next.auto_save = auto_save;
         }
         next.validate().map_err(map_cfg_err)?;
+        let old_max_gain_db = self.global.max_gain_db;
+        let old_undo_limit = self.global.undo_limit;
         self.store.save_global(&next).map_err(map_cfg_err)?;
         self.global = next;
         self.dirty_global = false;
+        if self.global.undo_limit != old_undo_limit {
+            self.history.set_limit(self.global.undo_limit);
+        }
+        let ceiling_changed = self.global.max_gain_db.to_bits() != old_max_gain_db.to_bits();
+        let lowered_ceiling = self.global.max_gain_db < old_max_gain_db;
+        let clamp_outcome = if ceiling_changed {
+            self.clamp_state_to_gain_ceiling()
+        } else {
+            GainClampOutcome::default()
+        };
+        if lowered_ceiling || clamp_outcome.any_changed() {
+            self.mark_profile_dirty();
+        }
         let settings = global_settings_from_config(&self.global);
         let rev = self.bump_revision();
-        let evt = make_event(
+        let mut events = vec![make_event(
             rev,
             EventTopic::Status,
             source,
             serde_json::to_value(&settings).unwrap_or(Value::Null),
-        );
-        to_ok(&settings, vec![evt])
+        )];
+        events.extend(gain_clamp_events(source, rev, clamp_outcome));
+        to_ok(&settings, events)
     }
 
     fn handle_config_export(&self) -> RpcResult {
@@ -120,6 +137,10 @@ impl KlangEngine {
         to_ok(&SettingsExportResult { toml }, Vec::new())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "imports global/devices config, reapplies gain ceiling and undo limit, and reloads active profile"
+    )]
     fn handle_config_import(
         &mut self,
         source: ClientSource,
@@ -129,6 +150,7 @@ impl KlangEngine {
             SettingsImportMode::Merge => CfgImportMode::Merge,
             SettingsImportMode::Replace => CfgImportMode::Replace,
         };
+        let old_global = self.global.clone();
         let report = self
             .store
             .import_bundle_toml(&p.toml, mode)
@@ -141,6 +163,12 @@ impl KlangEngine {
             self.devices = self.store.load_devices().map_err(map_cfg_err)?;
             drop(self.apply_routing_rules());
         }
+        let global_changed = report.global_updated && self.global != old_global;
+        if self.global.undo_limit != old_global.undo_limit {
+            self.history.set_limit(self.global.undo_limit);
+        }
+        let lowered_ceiling = self.global.max_gain_db < old_global.max_gain_db;
+        let ceiling_changed = self.global.max_gain_db.to_bits() != old_global.max_gain_db.to_bits();
 
         if p.mode == SettingsImportMode::Replace
             && let Some(active) = &self.state.active_profile
@@ -155,23 +183,66 @@ impl KlangEngine {
             && report.profiles_imported.contains(&active)
         {
             let profile = self.store.load_profile(&active).map_err(map_cfg_err)?;
+            let policy = if lowered_ceiling {
+                GainCeilingPolicy::Clamp
+            } else {
+                GainCeilingPolicy::Reject
+            };
+            let mut clamp_outcome = if ceiling_changed {
+                self.clamp_state_to_gain_ceiling()
+            } else {
+                GainClampOutcome::default()
+            };
             let (_, mut reload_events) = self.mutate(
                 source,
                 format!("Reload imported profile {active:?}"),
                 None,
                 EventTopic::Profile,
                 |engine| {
-                    engine.apply_profile_config(
-                        Some(active.clone()),
-                        &profile,
-                        GainCeilingPolicy::Reject,
-                    )?;
+                    engine.apply_profile_config(Some(active.clone()), &profile, policy)?;
                     Ok(Value::Null)
                 },
             )?;
             events.append(&mut reload_events);
+            if ceiling_changed {
+                let post = self.clamp_state_to_gain_ceiling();
+                clamp_outcome.mixer_changed |= post.mixer_changed;
+                clamp_outcome.dsp_changed |= post.dsp_changed;
+            }
+            if lowered_ceiling || clamp_outcome.any_changed() {
+                self.mark_profile_dirty();
+            }
+            let rev = self.revision();
+            if global_changed {
+                let settings = global_settings_from_config(&self.global);
+                events.push(make_event(
+                    rev,
+                    EventTopic::Status,
+                    source,
+                    serde_json::to_value(&settings).unwrap_or(Value::Null),
+                ));
+            }
+            events.extend(gain_clamp_events(source, rev, clamp_outcome));
         } else {
+            let clamp_outcome = if ceiling_changed {
+                self.clamp_state_to_gain_ceiling()
+            } else {
+                GainClampOutcome::default()
+            };
+            if lowered_ceiling || clamp_outcome.any_changed() {
+                self.mark_profile_dirty();
+            }
             let rev = self.bump_revision();
+            if global_changed {
+                let settings = global_settings_from_config(&self.global);
+                events.push(make_event(
+                    rev,
+                    EventTopic::Status,
+                    source,
+                    serde_json::to_value(&settings).unwrap_or(Value::Null),
+                ));
+            }
+            events.extend(gain_clamp_events(source, rev, clamp_outcome));
             events.push(make_event(
                 rev,
                 EventTopic::Profile,
@@ -182,7 +253,6 @@ impl KlangEngine {
                 }),
             ));
         }
-
         let result = SettingsImportResult {
             global_updated: report.global_updated,
             midi_updated: report.midi_updated,
@@ -336,7 +406,7 @@ impl KlangEngine {
         let profile_name = p.profile_name.unwrap_or_else(|| "easyeffects".to_owned());
         validate_slug("profile", &profile_name).map_err(map_cfg_err)?;
 
-        let dirs: Vec<PathBuf> = p.path.as_ref().map(PathBuf::from).into_iter().collect();
+        let dirs = self.resolve_easyeffects_dirs(p.path.as_deref())?;
         let migrated = migrate_easyeffects_dirs(&dirs).map_err(map_cfg_err)?;
 
         let mut saved_presets = Vec::new();
@@ -407,6 +477,111 @@ impl KlangEngine {
         to_ok(&result, events)
     }
 
+    fn handle_easyeffects_discover(&self, p: &DiscoverEasyEffectsParams) -> RpcResult {
+        let dirs = self.resolve_easyeffects_dirs(p.path.as_deref())?;
+        let found = discover_easyeffects(&dirs);
+        let result = EasyEffectsDiscoveryResult {
+            config_dirs: found
+                .config_dirs
+                .into_iter()
+                .map(|d| d.display().to_string())
+                .collect(),
+            presets: found
+                .presets
+                .into_iter()
+                .map(|item| EasyEffectsPresetInfo {
+                    name: item.name,
+                    direction: from_cfg_ee_dir(item.direction),
+                    path: item.path.display().to_string(),
+                })
+                .collect(),
+            autoloads: found
+                .autoloads
+                .into_iter()
+                .map(|rule| EasyEffectsAutoloadInfo {
+                    device: rule.device,
+                    device_description: rule.device_description,
+                    device_profile: rule.device_profile,
+                    preset_name: rule.preset_name,
+                    direction: from_cfg_ee_dir(rule.direction),
+                })
+                .collect(),
+            warnings: found.warnings,
+        };
+        to_ok(&result, Vec::new())
+    }
+
+    fn resolve_easyeffects_dirs(&self, path: Option<&str>) -> Result<Vec<PathBuf>, RpcError> {
+        let Some(raw) = path else {
+            return Ok(Vec::new());
+        };
+        if raw.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "EasyEffects path must not be empty",
+            ));
+        }
+        let canonical = std::fs::canonicalize(raw).map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("EasyEffects path {raw:?} is not accessible: {err}"),
+            )
+        })?;
+        let metadata = std::fs::metadata(&canonical).map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!(
+                    "EasyEffects path {} is not accessible: {err}",
+                    canonical.display()
+                ),
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!(
+                    "EasyEffects path {} must be a directory",
+                    canonical.display()
+                ),
+            ));
+        }
+        let roots = self.easyeffects_roots();
+        let allowed = roots
+            .iter()
+            .any(|root| std::fs::canonicalize(root).is_ok_and(|root| canonical.starts_with(root)));
+        if !allowed {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!(
+                    "EasyEffects path {} must be inside a standard EasyEffects directory",
+                    canonical.display()
+                ),
+            ));
+        }
+        Ok(vec![canonical])
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "reads test-only root overrides stored on the engine"
+        )
+    )]
+    fn easyeffects_roots(&self) -> Vec<PathBuf> {
+        #[cfg(test)]
+        if let Some(roots) = &self.easyeffects_roots_override {
+            return roots.clone();
+        }
+        klang_config::default_easyeffects_dirs()
+    }
+
+    /// Overrides the allowed EasyEffects roots for headless tests.
+    #[cfg(test)]
+    pub(crate) fn set_easyeffects_roots_for_test(&mut self, roots: Vec<PathBuf>) {
+        self.easyeffects_roots_override = Some(roots);
+    }
+
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "replace_chain mirrors ImportEasyEffectsPresetParams.replace_chain"
@@ -419,6 +594,7 @@ impl KlangEngine {
     ) -> Result<Value, RpcError> {
         let mut allocated = Vec::with_capacity(slots.len());
         for mut slot in slots {
+            self.check_dsp_effect_gain_ceiling(&slot.effect)?;
             slot.slot_id = self.alloc_slot_id();
             allocated.push(slot);
         }
@@ -433,38 +609,29 @@ impl KlangEngine {
     }
 }
 
-fn handle_easyeffects_discover(p: &DiscoverEasyEffectsParams) -> RpcResult {
-    let dirs: Vec<PathBuf> = p.path.as_ref().map(PathBuf::from).into_iter().collect();
-    let found = discover_easyeffects(&dirs);
-    let result = EasyEffectsDiscoveryResult {
-        config_dirs: found
-            .config_dirs
-            .into_iter()
-            .map(|d| d.display().to_string())
-            .collect(),
-        presets: found
-            .presets
-            .into_iter()
-            .map(|item| EasyEffectsPresetInfo {
-                name: item.name,
-                direction: from_cfg_ee_dir(item.direction),
-                path: item.path.display().to_string(),
-            })
-            .collect(),
-        autoloads: found
-            .autoloads
-            .into_iter()
-            .map(|rule| EasyEffectsAutoloadInfo {
-                device: rule.device,
-                device_description: rule.device_description,
-                device_profile: rule.device_profile,
-                preset_name: rule.preset_name,
-                direction: from_cfg_ee_dir(rule.direction),
-            })
-            .collect(),
-        warnings: found.warnings,
-    };
-    to_ok(&result, Vec::new())
+fn gain_clamp_events(
+    source: ClientSource,
+    rev: klang_protocol::Revision,
+    outcome: GainClampOutcome,
+) -> Vec<EventNotification> {
+    let mut events = Vec::new();
+    if outcome.mixer_changed {
+        events.push(make_event(
+            rev,
+            EventTopic::Mixer,
+            source,
+            serde_json::json!({ "clamped_to_gain_ceiling": true }),
+        ));
+    }
+    if outcome.dsp_changed {
+        events.push(make_event(
+            rev,
+            EventTopic::Dsp,
+            source,
+            serde_json::json!({ "clamped_to_gain_ceiling": true }),
+        ));
+    }
+    events
 }
 
 const fn from_cfg_ee_dir(dir: CfgEeDirection) -> EasyEffectsDirection {

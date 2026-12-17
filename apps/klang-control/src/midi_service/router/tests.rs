@@ -815,3 +815,93 @@ fn latching_mute_toggles_on_both_on_and_off_messages() {
         );
     }
 }
+
+#[test]
+fn learning_a_surface_attached_binding_updates_its_control_and_surface_device() {
+    use klang_protocol::MidiControlKind::Fader;
+
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    router.upsert_surface(&MidiSurface {
+        id: "s".to_owned(),
+        name: "S".to_owned(),
+        port_match: None,
+        device: None,
+        shift: None,
+        controls: vec![surface_control("fader", Fader, 0, MidiInputMode::Absolute)],
+    });
+    let at = MidiControlRef {
+        surface: "s".to_owned(),
+        control: "fader".to_owned(),
+    };
+    router.assign_control(
+        &at,
+        0,
+        Some(MidiAction::Gain {
+            target: "mic".to_owned(),
+            min_db: -60.0,
+            max_db: 0.0,
+            taper: MidiTaper::Linear,
+            takeover: MidiTakeover::Immediate,
+        }),
+    );
+    let binding_id = router.bindings()[0].id.clone();
+    router.start_learn(Some(binding_id.clone()), None).unwrap();
+
+    // First message seeds the learn baseline; the deliberate move binds controller 7.
+    assert!(!router.handle_message("2:0", "New Dev", cc(7, 100)).learned);
+    let learned = router.handle_message("2:0", "New Dev", cc(7, 110));
+    assert!(learned.learned);
+
+    let expected_matcher = MidiMatcher::Cc {
+        channel: 0,
+        controller: 7,
+    };
+    let learned_binding = router
+        .bindings()
+        .iter()
+        .find(|b| b.id == binding_id)
+        .unwrap();
+    assert_eq!(learned_binding.matcher, expected_matcher);
+    assert_eq!(learned_binding.device.as_deref(), Some("New Dev"));
+    assert_eq!(learned_binding.control.as_ref(), Some(&at));
+    let surface = router.surfaces().iter().find(|s| s.id == "s").unwrap();
+    let control = surface.control("fader").unwrap();
+    assert_eq!(control.matcher, Some(expected_matcher));
+    assert!(control.confirmed);
+    assert_eq!(surface.device.as_deref(), Some("New Dev"));
+
+    // Saving the surface again keeps the learned binding attached and consistent.
+    let saved = surface.clone();
+    router.upsert_surface(&saved);
+    let saved_binding = router
+        .bindings()
+        .iter()
+        .find(|b| b.id == binding_id)
+        .unwrap();
+    assert_eq!(saved_binding.matcher, expected_matcher);
+    assert_eq!(saved_binding.control.as_ref(), Some(&at));
+}
+
+#[test]
+fn router_config_roundtrips_surface_descriptions() {
+    let mut cfg = MidiConfig::default();
+    cfg.surfaces.push(klang_config::MidiSurfaceConfig {
+        id: "desk".to_owned(),
+        name: "Desk".to_owned(),
+        description: Some("Studio controller".to_owned()),
+        port_match: None,
+        device: Some("Desk MIDI".to_owned()),
+        shift: None,
+        controls: Vec::new(),
+    });
+    let router = MidiRouter::from_config(&cfg);
+    assert_eq!(
+        router.surface_description("desk"),
+        Some("Studio controller")
+    );
+    let saved = router.to_config(&[]);
+    assert_eq!(
+        saved.surfaces[0].description.as_deref(),
+        Some("Studio controller")
+    );
+}

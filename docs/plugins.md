@@ -48,14 +48,14 @@ User configuration for each plugin lives under `$XDG_CONFIG_HOME/klang/plugins/<
 
 ### Supervision & Environment
 
-When a plugin is enabled, `klangd` (or an optional standalone `systemd --user` unit) spawns it with standard environment variables:
+When a plugin is enabled, `klangd` (or an optional standalone `systemd --user` unit) clears the inherited environment and spawns it with only a minimal allowlist plus these standard variables:
 
 - `KLANG_SOCKET`: path to `control.sock`
 - `KLANG_TELEMETRY_SOCKET`: path to `telemetry.sock`
 - `KLANG_PLUGIN_ID`: plugin identifier from `plugin.toml`
 - `KLANG_PLUGIN_CONFIG`: path to the plugin's TOML config file
 
-`klangd` supervises enabled plugins in their own process group with bounded exponential restart backoff, captures `stderr` (with bounded lossy UTF-8 framing) for `klang plugin logs <id>`, and sends `SIGTERM` to the process group (followed by `SIGKILL` after a 2 s grace timeout) on disable, reload, or daemon shutdown. Enable state is runtime-only and is not persisted across daemon restarts.
+`klangd` supervises enabled plugins in their own process group with bounded exponential restart backoff, captures `stderr` (with bounded lossy UTF-8 framing) for `klang plugin logs <id>`, and terminates the entire process group (`SIGTERM`, then a `SIGKILL` sweep after a 2 s grace timeout) on disable, reload, natural exit, or daemon shutdown. Enable/disable transitions are serialized so a replacement does not start until the previous process group has exited. Enable state is runtime-only and is not persisted across daemon restarts.
 
 ### Protocol & Undo Integration
 
@@ -111,7 +111,7 @@ External DSP plugins integrate behind `klang_dsp::AudioEffect`:
 - `dsp.plugins.list` (and `klang dsp plugins`) and `dsp.plugins.params` (and `klang dsp plugin-params --format clap|lv2 --plugin <id>`) run off the engine actor thread via `spawn_blocking`.
 - `DspEffectParams::External` serializes `plugin_id`, `format`, named parameter overrides, and optional base64 state blobs alongside Klang presets and profiles. Updating parameters or bypass on an existing external slot sends lock-free in-place `DspCommand` updates over `rtrb` without tearing down or reloading the plugin instance.
 - `ExternalPluginBridge` wraps `ExternalAudioProcessor` behind `klang_dsp::AudioEffect` with a cooperative atomic fault-bypass guard (`is_faulted`) and output sample sanitization. Headless tests use `PassthroughPluginHost` (pure-Rust bundle discovery + `PassthroughExternalProcessor`); `klangd` injects `NativePluginHost` by default.
-- **Optional out-of-process crash isolation:** Start `klangd --isolate-plugins` (or set `KLANG_ISOLATE_PLUGINS=1`, or `isolate_plugins = true` in `config.toml`) to wrap `NativePluginHost` in `IsolatedPluginHost`. Each plugin instance (and parameter inspection) runs in a dedicated `klangd --dsp-worker <socket>` subprocess over a private `0600` Unix socket (in `$XDG_RUNTIME_DIR/klang-dsp/`, or `/tmp/klang-dsp-<uid>/` when unset; the directory must be a real `0700` directory owned by the daemon's user, otherwise isolation refuses to start) with pre-allocated IPC buffers and a bounded per-block read timeout. If a third-party CLAP/LV2 binary segfaults, aborts, or hangs, only the worker dies: `IsolatedAudioProcessor` leaves dry audio untouched and flips `ExternalPluginBridge` into permanent bypass without taking down `klangd`.
+- **Optional out-of-process crash isolation:** Start `klangd --isolate-plugins` (or set `KLANG_ISOLATE_PLUGINS=1`, or `isolate_plugins = true` in `config.toml`) to wrap `NativePluginHost` in `IsolatedPluginHost`. Each plugin instance (and parameter inspection) runs in a dedicated `klangd --dsp-worker <socket>` subprocess over a private `0600` Unix socket (in `$XDG_RUNTIME_DIR/klang-dsp/`, or `/tmp/klang-dsp-<uid>/` when unset; the directory must be a real `0700` directory owned by the daemon's user, otherwise isolation refuses to start). Workers run with a cleared/allowlisted environment and their own process group, and audio crosses to a dedicated IPC thread through lock-free `rtrb` rings with pre-allocated buffers (one `max_block` of async pipeline latency is reported by `latency_samples()`), so the RT callback performs no socket I/O or blocking waits. If a third-party CLAP/LV2 binary segfaults, aborts, or hangs, only the worker dies: `IsolatedAudioProcessor` detects the fault without blocking, leaves dry audio untouched, and flips `ExternalPluginBridge` into permanent bypass without taking down `klangd`. Startup fails closed if isolation was explicitly requested but the worker host cannot initialize.
 
 ---
 

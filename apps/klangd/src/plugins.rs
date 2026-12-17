@@ -21,7 +21,7 @@ use klang_protocol::{
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -33,6 +33,9 @@ const MAX_BACKOFF_SECS: u64 = 16;
 const HEALTHY_RUN_SECS: u64 = 60;
 const STOP_GRACE_MS: u64 = 2000;
 const SHUTDOWN_WAIT_SECS: u64 = 3;
+const KILL_COMMAND_PATH: &str = "/usr/bin:/bin";
+const PROCESS_GROUP_SWEEP_ATTEMPTS: usize = 20;
+const PROCESS_GROUP_SWEEP_INTERVAL_MS: u64 = 10;
 
 struct SupervisedPlugin {
     discovered: DiscoveredPlugin,
@@ -100,6 +103,9 @@ const fn map_restart(cfg: PluginRestartConfig) -> PluginRestartPolicy {
 #[derive(Clone)]
 pub(crate) struct PluginSupervisor {
     inner: Arc<Mutex<BTreeMap<String, SupervisedPlugin>>>,
+    /// Serializes enable/disable/reload transitions so a replacement is not spawned until the
+    /// previous supervisor task and process group have fully terminated.
+    op_lock: Arc<AsyncMutex<()>>,
     search_dirs: Arc<[PathBuf]>,
     control_socket: PathBuf,
     telemetry_socket: PathBuf,
@@ -121,6 +127,7 @@ impl PluginSupervisor {
         }
         Self {
             inner: Arc::new(Mutex::new(map)),
+            op_lock: Arc::new(AsyncMutex::new(())),
             search_dirs: Arc::from(search_dirs),
             control_socket,
             telemetry_socket,
@@ -158,18 +165,18 @@ impl PluginSupervisor {
                 Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
                 Err(err) => RpcResponse::err(Some(req.id.clone()), err),
             },
-            method::PLUGINS_ENABLE => match req
-                .parse_params::<PluginIdParams>()
-                .and_then(|p| self.enable(&p.id))
-            {
-                Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+            method::PLUGINS_ENABLE => match req.parse_params::<PluginIdParams>() {
+                Ok(p) => match self.enable(&p.id).await {
+                    Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+                    Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+                },
                 Err(err) => RpcResponse::err(Some(req.id.clone()), err),
             },
-            method::PLUGINS_DISABLE => match req
-                .parse_params::<PluginIdParams>()
-                .and_then(|p| self.disable(&p.id))
-            {
-                Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+            method::PLUGINS_DISABLE => match req.parse_params::<PluginIdParams>() {
+                Ok(p) => match self.disable(&p.id).await {
+                    Ok(info) => RpcResponse::from_serializable(req.id.clone(), &info),
+                    Err(err) => RpcResponse::err(Some(req.id.clone()), err),
+                },
                 Err(err) => RpcResponse::err(Some(req.id.clone()), err),
             },
             method::PLUGINS_RELOAD => match req.parse_params::<PluginIdParams>() {
@@ -214,9 +221,59 @@ impl PluginSupervisor {
             .ok_or_else(|| RpcError::new(RpcErrorCode::NOT_FOUND, format!("unknown plugin {id:?}")))
     }
 
-    /// Enables and spawns supervision for `id`.
-    pub(crate) fn enable(&self, id: &str) -> Result<PluginInfo, RpcError> {
+    async fn await_task(id: &str, mut handle: JoinHandle<()>) -> Option<JoinHandle<()>> {
+        if tokio::time::timeout(Duration::from_secs(SHUTDOWN_WAIT_SECS), &mut handle)
+            .await
+            .is_ok()
+        {
+            None
+        } else {
+            warn!(plugin = %id, "plugin supervisor task did not exit before timeout");
+            Some(handle)
+        }
+    }
+
+    fn restore_task(&self, id: &str, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(entry) = guard.get_mut(id)
+        {
+            entry.task = Some(handle);
+        }
+    }
+
+    /// Enables and spawns supervision for `id`, waiting for any prior task to terminate first.
+    pub(crate) async fn enable(&self, id: &str) -> Result<PluginInfo, RpcError> {
+        let _op = self.op_lock.lock().await;
+        self.enable_locked(id).await
+    }
+
+    async fn enable_locked(&self, id: &str) -> Result<PluginInfo, RpcError> {
         self.refresh_discovery();
+        let old_task = {
+            let mut guard = self.lock_plugins()?;
+            let entry = guard.get_mut(id).ok_or_else(|| {
+                RpcError::new(RpcErrorCode::NOT_FOUND, format!("unknown plugin {id:?}"))
+            })?;
+            if entry.is_active() {
+                return Ok(entry.info());
+            }
+            if let Some(tx) = entry.stop_tx.take()
+                && tx.send(()).is_err()
+            {
+                // Supervisor task already exited.
+            }
+            entry.task.take()
+        };
+        if let Some(handle) = old_task
+            && let Some(still_running) = Self::await_task(id, handle).await
+        {
+            self.restore_task(id, still_running);
+            return Err(RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("plugin {id:?} did not stop in time"),
+            ));
+        }
+
         let mut guard = self.lock_plugins()?;
         let entry = guard.get_mut(id).ok_or_else(|| {
             RpcError::new(RpcErrorCode::NOT_FOUND, format!("unknown plugin {id:?}"))
@@ -245,59 +302,74 @@ impl PluginSupervisor {
         Ok(entry.info())
     }
 
-    /// Disables and stops supervision for `id`.
-    pub(crate) fn disable(&self, id: &str) -> Result<PluginInfo, RpcError> {
-        let mut guard = self.lock_plugins()?;
-        let entry = guard.get_mut(id).ok_or_else(|| {
-            RpcError::new(RpcErrorCode::NOT_FOUND, format!("unknown plugin {id:?}"))
-        })?;
-        entry.generation = entry.generation.wrapping_add(1);
-        entry.enabled = false;
-        entry.state = PluginRuntimeState::Stopped;
-        entry.pid = None;
-        if let Some(tx) = entry.stop_tx.take()
-            && tx.send(()).is_err()
+    async fn disable_locked(&self, id: &str) -> Result<PluginInfo, RpcError> {
+        let (info, old_task) = {
+            let mut guard = self.lock_plugins()?;
+            let entry = guard.get_mut(id).ok_or_else(|| {
+                RpcError::new(RpcErrorCode::NOT_FOUND, format!("unknown plugin {id:?}"))
+            })?;
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.enabled = false;
+            entry.state = PluginRuntimeState::Stopped;
+            entry.pid = None;
+            if let Some(tx) = entry.stop_tx.take()
+                && tx.send(()).is_err()
+            {
+                // Supervisor task already exited.
+            }
+            (entry.info(), entry.task.take())
+        };
+        if let Some(handle) = old_task
+            && let Some(still_running) = Self::await_task(id, handle).await
         {
-            // Supervisor task already exited.
+            self.restore_task(id, still_running);
+            return Err(RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("plugin {id:?} did not stop in time"),
+            ));
         }
-        Ok(entry.info())
+        Ok(info)
+    }
+
+    /// Disables and stops supervision for `id`, waiting for its task and process group to exit.
+    pub(crate) async fn disable(&self, id: &str) -> Result<PluginInfo, RpcError> {
+        let _op = self.op_lock.lock().await;
+        self.disable_locked(id).await
     }
 
     /// Reloads the manifest for `id` and restarts it if currently enabled, waiting for the
     /// previous supervisor task to exit before spawning the replacement.
     pub(crate) async fn reload(&self, id: &str) -> Result<PluginInfo, RpcError> {
+        let _op = self.op_lock.lock().await;
         let (was_enabled, old_task) = {
             let mut guard = self.lock_plugins()?;
             let entry = guard.get_mut(id).ok_or_else(|| {
                 RpcError::new(RpcErrorCode::NOT_FOUND, format!("unknown plugin {id:?}"))
             })?;
             let enabled = entry.enabled;
-            let handle = if enabled {
-                entry.generation = entry.generation.wrapping_add(1);
-                entry.enabled = false;
-                entry.state = PluginRuntimeState::Stopped;
-                entry.pid = None;
-                if let Some(tx) = entry.stop_tx.take()
-                    && tx.send(()).is_err()
-                {
-                    // Supervisor task already exited.
-                }
-                entry.task.take()
-            } else {
-                None
-            };
-            (enabled, handle)
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.enabled = false;
+            entry.state = PluginRuntimeState::Stopped;
+            entry.pid = None;
+            if let Some(tx) = entry.stop_tx.take()
+                && tx.send(()).is_err()
+            {
+                // Supervisor task already exited.
+            }
+            (enabled, entry.task.take())
         };
         if let Some(handle) = old_task
-            && tokio::time::timeout(Duration::from_secs(SHUTDOWN_WAIT_SECS), handle)
-                .await
-                .is_err()
+            && let Some(still_running) = Self::await_task(id, handle).await
         {
-            warn!(plugin = %id, "previous plugin task did not exit before reload timeout");
+            self.restore_task(id, still_running);
+            return Err(RpcError::new(
+                RpcErrorCode::INTERNAL_ERROR,
+                format!("plugin {id:?} did not stop before reload"),
+            ));
         }
         self.refresh_discovery();
         if was_enabled {
-            self.enable(id)
+            self.enable_locked(id).await
         } else {
             self.status(id)
         }
@@ -321,6 +393,7 @@ impl PluginSupervisor {
 
     /// Stops all running plugins and waits (up to a bounded grace timeout) for them to exit.
     pub(crate) async fn shutdown_all(&self) {
+        let _op = self.op_lock.lock().await;
         let handles: Vec<JoinHandle<()>> = if let Ok(mut guard) = self.inner.lock() {
             let mut tasks = Vec::new();
             for entry in guard.values_mut() {
@@ -475,6 +548,12 @@ impl PluginSupervisor {
                 status = child.wait() => status,
             };
 
+            // Even when the leader exited on its own, descendants may remain in its process
+            // group; sweep the group before considering the run finished or restarting.
+            if let Some(pgid) = pid {
+                sweep_process_group(pgid).await;
+            }
+
             if started_at.elapsed() >= Duration::from_secs(HEALTHY_RUN_SECS) {
                 restarts = 0;
             }
@@ -606,29 +685,50 @@ fn spawn_stderr_drainer(
 
 async fn terminate_child_group(child: &mut Child, pid: Option<u32>) {
     if let Some(pgid) = pid {
-        signal_process_group(pgid, "-TERM").await;
+        let _ = signal_process_group(pgid, "-TERM").await;
     }
     let exited = tokio::time::timeout(Duration::from_millis(STOP_GRACE_MS), child.wait()).await;
     if exited.is_err() {
         if let Some(pgid) = pid {
-            signal_process_group(pgid, "-KILL").await;
+            let _ = signal_process_group(pgid, "-KILL").await;
         }
         drop(child.kill().await);
         drop(child.wait().await);
     }
+    // The leader may have exited cleanly while children survived in its process group.
+    if let Some(pgid) = pid {
+        sweep_process_group(pgid).await;
+    }
 }
 
-async fn signal_process_group(pgid: u32, sig: &str) {
-    let target = format!("-{pgid}");
-    drop(
-        Command::new("kill")
-            .args([sig, "--", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await,
+async fn sweep_process_group(pgid: u32) {
+    for attempt in 0..PROCESS_GROUP_SWEEP_ATTEMPTS {
+        let _ = signal_process_group(pgid, "-KILL").await;
+        if !signal_process_group(pgid, "-0").await {
+            return;
+        }
+        if attempt + 1 < PROCESS_GROUP_SWEEP_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(PROCESS_GROUP_SWEEP_INTERVAL_MS)).await;
+        }
+    }
+    warn!(
+        ?pgid,
+        "plugin process group still present after cleanup sweep"
     );
+}
+
+async fn signal_process_group(pgid: u32, sig: &str) -> bool {
+    let target = format!("-{pgid}");
+    Command::new("kill")
+        .args([sig, "--", &target])
+        .env_clear()
+        .env("PATH", KILL_COMMAND_PATH)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
@@ -680,7 +780,7 @@ restart = "never"
         assert_eq!(list[0].id, "echo-test");
         assert_eq!(list[0].state, PluginRuntimeState::Stopped);
 
-        let enabled = sup.enable("echo-test").unwrap();
+        let enabled = sup.enable("echo-test").await.unwrap();
         assert!(enabled.enabled);
 
         let mut saw_log = false;
@@ -716,7 +816,7 @@ restart = "never"
             dir.path().join("cfg"),
         );
 
-        sup.enable("oneshot").unwrap();
+        sup.enable("oneshot").await.unwrap();
         for _ in 0..250 {
             if sup.status("oneshot").unwrap().state == PluginRuntimeState::Stopped {
                 break;
@@ -729,7 +829,7 @@ restart = "never"
         );
 
         // Re-enabling after natural exit must spawn a fresh run.
-        sup.enable("oneshot").unwrap();
+        sup.enable("oneshot").await.unwrap();
         let mut ticks = 0;
         for _ in 0..250 {
             ticks = sup
@@ -796,7 +896,7 @@ max_restarts = 0
             RpcOutcome::Error(ref e) if e.code == RpcErrorCode::INVALID_PARAMS
         ));
 
-        sup.enable("crasher").unwrap();
+        sup.enable("crasher").await.unwrap();
         for _ in 0..250 {
             let st = sup.status("crasher").unwrap();
             if st.state == PluginRuntimeState::Failed {
@@ -825,7 +925,7 @@ max_restarts = 0
             dir.path().join("cfg"),
         );
 
-        sup.enable("spammer").unwrap();
+        sup.enable("spammer").await.unwrap();
         for _ in 0..200 {
             let logs = sup.logs("spammer", 600).unwrap();
             if logs.lines.iter().any(|l| l == "line-519") {
@@ -837,5 +937,117 @@ max_restarts = 0
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("expected spammer stderr ring to capture up to line-519");
+    }
+
+    fn process_is_gone(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return true;
+        };
+        let Some(close) = stat.rfind(')') else {
+            return true;
+        };
+        let Some(state) = stat
+            .get(close + 1..)
+            .and_then(|rest| rest.trim_start().chars().next())
+        else {
+            return true;
+        };
+        matches!(state, 'Z' | 'X' | 'x')
+    }
+
+    fn read_pids(path: &std::path::Path) -> Vec<u32> {
+        std::fs::read_to_string(path).map_or_default(|raw| {
+            raw.split_whitespace()
+                .filter_map(|field| field.parse::<u32>().ok())
+                .collect()
+        })
+    }
+
+    #[tokio::test]
+    async fn natural_exit_sweeps_descendant_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let descendant_pid = dir.path().join("descendant.pid");
+        let body = format!(
+            "sleep 30 & echo $! > '{}'; exit 0",
+            descendant_pid.display()
+        );
+        write_test_plugin(&plugins_root, "orphan", &body);
+
+        let sup = PluginSupervisor::new(
+            vec![plugins_root],
+            dir.path().join("control.sock"),
+            dir.path().join("telemetry.sock"),
+            dir.path().join("cfg"),
+        );
+        sup.enable("orphan").await.unwrap();
+        for _ in 0..250 {
+            if sup.status("orphan").unwrap().state == PluginRuntimeState::Stopped
+                && descendant_pid.exists()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            sup.status("orphan").unwrap().state,
+            PluginRuntimeState::Stopped
+        );
+        let raw_pid = std::fs::read_to_string(&descendant_pid).unwrap();
+        let pid: u32 = raw_pid.trim().parse().unwrap();
+        let mut gone = false;
+        for _ in 0..500 {
+            if process_is_gone(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gone, "descendant {pid} survived natural plugin exit");
+    }
+
+    #[tokio::test]
+    async fn disable_waits_for_old_process_before_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        let pid_log = dir.path().join("pids");
+        let body = format!("echo $$ >> '{}'; exec sleep 30", pid_log.display());
+        write_test_plugin(&plugins_root, "pid-log", &body);
+
+        let sup = PluginSupervisor::new(
+            vec![plugins_root],
+            dir.path().join("control.sock"),
+            dir.path().join("telemetry.sock"),
+            dir.path().join("cfg"),
+        );
+        sup.enable("pid-log").await.unwrap();
+        let mut first_pids = Vec::new();
+        for _ in 0..250 {
+            first_pids = read_pids(&pid_log);
+            if !first_pids.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let old_pid = *first_pids.first().expect("plugin pid was not logged");
+
+        sup.disable("pid-log").await.unwrap();
+        assert!(
+            process_is_gone(old_pid),
+            "disable returned while old plugin process {old_pid} was still running"
+        );
+
+        sup.enable("pid-log").await.unwrap();
+        let mut all_pids = Vec::new();
+        for _ in 0..250 {
+            all_pids = read_pids(&pid_log);
+            if all_pids.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(all_pids.len() >= 2, "replacement plugin never started");
+        assert_ne!(all_pids.first().copied(), all_pids.last().copied());
+        sup.shutdown_all().await;
     }
 }

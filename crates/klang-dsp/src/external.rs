@@ -230,6 +230,7 @@ pub struct ExternalPluginBridge {
     state: ExternalPluginState,
     backend: Box<dyn ExternalAudioProcessor>,
     faulted: AtomicBool,
+    mono_scratch: Vec<f32>,
 }
 
 impl fmt::Debug for ExternalPluginBridge {
@@ -249,6 +250,7 @@ impl ExternalPluginBridge {
             state,
             backend,
             faulted: AtomicBool::new(false),
+            mono_scratch: Vec::new(),
         }
     }
 
@@ -275,6 +277,7 @@ impl AudioEffect for ExternalPluginBridge {
 
     fn prepare(&mut self, sample_rate_hz: f32, max_block_size: usize) {
         self.faulted.store(false, Ordering::Release);
+        self.mono_scratch.resize(max_block_size.max(1), 0.0);
         self.backend.prepare(sample_rate_hz, max_block_size);
         for (id, value) in &self.state.parameters {
             if value.is_finite() {
@@ -289,20 +292,25 @@ impl AudioEffect for ExternalPluginBridge {
 
     fn process(&mut self, buffer: &mut AudioBuffer<'_>) {
         if self.faulted.load(Ordering::Acquire) {
+            sanitize_buffer(buffer);
             return;
         }
-        let Some((left, right)) = buffer.stereo_mut() else {
-            return;
-        };
-        if !self.backend.process_stereo(left, right) {
-            self.faulted.store(true, Ordering::Release);
+        for pair in buffer.channels_mut().chunks_mut(2) {
+            if let Some((first, tail)) = pair.split_first_mut() {
+                if let Some(second) = tail.first_mut() {
+                    if !self.backend.process_stereo(first, second) {
+                        self.faulted.store(true, Ordering::Release);
+                        break;
+                    }
+                } else {
+                    self.process_odd_channel(first);
+                    if self.faulted.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            }
         }
-        for s in &mut *left {
-            *s = sanitize_sample(*s);
-        }
-        for s in &mut *right {
-            *s = sanitize_sample(*s);
-        }
+        sanitize_buffer(buffer);
     }
 
     fn set_parameter(&mut self, id: &str, value: f32) -> bool {
@@ -323,6 +331,39 @@ impl AudioEffect for ExternalPluginBridge {
 
     fn latency_samples(&self) -> usize {
         self.backend.latency_samples()
+    }
+}
+
+impl ExternalPluginBridge {
+    fn process_odd_channel(&mut self, channel: &mut [f32]) {
+        let Self {
+            backend,
+            faulted,
+            mono_scratch,
+            ..
+        } = self;
+        let scratch_len = mono_scratch.len();
+        if scratch_len == 0 {
+            return;
+        }
+        for chunk in channel.chunks_mut(scratch_len) {
+            let Some(right) = mono_scratch.get_mut(..chunk.len()) else {
+                break;
+            };
+            right.copy_from_slice(chunk);
+            if !backend.process_stereo(chunk, right) {
+                faulted.store(true, Ordering::Release);
+                break;
+            }
+        }
+    }
+}
+
+fn sanitize_buffer(buffer: &mut AudioBuffer<'_>) {
+    for channel in buffer.channels_mut() {
+        for sample in &mut **channel {
+            *sample = sanitize_sample(*sample);
+        }
     }
 }
 
@@ -1012,5 +1053,55 @@ PREFIX doap: <http://usefulinc.com/ns/doap#> .
         assert_eq!(bridge.parameter("gain"), Some(0.75));
         assert!(!bridge.set_parameter("gain", f32::NAN));
         assert_eq!(bridge.parameter("gain"), Some(0.75));
+    }
+
+    #[test]
+    fn external_bridge_processes_mono_and_multichannel_pairwise() {
+        #[derive(Debug)]
+        struct ScaleProcessor;
+        impl ExternalAudioProcessor for ScaleProcessor {
+            fn prepare(&mut self, _sample_rate_hz: f32, _max_block_size: usize) {}
+            fn reset(&mut self) {}
+            fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+                assert_eq!(left.len(), right.len());
+                for s in left {
+                    *s = sanitize_sample(*s) * 2.0;
+                }
+                for s in right {
+                    *s = sanitize_sample(*s) * 3.0;
+                }
+                true
+            }
+        }
+
+        let state = ExternalPluginState {
+            plugin_id: "clap:scale".to_owned(),
+            format: ExternalPluginFormat::Clap,
+            parameters: BTreeMap::new(),
+            state_blob_b64: None,
+        };
+        let mut bridge = ExternalPluginBridge::new(state, Box::new(ScaleProcessor));
+        bridge.prepare(48_000.0, 2);
+
+        let mut mono = [0.5_f32; 5];
+        {
+            let mut chans = [mono.as_mut_slice()];
+            bridge.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(
+            mono.iter().all(|&s| (s - 1.0).abs() < 1e-6),
+            "mono external output: {mono:?}"
+        );
+
+        let mut c0 = [0.5_f32; 3];
+        let mut c1 = [0.5_f32; 3];
+        let mut c2 = [0.5_f32; 3];
+        {
+            let mut chans = [c0.as_mut_slice(), c1.as_mut_slice(), c2.as_mut_slice()];
+            bridge.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(c0.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        assert!(c1.iter().all(|&s| (s - 1.5).abs() < 1e-6));
+        assert!(c2.iter().all(|&s| (s - 1.0).abs() < 1e-6));
     }
 }

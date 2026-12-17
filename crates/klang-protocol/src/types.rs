@@ -333,7 +333,7 @@ impl EventTopic {
 /// Returns the default runtime directory for Klang sockets (`$XDG_RUNTIME_DIR/klang`).
 ///
 /// When `XDG_RUNTIME_DIR` is unset, falls back to a per-user directory under `/tmp`
-/// (`klang-<user>`) so independent user daemons do not collide.
+/// (`klang-<user>-<uid>`) so shared `/tmp` collisions cannot cross users.
 pub fn default_runtime_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("klang");
@@ -341,6 +341,22 @@ pub fn default_runtime_dir() -> PathBuf {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "user".to_owned());
+    PathBuf::from("/tmp").join(fallback_runtime_dir_name(&user, current_uid()))
+}
+
+fn current_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn fallback_runtime_dir_name(user: &str, uid: Option<u32>) -> String {
     let sanitized: String = user
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -350,7 +366,8 @@ pub fn default_runtime_dir() -> PathBuf {
     } else {
         sanitized.as_str()
     };
-    PathBuf::from("/tmp").join(format!("klang-{suffix}"))
+    let uid = uid.map_or_else(|| "unknown".to_owned(), |uid| uid.to_string());
+    format!("klang-{suffix}-{uid}")
 }
 
 /// Returns the default path for the NDJSON JSON-RPC 2.0 control socket.
@@ -412,6 +429,20 @@ mod tests {
         let rev = Revision::default();
         assert_eq!(rev, Revision(0));
         assert_eq!(rev.next(), Revision(1));
+    }
+
+    #[test]
+    fn fallback_runtime_dir_name_sanitizes_user_and_includes_uid() {
+        assert_eq!(
+            fallback_runtime_dir_name("alice", Some(1000)),
+            "klang-alice-1000"
+        );
+        assert_eq!(
+            fallback_runtime_dir_name("bad/user name", Some(42)),
+            "klang-badusername-42"
+        );
+        assert_eq!(fallback_runtime_dir_name("", Some(7)), "klang-user-7");
+        assert_eq!(fallback_runtime_dir_name("bob", None), "klang-bob-unknown");
     }
 
     #[test]

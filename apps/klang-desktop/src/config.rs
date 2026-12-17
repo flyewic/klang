@@ -1,6 +1,5 @@
 //! Declarative `$XDG_CONFIG_HOME/klang/desktop.toml` rule schema and stream matcher.
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -66,29 +65,19 @@ impl DesktopConfig {
     /// Loads `desktop.toml` if present (bounded to 1 MiB regular file), returning empty defaults
     /// when the file does not exist.
     pub(crate) fn load_or_default(path: &Path) -> Result<Self> {
-        use std::io::Read as _;
         const MAX_DESKTOP_CONFIG_BYTES: u64 = 1024 * 1024;
 
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+        let raw = match klang_config::read_bounded_string(path, MAX_DESKTOP_CONFIG_BYTES) {
+            Ok(raw) => raw,
+            Err(klang_config::ConfigError::Io { source, .. })
+                if source.kind() == ErrorKind::NotFound =>
+            {
+                return Ok(Self::default());
+            }
             Err(err) => {
-                return Err(err).with_context(|| format!("opening {}", path.display()));
+                return Err(err).with_context(|| format!("reading {}", path.display()));
             }
         };
-        let meta = file
-            .metadata()
-            .with_context(|| format!("stat {}", path.display()))?;
-        if !meta.is_file() {
-            anyhow::bail!("{} is not a regular file", path.display());
-        }
-        let mut raw = String::new();
-        file.take(MAX_DESKTOP_CONFIG_BYTES + 1)
-            .read_to_string(&mut raw)
-            .with_context(|| format!("reading {}", path.display()))?;
-        if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_DESKTOP_CONFIG_BYTES {
-            anyhow::bail!("{} exceeds 1 MiB size limit", path.display());
-        }
         let cfg: Self =
             toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
         let mut seen = std::collections::HashSet::new();
@@ -113,52 +102,20 @@ pub(crate) fn rule_matches_any_stream(rule: &DesktopProfileRule, apps: &[AppStre
             DesktopMatchField::MediaRole => app.media_role.as_deref(),
             DesktopMatchField::MediaName => app.media_name.as_deref(),
         };
-        candidate.is_some_and(|val| glob_match_ci(&rule.pattern, val))
+        candidate.is_some_and(|val| klang_protocol::glob_matches_ignore_case(&rule.pattern, val))
     })
-}
-
-/// Case-insensitive glob matcher supporting `*` and `?` wildcards.
-pub(crate) fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let chars: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let (mut pi, mut ti) = (0_usize, 0_usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0_usize;
-
-    while ti < chars.len() {
-        if pi < pat.len() && (pat.get(pi) == Some(&'?') || pat.get(pi) == chars.get(ti)) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat.get(pi) == Some(&'*') {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(star) = star_idx {
-            pi = star + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat.get(pi) == Some(&'*') {
-        pi += 1;
-    }
-    pi == pat.len()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use klang_protocol::{NodeId, StreamDirection};
 
     use super::*;
 
     #[test]
-    fn glob_matcher_and_rule_matching_work() {
-        assert!(glob_match_ci("*reaper*", "REAPER"));
-        assert!(glob_match_ci("game?", "Games"));
-        assert!(!glob_match_ci("firefox", "chromium"));
-
+    fn rule_matching_uses_case_insensitive_globs() {
         let rule = DesktopProfileRule {
             name: "daw".to_owned(),
             match_field: DesktopMatchField::Binary,
@@ -181,6 +138,29 @@ mod tests {
             target_virtual_id: None,
         }];
         assert!(rule_matches_any_stream(&rule, &apps));
+
+        let question_rule = DesktopProfileRule {
+            match_field: DesktopMatchField::AppName,
+            pattern: "reaper-?".to_owned(),
+            ..rule
+        };
+        let renamed = AppStreamInfo {
+            app_name: "ReAper-1".to_owned(),
+            ..apps[0].clone()
+        };
+        assert!(rule_matches_any_stream(&question_rule, &[renamed]));
+        assert!(!rule_matches_any_stream(&question_rule, &apps));
+
+        let unicode_rule = DesktopProfileRule {
+            match_field: DesktopMatchField::AppName,
+            pattern: "müller*".to_owned(),
+            ..question_rule
+        };
+        let unicode_app = AppStreamInfo {
+            app_name: "MÜLLER Studio".to_owned(),
+            ..apps[0].clone()
+        };
+        assert!(rule_matches_any_stream(&unicode_rule, &[unicode_app]));
     }
 
     #[test]

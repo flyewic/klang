@@ -441,8 +441,8 @@ pub struct MidiSurface {
     pub id: String,
     /// Display name (e.g. `"Korg nanoKONTROL2"`).
     pub name: String,
-    /// Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this
-    /// controller on hotplug.
+    /// Case-insensitive glob (`*` and `?` wildcards) matched against MIDI port names to recognise
+    /// this controller on hotplug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_match: Option<String>,
     /// Concrete MIDI port name this surface listens to (`None` = any enabled port).
@@ -463,24 +463,10 @@ impl MidiSurface {
     }
 }
 
-/// Matches `name` against a case-insensitive glob where `*` matches any run of characters.
+/// Matches `name` against a case-insensitive glob where `*` matches any run of characters and
+/// `?` matches any single character.
 pub fn port_glob_matches(pattern: &str, name: &str) -> bool {
-    let pattern = pattern.to_lowercase();
-    let name = name.to_lowercase();
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let [first, middle @ .., last] = parts.as_slice() else {
-        return pattern == name;
-    };
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-    for part in middle {
-        match rest.split_once(part) {
-            Some((_, after)) => rest = after,
-            None => return false,
-        }
-    }
-    rest.len() >= last.len() && rest.ends_with(last)
+    crate::glob_matches_ignore_case(pattern, name)
 }
 
 /// A built-in surface layout offered when setting up a controller.
@@ -892,5 +878,7 @@ mod tests {
         assert!(!port_glob_matches("nano*", "SZ-MINICONTROL"));
         assert!(!port_glob_matches("a*a", "a"));
         assert!(port_glob_matches("*", "anything"));
+        assert!(port_glob_matches("Port ?", "port 1"));
+        assert!(!port_glob_matches("Port ?", "port 12"));
     }
 }

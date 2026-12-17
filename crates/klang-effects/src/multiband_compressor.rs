@@ -2,70 +2,23 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-    EffectCategory, EffectDescriptor, EnvelopeFollower, ParameterDescriptor, ParameterUnit,
-    db_to_linear, linear_to_db, sanitize_param, sanitize_sample, sanitize_sample_rate,
+    EffectDescriptor, EnvelopeFollower, ParameterDescriptor, db_to_linear, sanitize_param,
+    sanitize_sample, sanitize_sample_rate,
 };
 
-const PARAM_LOW_CROSSOVER_HZ: ParameterDescriptor = ParameterDescriptor {
-    id: "low_crossover_hz",
-    name: "Low Crossover",
-    min: 60.0,
-    max: 1_000.0,
-    default: 250.0,
-    unit: ParameterUnit::Hertz,
-};
+use crate::fast_math::{LOG2_TO_DB, fast_db_to_linear, fast_log2};
 
-const PARAM_HIGH_CROSSOVER_HZ: ParameterDescriptor = ParameterDescriptor {
-    id: "high_crossover_hz",
-    name: "High Crossover",
-    min: 1_000.0,
-    max: 12_000.0,
-    default: 3_000.0,
-    unit: ParameterUnit::Hertz,
-};
-
-const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "threshold_db",
-    name: "Threshold",
-    min: -60.0,
-    max: 0.0,
-    default: -18.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
-    id: "ratio",
-    name: "Ratio",
-    min: 1.0,
-    max: 20.0,
-    default: 3.0,
-    unit: ParameterUnit::Ratio,
-};
-
-const PARAM_MAKEUP_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "makeup_db",
-    name: "Makeup Gain",
-    min: -12.0,
-    max: 24.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAMS: &[ParameterDescriptor] = &[
-    PARAM_LOW_CROSSOVER_HZ,
-    PARAM_HIGH_CROSSOVER_HZ,
-    PARAM_THRESHOLD_DB,
-    PARAM_RATIO,
-    PARAM_MAKEUP_DB,
-];
+const PARAM_LOW_CROSSOVER_HZ: ParameterDescriptor =
+    klang_dsp::builtin::MULTIBAND_COMPRESSOR_LOW_CROSSOVER_HZ;
+const PARAM_HIGH_CROSSOVER_HZ: ParameterDescriptor =
+    klang_dsp::builtin::MULTIBAND_COMPRESSOR_HIGH_CROSSOVER_HZ;
+const PARAM_THRESHOLD_DB: ParameterDescriptor =
+    klang_dsp::builtin::MULTIBAND_COMPRESSOR_THRESHOLD_DB;
+const PARAM_RATIO: ParameterDescriptor = klang_dsp::builtin::MULTIBAND_COMPRESSOR_RATIO;
+const PARAM_MAKEUP_DB: ParameterDescriptor = klang_dsp::builtin::MULTIBAND_COMPRESSOR_MAKEUP_DB;
 
 /// Static descriptor for [`MultibandCompressorEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "multiband_compressor",
-    name: "Multiband Compressor",
-    category: EffectCategory::Dynamics,
-    parameters: PARAMS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::MULTIBAND_COMPRESSOR_DESCRIPTOR;
 
 /// Real-time safe 3-band Linkwitz-Riley (LR4) multiband compressor.
 #[derive(Debug, Clone)]
@@ -73,8 +26,12 @@ pub struct MultibandCompressorEffect {
     low_crossover_hz: f32,
     high_crossover_hz: f32,
     threshold_db: f32,
+    threshold_linear: f32,
+    inv_threshold_linear: f32,
     ratio: f32,
+    slope: f32,
     makeup_db: f32,
+    makeup_linear: f32,
     sample_rate_hz: f32,
     // Cascaded 2nd-order Butterworth pairs form LR4 crossovers (flat magnitude sum).
     low_lp1: BiquadFilter,
@@ -132,13 +89,17 @@ impl MultibandCompressorEffect {
                 PARAM_THRESHOLD_DB.min,
                 PARAM_THRESHOLD_DB.max,
             ),
+            threshold_linear: 1.0,
+            inv_threshold_linear: 1.0,
             ratio: sanitize_param(ratio, PARAM_RATIO.default, PARAM_RATIO.min, PARAM_RATIO.max),
+            slope: 0.0,
             makeup_db: sanitize_param(
                 makeup_db,
                 PARAM_MAKEUP_DB.default,
                 PARAM_MAKEUP_DB.min,
                 PARAM_MAKEUP_DB.max,
             ),
+            makeup_linear: 1.0,
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             low_lp1: BiquadFilter::default(),
             low_lp2: BiquadFilter::default(),
@@ -182,17 +143,28 @@ impl MultibandCompressorEffect {
         self.env_low.set_times(15.0, 180.0, self.sample_rate_hz);
         self.env_mid.set_times(8.0, 120.0, self.sample_rate_hz);
         self.env_high.set_times(4.0, 80.0, self.sample_rate_hz);
+        self.update_dynamics();
+    }
+
+    fn update_dynamics(&mut self) {
+        self.threshold_linear = db_to_linear(self.threshold_db);
+        self.inv_threshold_linear = 1.0 / self.threshold_linear.max(1e-12);
+        self.slope = 1.0 - 1.0 / self.ratio.max(1.0);
+        self.makeup_linear = db_to_linear(self.makeup_db);
     }
 
     #[inline]
     fn band_gain(&self, env_level: f32) -> (f32, f32) {
-        let level_db = linear_to_db(env_level);
-        if level_db <= self.threshold_db {
+        if env_level <= self.threshold_linear {
             return (1.0, 0.0);
         }
-        let over = level_db - self.threshold_db;
-        let gr_db = -(over - over / self.ratio);
-        (db_to_linear(gr_db), gr_db)
+        let over_db = fast_log2(env_level * self.inv_threshold_linear) * LOG2_TO_DB;
+        let gr_db = -over_db * self.slope;
+        if gr_db < -1e-4 {
+            (fast_db_to_linear(gr_db), gr_db)
+        } else {
+            (1.0, 0.0)
+        }
     }
 }
 
@@ -226,43 +198,78 @@ impl AudioEffect for MultibandCompressorEffect {
         if buffer.is_empty() {
             return;
         }
-        let makeup = db_to_linear(self.makeup_db);
+        let makeup = self.makeup_linear;
         let mut worst_gr = 0.0_f32;
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        let ch_count = chans.len().min(klang_dsp::MAX_AUDIO_CHANNELS);
 
-        for (l, r) in buffer.iter_frames_mut() {
-            let xl = sanitize_sample(*l);
-            let xr = sanitize_sample(*r);
+        for frame_idx in 0..frames {
+            let mut lo_band = [0.0_f32; klang_dsp::MAX_AUDIO_CHANNELS];
+            let mut mid_band = [0.0_f32; klang_dsp::MAX_AUDIO_CHANNELS];
+            let mut hi_band = [0.0_f32; klang_dsp::MAX_AUDIO_CHANNELS];
 
-            // Split low vs mid+high; phase-align low band with a matching 2nd-order all-pass at high_f.
-            let (mut lo_l, mut lo_r) = (xl, xr);
-            self.low_lp1.process_stereo(&mut lo_l, &mut lo_r);
-            self.low_lp2.process_stereo(&mut lo_l, &mut lo_r);
-            self.low_ap.process_stereo(&mut lo_l, &mut lo_r);
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                let x = ch.get(frame_idx).copied().map_or(0.0, sanitize_sample);
 
-            let (mut mh_l, mut mh_r) = (xl, xr);
-            self.low_hp1.process_stereo(&mut mh_l, &mut mh_r);
-            self.low_hp2.process_stereo(&mut mh_l, &mut mh_r);
+                // Split low vs mid+high; phase-align low band with a matching 2nd-order all-pass.
+                let mut lo = x;
+                self.low_lp1.process_channel(ch_idx, &mut lo);
+                self.low_lp2.process_channel(ch_idx, &mut lo);
+                self.low_ap.process_channel(ch_idx, &mut lo);
 
-            // Split mid vs high
-            let (mut mid_l, mut mid_r) = (mh_l, mh_r);
-            self.high_lp1.process_stereo(&mut mid_l, &mut mid_r);
-            self.high_lp2.process_stereo(&mut mid_l, &mut mid_r);
+                let mut mh = x;
+                self.low_hp1.process_channel(ch_idx, &mut mh);
+                self.low_hp2.process_channel(ch_idx, &mut mh);
 
-            let (mut hi_l, mut hi_r) = (mh_l, mh_r);
-            self.high_hp1.process_stereo(&mut hi_l, &mut hi_r);
-            self.high_hp2.process_stereo(&mut hi_l, &mut hi_r);
+                let mut mid = mh;
+                self.high_lp1.process_channel(ch_idx, &mut mid);
+                self.high_lp2.process_channel(ch_idx, &mut mid);
 
-            let e_lo = self.env_low.process_sample(lo_l.abs().max(lo_r.abs()));
-            let e_mid = self.env_mid.process_sample(mid_l.abs().max(mid_r.abs()));
-            let e_hi = self.env_high.process_sample(hi_l.abs().max(hi_r.abs()));
+                let mut hi = mh;
+                self.high_hp1.process_channel(ch_idx, &mut hi);
+                self.high_hp2.process_channel(ch_idx, &mut hi);
+
+                if let Some(slot) = lo_band.get_mut(ch_idx) {
+                    *slot = lo;
+                }
+                if let Some(slot) = mid_band.get_mut(ch_idx) {
+                    *slot = mid;
+                }
+                if let Some(slot) = hi_band.get_mut(ch_idx) {
+                    *slot = hi;
+                }
+            }
+
+            let mut peak_lo = 0.0_f32;
+            let mut peak_mid = 0.0_f32;
+            let mut peak_hi = 0.0_f32;
+            for idx in 0..ch_count {
+                let lo = lo_band.get(idx).copied().unwrap_or(0.0);
+                let mid = mid_band.get(idx).copied().unwrap_or(0.0);
+                let hi = hi_band.get(idx).copied().unwrap_or(0.0);
+                peak_lo = peak_lo.max(lo.abs());
+                peak_mid = peak_mid.max(mid.abs());
+                peak_hi = peak_hi.max(hi.abs());
+            }
+
+            let e_lo = self.env_low.process_sample(peak_lo);
+            let e_mid = self.env_mid.process_sample(peak_mid);
+            let e_hi = self.env_high.process_sample(peak_hi);
 
             let (gain_lo, red_lo) = self.band_gain(e_lo);
             let (gain_mid, red_mid) = self.band_gain(e_mid);
             let (gain_hi, red_hi) = self.band_gain(e_hi);
             worst_gr = worst_gr.min(red_lo.min(red_mid).min(red_hi));
 
-            *l = (lo_l * gain_lo + mid_l * gain_mid + hi_l * gain_hi) * makeup;
-            *r = (lo_r * gain_lo + mid_r * gain_mid + hi_r * gain_hi) * makeup;
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                let lo = lo_band.get(ch_idx).copied().unwrap_or(0.0);
+                let mid = mid_band.get(ch_idx).copied().unwrap_or(0.0);
+                let hi = hi_band.get(ch_idx).copied().unwrap_or(0.0);
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample = (lo * gain_lo + mid * gain_mid + hi * gain_hi) * makeup;
+                }
+            }
         }
 
         self.env_low.flush_denormals();
@@ -288,14 +295,17 @@ impl AudioEffect for MultibandCompressorEffect {
             }
             "threshold_db" => {
                 self.threshold_db = PARAM_THRESHOLD_DB.clamp(value);
+                self.update_dynamics();
                 true
             }
             "ratio" => {
                 self.ratio = PARAM_RATIO.clamp(value);
+                self.update_dynamics();
                 true
             }
             "makeup_db" => {
                 self.makeup_db = PARAM_MAKEUP_DB.clamp(value);
+                self.update_dynamics();
                 true
             }
             _ => false,

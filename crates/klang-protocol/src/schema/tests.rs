@@ -75,6 +75,46 @@ fn openrpc_document_is_self_contained_and_has_no_unrewritten_defs() {
     }
 }
 
+#[test]
+fn openrpc_flattens_union_object_params() {
+    let doc = openrpc_document();
+    let methods = doc["methods"].as_array().unwrap();
+    let unlink = methods
+        .iter()
+        .find(|method| method["name"] == "graph.unlink")
+        .unwrap();
+    let params = unlink["params"].as_array().unwrap();
+    let names: Vec<&str> = params
+        .iter()
+        .filter_map(|param| param["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["input_node", "link_id", "output_node"]);
+    assert!(
+        params
+            .iter()
+            .all(|param| param["required"].as_bool() == Some(false))
+    );
+    assert!(
+        params
+            .iter()
+            .all(|param| param["name"].as_str() != Some("params"))
+    );
+}
+
+#[test]
+fn openrpc_lists_broker_error_codes() {
+    let doc = openrpc_document();
+    let errors = doc["components"]["errors"].as_object().unwrap();
+    for (name, code) in [
+        ("SERVICE_UNAVAILABLE", -32_006),
+        ("SERVICE_TIMEOUT", -32_007),
+        ("NAMESPACE_CONFLICT", -32_008),
+    ] {
+        let error = errors.get(name).unwrap();
+        assert_eq!(error["code"].as_i64(), Some(i64::from(code)));
+    }
+}
+
 fn collect_refs<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
         Value::Object(map) => {

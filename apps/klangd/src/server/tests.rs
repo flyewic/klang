@@ -238,15 +238,19 @@ async fn restart_reports_info_hands_over_live_state_and_requests_shutdown() {
 }
 
 #[test]
-fn prepare_socket_dir_preserves_existing_parent_permissions() {
+fn prepare_socket_dir_rejects_loose_existing_parent_permissions() {
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("shared");
     fs::create_dir(&shared).unwrap();
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
 
-    prepare_socket_dir(&shared.join("control.sock")).unwrap();
+    let err = prepare_socket_dir(&shared.join("control.sock")).unwrap_err();
+    assert!(
+        err.to_string().contains("group/other permissions"),
+        "unexpected error: {err}"
+    );
     let mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755);
+    assert_eq!(mode, 0o755, "loose directory must not be repaired");
 
     let fresh = dir.path().join("fresh");
     prepare_socket_dir(&fresh.join("control.sock")).unwrap();
@@ -378,7 +382,11 @@ async fn lagged_event_subscriber_is_disconnected() {
     let ctx = test_ctx(dir.path(), events_tx.clone());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
-    let conn_task = tokio::spawn(handle_connection(server_stream, ctx));
+    let conn_task = tokio::spawn(handle_connection(
+        server_stream,
+        ctx,
+        current_uid().unwrap(),
+    ));
     let (client_read, mut client_write) = client_stream.into_split();
     let mut client_reader = BufReader::new(client_read);
 
@@ -433,7 +441,11 @@ async fn partial_request_bytes_survive_interleaved_event_notification() {
     let ctx = test_ctx(dir.path(), events_tx.clone());
     let (server_stream, client_stream) = UnixStream::pair().unwrap();
 
-    let conn_task = tokio::spawn(handle_connection(server_stream, ctx));
+    let conn_task = tokio::spawn(handle_connection(
+        server_stream,
+        ctx,
+        current_uid().unwrap(),
+    ));
     let (client_read, mut client_write) = client_stream.into_split();
     let mut client_reader = BufReader::new(client_read);
 
@@ -525,8 +537,11 @@ fn verify_owned_directory_rejects_symlink() {
     let real = dir.path().join("real");
     let link = dir.path().join("link");
     fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
+    assert!(verify_owned_directory(&real).is_err());
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(verify_owned_directory(&real).is_ok());
     assert!(verify_owned_directory(&link).is_err());
 }
@@ -961,7 +976,7 @@ async fn service_broker_timeout_and_eof_fail_inflight_calls() {
 #[tokio::test]
 async fn system_metrics_reports_audio_and_process_rss() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("control.sock");
+    let sock = dir.path().join("runtime").join("control.sock");
     let (events_tx, _) = broadcast::channel(64);
     let ctx = test_ctx(dir.path(), events_tx);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -1007,4 +1022,85 @@ async fn system_metrics_reports_audio_and_process_rss() {
     drop(client);
     shutdown_tx.send(()).unwrap();
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn system_hello_rejects_internal_source_and_caps_client_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events_tx, _) = broadcast::channel::<EventNotification>(4);
+    let ctx = test_ctx(dir.path(), events_tx);
+    let mut client_source = ClientSource::Script;
+    let mut subscribed = HashSet::new();
+
+    let internal_req = br#"{"jsonrpc":"2.0","id":1,"method":"system.hello","params":{"protocol":"1.0","client":"probe","source":"internal"}}"#;
+    let internal_resp = process_line(internal_req, &ctx, &mut client_source, &mut subscribed).await;
+    assert!(matches!(
+        internal_resp.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+    assert_eq!(client_source, ClientSource::Script);
+
+    ctx.broker.connect(0, Some(std::process::id()));
+    let huge_client = format!("{}é", "a".repeat(MAX_HELLO_CLIENT_NAME_BYTES - 1));
+    let line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"system.hello\",\"params\":{{\"protocol\":\"1.0\",\"client\":\"{huge_client}\",\"source\":\"cli\"}}}}\n"
+    );
+    let hello_resp = process_line(line.as_bytes(), &ctx, &mut client_source, &mut subscribed).await;
+    assert!(
+        matches!(hello_resp.outcome, RpcOutcome::Result(_)),
+        "hello failed: {:?}",
+        hello_resp.outcome
+    );
+    assert_eq!(client_source, ClientSource::Cli);
+
+    let peers = ctx.broker.snapshot_peers();
+    assert_eq!(peers.clients.len(), 1);
+    let (name, _pid) = &peers.clients[0];
+    assert!(name.len() <= MAX_HELLO_CLIENT_NAME_BYTES);
+    assert!(name.is_char_boundary(name.len()));
+}
+
+#[test]
+fn oversized_events_are_dropped_before_broadcast() {
+    let oversized = EventNotification {
+        revision: Revision(1),
+        topic: EventTopic::Mixer,
+        source: ClientSource::Cli,
+        payload: Value::String("x".repeat(MAX_LINE_BYTES)),
+    };
+    assert!(!event_fits_wire_limit(&oversized));
+
+    let (events_tx, mut events_rx) = broadcast::channel(4);
+    send_event_bounded(&events_tx, oversized);
+    assert!(events_rx.try_recv().is_err());
+
+    let small = EventNotification {
+        revision: Revision(2),
+        topic: EventTopic::Mixer,
+        source: ClientSource::Cli,
+        payload: Value::Null,
+    };
+    assert!(event_fits_wire_limit(&small));
+    send_event_bounded(&events_tx, small);
+    assert_eq!(
+        events_rx.try_recv().unwrap().revision,
+        Revision(2),
+        "small events must still be broadcast"
+    );
+}
+
+#[tokio::test]
+async fn handle_connection_rejects_mismatched_peer_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events_tx, _) = broadcast::channel::<EventNotification>(4);
+    let ctx = test_ctx(dir.path(), events_tx);
+    let (server_stream, _client_stream) = UnixStream::pair().unwrap();
+    let wrong_uid = current_uid().unwrap().wrapping_add(1);
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        handle_connection(server_stream, ctx, wrong_uid),
+    )
+    .await
+    .expect("mismatched peer UID should close the connection immediately");
 }

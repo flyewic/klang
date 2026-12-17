@@ -1,6 +1,6 @@
 //! PipeWire state reconciliation, target resolution, routing rules, and profile import/export.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 
 use klang_config::{
@@ -8,13 +8,13 @@ use klang_config::{
     RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
 };
 use klang_protocol::{
-    Decibels, NodeId, Pan, PatchbayRule, PatchbayRuleAction, RoutingRule, RpcError, RpcErrorCode,
-    RuleMatchField, VirtualNodeInfo, VirtualNodeKind,
+    Decibels, DspEffectParams, NodeId, Pan, PatchbayRule, PatchbayRuleAction, RoutingRule,
+    RpcError, RpcErrorCode, RuleMatchField, VirtualNodeInfo, VirtualNodeKind,
 };
 use klang_pw::{
-    GraphSnapshot, MatchRule, MediaClass, NodeId as PwNodeId, PortDirection as PwPortDirection,
-    PortId as PwPortId, RuleField, VirtualNodeSpec, glob_matches_ignore_case,
-    match_stream_to_target,
+    GraphIndex, GraphSnapshot, MatchRule, MediaClass, NodeId as PwNodeId,
+    PortDirection as PwPortDirection, PortId as PwPortId, RuleField, VirtualNodeSpec,
+    glob_matches_ignore_case, match_stream_to_target,
 };
 use tracing::warn;
 
@@ -23,6 +23,19 @@ use super::convert::{
 };
 use super::{GainCeilingPolicy, KlangEngine, MixerTarget, ReconcileErrorMode};
 use crate::state::EngineState;
+
+/// Result of clamping live engine state to a lowered gain ceiling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GainClampOutcome {
+    pub(super) mixer_changed: bool,
+    pub(super) dsp_changed: bool,
+}
+
+impl GainClampOutcome {
+    pub(super) const fn any_changed(self) -> bool {
+        self.mixer_changed || self.dsp_changed
+    }
+}
 
 const fn stream_compatible_with_target(stream_class: MediaClass, target_class: MediaClass) -> bool {
     match stream_class {
@@ -44,38 +57,101 @@ const fn stream_compatible_with_target(stream_class: MediaClass, target_class: M
 }
 
 impl KlangEngine {
+    /// Captures the current engine state for a history snapshot.
     pub(super) fn snapshot_engine_state(&self) -> EngineState {
+        let graph = self.backend.snapshot().ok();
+        self.build_snapshot_state(graph.as_ref(), false)
+    }
+
+    /// Captures live engine state including stream-target overrides and hardware volumes so
+    /// temporary profile leases can restore the exact pre-lease routing state.
+    pub(super) fn snapshot_live_state(&self) -> EngineState {
+        let graph = self.backend.snapshot().ok();
+        self.build_snapshot_state(graph.as_ref(), true)
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "snapshot builder selects whether live stream targets and hardware volumes are captured"
+    )]
+    fn build_snapshot_state(
+        &self,
+        graph: Option<&GraphSnapshot>,
+        include_live_overrides: bool,
+    ) -> EngineState {
         let mut snap_state = self.state.clone();
         snap_state.stream_targets.clear();
         snap_state.hardware_volumes.clear();
-        if let Ok(graph) = self.backend.snapshot() {
-            let mut links = Vec::new();
-            let mut seen = HashSet::new();
-            for link in &graph.links {
-                if self
-                    .managed_send_links
-                    .values()
-                    .any(|&(src, dst)| src == link.output_node && dst == link.input_node)
-                    || self
-                        .managed_send_trims
-                        .values()
-                        .any(|t| t.node_id == link.output_node || t.node_id == link.input_node)
-                {
-                    continue;
-                }
-                if let (Some(out_node), Some(in_node)) =
-                    (graph.node(link.output_node), graph.node(link.input_node))
-                    && (out_node.klang_managed || in_node.klang_managed)
-                {
-                    let pair = (out_node.name.clone(), in_node.name.clone());
-                    if seen.insert(pair.clone()) {
-                        links.push(pair);
+        if let Some(graph) = graph {
+            snap_state.virtual_links = self.capture_virtual_links(graph);
+            if include_live_overrides {
+                for node in &graph.nodes {
+                    if matches!(
+                        node.media_class,
+                        MediaClass::StreamOutputAudio | MediaClass::StreamInputAudio
+                    ) {
+                        snap_state.stream_targets.insert(
+                            NodeId(node.id.0),
+                            crate::state::StreamTargetRecord {
+                                node_name: node.name.clone(),
+                                target: node.target_object.clone(),
+                            },
+                        );
+                    } else if !node.klang_managed
+                        && matches!(
+                            node.media_class,
+                            MediaClass::AudioSink | MediaClass::AudioSource
+                        )
+                    {
+                        let gain_db = Decibels::new(node.gain_db).unwrap_or(Decibels::ZERO);
+                        snap_state
+                            .hardware_volumes
+                            .insert(NodeId(node.id.0), (gain_db, node.muted));
                     }
                 }
             }
-            snap_state.virtual_links = links;
         }
         snap_state
+    }
+
+    /// Captures actual post-operation virtual links for history and undo/redo snapshots.
+    pub(super) fn capture_post_mutation_state(&self) -> EngineState {
+        let mut state = self.state.clone();
+        if let Ok(graph) = self.backend.snapshot() {
+            state.virtual_links = self.capture_virtual_links(&graph);
+        }
+        state
+    }
+
+    fn capture_virtual_links(&self, graph: &GraphSnapshot) -> Vec<(String, String)> {
+        let index = graph.index();
+        let managed_sends: HashSet<(PwNodeId, PwNodeId)> =
+            self.managed_send_links.values().copied().collect();
+        let trim_nodes: HashSet<PwNodeId> = self
+            .managed_send_trims
+            .values()
+            .map(|trim| trim.node_id)
+            .collect();
+        let mut links = Vec::new();
+        let mut seen = HashSet::new();
+        for link in &graph.links {
+            if managed_sends.contains(&(link.output_node, link.input_node))
+                || trim_nodes.contains(&link.output_node)
+                || trim_nodes.contains(&link.input_node)
+            {
+                continue;
+            }
+            if let (Some(out_node), Some(in_node)) =
+                (index.node(link.output_node), index.node(link.input_node))
+                && (out_node.klang_managed || in_node.klang_managed)
+            {
+                let pair = (out_node.name.clone(), in_node.name.clone());
+                if seen.insert(pair.clone()) {
+                    links.push(pair);
+                }
+            }
+        }
+        links
     }
 
     pub(super) fn resolve_target_pw_info_opt(
@@ -229,27 +305,46 @@ impl KlangEngine {
             .iter()
             .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
             .collect();
+        if block_rules.is_empty() && connect_rules.is_empty() {
+            return Ok(0);
+        }
 
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        let index = snap.index();
+        let virtual_ids = self.patchbay_virtual_id_map();
         let mut applied = 0_usize;
-        if !block_rules.is_empty() {
-            let snap = self.backend.snapshot().map_err(map_pw_err)?;
-            for rule in &block_rules {
-                applied += self.apply_patchbay_block_rule(&snap, rule);
-            }
+        for rule in &block_rules {
+            applied += self.apply_patchbay_block_rule(&snap, &index, &virtual_ids, rule);
         }
         if !connect_rules.is_empty() {
-            let snap = self.backend.snapshot().map_err(map_pw_err)?;
             let mut created_pairs: HashSet<(PwNodeId, PwPortId, PwNodeId, PwPortId)> =
                 HashSet::new();
             for rule in &connect_rules {
-                applied +=
-                    self.apply_patchbay_connect_rule(&snap, rule, &block_rules, &mut created_pairs);
+                applied += self.apply_patchbay_connect_rule(
+                    &index,
+                    &virtual_ids,
+                    rule,
+                    &block_rules,
+                    &mut created_pairs,
+                );
             }
         }
         Ok(applied)
     }
 
-    fn node_matches_patchbay(&self, node: &klang_pw::PwNode, pattern: &str) -> bool {
+    pub(super) fn patchbay_virtual_id_map(&self) -> HashMap<PwNodeId, String> {
+        self.state
+            .virtual_nodes
+            .iter()
+            .filter_map(|v| v.node_id.map(|id| (PwNodeId(id.0), v.id.clone())))
+            .collect()
+    }
+
+    fn node_matches_patchbay(
+        node: &klang_pw::PwNode,
+        pattern: &str,
+        virtual_ids: &HashMap<PwNodeId, String>,
+    ) -> bool {
         if node.name.starts_with("klang.send.") {
             return false;
         }
@@ -257,9 +352,9 @@ impl KlangEngine {
             return true;
         }
         // Also match Klang virtual node logical IDs (e.g. "music" -> "klang.sink.music").
-        self.state.virtual_nodes.iter().any(|v| {
-            v.node_id == Some(NodeId(node.id.0)) && glob_matches_ignore_case(pattern, &v.id)
-        })
+        virtual_ids
+            .get(&node.id)
+            .is_some_and(|id| glob_matches_ignore_case(pattern, id))
     }
 
     fn port_matches_patchbay(port: &klang_pw::PwPort, pattern: Option<&str>) -> bool {
@@ -275,13 +370,14 @@ impl KlangEngine {
 
     /// Returns `true` if any enabled `Block` patchbay rule blocks all links from `src_id` to
     /// `dest_id` (used by `sync_virtual_sends` so sends do not fight active block rules).
-    pub(super) fn is_node_pair_blocked_by_patchbay(
+    pub(super) fn is_node_pair_blocked_by_patchbay_indexed(
         &self,
-        snap: &GraphSnapshot,
+        index: &GraphIndex<'_>,
+        virtual_ids: &HashMap<PwNodeId, String>,
         src_id: PwNodeId,
         dest_id: PwNodeId,
     ) -> bool {
-        let (Some(out_node), Some(in_node)) = (snap.node(src_id), snap.node(dest_id)) else {
+        let (Some(out_node), Some(in_node)) = (index.node(src_id), index.node(dest_id)) else {
             return false;
         };
         self.state.patchbay_rules.iter().any(|rule| {
@@ -289,8 +385,8 @@ impl KlangEngine {
                 && rule.action == PatchbayRuleAction::Block
                 && rule.output_port.is_none()
                 && rule.input_port.is_none()
-                && self.node_matches_patchbay(out_node, &rule.output_node)
-                && self.node_matches_patchbay(in_node, &rule.input_node)
+                && Self::node_matches_patchbay(out_node, &rule.output_node, virtual_ids)
+                && Self::node_matches_patchbay(in_node, &rule.input_node, virtual_ids)
         })
     }
 
@@ -300,6 +396,8 @@ impl KlangEngine {
         let Ok(snap) = self.backend.snapshot() else {
             return;
         };
+        let index = snap.index();
+        let virtual_ids = self.patchbay_virtual_id_map();
         let remaining_connects: Vec<&PatchbayRule> = self
             .state
             .patchbay_rules
@@ -311,15 +409,15 @@ impl KlangEngine {
             .iter()
             .filter(|link| {
                 let (Some(out_node), Some(in_node)) =
-                    (snap.node(link.output_node), snap.node(link.input_node))
+                    (index.node(link.output_node), index.node(link.input_node))
                 else {
                     return false;
                 };
-                let out_p = snap.ports.iter().find(|p| p.id == link.output_port);
-                let in_p = snap.ports.iter().find(|p| p.id == link.input_port);
+                let out_p = index.port(link.output_port);
+                let in_p = index.port(link.input_port);
                 let matches_rule = |rule: &PatchbayRule| {
-                    self.node_matches_patchbay(out_node, &rule.output_node)
-                        && self.node_matches_patchbay(in_node, &rule.input_node)
+                    Self::node_matches_patchbay(out_node, &rule.output_node, &virtual_ids)
+                        && Self::node_matches_patchbay(in_node, &rule.input_node, &virtual_ids)
                         && (rule.output_port.is_none()
                             || out_p.is_some_and(|p| {
                                 Self::port_matches_patchbay(p, rule.output_port.as_deref())
@@ -347,22 +445,22 @@ impl KlangEngine {
     }
 
     fn pair_blocked_by_rules(
-        &self,
-        snap: &GraphSnapshot,
+        index: &GraphIndex<'_>,
+        virtual_ids: &HashMap<PwNodeId, String>,
         out_id: PwNodeId,
         out_port: PwPortId,
         in_id: PwNodeId,
         in_port: PwPortId,
         block_rules: &[&PatchbayRule],
     ) -> bool {
-        let (Some(out_node), Some(in_node)) = (snap.node(out_id), snap.node(in_id)) else {
+        let (Some(out_node), Some(in_node)) = (index.node(out_id), index.node(in_id)) else {
             return false;
         };
-        let out_p = snap.ports.iter().find(|p| p.id == out_port);
-        let in_p = snap.ports.iter().find(|p| p.id == in_port);
+        let out_p = index.port(out_port);
+        let in_p = index.port(in_port);
         block_rules.iter().any(|rule| {
-            self.node_matches_patchbay(out_node, &rule.output_node)
-                && self.node_matches_patchbay(in_node, &rule.input_node)
+            Self::node_matches_patchbay(out_node, &rule.output_node, virtual_ids)
+                && Self::node_matches_patchbay(in_node, &rule.input_node, virtual_ids)
                 && (rule.output_port.is_none()
                     || out_p.is_some_and(|p| {
                         Self::port_matches_patchbay(p, rule.output_port.as_deref())
@@ -413,21 +511,21 @@ impl KlangEngine {
 
     fn apply_patchbay_connect_rule(
         &mut self,
-        snap: &GraphSnapshot,
+        index: &GraphIndex<'_>,
+        virtual_ids: &HashMap<PwNodeId, String>,
         rule: &PatchbayRule,
         block_rules: &[&PatchbayRule],
         created_pairs: &mut HashSet<(PwNodeId, PwPortId, PwNodeId, PwPortId)>,
     ) -> usize {
-        let out_nodes: Vec<PwNodeId> = snap
-            .nodes
+        let nodes = index.nodes();
+        let out_nodes: Vec<PwNodeId> = nodes
             .iter()
-            .filter(|n| self.node_matches_patchbay(n, &rule.output_node))
+            .filter(|n| Self::node_matches_patchbay(n, &rule.output_node, virtual_ids))
             .map(|n| n.id)
             .collect();
-        let in_nodes: Vec<PwNodeId> = snap
-            .nodes
+        let in_nodes: Vec<PwNodeId> = nodes
             .iter()
-            .filter(|n| self.node_matches_patchbay(n, &rule.input_node))
+            .filter(|n| Self::node_matches_patchbay(n, &rule.input_node, virtual_ids))
             .map(|n| n.id)
             .collect();
 
@@ -439,40 +537,37 @@ impl KlangEngine {
                 }
                 let candidate_pairs: Vec<(PwPortId, PwPortId)> =
                     if rule.output_port.is_some() || rule.input_port.is_some() {
-                        let out_ports: Vec<&klang_pw::PwPort> = snap
-                            .ports
+                        let out_ports: Vec<&klang_pw::PwPort> = index
+                            .ports(out_id, PwPortDirection::Output)
                             .iter()
-                            .filter(|p| {
-                                p.node_id == out_id
-                                    && p.direction == PwPortDirection::Output
-                                    && Self::port_matches_patchbay(p, rule.output_port.as_deref())
-                            })
+                            .copied()
+                            .filter(|p| Self::port_matches_patchbay(p, rule.output_port.as_deref()))
                             .collect();
-                        let in_ports: Vec<&klang_pw::PwPort> = snap
-                            .ports
+                        let in_ports: Vec<&klang_pw::PwPort> = index
+                            .ports(in_id, PwPortDirection::Input)
                             .iter()
-                            .filter(|p| {
-                                p.node_id == in_id
-                                    && p.direction == PwPortDirection::Input
-                                    && Self::port_matches_patchbay(p, rule.input_port.as_deref())
-                            })
+                            .copied()
+                            .filter(|p| Self::port_matches_patchbay(p, rule.input_port.as_deref()))
                             .collect();
                         Self::match_filtered_ports(&out_ports, &in_ports)
                     } else {
-                        snap.match_port_pairs(out_id, in_id)
+                        index.match_port_pairs(out_id, in_id)
                     };
 
                 let pairs: Vec<(PwPortId, PwPortId)> = candidate_pairs
                     .into_iter()
                     .filter(|&(op, ip)| {
                         !created_pairs.contains(&(out_id, op, in_id, ip))
-                            && !snap.links.iter().any(|l| {
-                                l.output_node == out_id
-                                    && l.output_port == op
-                                    && l.input_node == in_id
-                                    && l.input_port == ip
-                            })
-                            && !self.pair_blocked_by_rules(snap, out_id, op, in_id, ip, block_rules)
+                            && !index.has_link(out_id, op, in_id, ip)
+                            && !Self::pair_blocked_by_rules(
+                                index,
+                                virtual_ids,
+                                out_id,
+                                op,
+                                in_id,
+                                ip,
+                                block_rules,
+                            )
                     })
                     .collect();
 
@@ -500,30 +595,32 @@ impl KlangEngine {
         changes
     }
 
-    fn apply_patchbay_block_rule(&mut self, snap: &GraphSnapshot, rule: &PatchbayRule) -> usize {
+    fn apply_patchbay_block_rule(
+        &mut self,
+        snap: &GraphSnapshot,
+        index: &GraphIndex<'_>,
+        virtual_ids: &HashMap<PwNodeId, String>,
+        rule: &PatchbayRule,
+    ) -> usize {
         let mut changes = 0_usize;
         for link in &snap.links {
             let (Some(out_node), Some(in_node)) =
-                (snap.node(link.output_node), snap.node(link.input_node))
+                (index.node(link.output_node), index.node(link.input_node))
             else {
                 continue;
             };
-            if !self.node_matches_patchbay(out_node, &rule.output_node)
-                || !self.node_matches_patchbay(in_node, &rule.input_node)
+            if !Self::node_matches_patchbay(out_node, &rule.output_node, virtual_ids)
+                || !Self::node_matches_patchbay(in_node, &rule.input_node, virtual_ids)
             {
                 continue;
             }
             let out_port_ok = rule.output_port.is_none()
-                || snap
-                    .ports
-                    .iter()
-                    .find(|p| p.id == link.output_port)
+                || index
+                    .port(link.output_port)
                     .is_some_and(|p| Self::port_matches_patchbay(p, rule.output_port.as_deref()));
             let in_port_ok = rule.input_port.is_none()
-                || snap
-                    .ports
-                    .iter()
-                    .find(|p| p.id == link.input_port)
+                || index
+                    .port(link.input_port)
                     .is_some_and(|p| Self::port_matches_patchbay(p, rule.input_port.as_deref()));
             if out_port_ok && in_port_ok {
                 match self.backend.destroy_link(link.id) {
@@ -585,6 +682,42 @@ impl KlangEngine {
         if preserve_active {
             next.active_profile = current_active;
         }
+        let ceiling_db = Decibels::new(ceiling).unwrap_or(Decibels::ZERO);
+        for vnode in &mut next.virtual_nodes {
+            if vnode.gain_db > ceiling_db {
+                vnode.gain_db = ceiling_db;
+            }
+            for gain in vnode.sends.values_mut() {
+                if *gain > ceiling_db {
+                    *gain = ceiling_db;
+                }
+            }
+            for slot in &mut vnode.dsp_chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                }
+            }
+        }
+        for chain in next.device_chains.values_mut() {
+            for slot in chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                }
+            }
+        }
+        for chain in next.ab_chains.values_mut() {
+            for slot in chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                }
+            }
+        }
         let pre_snap = self.backend.snapshot().ok();
         for vnode in &mut next.virtual_nodes {
             let pw_name = virtual_pw_name(vnode.kind, &vnode.id);
@@ -625,32 +758,121 @@ impl KlangEngine {
             }
         }
 
-        self.restore_links_and_overrides(from, to, ceiling);
-
         next.stream_targets.clear();
         next.hardware_volumes.clear();
         self.state = next;
+        self.restore_links_and_overrides(from, to, ceiling);
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reconciles virtual link diffs, removed patchbay rules, stream targets, and hardware volumes"
+    )]
     fn restore_links_and_overrides(&mut self, from: &EngineState, to: &EngineState, ceiling: f32) {
-        let post_snap = if !to.virtual_links.is_empty()
-            || !from.stream_targets.is_empty()
+        let links_changed = from.virtual_links != to.virtual_links;
+        let overrides_changed = !from.stream_targets.is_empty()
             || !to.stream_targets.is_empty()
-        {
+            || !from.hardware_volumes.is_empty()
+            || !to.hardware_volumes.is_empty();
+        let patchbay_changed = from.patchbay_rules != to.patchbay_rules;
+        let post_snap = if links_changed || overrides_changed || patchbay_changed {
             self.backend.snapshot().ok()
         } else {
             None
         };
 
-        if let Some(ref snap) = post_snap {
-            for (out_name, in_name) in &to.virtual_links {
+        if let Some(snap) = &post_snap
+            && links_changed
+        {
+            let index = snap.index();
+            let from_links: HashSet<(&str, &str)> = from
+                .virtual_links
+                .iter()
+                .map(|(out, input)| (out.as_str(), input.as_str()))
+                .collect();
+            let to_links: HashSet<(&str, &str)> = to
+                .virtual_links
+                .iter()
+                .map(|(out, input)| (out.as_str(), input.as_str()))
+                .collect();
+            let virtual_ids = self.patchbay_virtual_id_map();
+            let managed_by_connect = |out_name: &str, in_name: &str| -> bool {
+                let (Some(out_node), Some(in_node)) =
+                    (index.node_by_name(out_name), index.node_by_name(in_name))
+                else {
+                    return false;
+                };
+                from.patchbay_rules
+                    .iter()
+                    .chain(&to.patchbay_rules)
+                    .any(|rule| {
+                        rule.enabled
+                            && rule.action == PatchbayRuleAction::Connect
+                            && Self::node_matches_patchbay(
+                                out_node,
+                                &rule.output_node,
+                                &virtual_ids,
+                            )
+                            && Self::node_matches_patchbay(in_node, &rule.input_node, &virtual_ids)
+                    })
+            };
+            for (out_name, in_name) in &from.virtual_links {
+                if to_links.contains(&(out_name.as_str(), in_name.as_str()))
+                    || managed_by_connect(out_name, in_name)
+                {
+                    continue;
+                }
+                let managed_send = self.managed_send_links.values().any(|&(src, dst)| {
+                    index
+                        .node(src)
+                        .is_some_and(|n| n.name.as_str() == out_name.as_str())
+                        && index
+                            .node(dst)
+                            .is_some_and(|n| n.name.as_str() == in_name.as_str())
+                });
+                if managed_send {
+                    continue;
+                }
                 if let (Some(out_node), Some(in_node)) =
-                    (snap.node_by_name(out_name), snap.node_by_name(in_name))
+                    (index.node_by_name(out_name), index.node_by_name(in_name))
+                    && let Err(err) = self.backend.unlink_nodes(out_node.id, in_node.id)
+                {
+                    warn!(out_name, in_name, error = %err, "failed to remove virtual link");
+                }
+            }
+            for (out_name, in_name) in &to.virtual_links {
+                if from_links.contains(&(out_name.as_str(), in_name.as_str()))
+                    || managed_by_connect(out_name, in_name)
+                {
+                    continue;
+                }
+                if let (Some(out_node), Some(in_node)) =
+                    (index.node_by_name(out_name), index.node_by_name(in_name))
                     && let Err(err) = self.backend.link_nodes(out_node.id, in_node.id)
                 {
                     warn!(out_name, in_name, error = %err, "failed to restore virtual link");
                 }
+            }
+        }
+
+        // Tear down links created by `Connect` rules that disappeared or changed in the
+        // destination state before applying the destination rules against `self.state`.
+        if patchbay_changed {
+            let dest_connects: Vec<&PatchbayRule> = to
+                .patchbay_rules
+                .iter()
+                .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
+                .collect();
+            let removed_connects: Vec<PatchbayRule> = from
+                .patchbay_rules
+                .iter()
+                .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
+                .filter(|r| !dest_connects.contains(r))
+                .cloned()
+                .collect();
+            for removed in &removed_connects {
+                self.disconnect_links_for_removed_patchbay_rule(removed);
             }
         }
 
@@ -660,7 +882,7 @@ impl KlangEngine {
                 .get(&stream_id)
                 .or_else(|| from.stream_targets.get(&stream_id))
                 .map(|r| r.node_name.as_str());
-            if let Some(ref snap) = post_snap {
+            if let Some(snap) = &post_snap {
                 let still_same_stream = snap
                     .node(PwNodeId(stream_id.0))
                     .is_some_and(|n| expected_name.is_none_or(|name| n.name == name));
@@ -693,9 +915,7 @@ impl KlangEngine {
             }
         }
 
-        if from.patchbay_rules != to.patchbay_rules
-            && let Err(err) = self.apply_patchbay_rules()
-        {
+        if patchbay_changed && let Err(err) = self.apply_patchbay_rules() {
             warn!(error = %err.message, "failed to reconcile patchbay rules after transition");
         }
     }
@@ -724,7 +944,9 @@ impl KlangEngine {
         for device in &profile.device_fx {
             let mut chain = Vec::with_capacity(device.dsp_chain.len());
             for slot_cfg in &device.dsp_chain {
-                chain.push(dsp_slot_from_config(slot_cfg)?);
+                let mut slot = dsp_slot_from_config(slot_cfg)?;
+                self.enforce_dsp_effect_gain_policy(&mut slot.effect, ceiling_policy)?;
+                chain.push(slot);
             }
             desired
                 .device_chains
@@ -732,6 +954,7 @@ impl KlangEngine {
         }
 
         for v in &profile.virtual_nodes {
+            super::ops::validate_virtual_label_length(&v.label)?;
             let raw_gain = Decibels::new(v.gain_db).unwrap_or(Decibels::ZERO);
             let gain_db = self.enforce_gain_policy(raw_gain, ceiling_policy)?;
 
@@ -745,7 +968,9 @@ impl KlangEngine {
 
             let mut dsp_chain = Vec::with_capacity(v.dsp_chain.len());
             for slot_cfg in &v.dsp_chain {
-                dsp_chain.push(dsp_slot_from_config(slot_cfg)?);
+                let mut slot = dsp_slot_from_config(slot_cfg)?;
+                self.enforce_dsp_effect_gain_policy(&mut slot.effect, ceiling_policy)?;
+                dsp_chain.push(slot);
             }
 
             desired.virtual_nodes.push(VirtualNodeInfo {
@@ -816,6 +1041,116 @@ impl KlangEngine {
             }
         }
         Ok(())
+    }
+
+    /// Clamps all existing virtual-node gains/sends, DSP preamps, stored A/B preamps, and live
+    /// hardware device volumes to the current safety ceiling.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "clamps virtual nodes, sends, DSP preamps, A/B chains, device chains, and hardware volumes"
+    )]
+    pub(super) fn clamp_state_to_gain_ceiling(&mut self) -> GainClampOutcome {
+        let ceiling = self.gain_ceiling();
+        let ceiling_db = Decibels::new(ceiling).unwrap_or(Decibels::ZERO);
+        let mut outcome = GainClampOutcome::default();
+        let mut clamped_virtual_nodes = Vec::new();
+        for vnode in &mut self.state.virtual_nodes {
+            if vnode.gain_db > ceiling_db {
+                vnode.gain_db = ceiling_db;
+                outcome.mixer_changed = true;
+                if let Some(node_id) = vnode.node_id {
+                    clamped_virtual_nodes.push((node_id, ceiling_db));
+                }
+            }
+            for gain in vnode.sends.values_mut() {
+                if *gain > ceiling_db {
+                    *gain = ceiling_db;
+                    outcome.mixer_changed = true;
+                }
+            }
+            for slot in &mut vnode.dsp_chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                    outcome.dsp_changed = true;
+                }
+            }
+        }
+        for chain in self.state.device_chains.values_mut() {
+            for slot in chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                    outcome.dsp_changed = true;
+                }
+            }
+        }
+        for chain in self.state.ab_chains.values_mut() {
+            for slot in chain {
+                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+                    && *preamp_db > ceiling_db
+                {
+                    *preamp_db = ceiling_db;
+                    outcome.dsp_changed = true;
+                }
+            }
+        }
+        let mut devices_changed = false;
+        let ceiling_f64 = f64::from(ceiling);
+        for binding in self.devices.devices.values_mut() {
+            for slot in &mut binding.dsp_chain {
+                if let Some(toml::Value::Float(value)) = slot.params.get_mut("preamp_db")
+                    && *value > ceiling_f64
+                {
+                    *value = ceiling_f64;
+                    devices_changed = true;
+                    outcome.dsp_changed = true;
+                }
+            }
+        }
+        if devices_changed && let Err(err) = self.store.save_devices(&self.devices) {
+            warn!(error = %err, "failed to persist clamped device DSP chains");
+        }
+        for (node_id, gain_db) in clamped_virtual_nodes {
+            if let Err(err) =
+                self.backend
+                    .set_node_volume(PwNodeId(node_id.0), Some(gain_db.get()), None)
+            {
+                warn!(
+                    node_id = node_id.0,
+                    error = %err,
+                    "failed to apply gain ceiling to virtual node"
+                );
+            }
+        }
+        if let Ok(snap) = self.backend.snapshot() {
+            for node in &snap.nodes {
+                if node.klang_managed
+                    || !matches!(
+                        node.media_class,
+                        MediaClass::AudioSink | MediaClass::AudioSource
+                    )
+                    || node.gain_db <= ceiling
+                {
+                    continue;
+                }
+                if let Err(err) =
+                    self.backend
+                        .set_node_volume(PwNodeId(node.id.0), Some(ceiling), None)
+                {
+                    warn!(
+                        node_id = node.id.0,
+                        error = %err,
+                        "failed to apply gain ceiling to hardware node"
+                    );
+                } else {
+                    outcome.mixer_changed = true;
+                }
+            }
+        }
+        outcome
     }
 
     fn enforce_gain_policy(
