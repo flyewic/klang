@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use pipewire as pw;
 use pw::device::{Device, DeviceListener};
@@ -15,6 +16,82 @@ use pw::spa::utils::result::AsyncSeq;
 use super::filter::{LiveFilter, XrunTracker};
 use crate::error::{PwError, Result};
 use crate::model::{GraphSnapshot, LinkId, NodeId, PortId, VirtualNodeKind};
+
+/// Grace window during which a newly mirrored FX insert's pre-mirror default `Props` (e.g.
+/// initial `0.0 dB` from `enum_params`) are suppressed instead of being forwarded to the hardware
+/// sink.
+pub(super) const MIRROR_INIT_WINDOW: Duration = Duration::from_millis(500);
+
+/// Pending volume/mute echo state for a mirrored PipeWire node.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MirrorEcho {
+    pub(super) gain_db: Option<f32>,
+    pub(super) muted: Option<bool>,
+    pub(super) initial_sync_until: Option<Instant>,
+}
+
+impl MirrorEcho {
+    pub(super) fn initial_sync(gain_db: Option<f32>, muted: Option<bool>, now: Instant) -> Self {
+        Self {
+            gain_db,
+            muted,
+            initial_sync_until: Some(now + MIRROR_INIT_WINDOW),
+        }
+    }
+
+    /// Evaluates an incoming `(gain_db, muted)` update against this expected echo.
+    ///
+    /// Returns `(suppress_forward, clear_entry)`:
+    /// - Matching echo -> `(true, true)`
+    /// - Pre-mirror null-sink default (`0.0 dB`, unmuted) during `initial_sync_until` ->
+    ///   `(true, false)` (drop stale startup `enum_params` reply without dropping live user edits)
+    /// - Any other update -> `(false, true)`
+    pub(super) fn evaluate(
+        self,
+        gain_db: Option<f32>,
+        muted: Option<bool>,
+        now: Instant,
+    ) -> (bool, bool) {
+        let gain_matches = match (self.gain_db, gain_db) {
+            (Some(e), Some(g)) => (e - g).abs() <= 0.05,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        let mute_matches = match (self.muted, muted) {
+            (Some(e), Some(m)) => e == m,
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        let is_pre_mirror_default =
+            gain_db.is_none_or(|g| g.abs() <= 0.05) && muted.is_none_or(|m| !m);
+        if gain_matches && mute_matches {
+            (true, true)
+        } else if is_pre_mirror_default && self.initial_sync_until.is_some_and(|until| now < until)
+        {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    }
+
+    /// Creates a forwarded-write echo while preserving any still-active `initial_sync_until`
+    /// window on `existing`.
+    pub(super) fn forwarded_preserving(
+        gain_db: Option<f32>,
+        muted: Option<bool>,
+        existing: Option<&Self>,
+        now: Instant,
+    ) -> Self {
+        let initial_sync_until = existing
+            .and_then(|e| e.initial_sync_until)
+            .filter(|&until| now < until);
+        Self {
+            gain_db,
+            muted,
+            initial_sync_until,
+        }
+    }
+}
 
 /// PipeWire Device Route metadata for a hardware node managed by WirePlumber routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,9 +233,9 @@ pub(super) struct LiveProxies {
     pub(super) bound_devices: HashMap<NodeId, BoundDevice>,
     /// Bidirectional volume/mute mirror pairs (sink Device FX insert <-> hardware sink).
     pub(super) volume_mirrors: HashMap<NodeId, NodeId>,
-    /// Last `(gain_db, muted)` written to each mirrored node so late PipeWire Props echoes are
-    /// ignored instead of reverting newer values during fast drags.
-    pub(super) mirror_echo: HashMap<NodeId, (Option<f32>, Option<bool>)>,
+    /// Last `(gain_db, muted)` written to each mirrored node so late PipeWire Props echoes and
+    /// pre-mirror initial defaults are ignored instead of reverting hardware volumes.
+    pub(super) mirror_echo: HashMap<NodeId, MirrorEcho>,
     pub(super) links: HashMap<LinkId, ManagedLink>,
     pub(super) pending_links: HashMap<u32, ManagedLink>,
     pub(super) pending_link_batches: Vec<PendingLinkBatch>,
@@ -270,5 +347,65 @@ impl LiveProxies {
         filters_to_drop.extend(self.filters.drain().map(|(_, f)| f));
         filters_to_drop.extend(self.passive_taps.drain().map(|(_, f)| f));
         filters_to_drop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_echo_suppresses_pre_mirror_default_during_initial_sync_window() {
+        let now = Instant::now();
+        let echo = MirrorEcho::initial_sync(Some(-6.0), Some(false), now);
+
+        // Pre-mirror default 0.0 dB arriving before the -6.0 dB echo must be suppressed without
+        // clearing the guard.
+        assert_eq!(
+            echo.evaluate(Some(0.0), Some(false), now + Duration::from_millis(20)),
+            (true, false)
+        );
+
+        // A genuine user edit (non-default value) during the window forwards immediately.
+        assert_eq!(
+            echo.evaluate(Some(-12.0), Some(false), now + Duration::from_millis(25)),
+            (false, true)
+        );
+
+        // Forwarding a newer hardware volume preserves the active initial-sync window.
+        let updated = MirrorEcho::forwarded_preserving(
+            Some(-9.0),
+            Some(false),
+            Some(&echo),
+            now + Duration::from_millis(30),
+        );
+        assert_eq!(
+            updated.evaluate(Some(0.0), Some(false), now + Duration::from_millis(35)),
+            (true, false)
+        );
+
+        // Matching -6.0 dB echo clears the guard and suppresses re-forwarding.
+        assert_eq!(
+            echo.evaluate(Some(-6.0), Some(false), now + Duration::from_millis(40)),
+            (true, true)
+        );
+
+        // After the init window expires, even 0.0 dB forwards normally.
+        assert_eq!(
+            echo.evaluate(
+                Some(0.0),
+                Some(false),
+                now + MIRROR_INIT_WINDOW + Duration::from_millis(10)
+            ),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn mirror_echo_forwarded_allows_immediate_non_matching_updates() {
+        let now = Instant::now();
+        let echo = MirrorEcho::forwarded_preserving(Some(-6.0), Some(false), None, now);
+        assert_eq!(echo.evaluate(Some(-6.0), Some(false), now), (true, true));
+        assert_eq!(echo.evaluate(Some(-3.0), Some(false), now), (false, true));
     }
 }
