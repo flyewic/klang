@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
+### Added
+- **MIDI templates & interactive board layout editor (`klang-control`, `klang-ui`, `klang-gui`):** added built-in controller surface templates and an interactive board layout editor for configuring hardware faders, knobs, buttons, and layers directly in the MIDI view.
+- **Shared built-in DSP descriptor catalog (`klang-dsp::builtin`):** unified built-in effect metadata and parameter descriptors as a single source of truth shared across `klang-effects`, `klang-ui`, and `klang-control`.
+
+### Changed
+- **Lock-free isolated DSP audio pipeline (`klang-plugin-host`):** moved isolated plugin audio IPC off the PipeWire RT callback onto a dedicated IPC thread backed by lock-free `rtrb` rings and preallocated scratch buffers, with bounded underrun tracking (`output_skip_frames`) and dynamic `prepare` block-size support.
+- **Security, IPC & subprocess hardening (`klangd`, `klang-config`, `klang-client`, `klang-plugin-host`):**
+  - Hardened `control.sock` with peer UID verification, `0700` runtime directories, stale-socket owner/inode checks, connection caps, idle/write timeouts, and bounded blocking pools.
+  - Hardened the `services.*` broker (bounded fields/services/pending calls, blocked `Internal` source spoofing and reserved topics), subprocess env allowlisting and process-group reaping (`kill -- -<pgid>` with inherited `PATH` fallback for NixOS), `O_NONBLOCK` bounded file reads, and fail-closed isolation startup.
+- **Tooling & dependencies:** removed `justfile` in favor of `Makefile`, kept hicolor icon PNGs in Nix `cleanSourceWith`, and updated `mlua` (0.12), `rtrb` (0.4), `toml` (1.2), and `base64` (0.23).
+
+### Fixed
+- **PipeWire & WirePlumber volume consistency across reboots (`klang-pw`, `klang-engine`):**
+  - Set `state.restore-props = false` and `state.restore-target = false` on Klang-managed virtual nodes so WirePlumber stops overwriting virtual sinks and Device FX inserts with stale `stream-properties`.
+  - Guarded `set_volume_mirror` against pre-mirror `0.0 dB` `enum_params` replies clobbering hardware sink volumes on boot/hotplug, and ignored late PipeWire volume echoes while emitting mixer events.
+- **MIDI fader responsiveness & range (`klang-control`, `klang-dsp`, `klang-ui`):** exempted CC `0` and `127` endpoints from `idle_deadband`, mapped fader bottom to `-120 dB` (`Decibels::MIN_FLOOR`, outputting exact `0.0` silence in `DspNodeProcessor`), defaulted new Gain faders and the `sz-minicontrol` preset to `immediate` takeover and `max_gain_db` (`+12 dB`), and synced surface device changes across sibling bindings on MIDI learn.
+- **Engine, DSP, CLI & GUI correctness:** fixed `ParametricEq` gain-ceiling enforcement and live clamping (including integer `preamp_db` in `devices.toml`), lease history/undo/redo invariants, transactional `Replace` imports, virtual link restoration on recreated nodes and patchbay undo, multichannel/mono effect handling and `fast_math` hot paths, `TelemetryHub` FFT tap synchronization, `klang batch -` bounded stdin reading, `klang-desktop --hold` heartbeat clamping, and `klang-gui` snapshot revision/refresh ordering.
+
 ## [0.2.2] - 2026-12-13
 
 ### Changed
