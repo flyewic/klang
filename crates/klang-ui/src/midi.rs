@@ -264,13 +264,24 @@ pub(crate) fn convert_action(
         | MidiAction::DspBypass { .. }
         | MidiAction::LoadProfile { .. }
         | MidiAction::Undo
-        | MidiAction::Redo => MidiTakeover::default(),
+        | MidiAction::Redo => match kind {
+            ActionKind::Gain => MidiTakeover::Immediate,
+            ActionKind::Pan
+            | ActionKind::Mute
+            | ActionKind::Solo
+            | ActionKind::Mono
+            | ActionKind::DspBypass
+            | ActionKind::DspParam
+            | ActionKind::LoadProfile
+            | ActionKind::Undo
+            | ActionKind::Redo => MidiTakeover::default(),
+        },
     };
     Some(match kind {
         ActionKind::Gain => MidiAction::Gain {
             target,
             min_db: -60.0,
-            max_db: 6.0,
+            max_db: default_fader_max_db(state),
             taper: MidiTaper::default(),
             takeover,
         },
@@ -297,6 +308,15 @@ pub(crate) fn convert_action(
     })
 }
 
+fn default_fader_max_db(state: &UiState) -> f32 {
+    state
+        .settings
+        .as_ref()
+        .map_or(crate::widgets::GAIN_MAX_DB, |s| {
+            s.max_gain_db.clamp(0.0, GAIN_RANGE_MAX_DB)
+        })
+}
+
 /// Default action for a freshly added mapping: the first channel's fader.
 fn default_action(state: &UiState) -> MidiAction {
     state
@@ -305,9 +325,9 @@ fn default_action(state: &UiState) -> MidiAction {
         .map_or(MidiAction::Undo, |v| MidiAction::Gain {
             target: v.id.clone(),
             min_db: -60.0,
-            max_db: 6.0,
+            max_db: default_fader_max_db(state),
             taper: MidiTaper::default(),
-            takeover: MidiTakeover::default(),
+            takeover: MidiTakeover::Immediate,
         })
 }
 
