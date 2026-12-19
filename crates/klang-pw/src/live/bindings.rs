@@ -268,9 +268,13 @@ fn handle_node_volume_update(
         if let Some((fwd_gain, fwd_mute, channels)) = forward {
             let mut state = proxies.borrow_mut();
             if apply_node_volume_param(&state, peer_id, fwd_gain, fwd_mute, channels).is_ok() {
-                state
-                    .mirror_echo
-                    .insert(peer_id, MirrorEcho::forwarded(fwd_gain, fwd_mute));
+                let echo = MirrorEcho::forwarded_preserving(
+                    fwd_gain,
+                    fwd_mute,
+                    state.mirror_echo.get(&peer_id),
+                    Instant::now(),
+                );
+                state.mirror_echo.insert(peer_id, echo);
             }
         }
     }

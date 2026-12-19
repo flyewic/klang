@@ -31,14 +31,6 @@ pub(super) struct MirrorEcho {
 }
 
 impl MirrorEcho {
-    pub(super) const fn forwarded(gain_db: Option<f32>, muted: Option<bool>) -> Self {
-        Self {
-            gain_db,
-            muted,
-            initial_sync_until: None,
-        }
-    }
-
     pub(super) fn initial_sync(gain_db: Option<f32>, muted: Option<bool>, now: Instant) -> Self {
         Self {
             gain_db,
@@ -51,8 +43,9 @@ impl MirrorEcho {
     ///
     /// Returns `(suppress_forward, clear_entry)`:
     /// - Matching echo -> `(true, true)`
-    /// - Non-matching update during `initial_sync_until` -> `(true, false)` (drop stale default)
-    /// - Non-matching update after window / on normal forward -> `(false, true)`
+    /// - Pre-mirror null-sink default (`0.0 dB`, unmuted) during `initial_sync_until` ->
+    ///   `(true, false)` (drop stale startup `enum_params` reply without dropping live user edits)
+    /// - Any other update -> `(false, true)`
     pub(super) fn evaluate(
         self,
         gain_db: Option<f32>,
@@ -69,12 +62,33 @@ impl MirrorEcho {
             (None, _) => true,
             (Some(_), None) => false,
         };
+        let is_pre_mirror_default =
+            gain_db.is_none_or(|g| g.abs() <= 0.05) && muted.is_none_or(|m| !m);
         if gain_matches && mute_matches {
             (true, true)
-        } else if self.initial_sync_until.is_some_and(|until| now < until) {
+        } else if is_pre_mirror_default && self.initial_sync_until.is_some_and(|until| now < until)
+        {
             (true, false)
         } else {
             (false, true)
+        }
+    }
+
+    /// Creates a forwarded-write echo while preserving any still-active `initial_sync_until`
+    /// window on `existing`.
+    pub(super) fn forwarded_preserving(
+        gain_db: Option<f32>,
+        muted: Option<bool>,
+        existing: Option<&Self>,
+        now: Instant,
+    ) -> Self {
+        let initial_sync_until = existing
+            .and_then(|e| e.initial_sync_until)
+            .filter(|&until| now < until);
+        Self {
+            gain_db,
+            muted,
+            initial_sync_until,
         }
     }
 }
@@ -352,16 +366,34 @@ mod tests {
             (true, false)
         );
 
+        // A genuine user edit (non-default value) during the window forwards immediately.
+        assert_eq!(
+            echo.evaluate(Some(-12.0), Some(false), now + Duration::from_millis(25)),
+            (false, true)
+        );
+
+        // Forwarding a newer hardware volume preserves the active initial-sync window.
+        let updated = MirrorEcho::forwarded_preserving(
+            Some(-9.0),
+            Some(false),
+            Some(&echo),
+            now + Duration::from_millis(30),
+        );
+        assert_eq!(
+            updated.evaluate(Some(0.0), Some(false), now + Duration::from_millis(35)),
+            (true, false)
+        );
+
         // Matching -6.0 dB echo clears the guard and suppresses re-forwarding.
         assert_eq!(
             echo.evaluate(Some(-6.0), Some(false), now + Duration::from_millis(40)),
             (true, true)
         );
 
-        // After the init window expires, a non-matching value forwards normally.
+        // After the init window expires, even 0.0 dB forwards normally.
         assert_eq!(
             echo.evaluate(
-                Some(-3.0),
+                Some(0.0),
                 Some(false),
                 now + MIRROR_INIT_WINDOW + Duration::from_millis(10)
             ),
@@ -372,7 +404,7 @@ mod tests {
     #[test]
     fn mirror_echo_forwarded_allows_immediate_non_matching_updates() {
         let now = Instant::now();
-        let echo = MirrorEcho::forwarded(Some(-6.0), Some(false));
+        let echo = MirrorEcho::forwarded_preserving(Some(-6.0), Some(false), None, now);
         assert_eq!(echo.evaluate(Some(-6.0), Some(false), now), (true, true));
         assert_eq!(echo.evaluate(Some(-3.0), Some(false), now), (false, true));
     }
