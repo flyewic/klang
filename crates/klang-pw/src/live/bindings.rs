@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use pipewire as pw;
 use pw::core::CoreRc;
@@ -20,7 +21,7 @@ use super::pod::{
     ActiveProfileIndex, parse_active_profile_index, parse_profile_pod, parse_props_pod,
     parse_route_pod,
 };
-use super::state::{ActiveRoute, BoundDevice, BoundNode, LiveProxies, NodeRouteInfo};
+use super::state::{ActiveRoute, BoundDevice, BoundNode, LiveProxies, MirrorEcho, NodeRouteInfo};
 use crate::TARGET_OBJECT_METADATA_KEY;
 use crate::model::{GraphSnapshot, NodeId, PwDevice};
 
@@ -219,31 +220,21 @@ fn handle_node_volume_update(
     proxies.borrow().notify_graph_changed();
     let peer_id = proxies.borrow().volume_mirrors.get(&node_id).copied();
     if let Some(peer_id) = peer_id {
-        // Ignore late echoes of values Klang itself just forwarded to `node_id`.
-        let is_echo = {
+        // Ignore late echoes of values Klang itself just forwarded to `node_id`, as well as
+        // pre-mirror default `Props` emitted while a new Device FX insert is still syncing.
+        let suppress = {
             let mut state = proxies.borrow_mut();
-            if let Some(&(exp_gain, exp_mute)) = state.mirror_echo.get(&node_id) {
-                let gain_matches = match (exp_gain, gain_db) {
-                    (Some(e), Some(g)) => (e - g).abs() <= 0.05,
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                };
-                let mute_matches = match (exp_mute, muted) {
-                    (Some(e), Some(m)) => e == m,
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                };
-                if gain_matches && mute_matches {
+            if let Some(&entry) = state.mirror_echo.get(&node_id) {
+                let (suppress, clear) = entry.evaluate(gain_db, muted, Instant::now());
+                if clear {
                     state.mirror_echo.remove(&node_id);
-                    true
-                } else {
-                    false
                 }
+                suppress
             } else {
                 false
             }
         };
-        if is_echo {
+        if suppress {
             return;
         }
         let forward = graph.read().ok().and_then(|guard| {
@@ -277,7 +268,13 @@ fn handle_node_volume_update(
         if let Some((fwd_gain, fwd_mute, channels)) = forward {
             let mut state = proxies.borrow_mut();
             if apply_node_volume_param(&state, peer_id, fwd_gain, fwd_mute, channels).is_ok() {
-                state.mirror_echo.insert(peer_id, (fwd_gain, fwd_mute));
+                let echo = MirrorEcho::forwarded_preserving(
+                    fwd_gain,
+                    fwd_mute,
+                    state.mirror_echo.get(&peer_id),
+                    Instant::now(),
+                );
+                state.mirror_echo.insert(peer_id, echo);
             }
         }
     }
