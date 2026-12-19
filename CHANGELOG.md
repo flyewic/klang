@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
+### Added
+- **Start hidden in tray (`klang-gui`):** added `--hidden` to launch `klang-gui` directly into the system tray via `cpui::run_in_background`, falling back to opening the main window when no tray host is available and ignoring `--hidden` re-launches on an already-running instance.
+
+### Changed
+- **Folded `klang-desktop` into `klang` CLI (`klang`, `assets/systemd`, `flake.nix`, `justfile`):**
+  - Replaced the standalone `klang-desktop` binary with `klang profile hold <profile> -- <command...>` (propagating child exit codes) and `klang profile watch [--config-dir <dir>]` (reading `rules.toml`, using `rule:<name>` lease owners, and preserving held leases across reconnects).
+  - Replaced `klang-desktop.service` with `klang-profile-watch.service` and added automatic migration cleanup in `just install` / `uninstall`.
+- **Tooling:** migrated developer and install recipes from `Makefile` to `justfile`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
