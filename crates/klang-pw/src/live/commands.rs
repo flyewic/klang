@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock, mpsc};
+use std::time::Instant;
 
 use pipewire as pw;
 use pw::core::CoreRc;
@@ -22,8 +23,8 @@ use super::PwCommand;
 use super::filter::LiveFilter;
 use super::pod::{build_profile_pod, build_route_volume_pod, build_volume_pod};
 use super::state::{
-    AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, PassiveTapWiring,
-    PendingLinkBatch, PendingVirtualNode,
+    AwaitingNode, InsertWiring, LiveProxies, ManagedLink, ManagedNode, MirrorEcho,
+    PassiveTapWiring, PendingLinkBatch, PendingVirtualNode,
 };
 use super::thread::try_complete_awaiting_nodes;
 use crate::AudioProcessor;
@@ -371,6 +372,10 @@ fn create_live_virtual_node(
         // Sinks apply fader, mute, pan, and mono post-DSP inside DspNodeProcessor; keep the
         // adapter's monitor ports at unity so the PipeWire volume acts as a control value only.
         "monitor.channel-volumes" => "false",
+        // Prevent WirePlumber's state-stream.lua from saving/restoring stale stream-properties
+        // volumes onto Klang-managed virtual nodes and Device FX inserts across reboots.
+        "state.restore-props" => "false",
+        "state.restore-target" => "false",
         "object.linger" => "false",
         MANAGED_PROPERTY => "true",
     };
@@ -957,9 +962,10 @@ fn set_volume_mirror(
     if let Some((gain_db, muted, channels)) = initial {
         let mut state = proxies.borrow_mut();
         if apply_node_volume_param(&state, insert, Some(gain_db), Some(muted), channels).is_ok() {
-            state
-                .mirror_echo
-                .insert(insert, (Some(gain_db), Some(muted)));
+            state.mirror_echo.insert(
+                insert,
+                MirrorEcho::initial_sync(Some(gain_db), Some(muted), Instant::now()),
+            );
         }
     }
 }
