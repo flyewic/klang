@@ -44,9 +44,9 @@ cargo_metadata = "0.23"
 clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "latency", "params", "state"] }
 clack-host = "0.2"
 clap = { version = "4.5", features = ["derive"] }
-cpui = "0.3.0"
-cpui-desktop = "0.3.0"
-cpui-test = "0.3.0"
+cpui = "0.4.0"
+cpui-desktop = "0.4.0"
+cpui-test = "0.4.0"
 livi = "0.9"
 libmimalloc-sys = "0.1"
 mimalloc = "0.1"

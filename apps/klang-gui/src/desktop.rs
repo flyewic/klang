@@ -137,8 +137,12 @@ impl DesktopApp {
     }
 
     fn show_main(&mut self, app: &mut AppControl<'_>) {
+        self.show_main_with_token(app, None);
+    }
+
+    fn show_main_with_token(&mut self, app: &mut AppControl<'_>, token: Option<&str>) {
         if app.windows().contains(&Window::MAIN) {
-            app.focus_window(Window::MAIN);
+            app.focus_window_with_token(Window::MAIN, token);
         } else {
             self.check_restored_place = self.geometry.is_some_and(|g| g.x.is_some());
             app.open_window(Window::MAIN, self.main_options());
@@ -301,8 +305,16 @@ impl App for DesktopApp {
         }
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
-            if instance.activations().count() > 0 {
-                self.show_main(app);
+            let mut activated = false;
+            let mut token: Option<String> = None;
+            for activation in instance.activations() {
+                activated = true;
+                if let Some(t) = activation.activation_token() {
+                    token = Some(t.to_owned());
+                }
+            }
+            if activated {
+                self.show_main_with_token(app, token.as_deref());
             }
         }
         self.sync_tray(app);
