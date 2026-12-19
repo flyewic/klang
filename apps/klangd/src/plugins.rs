@@ -622,7 +622,7 @@ async fn signal_process_group(pgid: u32, sig: &str) {
     let target = format!("-{pgid}");
     drop(
         Command::new("kill")
-            .args([sig, &target])
+            .args([sig, "--", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
