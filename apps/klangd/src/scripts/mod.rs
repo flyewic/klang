@@ -2,7 +2,7 @@
 //!
 //! Runs strictly off the real-time audio thread (and off the Tokio control loop via
 //! `spawn_blocking`). Each `.luau` script in `<config_root>/scripts/` executes inside
-//! its own Luau sandbox (`StdLib::ALL_SAFE ^ StdLib::PACKAGE`, `require = nil`,
+//! its own Luau sandbox (`StdLib::ALL_SAFE`, `require = nil`,
 //! `lua.sandbox(true)`) with an 8 MiB memory ceiling, a 50 ms / 100k-interrupt
 //! per-callback budget, a 100 ms per-event total budget, and typed `klang.*` bindings
 //! documented by `klang.d.luau`.
@@ -20,9 +20,10 @@ use klang_protocol::{
     ScriptInfo, ScriptTypesResult, SetGainParams, ToggleAction, ToggleTargetParams,
     methods::method,
 };
+use mlua::chunk::Compiler;
+use mlua::serde::SerializeOptions;
 use mlua::{
-    Compiler, Function, Lua, LuaOptions, LuaSerdeExt as _, RegistryKey, Result as LuaResult,
-    SerializeOptions, StdLib, Value,
+    Function, Lua, LuaOptions, LuaSerdeExt as _, RegistryKey, Result as LuaResult, StdLib, Value,
 };
 use serde_json::Value as JsonValue;
 use tokio::sync::broadcast;
@@ -584,9 +585,9 @@ fn create_sandboxed_vm(
     budget: &Arc<BudgetState>,
     mutations: Arc<Mutex<Vec<ScriptMutation>>>,
 ) -> Result<(Lua, Vec<RegisteredHook>), String> {
-    // Exclude StdLib::PACKAGE so `require` cannot read arbitrary files from disk.
-    let safe_libs = StdLib::ALL_SAFE ^ StdLib::PACKAGE;
-    let lua = Lua::new_with(safe_libs, LuaOptions::default())
+    // Luau does not provide a `package` stdlib; still nil out `require` below so scripts cannot
+    // load files from disk.
+    let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())
         .map_err(|e| format!("VM init error: {e}"))?;
     lua.globals()
         .set("require", Value::Nil)
