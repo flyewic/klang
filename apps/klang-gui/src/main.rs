@@ -31,6 +31,10 @@ use crate::local::{LocalStore, ThemeWatcher};
 
 /// Native CPUI desktop client for the `klangd` PipeWire audio daemon.
 #[derive(Debug, Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag struct with independent boolean flags"
+)]
 #[command(name = "klang-gui", version, about = "Klang desktop audio console")]
 struct Args {
     /// Override control socket path (defaults to `$KLANG_CONTROL_SOCKET` or
@@ -66,6 +70,11 @@ struct Args {
     /// second launch brings the running window forward and exits).
     #[arg(long)]
     new_instance: bool,
+
+    /// Start hidden in the system tray without opening the main window (opens the window if no
+    /// tray host is available).
+    #[arg(long)]
+    hidden: bool,
 
     /// List built-in headless visual test scenes and exit.
     #[arg(long)]
@@ -273,8 +282,13 @@ fn main() -> Result<()> {
     };
 
     let chrome = WindowChrome::detect();
-    let desktop = DesktopApp::new(app, chrome, local, instance, background);
-    cpui::run(desktop.main_options(), desktop)?;
+    let mut desktop = DesktopApp::new(app, chrome, local, instance, background);
+    if args.hidden {
+        desktop = desktop.with_start_hidden();
+        cpui::run_in_background(desktop.main_options(), desktop)?;
+    } else {
+        cpui::run(desktop.main_options(), desktop)?;
+    }
     Ok(())
 }
 
@@ -349,6 +363,11 @@ mod tests {
             Args::try_parse_from(["klang-gui", "--new-instance"])
                 .unwrap()
                 .new_instance
+        );
+        assert!(
+            Args::try_parse_from(["klang-gui", "--hidden"])
+                .unwrap()
+                .hidden
         );
     }
 

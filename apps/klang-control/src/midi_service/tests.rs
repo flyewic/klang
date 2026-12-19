@@ -110,7 +110,7 @@ fn resync_skips_only_own_echoed_dispatches_but_not_desktop_profile_changes() {
     ));
     assert!(own_events.is_empty());
 
-    // klang-desktop lease changes also use source Control and must resync pickup/feedback.
+    // External profile-lease changes using source Control must resync pickup/feedback.
     assert!(should_resync_event(
         &event(EventTopic::Profile, ClientSource::Control),
         &mut own_events

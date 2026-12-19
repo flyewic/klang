@@ -7,10 +7,9 @@ A daemon-first Linux audio router, PipeWire virtual device manager, and real-tim
 Klang is built around a single headless daemon (**`klangd`**) that owns your PipeWire virtual sinks/sources, inline real-time DSP filter nodes, app routing rules, profiles, and unified undo/redo timeline. Every interface talks to `klangd` over its documented Unix-domain socket API:
 
 - **`klangd`** (`apps/klangd`): headless `systemd --user` daemon managing PipeWire virtual sinks/sources, WirePlumber-safe app routing, inline `pw_filter` DSP chains (Parametric EQ + AutoEQ, Noise Suppression, Gate, Compressor, Limiter, De-Esser, and native CLAP/LV2 plugins), dynamic `services.*` RPC proxying, and authoritative state.
-- **`klang`** (`apps/klang`): fast CLI for scripts, Waybar, keybinds, Stream Deck, and AI coding agents (`--json`, `--skill`).
-- **`klang-gui`** (`apps/klang-gui`): native CPU-rendered desktop console (CPUI) acting as a thin client over `klangd`.
+- **`klang`** (`apps/klang`): fast CLI for scripts, Waybar, keybinds, Stream Deck, AI coding agents (`--json`, `--skill`), and profile leases (`profile hold` / `profile watch` over `rules.toml`).
+- **`klang-gui`** (`apps/klang-gui`): native CPU-rendered desktop console (CPUI) with tray support (`--hidden` to start in tray) acting as a thin client over `klangd`.
 - **`klang-control`** (`apps/klang-control`): optional external client daemon for ALSA MIDI (serving `midi.*` over `klangd`'s RPC broker via `services.register`), OSC 1.0 UDP, and hotkey triggers (`--trigger`).
-- **`klang-desktop`** (`apps/klang-desktop`): optional external desktop session daemon for active-app profile rules and `--hold` command wrappers over `profile.leases.*`.
 
 ## Quick Start (Development)
 

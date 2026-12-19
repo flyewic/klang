@@ -228,7 +228,7 @@ pub enum ProcessKind {
     Service,
     /// A Tier 1 integration plugin supervised by `klangd`.
     Plugin,
-    /// A connected `control.sock` client (e.g. `klang-gui`, `klang-desktop`).
+    /// A connected `control.sock` client (e.g. `klang-gui`, `klang-cli`).
     Client,
 }
 

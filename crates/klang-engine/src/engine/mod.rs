@@ -79,7 +79,7 @@ pub(super) enum MixerTarget {
     Hardware(NodeId),
 }
 
-/// Active TTL-bounded profile override lease held by an external client (e.g. `klang-desktop`).
+/// Active TTL-bounded profile override lease held by an external client (e.g. `klang profile hold` or `klang profile watch`).
 #[derive(Debug, Clone)]
 pub(super) struct ProfileLease {
     pub(super) token: String,

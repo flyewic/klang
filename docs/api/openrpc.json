@@ -3370,7 +3370,7 @@
           },
           {
             "const": "client",
-            "description": "A connected `control.sock` client (e.g. `klang-gui`, `klang-desktop`).",
+            "description": "A connected `control.sock` client (e.g. `klang-gui`, `klang-cli`).",
             "type": "string"
           }
         ]

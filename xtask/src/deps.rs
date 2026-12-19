@@ -34,10 +34,7 @@ fn classify(relative: &Path) -> Option<Layer> {
         ["crates", "klang-effects" | "klang-plugin-host"] => Some(Layer::Effects),
         ["crates", "klang-engine"] => Some(Layer::Engine),
         ["crates", "klang-ui"] => Some(Layer::Ui),
-        [
-            "apps",
-            "klangd" | "klang" | "klang-gui" | "klang-control" | "klang-desktop",
-        ] => Some(Layer::App),
+        ["apps", "klangd" | "klang" | "klang-gui" | "klang-control"] => Some(Layer::App),
         ["xtask"] => Some(Layer::Tool),
         _ => None,
     }
