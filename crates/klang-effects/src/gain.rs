@@ -4,28 +4,14 @@
 //! new effects in `klang-effects`.
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear, sanitize_sample,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, OnePoleSmoother,
+    ParameterDescriptor, db_to_linear, sanitize_sample,
 };
 
-const PARAM_GAIN_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "gain_db",
-    name: "Gain",
-    min: -60.0,
-    max: 18.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAMETERS: &[ParameterDescriptor] = &[PARAM_GAIN_DB];
+const PARAM_GAIN_DB: ParameterDescriptor = klang_dsp::builtin::GAIN_GAIN_DB;
 
 /// Static descriptor for [`GainEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "gain",
-    name: "Gain",
-    category: EffectCategory::Utility,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::GAIN_DESCRIPTOR;
 
 /// Real-time safe stereo trim gain using [`OnePoleSmoother`] to prevent zipper noise.
 #[derive(Debug, Clone)]

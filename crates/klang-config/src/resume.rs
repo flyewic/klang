@@ -6,14 +6,14 @@
 //! [`RESUME_MAX_AGE`] is ignored so a stale hand-over can't override the saved profile days later.
 
 use std::fs;
-use std::io::{ErrorKind, Read as _};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigError, Result};
-use crate::fs::write_toml_atomic;
+use crate::fs::{MAX_RESUME_FILE_BYTES, read_bounded_string, write_toml_atomic};
 use crate::model::ProfileConfig;
 
 /// File name of the hand-over file inside the runtime directory.
@@ -24,9 +24,6 @@ pub const RESUME_STATE_VERSION: u32 = 1;
 
 /// Oldest hand-over file a starting daemon still restores.
 pub const RESUME_MAX_AGE: Duration = Duration::from_secs(120);
-
-/// Largest hand-over file a starting daemon reads.
-const MAX_RESUME_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Live engine state handed from a restarting daemon to the next process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -96,7 +93,7 @@ pub fn take_resume_state(path: &Path) -> Result<Option<ResumeState>> {
         )));
     }
 
-    let raw = read_bounded(path);
+    let raw = read_bounded_string(path, MAX_RESUME_FILE_BYTES);
     if let Err(source) = fs::remove_file(path)
         && source.kind() != ErrorKind::NotFound
     {
@@ -123,25 +120,6 @@ pub fn take_resume_state(path: &Path) -> Result<Option<ResumeState>> {
     }
     state.profile.validate()?;
     Ok(Some(state))
-}
-
-fn read_bounded(path: &Path) -> Result<String> {
-    let io_err = |source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let file = fs::File::open(path).map_err(io_err)?;
-    let mut raw = String::new();
-    file.take(MAX_RESUME_BYTES.saturating_add(1))
-        .read_to_string(&mut raw)
-        .map_err(io_err)?;
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_RESUME_BYTES {
-        return Err(ConfigError::Validation(format!(
-            "resume file {} exceeds {MAX_RESUME_BYTES} bytes",
-            path.display()
-        )));
-    }
-    Ok(raw)
 }
 
 fn unix_now() -> u64 {
@@ -255,7 +233,7 @@ mod tests {
     fn oversized_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(RESUME_FILE_NAME);
-        let big = usize::try_from(MAX_RESUME_BYTES).unwrap() + 16;
+        let big = usize::try_from(MAX_RESUME_FILE_BYTES).unwrap() + 16;
         fs::write(&path, "#".repeat(big)).unwrap();
 
         let err = take_resume_state(&path).unwrap_err();

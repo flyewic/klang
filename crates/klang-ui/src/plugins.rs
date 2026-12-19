@@ -159,7 +159,7 @@ pub(crate) fn view_plugins(state: &mut UiState, ui: &mut Ui<'_>) {
             });
             return;
         }
-        match &state.plugins.scan {
+        match state.plugins.scan() {
             Fetch::Idle | Fetch::Loading => render_scanning(&theme, ui),
             Fetch::Failed(err) => render_scan_failed(err, &mut acts, ui),
             Fetch::Ready(list) if list.is_empty() => render_no_plugins(state, &mut acts, ui),

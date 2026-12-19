@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs::{list_toml_stems, validate_slug};
+use crate::error::ConfigError;
+use crate::fs::{MAX_THEME_FILE_BYTES, read_bounded_string, validate_slug};
 
 /// Subdirectory of the config root holding theme files.
 pub const THEMES_DIR: &str = "themes";
@@ -52,7 +53,7 @@ pub fn discover_theme_files(
         let Some(dir) = dir else {
             continue;
         };
-        let stems = match list_toml_stems(dir) {
+        let stems = match list_theme_stems(dir) {
             Ok(stems) => stems,
             Err(err) => {
                 found.push(DiscoveredThemeFile {
@@ -83,14 +84,42 @@ pub fn discover_theme_files(
     found
 }
 
-fn read_theme(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            "file disappeared or is a dangling symlink".to_owned()
-        } else {
-            format!("cannot read file: {err}")
+fn list_theme_stems(dir: &Path) -> Result<Vec<String>, ConfigError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
         }
-    })
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ConfigError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("toml")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            names.push(stem.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn read_theme(path: &Path) -> Result<String, String> {
+    match read_bounded_string(path, MAX_THEME_FILE_BYTES) {
+        Ok(raw) => Ok(raw),
+        Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            Err("file disappeared or is a dangling symlink".to_owned())
+        }
+        Err(err) => Err(format!("cannot read file: {err}")),
+    }
 }
 
 /// Presentation state `klang-gui` keeps between runs (`gui.toml`).

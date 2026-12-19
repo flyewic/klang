@@ -10,7 +10,7 @@
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,10 +26,11 @@ use mlua::{
     Function, Lua, LuaOptions, LuaSerdeExt as _, RegistryKey, Result as LuaResult, StdLib, Value,
 };
 use serde_json::Value as JsonValue;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tracing::{debug, error, info, warn};
 
 use crate::engine_actor::EngineHandle;
+use crate::server::send_event_bounded;
 
 /// Canonical `klang.d.luau` type definition contents for `luau-lsp` and `--!strict`.
 pub(crate) const KLANG_LUAU_TYPES: &str = include_str!("../../assets/klang.d.luau");
@@ -42,6 +43,10 @@ const EVENT_TOTAL_BUDGET: Duration = Duration::from_millis(100);
 const MAX_MUTATIONS_PER_CALLBACK: usize = 32;
 const MAX_HOOKS_PER_SCRIPT: usize = 32;
 const MAX_LOG_MSG_BYTES: usize = 512;
+const MAX_CONCURRENT_SCRIPT_BLOCKING_TASKS: usize = 16;
+const INTERRUPT_TIME_CHECK_INTERVAL: usize = 256;
+static SCRIPT_BLOCKING_LIMIT: Semaphore =
+    Semaphore::const_new(MAX_CONCURRENT_SCRIPT_BLOCKING_TASKS);
 
 const fn is_hookable_topic(topic: EventTopic) -> bool {
     !matches!(topic, EventTopic::History)
@@ -148,11 +153,14 @@ impl LoadedScript {
     }
 }
 
+type SharedScript = Arc<Mutex<LoadedScript>>;
+
 /// Manages sandboxed Luau automation scripts for `klangd`.
 #[derive(Clone)]
 pub(crate) struct ScriptHost {
     scripts_dir: PathBuf,
-    scripts: Arc<Mutex<Vec<LoadedScript>>>,
+    scripts: Arc<Mutex<Vec<SharedScript>>>,
+    hook_mask: Arc<AtomicU32>,
 }
 
 impl ScriptHost {
@@ -161,6 +169,7 @@ impl ScriptHost {
         let host = Self {
             scripts_dir,
             scripts: Arc::new(Mutex::new(Vec::new())),
+            hook_mask: Arc::new(AtomicU32::new(0)),
         };
         drop(host.reload());
         host
@@ -180,10 +189,22 @@ impl ScriptHost {
     /// Dispatches a `scripts.*` JSON-RPC request.
     pub(crate) async fn handle_request(&self, req: &RpcRequest) -> RpcResponse {
         match req.method.as_str() {
-            method::SCRIPTS_LIST => RpcResponse::from_serializable(req.id.clone(), &self.list()),
+            method::SCRIPTS_LIST => {
+                let host = self.clone();
+                match run_blocking_limited(move || host.list()).await {
+                    Ok(infos) => RpcResponse::from_serializable(req.id.clone(), &infos),
+                    Err(err) => RpcResponse::err(
+                        Some(req.id.clone()),
+                        RpcError::new(
+                            RpcErrorCode::INTERNAL_ERROR,
+                            format!("script list task failed: {err}"),
+                        ),
+                    ),
+                }
+            }
             method::SCRIPTS_RELOAD => {
                 let host = self.clone();
-                match tokio::task::spawn_blocking(move || host.reload()).await {
+                match run_blocking_limited(move || host.reload()).await {
                     Ok(infos) => RpcResponse::from_serializable(req.id.clone(), &infos),
                     Err(err) => RpcResponse::err(
                         Some(req.id.clone()),
@@ -197,7 +218,7 @@ impl ScriptHost {
             method::SCRIPTS_CHECK => match req.parse_params::<ScriptCheckParams>() {
                 Ok(parsed) => {
                     let host = self.clone();
-                    match tokio::task::spawn_blocking(move || host.check(&parsed)).await {
+                    match run_blocking_limited(move || host.check(&parsed)).await {
                         Ok(Ok(check_res)) => {
                             RpcResponse::from_serializable(req.id.clone(), &check_res)
                         }
@@ -230,20 +251,36 @@ impl ScriptHost {
         }
     }
 
-    /// Lists all currently discovered scripts and their status.
-    pub(crate) fn list(&self) -> Vec<ScriptInfo> {
+    fn snapshot_scripts(&self) -> Vec<SharedScript> {
         self.scripts
             .lock()
-            .map_or_default(|list| list.iter().map(LoadedScript::info).collect())
+            .map_or_default(|guard| guard.iter().map(Arc::clone).collect())
+    }
+
+    /// Lists all currently discovered scripts and their status.
+    pub(crate) fn list(&self) -> Vec<ScriptInfo> {
+        let mut infos = Vec::new();
+        for slot in self.snapshot_scripts() {
+            if let Ok(script) = slot.lock() {
+                infos.push(script.info());
+            }
+        }
+        infos
     }
 
     /// Re-scans `scripts_dir` and reloads all `.luau` scripts inside fresh sandboxes.
     pub(crate) fn reload(&self) -> Vec<ScriptInfo> {
         let paths = discover_luau_scripts(&self.scripts_dir);
         let loaded: Vec<LoadedScript> = paths.into_iter().map(load_script_file).collect();
+        let mask = hook_mask_for(&loaded);
         let infos: Vec<ScriptInfo> = loaded.iter().map(LoadedScript::info).collect();
+        let slots: Vec<SharedScript> = loaded
+            .into_iter()
+            .map(|script| Arc::new(Mutex::new(script)))
+            .collect();
         if let Ok(mut guard) = self.scripts.lock() {
-            *guard = loaded;
+            *guard = slots;
+            self.hook_mask.store(mask, Ordering::Release);
         }
         infos
     }
@@ -288,11 +325,8 @@ impl ScriptHost {
     }
 
     fn has_hooks_for(&self, event: &EventNotification) -> bool {
-        self.scripts.lock().is_ok_and(|guard| {
-            guard.iter().any(|s| {
-                s.lua.is_some() && s.hooks.iter().any(|h| event_matches_hook(event, &h.event))
-            })
-        })
+        is_hookable_topic(event.topic)
+            && (self.hook_mask.load(Ordering::Acquire) & event_topic_bit(event.topic)) != 0
     }
 
     /// Dispatches a daemon [`EventNotification`] to matching Luau hooks on a blocking worker
@@ -314,9 +348,14 @@ impl ScriptHost {
 
         let host = self.clone();
         let event_owned = event.clone();
-        let mutations = tokio::task::spawn_blocking(move || host.run_hooks_for_event(&event_owned))
-            .await
-            .unwrap_or_default();
+        let mutations =
+            match run_blocking_limited(move || host.run_hooks_for_event(&event_owned)).await {
+                Ok(mutations) => mutations,
+                Err(err) => {
+                    warn!(error = %err, "Luau event dispatch task failed");
+                    Vec::new()
+                }
+            };
 
         for (idx, (script_name, mutation)) in mutations.into_iter().enumerate() {
             let req = mutation_to_request(idx, mutation);
@@ -331,29 +370,31 @@ impl ScriptHost {
                 );
             }
             for emitted in outcome.events {
-                drop(events_tx.send(emitted));
+                send_event_bounded(events_tx, emitted);
             }
         }
     }
 
     fn run_hooks_for_event(&self, event: &EventNotification) -> Vec<(String, ScriptMutation)> {
-        let Ok(mut guard) = self.scripts.lock() else {
-            return Vec::new();
-        };
+        let slots = self.snapshot_scripts();
         let event_deadline = Instant::now() + EVENT_TOTAL_BUDGET;
         let serialize_opts = SerializeOptions::new().serialize_none_to_null(false);
         let mut all_mutations = Vec::new();
 
-        for script in guard.iter_mut() {
+        for slot in slots {
             if Instant::now() >= event_deadline {
                 warn!("Luau event dispatch exceeded 100 ms total budget; skipping remaining hooks");
                 break;
             }
-            let Some(lua) = &script.lua else {
+            let Ok(mut script) = slot.lock() else {
                 continue;
             };
+            let Some(lua) = script.lua.take() else {
+                continue;
+            };
+            let hooks = std::mem::take(&mut script.hooks);
             let mut script_had_error = false;
-            for hook in &script.hooks {
+            for hook in &hooks {
                 if !event_matches_hook(event, &hook.event) {
                     continue;
                 }
@@ -386,16 +427,66 @@ impl ScriptHost {
                     }
                 }
             }
+            script.hooks = hooks;
+            script.lua = Some(lua);
         }
         all_mutations
     }
 }
 
+fn hook_mask_for(loaded: &[LoadedScript]) -> u32 {
+    let mut mask = 0_u32;
+    for script in loaded {
+        if script.lua.is_none() {
+            continue;
+        }
+        for hook in &script.hooks {
+            if let Some(topic) = EventTopic::ALL
+                .iter()
+                .copied()
+                .find(|&topic| topic.as_str() == hook.event.as_str())
+            {
+                mask |= event_topic_bit(topic);
+            }
+        }
+    }
+    mask
+}
+
+fn event_topic_bit(topic: EventTopic) -> u32 {
+    match topic {
+        EventTopic::Graph => 1 << 0,
+        EventTopic::Virtual => 1 << 1,
+        EventTopic::Route => 1 << 2,
+        EventTopic::Mixer => 1 << 3,
+        EventTopic::Dsp => 1 << 4,
+        EventTopic::Profile => 1 << 5,
+        EventTopic::History => 1 << 6,
+        EventTopic::Status => 1 << 7,
+        EventTopic::Midi => 1 << 8,
+        EventTopic::Services => 1 << 9,
+    }
+}
+
+async fn run_blocking_limited<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = SCRIPT_BLOCKING_LIMIT
+        .acquire()
+        .await
+        .map_err(|_err| "script blocking pool is closed".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| format!("script task failed: {err}"))
+}
+
 fn is_undo_redo_payload(payload: &JsonValue) -> bool {
-    payload
-        .get("action")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|a| matches!(a, "undo" | "redo"))
+    payload.get("undo").is_some() || payload.get("redo").is_some()
 }
 
 fn resolve_confined_script_path(scripts_dir: &Path, requested: &Path) -> Result<PathBuf, RpcError> {
@@ -603,7 +694,7 @@ fn create_sandboxed_vm(
                 "script exceeded execution step budget".to_owned(),
             ));
         }
-        if steps.is_multiple_of(1024) && interrupt_budget.is_expired() {
+        if steps.is_multiple_of(INTERRUPT_TIME_CHECK_INTERVAL) && interrupt_budget.is_expired() {
             return Err(mlua::Error::RuntimeError(
                 "script exceeded execution time budget".to_owned(),
             ));

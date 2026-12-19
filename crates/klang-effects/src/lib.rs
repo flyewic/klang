@@ -13,6 +13,13 @@ pub mod crossfeed;
 pub mod crossover;
 #[cfg(feature = "de-esser")]
 pub mod de_esser;
+#[cfg(any(
+    feature = "compressor",
+    feature = "de-esser",
+    feature = "noise-gate",
+    feature = "multiband-compressor"
+))]
+mod fast_math;
 #[cfg(feature = "gain")]
 pub mod gain;
 #[cfg(feature = "limiter")]

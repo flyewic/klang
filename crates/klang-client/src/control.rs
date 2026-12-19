@@ -2,15 +2,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use klang_protocol::{
     ClientSource, EventNotification, EventTopic, HelloParams, HelloResult, MAX_LINE_BYTES,
-    PROTOCOL_VERSION, PublishServiceEventParams, RegisterServiceParams, RegisteredServiceResult,
-    RequestId, RpcOutcome, RpcRequest, RpcResponse, ServiceLeaseParams, WireMessage, decode_line,
-    default_control_socket_path, encode_line, methods::method,
+    PROTOCOL_VERSION, ProtocolError, PublishServiceEventParams, RegisterServiceParams,
+    RegisteredServiceResult, RequestId, RpcOutcome, RpcRequest, RpcResponse, ServiceLeaseParams,
+    WireMessage, decode_line, default_control_socket_path, encode_line, methods::method,
+    protocol_is_compatible,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -31,7 +32,15 @@ const INCOMING_REQUEST_CAPACITY: usize = 64;
 
 type PendingMap = Arc<Mutex<HashMap<RequestId, oneshot::Sender<RpcResponse>>>>;
 type EventBus = Arc<Mutex<Option<broadcast::Sender<EventNotification>>>>;
-type IncomingRequestSink = Arc<Mutex<Option<mpsc::Sender<RpcRequest>>>>;
+
+#[derive(Debug)]
+struct IncomingService {
+    sender: mpsc::Sender<RpcRequest>,
+    token: u64,
+}
+
+type IncomingRequestSink = Arc<Mutex<Option<IncomingService>>>;
+static NEXT_SERVICE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for connecting [`KlangClient`] to `klangd`.
 #[derive(Debug, Clone)]
@@ -97,6 +106,8 @@ pub struct ServiceLease {
     registration: RegisteredServiceResult,
     requests: mpsc::Receiver<RpcRequest>,
     heartbeat_task: JoinHandle<()>,
+    token: u64,
+    unregister_on_drop: bool,
 }
 
 impl ServiceLease {
@@ -143,8 +154,9 @@ impl ServiceLease {
     ///
     /// # Errors
     /// Returns [`ClientError`] if `services.unregister` fails.
-    pub async fn unregister(self) -> Result<()> {
+    pub async fn unregister(mut self) -> Result<()> {
         self.heartbeat_task.abort();
+        self.unregister_on_drop = false;
         self.client
             .unregister_service(&ServiceLeaseParams {
                 lease_id: self.registration.lease_id.clone(),
@@ -156,10 +168,71 @@ impl ServiceLease {
 impl Drop for ServiceLease {
     fn drop(&mut self) {
         self.heartbeat_task.abort();
-        if let Ok(mut guard) = self.client.incoming_requests.lock() {
-            *guard = None;
+        clear_incoming_service_if_token(&self.client, self.token);
+        if self.unregister_on_drop {
+            let id = RequestId::Number(self.client.next_id.fetch_add(1, Ordering::Relaxed));
+            if let Ok(request) = RpcRequest::new(
+                id,
+                method::SERVICES_UNREGISTER,
+                &ServiceLeaseParams {
+                    lease_id: self.registration.lease_id.clone(),
+                },
+            ) && let Ok(encoded) = encode_line(&request)
+            {
+                drop(self.client.outbound.try_send(encoded));
+            }
         }
     }
+}
+
+fn clear_incoming_service_if_token(client: &KlangClient, token: u64) {
+    if let Ok(mut guard) = client.incoming_requests.lock()
+        && guard.as_ref().is_some_and(|svc| svc.token == token)
+    {
+        *guard = None;
+    }
+}
+
+struct PendingEntryGuard<'a> {
+    pending: &'a PendingMap,
+    id: RequestId,
+    armed: bool,
+}
+
+impl<'a> PendingEntryGuard<'a> {
+    fn new(pending: &'a PendingMap, id: RequestId) -> Self {
+        Self {
+            pending,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingEntryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut guard) = self.pending.lock()
+        {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+fn validate_protocol_version(daemon_protocol: &str) -> Result<()> {
+    if !protocol_is_compatible(daemon_protocol) {
+        return Err(ClientError::Protocol(ProtocolError::InvalidValue {
+            field: "protocol",
+            reason: format!(
+                "daemon protocol {daemon_protocol:?} is incompatible with client protocol {PROTOCOL_VERSION:?}"
+            ),
+        }));
+    }
+    Ok(())
 }
 
 impl KlangClient {
@@ -210,6 +283,7 @@ impl KlangClient {
             source: config.source,
         };
         let hello: HelloResult = client.call(method::SYSTEM_HELLO, &hello_params).await?;
+        validate_protocol_version(&hello.protocol)?;
         client.hello = hello;
 
         Ok(client)
@@ -287,6 +361,7 @@ impl KlangClient {
                 .map_err(|_err| ClientError::Disconnected)?;
             guard.insert(id.clone(), tx);
         }
+        let mut pending_guard = PendingEntryGuard::new(&self.pending, id.clone());
 
         let response = match tokio::time::timeout(self.request_timeout, async {
             self.outbound
@@ -297,15 +372,12 @@ impl KlangClient {
         })
         .await
         {
-            Ok(Ok(response)) => response,
-            Ok(Err(err)) => {
-                self.remove_pending(&id);
-                return Err(err);
+            Ok(Ok(response)) => {
+                pending_guard.disarm();
+                response
             }
-            Err(_elapsed) => {
-                self.remove_pending(&id);
-                return Err(ClientError::Timeout(self.request_timeout));
-            }
+            Ok(Err(err)) => return Err(err),
+            Err(_elapsed) => return Err(ClientError::Timeout(self.request_timeout)),
         };
 
         response.validate()?;
@@ -335,26 +407,28 @@ impl KlangClient {
     /// Returns [`ClientError`] if `services.register` fails or the socket disconnects.
     pub async fn register_service(&self, params: &RegisterServiceParams) -> Result<ServiceLease> {
         let (req_tx, req_rx) = mpsc::channel::<RpcRequest>(INCOMING_REQUEST_CAPACITY);
+        let token = NEXT_SERVICE_TOKEN.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self
                 .incoming_requests
                 .lock()
                 .map_err(|_err| ClientError::Disconnected)?;
-            if guard.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            if guard.as_ref().is_some_and(|svc| !svc.sender.is_closed()) {
                 return Err(ClientError::Rpc(klang_protocol::RpcError::new(
                     klang_protocol::RpcErrorCode::INVALID_REQUEST,
                     "a service lease is already active on this KlangClient connection",
                 )));
             }
-            *guard = Some(req_tx);
+            *guard = Some(IncomingService {
+                sender: req_tx,
+                token,
+            });
         }
 
         let registration = match self.register_service_raw(params).await {
             Ok(reg) => reg,
             Err(err) => {
-                if let Ok(mut guard) = self.incoming_requests.lock() {
-                    *guard = None;
-                }
+                clear_incoming_service_if_token(self, token);
                 return Err(err);
             }
         };
@@ -375,6 +449,7 @@ impl KlangClient {
                     .await
                     .is_err()
                 {
+                    clear_incoming_service_if_token(&hb_client, token);
                     break;
                 }
             }
@@ -385,13 +460,9 @@ impl KlangClient {
             registration,
             requests: req_rx,
             heartbeat_task,
+            token,
+            unregister_on_drop: true,
         })
-    }
-
-    fn remove_pending(&self, id: &RequestId) {
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.remove(id);
-        }
     }
 }
 
@@ -464,7 +535,7 @@ async fn reader_task(
                         let tx = incoming_requests
                             .lock()
                             .ok()
-                            .and_then(|guard| guard.clone());
+                            .and_then(|guard| guard.as_ref().map(|svc| svc.sender.clone()));
                         if let Some(tx) = tx {
                             drop(tx.try_send(request));
                         }
@@ -523,5 +594,106 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ClientError::Timeout(d) if d == timeout));
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_send_request_removes_pending_entry() {
+        let (outbound_tx, _outbound_rx) = mpsc::channel::<String>(1);
+        outbound_tx.try_send("occupied\n".to_owned()).unwrap();
+
+        let (events_tx, _) = broadcast::channel::<EventNotification>(1);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let client = KlangClient {
+            outbound: outbound_tx,
+            pending: Arc::clone(&pending),
+            events: Arc::new(Mutex::new(Some(events_tx))),
+            incoming_requests: Arc::new(Mutex::new(None)),
+            next_id: Arc::new(AtomicI64::new(1)),
+            request_timeout: Duration::from_secs(60),
+            hello: HelloResult {
+                protocol: PROTOCOL_VERSION.to_owned(),
+                daemon_version: String::new(),
+                revision: klang_protocol::Revision::default(),
+                capabilities: Vec::new(),
+            },
+        };
+
+        let task = tokio::spawn(async move {
+            drop(client.status().await);
+        });
+        for _ in 0..100 {
+            if pending.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "request should register its pending entry before blocking"
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "cancelled request must remove its pending entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_service_lease_enqueues_unregister() {
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(4);
+        let (events_tx, _) = broadcast::channel::<EventNotification>(1);
+        let client = KlangClient {
+            outbound: outbound_tx,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            events: Arc::new(Mutex::new(Some(events_tx))),
+            incoming_requests: Arc::new(Mutex::new(None)),
+            next_id: Arc::new(AtomicI64::new(1)),
+            request_timeout: Duration::from_secs(1),
+            hello: HelloResult {
+                protocol: PROTOCOL_VERSION.to_owned(),
+                daemon_version: String::new(),
+                revision: klang_protocol::Revision::default(),
+                capabilities: Vec::new(),
+            },
+        };
+        let (_req_tx, req_rx) = mpsc::channel::<RpcRequest>(1);
+        let lease = ServiceLease {
+            client,
+            registration: RegisteredServiceResult {
+                lease_id: "lease-7".to_owned(),
+                ttl_secs: 5,
+                request_timeout_ms: 1_000,
+                expires_at_ms: 0,
+            },
+            requests: req_rx,
+            heartbeat_task: tokio::spawn(async {}),
+            token: 1,
+            unregister_on_drop: true,
+        };
+
+        drop(lease);
+        let encoded = outbound_rx
+            .try_recv()
+            .expect("dropping a lease should enqueue services.unregister");
+        let request: RpcRequest = decode_line(&encoded).unwrap();
+        assert_eq!(request.method, method::SERVICES_UNREGISTER);
+        let params: ServiceLeaseParams = request.parse_params().unwrap();
+        assert_eq!(params.lease_id, "lease-7");
+    }
+
+    #[test]
+    fn protocol_major_mismatch_is_rejected() {
+        assert!(validate_protocol_version("1.0").is_ok());
+        assert!(validate_protocol_version("1.9.3").is_ok());
+        assert!(matches!(
+            validate_protocol_version("2.0"),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            validate_protocol_version("not-a-version"),
+            Err(ClientError::Protocol(_))
+        ));
     }
 }

@@ -12,7 +12,7 @@ pub use isolated::{IsolatedPluginHost, run_dsp_worker, run_dsp_worker_with_host}
 
 use klang_dsp::{
     ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginDescriptor, ExternalPluginError,
-    ExternalPluginFormat, ExternalPluginHost, ExternalPluginState,
+    ExternalPluginFormat, ExternalPluginHost, ExternalPluginState, discover_external_dsp_plugins,
 };
 
 use self::clap_host::ClapHost;
@@ -43,10 +43,9 @@ impl NativePluginHost {
 
 impl ExternalPluginHost for NativePluginHost {
     fn discover(&self) -> Vec<ExternalPluginDescriptor> {
-        let mut plugins = self.clap.discover();
-        plugins.extend(Lv2Host::discover());
-        plugins.sort_by(|a, b| a.id.cmp(&b.id));
-        plugins
+        // Pure-Rust bundle/URI discovery without loading native libraries so in-process and
+        // isolated hosts report identical plugin identifiers.
+        discover_external_dsp_plugins()
     }
 
     fn inspect_params(
@@ -79,6 +78,8 @@ impl ExternalPluginHost for NativePluginHost {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -101,5 +102,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(lv2_err, ExternalPluginError::NotFound(_)));
+    }
+
+    #[test]
+    fn native_and_isolated_discovery_report_identical_ids() {
+        let native = NativePluginHost::new();
+        let isolated = IsolatedPluginHost::new(PathBuf::from("/nonexistent"), Vec::new());
+        assert_eq!(native.discover(), isolated.discover());
     }
 }

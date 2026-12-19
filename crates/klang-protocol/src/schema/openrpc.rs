@@ -115,6 +115,18 @@ fn standard_openrpc_errors() -> Value {
             "code": RpcErrorCode::NOTHING_TO_UNDO.0,
             "message": "Undo or redo stack is empty.",
         },
+        "SERVICE_UNAVAILABLE": {
+            "code": RpcErrorCode::SERVICE_UNAVAILABLE.0,
+            "message": "Proxied service is disconnected, expired, or overloaded.",
+        },
+        "SERVICE_TIMEOUT": {
+            "code": RpcErrorCode::SERVICE_TIMEOUT.0,
+            "message": "Proxied service did not respond within its request timeout.",
+        },
+        "NAMESPACE_CONFLICT": {
+            "code": RpcErrorCode::NAMESPACE_CONFLICT.0,
+            "message": "Requested service namespace is reserved or already claimed.",
+        },
     })
 }
 
@@ -177,36 +189,23 @@ fn extract_openrpc_params(raw: Value) -> Vec<Value> {
     let Value::Object(mut obj) = raw else {
         return Vec::new();
     };
-    let required_set: Vec<String> = obj
-        .remove("required")
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-
     if let Some(Value::Object(properties)) = obj.remove("properties") {
-        let sorted: BTreeMap<String, Value> = properties.into_iter().collect();
-        let mut descriptors = Vec::with_capacity(sorted.len());
-        for (name, mut prop_schema) in sorted {
-            let description = prop_schema
-                .as_object_mut()
-                .and_then(|m| m.remove("description"))
-                .and_then(|v| v.as_str().map(str::to_owned));
-            let is_required = required_set.iter().any(|r| r == &name);
-            let mut desc = Map::new();
-            desc.insert("name".to_owned(), Value::String(name));
-            if let Some(text) = description {
-                desc.insert("description".to_owned(), Value::String(text));
-            }
-            desc.insert("required".to_owned(), Value::Bool(is_required));
-            desc.insert("schema".to_owned(), prop_schema);
-            descriptors.push(Value::Object(desc));
-        }
-        return descriptors;
+        let required_set = required_names(obj.get("required"));
+        return params_from_properties(properties, &required_set);
     }
 
-    // Fallback for union/enum params (e.g. `UnlinkParams` with `oneOf`).
+    // Untagged/union object params (e.g. `UnlinkParams`) are flattened into top-level
+    // parameters instead of a synthetic nested `"params"` parameter.
+    if let Some(variants) = obj
+        .get("anyOf")
+        .or_else(|| obj.get("oneOf"))
+        .and_then(Value::as_array)
+        && let Some(params) = flatten_object_union(variants)
+    {
+        return params;
+    }
+
+    // Fallback for non-object union/enum params.
     let description = obj
         .remove("description")
         .and_then(|v| v.as_str().map(str::to_owned));
@@ -218,4 +217,109 @@ fn extract_openrpc_params(raw: Value) -> Vec<Value> {
     desc.insert("required".to_owned(), Value::Bool(true));
     desc.insert("schema".to_owned(), Value::Object(obj));
     vec![Value::Object(desc)]
+}
+
+fn required_names(value: Option<&Value>) -> Vec<String> {
+    value.and_then(Value::as_array).map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+fn params_from_properties(properties: Map<String, Value>, required_set: &[String]) -> Vec<Value> {
+    let sorted: BTreeMap<String, Value> = properties.into_iter().collect();
+    let mut descriptors = Vec::with_capacity(sorted.len());
+    for (name, mut prop_schema) in sorted {
+        let description = prop_schema
+            .as_object_mut()
+            .and_then(|m| m.remove("description"))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let is_required = required_set.iter().any(|r| r == &name);
+        let mut desc = Map::new();
+        desc.insert("name".to_owned(), Value::String(name));
+        if let Some(text) = description {
+            desc.insert("description".to_owned(), Value::String(text));
+        }
+        desc.insert("required".to_owned(), Value::Bool(is_required));
+        desc.insert("schema".to_owned(), prop_schema);
+        descriptors.push(Value::Object(desc));
+    }
+    descriptors
+}
+
+struct UnionProperty {
+    schema: Value,
+    description: Option<String>,
+    present: usize,
+    required: bool,
+}
+
+fn flatten_object_union(variants: &[Value]) -> Option<Vec<Value>> {
+    if variants.is_empty() {
+        return None;
+    }
+    let variant_count = variants.len();
+    let mut merged: BTreeMap<String, UnionProperty> = BTreeMap::new();
+    for variant in variants {
+        let obj = variant.as_object()?;
+        if obj.get("type").and_then(Value::as_str) != Some("object") {
+            return None;
+        }
+        let properties = obj.get("properties")?.as_object()?;
+        let required = required_names(obj.get("required"));
+        for (name, raw_schema) in properties {
+            let mut schema = raw_schema.clone();
+            let description = schema
+                .as_object_mut()
+                .and_then(|m| m.remove("description"))
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let is_required = required.iter().any(|r| r == name);
+            match merged.get_mut(name) {
+                Some(existing) => {
+                    if existing.schema != schema {
+                        return None;
+                    }
+                    existing.present += 1;
+                    existing.required &= is_required;
+                    if existing.description.is_none() {
+                        existing.description = description;
+                    }
+                }
+                None => {
+                    merged.insert(
+                        name.clone(),
+                        UnionProperty {
+                            schema,
+                            description,
+                            present: 1,
+                            required: is_required,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    let descriptors: Vec<Value> = merged
+        .into_iter()
+        .map(|(name, prop)| {
+            let mut desc = Map::new();
+            desc.insert("name".to_owned(), Value::String(name));
+            if let Some(text) = prop.description {
+                desc.insert("description".to_owned(), Value::String(text));
+            }
+            desc.insert(
+                "required".to_owned(),
+                Value::Bool(prop.required && prop.present == variant_count),
+            );
+            desc.insert("schema".to_owned(), prop.schema);
+            Value::Object(desc)
+        })
+        .collect();
+    Some(descriptors)
 }

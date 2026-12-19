@@ -4,7 +4,7 @@
 //! mappings (`autoload/{output,input}/*.json`) into Klang [`DspSlotConfig`] chains,
 //! [`EffectPresetConfig`]s, and [`ProfileConfig`] `device_fx` entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::autoeq::{AutoEqBand, AutoEqFilterKind, AutoEqProfile, MAX_AUTOEQ_BANDS};
 use crate::error::{ConfigError, Result};
+use crate::fs::{MAX_EASYEFFECTS_FILE_BYTES, read_bounded_string};
 use crate::model::{DeviceFxConfig, DspSlotConfig, EffectPresetConfig, ProfileConfig};
 
 /// EasyEffects signal direction (`output` for playback sinks, `input` for capture sources).
@@ -229,9 +230,13 @@ fn scan_preset_dir(
             continue;
         };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             discovery.presets.push(EasyEffectsPresetRef {
                 name: stem.to_owned(),
                 direction,
@@ -265,7 +270,7 @@ fn scan_autoload_dir(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        match fs::read_to_string(&path) {
+        match read_bounded_string(&path, MAX_EASYEFFECTS_FILE_BYTES) {
             Ok(raw) => match parse_easyeffects_autoload(&raw, direction) {
                 Ok(autoload) => discovery.autoloads.push(autoload),
                 Err(err) => discovery.warnings.push(format!(
@@ -439,6 +444,10 @@ pub fn convert_easyeffects_preset(
 ///
 /// # Errors
 /// Returns [`ConfigError::NotFound`] if no EasyEffects directories exist.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single migration pass collects warnings, presets, autoloads, and profile"
+)]
 pub fn migrate_easyeffects_dirs(dirs: &[PathBuf]) -> Result<EasyEffectsDirMigration> {
     let discovery = discover_easyeffects(dirs);
     if discovery.config_dirs.is_empty() {
@@ -455,11 +464,12 @@ pub fn migrate_easyeffects_dirs(dirs: &[PathBuf]) -> Result<EasyEffectsDirMigrat
     let mut skipped_plugins = Vec::new();
     let mut migrated_presets = Vec::new();
     let mut effect_presets = Vec::new();
+    let mut used_preset_names: BTreeSet<(String, String)> = BTreeSet::new();
     let mut converted_by_key: BTreeMap<(EasyEffectsDirection, String), Vec<DspSlotConfig>> =
         BTreeMap::new();
 
     for preset_ref in &discovery.presets {
-        let raw = match fs::read_to_string(&preset_ref.path) {
+        let raw = match read_bounded_string(&preset_ref.path, MAX_EASYEFFECTS_FILE_BYTES) {
             Ok(raw) => raw,
             Err(err) => {
                 warnings.push(format!(
@@ -491,16 +501,26 @@ pub fn migrate_easyeffects_dirs(dirs: &[PathBuf]) -> Result<EasyEffectsDirMigrat
         }
         skipped_plugins.extend(converted.skipped_plugins);
 
-        let base_slug = sanitize_slug(&preset_ref.name);
+        let base_slug = format!(
+            "ee-{}-{}",
+            preset_ref.direction.as_str(),
+            sanitize_slug(&preset_ref.name)
+        );
         let mut per_effect_counts: BTreeMap<String, usize> = BTreeMap::new();
         for slot in &converted.dsp_chain {
             let count = per_effect_counts.entry(slot.effect.clone()).or_insert(0);
             *count += 1;
-            let preset_slug = if *count == 1 {
-                format!("ee-{base_slug}")
+            let base_candidate = if *count == 1 {
+                base_slug.clone()
             } else {
-                format!("ee-{base_slug}-{count}")
+                format!("{base_slug}-{count}")
             };
+            let mut preset_slug = base_candidate.clone();
+            let mut collision = 1_usize;
+            while !used_preset_names.insert((slot.effect.clone(), preset_slug.clone())) {
+                collision += 1;
+                preset_slug = format!("{base_candidate}-{collision}");
+            }
             effect_presets.push((
                 slot.effect.clone(),
                 preset_slug,
@@ -1170,6 +1190,44 @@ mod tests {
         assert!(migrated.profile.validate().is_ok());
         assert_eq!(migrated.mapped_devices.len(), 2);
         assert_ne!(migrated.effect_presets.len(), 0);
+    }
+
+    #[test]
+    fn migrate_generates_unique_direction_scoped_preset_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ee_root = dir.path().join("easyeffects");
+        fs::create_dir_all(ee_root.join("output")).unwrap();
+        fs::create_dir_all(ee_root.join("input")).unwrap();
+        fs::write(ee_root.join("output/HD 650.json"), SAMPLE_OUTPUT_PRESET).unwrap();
+        fs::write(ee_root.join("output/HD-650.json"), SAMPLE_OUTPUT_PRESET).unwrap();
+        fs::write(ee_root.join("output/Shared.json"), SAMPLE_OUTPUT_PRESET).unwrap();
+        fs::write(ee_root.join("input/Shared.json"), SAMPLE_INPUT_PRESET).unwrap();
+
+        let migrated = migrate_easyeffects_dirs(&[ee_root]).unwrap();
+        let mut keys = BTreeSet::new();
+        for (effect, name, _) in &migrated.effect_presets {
+            assert!(
+                keys.insert((effect.clone(), name.clone())),
+                "duplicate migrated preset {effect}/{name}"
+            );
+        }
+        let parametric_names: BTreeSet<&str> = migrated
+            .effect_presets
+            .iter()
+            .filter(|(effect, _, _)| effect.as_str() == "parametric_eq")
+            .map(|(_, name, _)| name.as_str())
+            .collect();
+        for expected in [
+            "ee-output-hd-650",
+            "ee-output-hd-650-2",
+            "ee-output-shared",
+            "ee-input-shared",
+        ] {
+            assert!(
+                parametric_names.contains(expected),
+                "missing {expected}; got {parametric_names:?}"
+            );
+        }
     }
 
     #[test]

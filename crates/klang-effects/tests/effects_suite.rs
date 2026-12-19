@@ -12,7 +12,7 @@ mod tests {
 
     use klang_dsp::{
         AudioBuffer, AudioEffect as _, BiquadCoeffs, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-        SidechainEnvelopeBus, db_to_linear,
+        SidechainEnvelopeBus, builtin, db_to_linear,
     };
     use klang_effects::{
         CompressorEffect, ConvolverEffect, CrossfeedEffect, CrossoverEffect, DeEsserEffect,
@@ -42,6 +42,19 @@ mod tests {
         for id in ids {
             let mut effect = reg.create(id).expect("registered effect must instantiate");
             let desc = effect.descriptor();
+            assert_eq!(
+                builtin::effect(id),
+                Some(desc),
+                "effect descriptor for {id} must come from klang_dsp::builtin"
+            );
+            for param in desc.parameters {
+                assert_eq!(
+                    builtin::parameter(id, param.id),
+                    Some(param),
+                    "parameter descriptor for {id}.{} must come from klang_dsp::builtin",
+                    param.id
+                );
+            }
             for param in desc.parameters {
                 assert!(param.min <= param.default && param.default <= param.max);
                 assert!(effect.set_parameter(param.id, param.min));
@@ -486,7 +499,7 @@ mod tests {
         assert!(l[255] < 0.2, "output should be attenuated, got {}", l[255]);
 
         // Stop publishing on key bus (simulates suspended key node); ducker must release.
-        for _ in 0..40 {
+        for _ in 0..80 {
             l.fill(0.5);
             r.fill(0.5);
             ducker.process(&mut AudioBuffer::new(&mut l, &mut r));
@@ -538,6 +551,290 @@ mod tests {
             "4 kHz should route to high channels (lo={}, hi={})",
             rms(&ch0),
             rms(&ch2)
+        );
+    }
+
+    #[test]
+    fn all_builtins_handle_mono_and_multichannel_finite_and_silence() {
+        let reg = EffectRegistry::with_builtins();
+        for descriptor in reg.descriptors() {
+            if descriptor.id == "signal_generator" {
+                continue;
+            }
+            for channel_count in [1_usize, 6] {
+                let mut effect = reg.create(descriptor.id).expect("registered effect");
+                effect.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+
+                let mut silence = vec![vec![0.0_f32; 32]; channel_count];
+                let mut slices: Vec<&mut [f32]> =
+                    silence.iter_mut().map(Vec::as_mut_slice).collect();
+                effect.process(&mut AudioBuffer::from_channels(&mut slices));
+                for channel in &silence {
+                    assert!(
+                        channel.iter().all(|&s| s.is_finite() && s.abs() < 1e-5),
+                        "{} did not preserve silence on {channel_count} channels",
+                        descriptor.id
+                    );
+                }
+
+                let mut dirty = vec![vec![f32::NAN; 32]; channel_count];
+                if let Some(first) = dirty.first_mut() {
+                    first[0] = f32::INFINITY;
+                }
+                if let Some(last) = dirty.last_mut()
+                    && let Some(sample) = last.get_mut(1)
+                {
+                    *sample = f32::NEG_INFINITY;
+                }
+                let mut dirty_slices: Vec<&mut [f32]> =
+                    dirty.iter_mut().map(Vec::as_mut_slice).collect();
+                effect.process(&mut AudioBuffer::from_channels(&mut dirty_slices));
+                for channel in &dirty {
+                    assert!(
+                        channel.iter().all(|s| s.is_finite()),
+                        "{} left non-finite output on {channel_count} channels",
+                        descriptor.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn convolver_processes_mono_and_six_channel_buffers() {
+        let mut ir = vec![0.0_f32; 256];
+        ir[0] = 1.0;
+
+        let mut mono_conv = ConvolverEffect::from_ir_samples(&ir, &ir, 0.0, 1.0);
+        mono_conv.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        assert_eq!(mono_conv.latency_samples(), 256);
+        let mut mono = [0.0_f32; 256];
+        mono[0] = 0.5;
+        {
+            let mut chans = [mono.as_mut_slice()];
+            mono_conv.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        mono.fill(0.0);
+        {
+            let mut chans = [mono.as_mut_slice()];
+            mono_conv.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!((mono[0] - 0.5).abs() < 1e-4, "mono got {}", mono[0]);
+
+        // A single provided side is treated as a mono IR (never silently passthrough).
+        let mut mono_ir_conv = ConvolverEffect::from_ir_samples(&ir, &[], 0.0, 1.0);
+        mono_ir_conv.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        assert_eq!(mono_ir_conv.latency_samples(), 256);
+        let mut left = [0.0_f32; 256];
+        let mut right = [0.0_f32; 256];
+        left[0] = 0.25;
+        right[0] = -0.25;
+        {
+            let mut chans = [left.as_mut_slice(), right.as_mut_slice()];
+            mono_ir_conv.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        left.fill(0.0);
+        right.fill(0.0);
+        {
+            let mut chans = [left.as_mut_slice(), right.as_mut_slice()];
+            mono_ir_conv.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!((left[0] - 0.25).abs() < 1e-4);
+        assert!((right[0] - (-0.25)).abs() < 1e-4);
+
+        let mut multi_conv = ConvolverEffect::from_ir_samples(&ir, &ir, 0.0, 1.0);
+        multi_conv.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut channels = vec![vec![0.0_f32; 256]; 6];
+        channels[0][0] = 0.5;
+        channels[1][0] = -0.25;
+        channels[4].fill(f32::NAN);
+        {
+            let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+            multi_conv.process(&mut AudioBuffer::from_channels(&mut slices));
+        }
+        for channel in &mut channels {
+            channel.fill(0.0);
+        }
+        {
+            let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+            multi_conv.process(&mut AudioBuffer::from_channels(&mut slices));
+        }
+        assert!((channels[0][0] - 0.5).abs() < 1e-4);
+        assert!((channels[1][0] - (-0.25)).abs() < 1e-4);
+        assert!(
+            channels.iter().all(|ch| ch.iter().all(|s| s.is_finite())),
+            "six-channel convolution output must be finite"
+        );
+    }
+
+    #[test]
+    fn noise_suppression_processes_mono_and_sanitizes_extra_channels() {
+        let mut ns = NoiseSuppressionEffect::new(0.5, 0.0);
+        ns.prepare(DEFAULT_SAMPLE_RATE_F32, 480);
+        assert_eq!(ns.latency_samples(), 960);
+        let mut mono = [0.0_f32; 480];
+        mono[0] = 0.75;
+        for _ in 0..3 {
+            {
+                let mut chans = [mono.as_mut_slice()];
+                ns.process(&mut AudioBuffer::from_channels(&mut chans));
+            }
+            if mono[0].abs() > 0.5 {
+                break;
+            }
+            mono.fill(0.0);
+        }
+        assert!(
+            (mono[0] - 0.75).abs() < 1e-6,
+            "mono dry path got {}",
+            mono[0]
+        );
+
+        let mut ns6 = NoiseSuppressionEffect::new(0.5, 0.0);
+        ns6.prepare(DEFAULT_SAMPLE_RATE_F32, 480);
+        let mut channels = vec![vec![0.0_f32; 480]; 6];
+        channels[4][0] = f32::NAN;
+        channels[5][0] = f32::INFINITY;
+        {
+            let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+            ns6.process(&mut AudioBuffer::from_channels(&mut slices));
+        }
+        assert!(
+            channels[4][0].abs() < 1e-6 && channels[5][0].abs() < 1e-6,
+            "extra noise-suppression channels must be sanitized"
+        );
+        assert!(
+            channels.iter().all(|ch| ch.iter().all(|s| s.is_finite())),
+            "six-channel noise suppression must stay finite"
+        );
+    }
+
+    #[test]
+    fn loudness_and_multiband_compressor_operate_on_mono_buffers() {
+        let mut loud = LoudnessEffect::new(-16.0, 12.0);
+        loud.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut mono = [0.0_f32; 256];
+        for blk in 0..80 {
+            fill_sine(&mut mono, 1_000.0, 0.03, blk * 256);
+            let mut chans = [mono.as_mut_slice()];
+            loud.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(
+            rms(&mono) > 0.04,
+            "mono loudness boost failed: {}",
+            rms(&mono)
+        );
+        assert!(mono.iter().all(|s| s.is_finite()));
+
+        let mut mb = MultibandCompressorEffect::new(200.0, 2_500.0, -24.0, 4.0, 0.0);
+        mb.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        for blk in 0..20 {
+            fill_sine(&mut mono, 1_000.0, 0.8, blk * 256);
+            let mut chans = [mono.as_mut_slice()];
+            mb.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(
+            mb.gain_reduction_db() < -2.0,
+            "mono multiband compression failed: {}",
+            mb.gain_reduction_db()
+        );
+        assert!(mono.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn signal_generator_writes_mono_and_multichannel_output() {
+        let mut mono_gen =
+            SignalGeneratorEffect::new(SignalKind::Sine, 1_000.0, -12.0, EqChannelTarget::Both);
+        mono_gen.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut mono = [0.0_f32; 256];
+        {
+            let mut chans = [mono.as_mut_slice()];
+            mono_gen.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(rms(&mono) > 0.1, "mono generator output should be audible");
+
+        let mut multi_gen =
+            SignalGeneratorEffect::new(SignalKind::Sine, 1_000.0, -12.0, EqChannelTarget::Left);
+        multi_gen.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut channels = vec![vec![0.0_f32; 256]; 4];
+        {
+            let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+            multi_gen.process(&mut AudioBuffer::from_channels(&mut slices));
+        }
+        assert!(rms(&channels[0]) > 0.1);
+        assert!(rms(&channels[1]) < 1e-6);
+        assert!(rms(&channels[2]) < 1e-6);
+        assert!(rms(&channels[3]) < 1e-6);
+    }
+
+    #[test]
+    fn crossover_six_channels_and_mono_paths() {
+        let mut xo = CrossoverEffect::new(500.0, 0.0, 0.0, false);
+        xo.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut channels = vec![vec![0.0_f32; 256]; 6];
+        for blk in 0..10 {
+            fill_sine(&mut channels[0], 100.0, 0.5, blk * 256);
+            let (left, right) = channels.split_at_mut(1);
+            if let (Some(left0), Some(right0)) = (left.first(), right.first_mut()) {
+                right0.copy_from_slice(left0);
+            }
+            channels[2].fill(0.0);
+            channels[3].fill(0.0);
+            channels[4].fill(0.25);
+            channels[5].fill(-0.25);
+            let mut slices: Vec<&mut [f32]> = channels.iter_mut().map(Vec::as_mut_slice).collect();
+            xo.process(&mut AudioBuffer::from_channels(&mut slices));
+        }
+        assert!(rms(&channels[0]) > rms(&channels[2]) * 10.0);
+        assert!(channels[4].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert!(channels[5].iter().all(|&s| (s + 0.25).abs() < 1e-6));
+
+        let mut xo_mono = CrossoverEffect::new(500.0, 0.0, 0.0, false);
+        xo_mono.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
+        let mut mono = [0.0_f32; 256];
+        for blk in 0..10 {
+            fill_sine(&mut mono, 100.0, 0.5, blk * 256);
+            let mut chans = [mono.as_mut_slice()];
+            xo_mono.process(&mut AudioBuffer::from_channels(&mut chans));
+        }
+        assert!(rms(&mono) > 0.1, "mono crossover output must stay audible");
+        assert!(mono.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn sidechain_ducker_stale_detection_ignores_chunk_count() {
+        let bus = SidechainEnvelopeBus::new();
+        let mut ducker = SidechainDuckerEffect::new(Some(bus.clone()), -24.0, -12.0, 2.0, 40.0);
+        ducker.prepare(DEFAULT_SAMPLE_RATE_F32, 64);
+
+        let mut l = [0.5_f32; 32];
+        let mut r = [0.5_f32; 32];
+        // Simulate four key cycles, each processed as eight small ducker chunks. The key cycle
+        // stamp only advances once per cycle, so chunk count must not trigger stale release.
+        for _ in 0..4 {
+            bus.publish(0.5);
+            for _ in 0..8 {
+                l.fill(0.5);
+                r.fill(0.5);
+                ducker.process(&mut AudioBuffer::new(&mut l, &mut r));
+            }
+        }
+        assert!(
+            ducker.gain_reduction_db() < -8.0,
+            "ducker released mid-cycle due to chunk count: {} dB",
+            ducker.gain_reduction_db()
+        );
+
+        // With the key bus silent, release only after ~100 ms of elapsed audio frames + release.
+        for _ in 0..400 {
+            l.fill(0.5);
+            r.fill(0.5);
+            ducker.process(&mut AudioBuffer::new(&mut l, &mut r));
+        }
+        assert!(
+            ducker.gain_reduction_db() > -0.5,
+            "stale key bus must release ducking after frame deadline: {} dB",
+            ducker.gain_reduction_db()
         );
     }
 }

@@ -9,7 +9,7 @@ use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateProfileParams,
     CreateVirtualParams, DaemonInfo, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
     EventNotification, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
-    LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MidiBindingIdParams,
+    LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MAX_LINE_BYTES, MidiBindingIdParams,
     MigrateEasyEffectsParams, NodeId, PluginIdParams, PluginInfo, PluginLogsParams,
     ProfileNameParams, RemoveDeviceBindingParams, RemoveRuleParams, Revision, SavePresetParams,
     ScriptCheckParams, ScriptInfo, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
@@ -49,23 +49,47 @@ impl OutputMode {
     }
 }
 
+fn read_stdin_text(stdin: &mut impl std::io::Read) -> Result<String> {
+    let max_bytes = u64::try_from(MAX_LINE_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    std::io::Read::take(stdin, max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("reading batch operations JSON from stdin")?;
+    if bytes.len() > MAX_LINE_BYTES {
+        bail!("batch operations JSON from stdin exceeds {MAX_LINE_BYTES} byte limit");
+    }
+    String::from_utf8(bytes).context("reading batch operations JSON from stdin")
+}
+
+fn read_batch_operations_from(
+    file: Option<&std::path::Path>,
+    operations: Option<&str>,
+    stdin: &mut impl std::io::Read,
+) -> Result<Vec<BatchOperation>> {
+    let raw = if let Some(path) = file {
+        if path == std::path::Path::new("-") {
+            read_stdin_text(stdin)?
+        } else {
+            fs::read_to_string(path)
+                .with_context(|| format!("reading batch operations from {}", path.display()))?
+        }
+    } else if let Some(inline) = operations {
+        if inline == "-" {
+            read_stdin_text(stdin)?
+        } else {
+            inline.to_owned()
+        }
+    } else {
+        read_stdin_text(stdin)?
+    };
+    serde_json::from_str(&raw).context("parsing batch operations JSON array")
+}
+
 pub(crate) fn read_batch_operations(
     file: Option<&std::path::Path>,
     operations: Option<&str>,
 ) -> Result<Vec<BatchOperation>> {
-    let raw = if let Some(path) = file {
-        fs::read_to_string(path)
-            .with_context(|| format!("reading batch operations from {}", path.display()))?
-    } else if let Some(inline) = operations {
-        inline.to_owned()
-    } else {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .context("reading batch operations JSON from stdin")?;
-        buf
-    };
-    serde_json::from_str(&raw).context("parsing batch operations JSON array")
+    read_batch_operations_from(file, operations, &mut std::io::stdin())
 }
 
 /// `klang engine info` output: the daemon's view plus how it compares with this CLI build.
@@ -578,7 +602,9 @@ async fn handle_route(client: &KlangClient, action: RouteCommand, mode: OutputMo
                 |_| println!("routed app {app_node_id} -> {target}"),
             )?;
         }
-        RouteCommand::Rules => handle_rules(client, RulesCommand::List, mode).await?,
+        RouteCommand::Rules { action } => {
+            handle_rules(client, action.unwrap_or(RulesCommand::List), mode).await?;
+        }
         RouteCommand::AddRule {
             field,
             pattern,
@@ -1366,6 +1392,40 @@ mod tests {
     }
 
     #[test]
+    fn batch_stdin_contract_accepts_dash_file_and_positional() {
+        let json = r#"[{"method":"mixer.set_mute","params":{"target":"mic","action":"disable"}}]"#;
+
+        let mut stdin_file = std::io::Cursor::new(json.as_bytes());
+        let from_file =
+            read_batch_operations_from(Some(std::path::Path::new("-")), None, &mut stdin_file)
+                .unwrap();
+        assert_eq!(from_file.len(), 1);
+        assert_eq!(
+            from_file.first().map(|op| op.method.as_str()),
+            Some("mixer.set_mute")
+        );
+
+        let mut stdin_positional = std::io::Cursor::new(json.as_bytes());
+        let from_positional =
+            read_batch_operations_from(None, Some("-"), &mut stdin_positional).unwrap();
+        assert_eq!(from_positional, from_file);
+
+        let mut stdin_default = std::io::Cursor::new(json.as_bytes());
+        let from_default = read_batch_operations_from(None, None, &mut stdin_default).unwrap();
+        assert_eq!(from_default, from_file);
+
+        let mut stdin_unused = std::io::Cursor::new(Vec::new());
+        assert!(
+            read_batch_operations_from(
+                Some(std::path::Path::new("/definitely/not/a/batch.json")),
+                None,
+                &mut stdin_unused,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn toggle_json_emits_requested_action() {
         assert_eq!(
             toggle_json("mute", "mic", ToggleAction::Disable),
@@ -1405,6 +1465,29 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string().contains("disconnected from klangd"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn read_stdin_text_rejects_oversized_input() {
+        let oversized = vec![b' '; MAX_LINE_BYTES + 1];
+        let mut cursor = std::io::Cursor::new(oversized);
+        let err = read_stdin_text(&mut cursor).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn read_stdin_text_reports_size_limit_when_multibyte_utf8_straddles_boundary() {
+        let mut straddling = vec![b' '; MAX_LINE_BYTES];
+        straddling.extend_from_slice("é".as_bytes());
+        let mut cursor = std::io::Cursor::new(straddling);
+        let err = read_stdin_text(&mut cursor).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
             "unexpected error: {err}"
         );
     }

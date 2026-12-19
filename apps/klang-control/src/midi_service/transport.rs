@@ -63,7 +63,7 @@ impl PortFilter {
     fn includes(&self, port_name: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Enabled(names) => names.iter().any(|n| n == port_name),
+            Self::Enabled(names) => names.iter().any(|n| n.eq_ignore_ascii_case(port_name)),
         }
     }
 }
@@ -566,5 +566,18 @@ fn decode_alsa_event(ev: &alsa::seq::Event<'_>) -> Option<MidiMessage> {
             })
     } else {
         None
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enabled_port_filter_matches_names_case_insensitively() {
+        let filter = PortFilter::Enabled(vec!["Studio Controller MIDI 1".to_owned()]);
+        assert!(filter.includes("studio controller midi 1"));
+        assert!(filter.includes("STUDIO CONTROLLER MIDI 1"));
+        assert!(!filter.includes("Other Controller MIDI 1"));
+        assert!(PortFilter::All.includes("anything"));
     }
 }

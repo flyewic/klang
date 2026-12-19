@@ -17,6 +17,7 @@ use klang_protocol::{
 use super::convert::{
     control_ref_from_config, control_ref_to_config, input_from_config, input_to_config,
     matcher_from_config, matcher_to_config, surface_from_config, surface_to_config,
+    surface_to_config_with_description,
 };
 
 /// Normalized change per relative encoder tick (100 ticks sweep the full range).
@@ -262,13 +263,29 @@ pub(crate) struct MidiRouter {
     learn: Option<LearnSession>,
     next_id_seq: u64,
     surfaces: Vec<MidiSurface>,
+    /// Optional descriptions of surfaces by ID (the protocol `MidiSurface` has no field for
+    /// them, but `midi.toml` and shareable surface files do).
+    surface_descriptions: HashMap<String, String>,
     layer: u8,
+}
+
+/// Consistent snapshot of router surface/binding state for rollback after a failed save.
+#[derive(Debug, Clone)]
+pub(crate) struct RouterSnapshot {
+    surfaces: Vec<MidiSurface>,
+    surface_descriptions: HashMap<String, String>,
+    bindings: Vec<MidiBinding>,
 }
 
 impl MidiRouter {
     pub(crate) fn from_config(config: &MidiConfig) -> Self {
         let bindings: Vec<MidiBinding> = config.bindings.iter().map(binding_from_config).collect();
         let next_id_seq = next_binding_sequence(&bindings);
+        let surface_descriptions: HashMap<String, String> = config
+            .surfaces
+            .iter()
+            .filter_map(|s| s.description.as_ref().map(|d| (s.id.clone(), d.clone())))
+            .collect();
         Self {
             idle_deadband: config.idle_deadband.min(MAX_MIDI_IDLE_DEADBAND),
             bindings,
@@ -282,8 +299,30 @@ impl MidiRouter {
             learn: None,
             next_id_seq,
             surfaces: config.surfaces.iter().map(surface_from_config).collect(),
+            surface_descriptions,
             layer: 0,
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> RouterSnapshot {
+        RouterSnapshot {
+            surfaces: self.surfaces.clone(),
+            surface_descriptions: self.surface_descriptions.clone(),
+            bindings: self.bindings.clone(),
+        }
+    }
+
+    /// Restores a snapshot taken before a mutation whose persistence failed.
+    pub(crate) fn restore(&mut self, snapshot: RouterSnapshot) {
+        self.surfaces = snapshot.surfaces;
+        self.surface_descriptions = snapshot.surface_descriptions;
+        self.bindings = snapshot.bindings;
+        self.next_id_seq = next_binding_sequence(&self.bindings);
+        self.continuous.clear();
+        self.picked_up.clear();
+        self.button_down.clear();
+        self.learn = None;
+        self.layer = 0;
     }
 
     pub(crate) fn to_config(&self, enabled_ports: &[String]) -> MidiConfig {
@@ -291,7 +330,29 @@ impl MidiRouter {
             enabled_ports: enabled_ports.to_vec(),
             idle_deadband: self.idle_deadband,
             bindings: self.bindings.iter().map(binding_to_config).collect(),
-            surfaces: self.surfaces.iter().map(surface_to_config).collect(),
+            surfaces: self
+                .surfaces
+                .iter()
+                .map(|s| match self.surface_description(&s.id) {
+                    Some(description) => surface_to_config_with_description(s, Some(description)),
+                    None => surface_to_config(s),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn surface_description(&self, id: &str) -> Option<&str> {
+        self.surface_descriptions.get(id).map(String::as_str)
+    }
+
+    pub(crate) fn set_surface_description(&mut self, id: &str, description: Option<String>) {
+        match description {
+            Some(description) => {
+                self.surface_descriptions.insert(id.to_owned(), description);
+            }
+            None => {
+                self.surface_descriptions.remove(id);
+            }
         }
     }
 
@@ -317,12 +378,6 @@ impl MidiRouter {
 
     pub(crate) const fn layer(&self) -> u8 {
         self.layer
-    }
-
-    /// Replaces the surface list wholesale (used for rollback after a failed save).
-    pub(crate) fn replace_surfaces(&mut self, surfaces: Vec<MidiSurface>) {
-        self.surfaces = surfaces;
-        self.layer = 0;
     }
 
     /// Inserts or replaces a surface, then re-syncs every binding attached to it: bindings keep
@@ -418,6 +473,7 @@ impl MidiRouter {
         if self.surfaces.len() == before {
             return false;
         }
+        self.surface_descriptions.remove(id);
         for binding in &mut self.bindings {
             if binding.control.as_ref().is_some_and(|r| r.surface == id) {
                 binding.control = None;
@@ -866,9 +922,45 @@ impl MidiRouter {
             return LearnOutcome::NotCaptured;
         };
         if let Some(id) = finished.binding_id {
+            let mut control_ref = None;
             if let Some(binding) = self.bindings.iter_mut().find(|b| b.id == id) {
                 binding.matcher = matcher;
                 binding.device = Some(port_name.to_owned());
+                control_ref.clone_from(&binding.control);
+            }
+            if let Some(r) = control_ref {
+                let device_changed = self
+                    .surfaces
+                    .iter_mut()
+                    .find(|s| s.id == r.surface)
+                    .and_then(|surface| {
+                        let control = surface.controls.iter_mut().find(|c| c.id == r.control)?;
+                        control.matcher = Some(matcher);
+                        control.confirmed = true;
+                        let changed = surface.device.as_deref() != Some(port_name);
+                        surface.device = Some(port_name.to_owned());
+                        Some(changed)
+                    });
+                if let Some(surface_device_changed) = device_changed {
+                    for sibling in &mut self.bindings {
+                        if sibling.control.as_ref() == Some(&r) {
+                            sibling.matcher = matcher;
+                            sibling.device = Some(port_name.to_owned());
+                            self.picked_up.remove(&sibling.id);
+                        } else if surface_device_changed
+                            && sibling
+                                .control
+                                .as_ref()
+                                .is_some_and(|c| c.surface == r.surface)
+                        {
+                            sibling.device = Some(port_name.to_owned());
+                            self.picked_up.remove(&sibling.id);
+                        }
+                    }
+                } else if let Some(binding) = self.bindings.iter_mut().find(|b| b.id == id) {
+                    // The referenced control disappeared; keep the binding alive detached.
+                    binding.control = None;
+                }
             }
             self.picked_up.remove(&id);
             LearnOutcome::Captured(Some(id))

@@ -144,7 +144,7 @@ List active PipeWire links.
 
 ### `graph.link`
 
-Create a channel-matched link between two nodes or explicit port pairs.
+Create a channel-matched link between two nodes, or explicit `port_pairs` when provided.
 
 **Parameters:**
 
@@ -160,20 +160,13 @@ Create a channel-matched link between two nodes or explicit port pairs.
 
 Remove a link by ID or all links between two nodes.
 
-**Parameters:** One of the following shapes:
+**Parameters:**
 
-**Variant 1:** Destroy a single link by its [`LinkId`].
-
-| Field | Type | Required | Description |
+| Name | Type | Required | Description |
 |---|---|---|---|
-| `link_id` | [`LinkId`](#type-linkid) | yes | Link ID to destroy. |
-
-**Variant 2:** Remove all links between `output_node` and `input_node`.
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `input_node` | [`NodeId`](#type-nodeid) | yes | Input node ID. |
-| `output_node` | [`NodeId`](#type-nodeid) | yes | Output node ID. |
+| `input_node` | [`NodeId`](#type-nodeid) | no | Input node ID. |
+| `link_id` | [`LinkId`](#type-linkid) | no | Link ID to destroy. |
+| `output_node` | [`NodeId`](#type-nodeid) | no | Output node ID. |
 
 **Result:** `null`
 
@@ -363,7 +356,7 @@ Remove a persistent patchbay connection rule by ID.
 
 ### `mixer.set_gain`
 
-Set node gain in dB (clamped to the daemon safety ceiling).
+Set node gain in dB; gains above the daemon safety ceiling are rejected with SAFETY_LIMIT rather than clamped.
 
 **Parameters:**
 
@@ -1127,7 +1120,7 @@ Create or replace a controller surface (layout of named controls) and re-sync bi
 | `device` | `string` \| `null` | no | Concrete MIDI port name this surface listens to (`None` = any enabled port). |
 | `id` | `string` | yes | Stable surface ID (lowercase slug). |
 | `name` | `string` | yes | Display name (e.g. `"Korg nanoKONTROL2"`). |
-| `port_match` | `string` \| `null` | no | Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this controller on hotplug. |
+| `port_match` | `string` \| `null` | no | Case-insensitive glob (`*` and `?` wildcards) matched against MIDI port names to recognise this controller on hotplug. |
 | `shift` | `string` \| `null` | no | Control ID of the button that switches to layer 1 while held. |
 
 **Result:** [`MidiState`](#type-midistate)
@@ -2407,7 +2400,7 @@ reference its controls through [`MidiControlRef`]).
 | `device` | `string` \| `null` | no | Concrete MIDI port name this surface listens to (`None` = any enabled port). |
 | `id` | `string` | yes | Stable surface ID (lowercase slug). |
 | `name` | `string` | yes | Display name (e.g. `"Korg nanoKONTROL2"`). |
-| `port_match` | `string` \| `null` | no | Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this controller on hotplug. |
+| `port_match` | `string` \| `null` | no | Case-insensitive glob (`*` and `?` wildcards) matched against MIDI port names to recognise this controller on hotplug. |
 | `shift` | `string` \| `null` | no | Control ID of the button that switches to layer 1 while held. |
 
 ### `MidiSurfaceFile` <a id="type-midisurfacefile"></a>
@@ -2909,4 +2902,7 @@ Kind of Klang-managed virtual device to create.
 | `SAFETY_LIMIT` | `-32003` | Parameter exceeded daemon safety guardrails (e.g. gain ceiling). |
 | `PIPEWIRE_UNAVAILABLE` | `-32004` | Live PipeWire daemon disconnected or rejected the operation. |
 | `NOTHING_TO_UNDO` | `-32005` | Undo or redo stack is empty. |
+| `SERVICE_UNAVAILABLE` | `-32006` | Proxied service is disconnected, expired, or overloaded. |
+| `SERVICE_TIMEOUT` | `-32007` | Proxied service did not respond within its request timeout. |
+| `NAMESPACE_CONFLICT` | `-32008` | Requested service namespace is reserved or already claimed. |
 

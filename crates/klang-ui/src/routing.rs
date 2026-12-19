@@ -1,6 +1,6 @@
 //! Channel app picker state, custom auto-routing rule drafts, and client-side rule matching.
 
-use klang_protocol::{AppStreamInfo, RoutingRule, RuleMatchField};
+use klang_protocol::{AppStreamInfo, RoutingRule, RuleMatchField, glob_matches_ignore_case};
 
 use crate::floating::FloatingPane;
 
@@ -119,43 +119,6 @@ pub(crate) const fn match_field_chip(field: RuleMatchField) -> &'static str {
     }
 }
 
-/// Case-insensitive glob matching (`*` and `?`), mirroring `klang-pw` auto-routing rules.
-pub(crate) fn glob_matches(pattern: &str, value: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = value.chars().collect();
-    let (mut pat_idx, mut val_idx) = (0, 0);
-    let mut star_pat: Option<usize> = None;
-    let mut star_val = 0;
-
-    while val_idx < v.len() {
-        if p.get(pat_idx) == Some(&'*') {
-            star_pat = Some(pat_idx);
-            pat_idx += 1;
-            star_val = val_idx;
-            continue;
-        }
-        if let (Some(&pc), Some(&vc)) = (p.get(pat_idx), v.get(val_idx))
-            && (pc == '?' || pc.to_lowercase().eq(vc.to_lowercase()))
-        {
-            pat_idx += 1;
-            val_idx += 1;
-            continue;
-        }
-        if let Some(sp) = star_pat {
-            pat_idx = sp + 1;
-            star_val += 1;
-            val_idx = star_val;
-            continue;
-        }
-        return false;
-    }
-
-    while p.get(pat_idx) == Some(&'*') {
-        pat_idx += 1;
-    }
-    pat_idx == p.len()
-}
-
 /// Returns `true` when `(field, pattern)` matches `app`.
 pub(crate) fn field_pattern_matches_app(
     field: RuleMatchField,
@@ -171,7 +134,7 @@ pub(crate) fn field_pattern_matches_app(
         RuleMatchField::AppName => Some(app.app_name.as_str()),
         RuleMatchField::MediaRole => app.media_role.as_deref(),
     };
-    candidate.is_some_and(|val| glob_matches(trimmed, val))
+    candidate.is_some_and(|val| glob_matches_ignore_case(trimmed, val))
 }
 
 /// Returns the best pattern and match field for creating a rule from an active stream.
@@ -238,14 +201,25 @@ mod tests {
 
     #[test]
     fn glob_matches_case_insensitively_with_wildcards() {
-        assert!(glob_matches("firefox", "Firefox"));
-        assert!(glob_matches("*chrom*", "google-chrome-stable"));
-        assert!(glob_matches("wine?.exe", "wine6.exe"));
-        assert!(!glob_matches("wine?.exe", "wine64.exe"));
-        assert!(glob_matches("game", "Game"));
-        assert!(glob_matches("*a", "*ba"));
-        assert!(glob_matches("?", "İ"));
-        assert!(!glob_matches("spotify", "discord"));
+        assert!(glob_matches_ignore_case("firefox", "Firefox"));
+        assert!(glob_matches_ignore_case("*chrom*", "google-chrome-stable"));
+        assert!(glob_matches_ignore_case("wine?.exe", "wine6.exe"));
+        assert!(!glob_matches_ignore_case("wine?.exe", "wine64.exe"));
+        assert!(glob_matches_ignore_case("game", "Game"));
+        assert!(glob_matches_ignore_case("*a", "*ba"));
+        assert!(!glob_matches_ignore_case("spotify", "discord"));
+    }
+
+    #[test]
+    fn glob_question_mark_matches_one_unicode_scalar_and_star_matches_runs() {
+        // U+0130 ('İ') lowercases to two scalars but is still one wildcard character.
+        assert!(glob_matches_ignore_case("?", "İ"));
+        assert!(glob_matches_ignore_case("a?b", "aİb"));
+        assert!(glob_matches_ignore_case("İ", "İ"));
+        assert!(glob_matches_ignore_case("**a", "ba"));
+        assert!(glob_matches_ignore_case("*", ""));
+        assert!(!glob_matches_ignore_case("?*", ""));
+        assert!(!glob_matches_ignore_case("*a", "*b"));
     }
 
     #[test]

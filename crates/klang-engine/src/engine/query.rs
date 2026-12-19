@@ -14,7 +14,11 @@ use super::convert::{build_port_counts, convert_link, convert_node, map_pw_err};
 impl KlangEngine {
     pub(super) fn build_status(&self) -> Result<AudioStatus, RpcError> {
         let snap = self.backend.snapshot().map_err(map_pw_err)?;
-        Ok(AudioStatus {
+        Ok(self.build_status_from_snap(&snap))
+    }
+
+    pub(super) fn build_status_from_snap(&self, snap: &GraphSnapshot) -> AudioStatus {
+        AudioStatus {
             pipewire_connected: self.backend.is_live(),
             sample_rate: snap.sample_rate,
             quantum: snap.quantum,
@@ -23,7 +27,7 @@ impl KlangEngine {
             dsp_cpu_percent: self.total_dsp_cpu_percent(),
             active_profile: self.state.active_profile.clone(),
             revision: self.revision,
-        })
+        }
     }
 
     pub(super) fn build_snapshot(&self) -> Result<DaemonSnapshot, RpcError> {
@@ -42,7 +46,7 @@ impl KlangEngine {
         let effective_chains = self.effective_device_chains(&snap);
         Ok(DaemonSnapshot {
             revision: self.revision,
-            status: self.build_status()?,
+            status: self.build_status_from_snap(&snap),
             nodes: snap
                 .nodes
                 .iter()

@@ -17,6 +17,7 @@ clap.workspace = true
 klang-alloc.workspace = true
 klang-client.workspace = true
 klang-config.workspace = true
+klang-dsp.workspace = true
 klang-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

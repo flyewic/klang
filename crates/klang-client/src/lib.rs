@@ -17,7 +17,7 @@ pub use error::{ClientError, Result};
 pub use telemetry::TelemetryClient;
 
 /// Verifies via `SO_PEERCRED` that the connected Unix socket peer belongs to the current user,
-/// preventing `/tmp/klang-$USER` fake-daemon hijacking when `XDG_RUNTIME_DIR` is unset.
+/// preventing `/tmp/klang-$USER-$UID` fake-daemon hijacking when `XDG_RUNTIME_DIR` is unset.
 #[cfg(unix)]
 pub(crate) fn verify_peer_uid(stream: &tokio::net::UnixStream) -> Result<()> {
     use std::os::unix::fs::MetadataExt as _;

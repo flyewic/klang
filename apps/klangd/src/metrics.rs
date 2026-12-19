@@ -9,6 +9,9 @@ use std::os::unix::fs::MetadataExt as _;
 
 use klang_protocol::{AudioStatus, PluginInfo, ProcessKind, ProcessMetrics, SystemMetrics};
 
+/// Maximum bytes reported for a client-derived process name in metrics.
+const MAX_METRIC_NAME_BYTES: usize = 128;
+
 /// Collects a point-in-time [`SystemMetrics`] snapshot from `audio`, `klangd` itself,
 /// registered services, supervised plugins, and connected clients.
 ///
@@ -83,14 +86,14 @@ where
     }
 }
 
-/// Strips a `/version` suffix from client names like `"klang-gui/0.2.0"`.
+/// Strips a `/version` suffix from client names like `"klang-gui/0.2.0"` and bounds length.
 fn normalize_client_name(raw: &str) -> String {
     let base = raw.split('/').next().unwrap_or(raw).trim();
     if base.is_empty() {
-        "client".to_owned()
-    } else {
-        base.to_owned()
+        return "client".to_owned();
     }
+    let end = base.floor_char_boundary(MAX_METRIC_NAME_BYTES);
+    base.get(..end).unwrap_or(base).to_owned()
 }
 
 /// Reads resident set size (`VmRSS`) in bytes from `/proc/<pid>/status`.
@@ -193,6 +196,16 @@ mod tests {
                 ("klang-gui", ProcessKind::Client),
             ]
         );
+    }
+
+    #[test]
+    fn normalize_client_name_bounds_length_at_char_boundary() {
+        let huge = format!("{}é", "x".repeat(MAX_METRIC_NAME_BYTES - 1));
+        let normalized = normalize_client_name(&huge);
+        assert!(normalized.len() <= MAX_METRIC_NAME_BYTES);
+        assert!(normalized.is_char_boundary(normalized.len()));
+        assert_eq!(normalize_client_name("klang-gui/0.2.0"), "klang-gui");
+        assert_eq!(normalize_client_name("   "), "client");
     }
 
     #[test]

@@ -316,7 +316,7 @@ fn render_surface_toolbar(
                     )
                     .clicked();
                 if walk && let Some(first) = walk_start(surface) {
-                    start_walk(surface, &first, acts);
+                    start_walk(surface, &first, unconfirmed == 0, acts);
                 }
                 if ui
                     .button("Discover")
@@ -465,9 +465,14 @@ fn walk_start(surface: &MidiSurface) -> Option<String> {
         .map(|c| c.id.clone())
 }
 
-fn start_walk(surface: &MidiSurface, first: &str, acts: &mut Vec<MidiAct>) {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "shared helper for initial walk and re-walk transitions"
+)]
+fn start_walk(surface: &MidiSurface, first: &str, rewalking: bool, acts: &mut Vec<MidiAct>) {
     acts.push(MidiAct::SetEditingLayout(false));
     acts.push(MidiAct::SetWalking(true));
+    acts.push(MidiAct::SetRewalking(rewalking));
     acts.push(MidiAct::Command(UiCommand::StartMidiCapture {
         surface_id: surface.id.clone(),
         control_id: Some(first.to_owned()),
@@ -530,10 +535,19 @@ fn render_capture_banner(
                         .icon(IconName::SkipForward)
                         .small()
                         .outline()
-                        .tooltip("Leave this one for later")
+                        .tooltip(if state.midi_ui.rewalking {
+                            "Move to the next control"
+                        } else {
+                            "Leave this one for later"
+                        })
                         .clicked()
                 {
-                    if let Some(next) = crate::state::next_unconfirmed(surface, &c.id) {
+                    let next = if state.midi_ui.rewalking {
+                        crate::state::next_in_walk_order(surface, &c.id)
+                    } else {
+                        crate::state::next_unconfirmed(surface, &c.id)
+                    };
+                    if let Some(next) = next {
                         acts.push(MidiAct::Command(UiCommand::StartMidiCapture {
                             surface_id: surface.id.clone(),
                             control_id: Some(next),
@@ -1992,7 +2006,7 @@ fn create_and_walk(state: &UiState, mut surface: MidiSurface, acts: &mut Vec<Mid
     )));
     acts.push(MidiAct::SelectSurface(surface.id.clone()));
     if let Some(first) = first {
-        start_walk(&surface, &first, acts);
+        start_walk(&surface, &first, false, acts);
     }
 }
 

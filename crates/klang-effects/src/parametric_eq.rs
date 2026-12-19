@@ -2,31 +2,17 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-    EffectCategory, EffectDescriptor, OnePoleSmoother, ParameterDescriptor, ParameterUnit,
-    db_to_linear, sanitize_param, sanitize_sample, sanitize_sample_rate,
+    EffectDescriptor, OnePoleSmoother, ParameterDescriptor, db_to_linear, sanitize_param,
+    sanitize_sample, sanitize_sample_rate,
 };
 
 /// Maximum number of pre-allocated biquad filter bands per [`ParametricEqEffect`].
 pub const MAX_EQ_BANDS: usize = 32;
 
-const PARAM_PREAMP_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "preamp_db",
-    name: "Preamp",
-    min: -24.0,
-    max: 24.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAMETERS: &[ParameterDescriptor] = &[PARAM_PREAMP_DB];
+const PARAM_PREAMP_DB: ParameterDescriptor = klang_dsp::builtin::PARAMETRIC_EQ_PREAMP_DB;
 
 /// Static descriptor for [`ParametricEqEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "parametric_eq",
-    name: "Parametric EQ",
-    category: EffectCategory::Eq,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::PARAMETRIC_EQ_DESCRIPTOR;
 
 /// Channel routing target for an individual Parametric EQ band.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

@@ -1,6 +1,7 @@
 //! Async background bridge connecting `klang-gui` to `klangd`'s `control.sock` and
 //! `telemetry.sock` over `klang-client` without blocking the CPUI render thread.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,13 +17,13 @@ use klang_protocol::{
     ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams, ListPortsParams,
     LoadMidiPresetParams, MidiBindingIdParams, MidiState, MidiSurfaceFile, MidiSurfaceIdParams,
     NodeId, Pan, PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
-    SetPanParams, SettingsImportParams, StartMidiCaptureParams, StartMidiLearnParams,
-    SystemMetrics, TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    ReorderEffectsParams, Revision, SetBypassParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetPanParams, SettingsImportParams, StartMidiCaptureParams,
+    StartMidiLearnParams, SystemMetrics, TargetNodeParams, TelemetryFrame, TelemetrySubscribe,
+    ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
     UpdateGlobalSettingsParams, UpdateVirtualParams,
 };
-use klang_ui::{PluginKey, TransferCommand, TransferResult, UiCommand, UiState};
+use klang_ui::{PluginKey, TransferCommand, TransferOp, TransferResult, UiCommand, UiState};
 use tokio::sync::{broadcast, mpsc as async_mpsc, watch};
 use tracing::{debug, warn};
 
@@ -32,6 +33,12 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(750);
 const INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often `system.metrics` is polled while Settings is visible.
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+/// Coalesce daemon event bursts before refetching snapshots/routes.
+const EVENT_REFRESH_DEBOUNCE: Duration = Duration::from_millis(25);
+/// Live MIDI monitor input events arrive at ~60 Hz; refetch less often while they stream.
+const MIDI_MONITOR_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Largest file the GUI reads for an import (safely below `klang-protocol`'s 4 MiB line limit).
+const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Coalesced latest-only mailbox shared between the background Tokio thread and the UI thread.
 ///
@@ -41,7 +48,8 @@ const METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 struct SnapshotBundle {
     version: String,
     snapshot: Box<DaemonSnapshot>,
-    history: Vec<HistoryEntry>,
+    /// Left `Unchanged` by mixer/DSP refreshes, which cannot alter undo history.
+    history: Side<Vec<HistoryEntry>>,
     /// Left `Unchanged` by mixer/DSP refreshes, which cannot alter PipeWire ports.
     ports: Side<Vec<PortInfo>>,
     /// `Set(None)` when `midi.state` is unavailable (e.g. `klang-control` is not running).
@@ -116,6 +124,9 @@ enum MetricsAnswer {
 struct BridgeMailbox {
     waker: Option<Waker>,
     latest_snapshot: Option<SnapshotBundle>,
+    /// Highest snapshot revision pushed on this connection, kept even after the UI thread drains
+    /// `latest_snapshot` so a late refresh cannot roll back to an older revision.
+    last_snapshot_revision: Option<Revision>,
     latest_telemetry: Option<TelemetryFrame>,
     latest_midi: Option<MidiState>,
     /// Latest `config.update` answer, newer than the last snapshot's settings.
@@ -257,7 +268,9 @@ impl GuiBridge {
         if let Some(bundle) = guard.latest_snapshot.take() {
             state.daemon_version = bundle.version;
             state.clear_toast();
-            state.history = bundle.history;
+            if let Side::Set(history) = bundle.history {
+                state.history = history;
+            }
             state.apply_snapshot(*bundle.snapshot);
             if let Side::Set(ports) = bundle.ports {
                 state.apply_ports(ports);
@@ -353,10 +366,13 @@ async fn run_bridge(
 
     let mut was_disconnected = false;
     loop {
-        // Discard stale offline commands while disconnected, but still honor InspectFft.
+        // Discard stale offline commands while disconnected, but still honor InspectFft and
+        // fail queued file transfers so the UI's pending transfer clears.
         while let Ok(cmd) = cmd_rx.try_recv() {
             if let UiCommand::InspectFft(node_id) = cmd {
                 fft_tx.send_replace(node_id);
+            } else if let UiCommand::Transfer(transfer) = cmd {
+                push_offline_transfer_failure(&mailbox, transfer.op());
             }
         }
 
@@ -390,6 +406,10 @@ async fn run_bridge(
 }
 
 /// Runs one connected `control.sock` session; returns `true` when the UI command channel closed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single select loop over commands, coalesced event refreshes, and timers"
+)]
 async fn run_connected_session(
     client: &KlangClient,
     cmd_rx: &mut async_mpsc::UnboundedReceiver<UiCommand>,
@@ -441,19 +461,112 @@ async fn run_connected_session(
         METRICS_REFRESH_INTERVAL,
     );
     metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (refresh_done_tx, mut refresh_done_rx) =
+        async_mpsc::unbounded_channel::<Result<EventRefreshOutput, ClientError>>();
+    let mut pending_need = RefreshNeed::default();
+    let mut refresh_deadline: Option<tokio::time::Instant> = None;
+    let mut refresh_gen: u64 = 0;
+    let mut in_flight_refresh: Option<(u64, RefreshNeed)> = None;
     loop {
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     return true;
                 };
-                if !handle_client_command(client, &daemon_version, cmd, cmd_rx, fft_tx, mailbox).await {
-                    return false;
+                match handle_client_command(
+                    client,
+                    &daemon_version,
+                    cmd,
+                    cmd_rx,
+                    fft_tx,
+                    mailbox,
+                )
+                .await
+                {
+                    CommandOutcome::Continue => {}
+                    CommandOutcome::PushedState => {
+                        refresh_gen = refresh_gen.wrapping_add(1);
+                    }
+                    CommandOutcome::RefreshedAll => {
+                        refresh_gen = refresh_gen.wrapping_add(1);
+                        if let Some((_, need)) = &mut in_flight_refresh {
+                            // `refresh_all` already fetched everything this in-flight task was after.
+                            *need = RefreshNeed::default();
+                        }
+                    }
+                    CommandOutcome::Disconnect => return false,
                 }
             }
             ev = events.recv() => {
-                if !handle_event(client, &daemon_version, ev, &mut events, mailbox).await {
-                    return false;
+                match collect_event_burst(ev, &mut events, mailbox) {
+                    EventBurst::Closed => return false,
+                    EventBurst::Restarting => {}
+                    EventBurst::Refresh(need) => {
+                        if !need.is_empty() {
+                            pending_need.merge(&need);
+                            if in_flight_refresh.is_none() {
+                                let candidate =
+                                    tokio::time::Instant::now() + pending_need.debounce();
+                                refresh_deadline = Some(
+                                    refresh_deadline.map_or(candidate, |old| old.min(candidate)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(
+                refresh_deadline.unwrap_or_else(tokio::time::Instant::now),
+            ), if refresh_deadline.is_some() && in_flight_refresh.is_none() => {
+                refresh_deadline = None;
+                let need = std::mem::take(&mut pending_need);
+                if !need.is_empty() {
+                    let started_gen = refresh_gen;
+                    in_flight_refresh = Some((started_gen, need.clone()));
+                    let refresh_client = client.clone();
+                    let refresh_version = daemon_version.clone();
+                    let done_tx = refresh_done_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            fetch_event_refresh(&refresh_client, &refresh_version, need).await;
+                        drop(done_tx.send(result));
+                    });
+                }
+            }
+            maybe_result = refresh_done_rx.recv(), if in_flight_refresh.is_some() => {
+                let Some((started_gen, started_need)) = in_flight_refresh.take() else {
+                    continue;
+                };
+                let stale = started_gen != refresh_gen;
+                match maybe_result {
+                    Some(Ok(
+                        EventRefreshOutput::None
+                        | EventRefreshOutput::Snapshot(_)
+                        | EventRefreshOutput::Midi(_),
+                    )) if stale => {
+                        pending_need.merge(&started_need);
+                    }
+                    Some(Ok(EventRefreshOutput::None)) => {}
+                    Some(Ok(EventRefreshOutput::Snapshot(bundle))) => {
+                        push_snapshot(mailbox, bundle);
+                    }
+                    Some(Ok(EventRefreshOutput::Midi(midi))) => {
+                        push_midi(mailbox, midi);
+                    }
+                    Some(Err(err)) => {
+                        warn!(error = %err, "state refresh after event failed; reconnecting");
+                        push_disconnected(mailbox);
+                        return false;
+                    }
+                    None => {
+                        warn!("event refresh task ended unexpectedly; reconnecting");
+                        push_disconnected(mailbox);
+                        return false;
+                    }
+                }
+                if !pending_need.is_empty() {
+                    refresh_deadline =
+                        Some(tokio::time::Instant::now() + pending_need.debounce());
                 }
             }
             _ = info_tick.tick() => {
@@ -495,27 +608,75 @@ async fn run_connected_session(
 }
 
 /// Which state a burst of daemon events invalidated.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "coalesces independent dirty flags from event topics"
+)]
 struct RefreshNeed {
     /// Graph, routing, profile, or status changed: refetch everything.
     full: bool,
-    /// Mixer, DSP, or history changed: refetch the snapshot and history only.
+    /// Mixer or DSP changed: refetch the snapshot only.
     state: bool,
+    /// History changed: refetch the snapshot and history.
+    history: bool,
     /// MIDI service state changed.
     midi: bool,
+    /// At least one queued event wants prompt handling (anything except live MIDI monitor).
+    prompt: bool,
 }
 
 impl RefreshNeed {
-    const fn add(&mut self, topic: EventTopic) {
+    fn add_event(&mut self, notif: &EventNotification) {
+        let monitor_input = notif.topic == EventTopic::Midi
+            && notif.payload.get("action").and_then(|a| a.as_str()) == Some("input");
+        if monitor_input {
+            self.add_midi_monitor();
+        } else {
+            self.add_topic(notif.topic);
+        }
+    }
+
+    fn add_midi_monitor(&mut self) {
+        self.midi = true;
+    }
+
+    fn add_topic(&mut self, topic: EventTopic) {
         match topic {
-            EventTopic::Midi | EventTopic::Services => self.midi = true,
-            EventTopic::Mixer | EventTopic::Dsp | EventTopic::History => self.state = true,
+            EventTopic::Midi | EventTopic::Services => {
+                self.midi = true;
+                self.prompt = true;
+            }
+            EventTopic::Mixer | EventTopic::Dsp => {
+                self.state = true;
+                self.prompt = true;
+            }
+            EventTopic::History => {
+                self.state = true;
+                self.history = true;
+                self.prompt = true;
+            }
             EventTopic::Graph
             | EventTopic::Virtual
             | EventTopic::Route
             | EventTopic::Profile
-            | EventTopic::Status => self.full = true,
+            | EventTopic::Status => {
+                self.full = true;
+                self.prompt = true;
+            }
         }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.full |= other.full;
+        self.state |= other.state;
+        self.history |= other.history;
+        self.midi |= other.midi;
+        self.prompt |= other.prompt;
+    }
+
+    fn is_empty(&self) -> bool {
+        !(self.full || self.state || self.history || self.midi)
     }
 
     const fn midi_fetch(&self) -> MidiFetch {
@@ -526,67 +687,117 @@ impl RefreshNeed {
         }
     }
 
-    const fn everything(&mut self) {
+    fn debounce(&self) -> Duration {
+        if self.prompt || self.full || self.state || self.history {
+            EVENT_REFRESH_DEBOUNCE
+        } else {
+            MIDI_MONITOR_DEBOUNCE
+        }
+    }
+
+    fn everything(&mut self) {
         self.full = true;
         self.midi = true;
+        self.history = true;
+        self.prompt = true;
     }
 }
 
-/// Refreshes state after a daemon event; returns `false` when the connection must be rebuilt.
-async fn handle_event(
-    client: &KlangClient,
-    daemon_version: &str,
-    ev: Result<EventNotification, broadcast::error::RecvError>,
+#[derive(Debug)]
+enum EventBurst {
+    Refresh(RefreshNeed),
+    Restarting,
+    Closed,
+}
+
+/// Drains the first event plus everything already queued in its burst, coalescing topics.
+fn collect_event_burst(
+    first: Result<EventNotification, broadcast::error::RecvError>,
     events: &mut broadcast::Receiver<EventNotification>,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
-) -> bool {
+) -> EventBurst {
     let mut need = RefreshNeed::default();
-
-    match ev {
-        Ok(first) if is_restarting_event(&first) => {
-            // The daemon is going down: skip the refresh and let the closed connection drive
-            // the reconnect.
+    match first {
+        Ok(notif) if is_restarting_event(&notif) => {
             push_engine_restarting(mailbox);
-            return true;
+            return EventBurst::Restarting;
         }
-        Ok(first) => need.add(first.topic),
+        Ok(notif) => need.add_event(&notif),
         Err(broadcast::error::RecvError::Lagged(_)) => need.everything(),
         Err(broadcast::error::RecvError::Closed) => {
             push_disconnected(mailbox);
-            return false;
+            return EventBurst::Closed;
         }
     }
-
     loop {
         match events.try_recv() {
             Ok(next) => {
                 note_restarting(&next, mailbox);
-                need.add(next.topic);
+                need.add_event(&next);
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => need.everything(),
-            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Empty) => return EventBurst::Refresh(need),
             Err(broadcast::error::TryRecvError::Closed) => {
                 push_disconnected(mailbox);
-                return false;
+                return EventBurst::Closed;
             }
         }
     }
+}
 
-    let result = if need.full {
-        fetch_and_push_snapshot(client, daemon_version, mailbox, need.midi_fetch()).await
+enum EventRefreshOutput {
+    None,
+    Snapshot(SnapshotBundle),
+    Midi(MidiState),
+}
+
+async fn fetch_event_refresh(
+    client: &KlangClient,
+    daemon_version: &str,
+    need: RefreshNeed,
+) -> Result<EventRefreshOutput, ClientError> {
+    if need.full {
+        let bundle = fetch_bundle(
+            client,
+            daemon_version,
+            SnapshotScope::Full,
+            HistoryFetch::Include,
+            need.midi_fetch(),
+        )
+        .await?;
+        Ok(EventRefreshOutput::Snapshot(bundle))
     } else if need.state {
-        fetch_and_push_state_update(client, daemon_version, mailbox, need.midi_fetch()).await
+        let history = if need.history {
+            HistoryFetch::Include
+        } else {
+            HistoryFetch::Skip
+        };
+        let bundle = fetch_bundle(
+            client,
+            daemon_version,
+            SnapshotScope::State,
+            history,
+            need.midi_fetch(),
+        )
+        .await?;
+        Ok(EventRefreshOutput::Snapshot(bundle))
     } else if need.midi {
-        refresh_midi(client, mailbox).await
+        let midi = fetch_midi_state(client).await?;
+        Ok(EventRefreshOutput::Midi(midi.unwrap_or_default()))
     } else {
-        Ok(())
-    };
-    if let Err(err) = result {
-        warn!(error = %err, "state refresh after event failed; reconnecting");
-        push_disconnected(mailbox);
-        return false;
+        Ok(EventRefreshOutput::None)
     }
-    true
+}
+
+enum CommandOutcome {
+    /// Command(s) handled without pushing MIDI, settings, or a full refresh.
+    Continue,
+    /// Command(s) pushed newer MIDI or settings state.
+    PushedState,
+    /// Explicit `Refresh` completed, superseding any in-flight event refresh.
+    RefreshedAll,
+    /// Transport lost; reconnect.
+    Disconnect,
 }
 
 async fn handle_client_command(
@@ -596,7 +807,8 @@ async fn handle_client_command(
     cmd_rx: &mut async_mpsc::UnboundedReceiver<UiCommand>,
     fft_tx: &watch::Sender<Option<NodeId>>,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
-) -> bool {
+) -> CommandOutcome {
+    let mut pushed_state = false;
     if let Some(key) = coalesce_key(&cmd) {
         while let Ok(next) = cmd_rx.try_recv() {
             if coalesce_key(&next).as_ref() == Some(&key) {
@@ -604,14 +816,17 @@ async fn handle_client_command(
             } else if let UiCommand::InspectFft(node_id) = next {
                 fft_tx.send_replace(node_id);
             } else {
+                let touches_midi = command_touches_midi(&cmd);
+                let updates_mailbox = command_pushes_state(&cmd);
                 if let Err(err) = dispatch_command(client, cmd, mailbox).await {
-                    if !matches!(err, ClientError::Rpc(_) | ClientError::Protocol(_)) {
-                        warn!(error = %err, "GUI bridge transport lost; reconnecting");
-                        push_disconnected(mailbox);
-                        return false;
+                    if !report_command_error(mailbox, &err) {
+                        return CommandOutcome::Disconnect;
                     }
-                    push_error(mailbox, err.to_string());
+                    if touches_midi && !refresh_midi_after_command_error(client, mailbox).await {
+                        return CommandOutcome::Disconnect;
+                    }
                 }
+                pushed_state |= updates_mailbox;
                 cmd = next;
                 break;
             }
@@ -619,23 +834,99 @@ async fn handle_client_command(
     }
     if let UiCommand::InspectFft(node_id) = cmd {
         fft_tx.send_replace(node_id);
-        return true;
+        return if pushed_state {
+            CommandOutcome::PushedState
+        } else {
+            CommandOutcome::Continue
+        };
     }
     let force_refresh = matches!(cmd, UiCommand::Refresh);
+    let touches_midi = command_touches_midi(&cmd);
+    let updates_mailbox = command_pushes_state(&cmd);
     if let Err(err) = dispatch_command(client, cmd, mailbox).await {
-        if !matches!(err, ClientError::Rpc(_) | ClientError::Protocol(_)) {
-            warn!(error = %err, "GUI bridge transport lost; reconnecting");
-            push_disconnected(mailbox);
-            return false;
+        if !report_command_error(mailbox, &err) {
+            return CommandOutcome::Disconnect;
         }
-        warn!(error = %err, "GUI command failed");
-        push_error(mailbox, err.to_string());
-    } else if force_refresh && let Err(err) = refresh_all(client, daemon_version, mailbox).await {
-        warn!(error = %err, "snapshot refresh failed; reconnecting");
+        if touches_midi && !refresh_midi_after_command_error(client, mailbox).await {
+            return CommandOutcome::Disconnect;
+        }
+        pushed_state |= updates_mailbox;
+    } else if force_refresh {
+        if let Err(err) = refresh_all(client, daemon_version, mailbox).await {
+            warn!(error = %err, "snapshot refresh failed; reconnecting");
+            push_disconnected(mailbox);
+            return CommandOutcome::Disconnect;
+        }
+        return CommandOutcome::RefreshedAll;
+    } else {
+        pushed_state |= updates_mailbox;
+    }
+    if pushed_state {
+        CommandOutcome::PushedState
+    } else {
+        CommandOutcome::Continue
+    }
+}
+
+/// Commands that push newer `midi` or `settings` state directly into the mailbox.
+fn command_pushes_state(cmd: &UiCommand) -> bool {
+    command_touches_midi(cmd) || matches!(cmd, UiCommand::SetAutoSave(_))
+}
+
+/// Commands whose UI-side optimistic mutation of `midi` must be rolled back by refetching
+/// `midi.state` when the RPC is rejected.
+fn command_touches_midi(cmd: &UiCommand) -> bool {
+    matches!(
+        cmd,
+        UiCommand::SetMidiPortEnabled { .. }
+            | UiCommand::AddMidiBinding(_)
+            | UiCommand::UpdateMidiBinding(_)
+            | UiCommand::RemoveMidiBinding { .. }
+            | UiCommand::StartMidiLearn { .. }
+            | UiCommand::CancelMidiLearn
+            | UiCommand::SetMidiDeadband(_)
+            | UiCommand::LoadMidiPreset { .. }
+            | UiCommand::SaveMidiSurface(_)
+            | UiCommand::RemoveMidiSurface { .. }
+            | UiCommand::StartMidiCapture { .. }
+            | UiCommand::CancelMidiCapture
+            | UiCommand::AssignMidiControls(_)
+            | UiCommand::ImportMidiSurface { .. }
+    )
+}
+
+/// Reports a failed command. Returns `false` when the transport must be rebuilt.
+fn report_command_error(mailbox: &Arc<Mutex<BridgeMailbox>>, err: &ClientError) -> bool {
+    if !matches!(err, ClientError::Rpc(_) | ClientError::Protocol(_)) {
+        warn!(error = %err, "GUI bridge transport lost; reconnecting");
         push_disconnected(mailbox);
         return false;
     }
+    warn!(error = %err, "GUI command failed");
+    push_error(mailbox, err.to_string());
     true
+}
+
+/// Refetches authoritative `midi.state` after an optimistic MIDI mutation was rejected.
+/// Returns `false` when the transport must be rebuilt.
+async fn refresh_midi_after_command_error(
+    client: &KlangClient,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+) -> bool {
+    match refresh_midi(client, mailbox).await {
+        Ok(()) => true,
+        Err(refresh_err)
+            if matches!(refresh_err, ClientError::Rpc(_) | ClientError::Protocol(_)) =>
+        {
+            push_error(mailbox, refresh_err.to_string());
+            true
+        }
+        Err(refresh_err) => {
+            warn!(error = %refresh_err, "MIDI state refresh failed; reconnecting");
+            push_disconnected(mailbox);
+            false
+        }
+    }
 }
 
 /// Continuous edits (fader, pan, and effect-parameter drags) where only the latest value per
@@ -764,93 +1055,126 @@ fn telemetry_visually_changed(prev: &TelemetryFrame, next: &TelemetryFrame) -> b
         .any(|(&a, &b)| db_diff(a, b, FFT_FLOOR_DB))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotScope {
+    Full,
+    State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFetch {
+    Include,
+    Skip,
+}
+
+async fn fetch_bundle(
+    client: &KlangClient,
+    daemon_version: &str,
+    scope: SnapshotScope,
+    history_fetch: HistoryFetch,
+    midi_fetch: MidiFetch,
+) -> Result<SnapshotBundle, ClientError> {
+    let full = scope == SnapshotScope::Full;
+    let include_history = history_fetch == HistoryFetch::Include;
+    let ports_params = ListPortsParams::default();
+    let (snap, history, ports, midi, settings) = tokio::join!(
+        client.snapshot(),
+        async {
+            if include_history {
+                Side::Set(client.history().await.unwrap_or_default())
+            } else {
+                Side::Unchanged
+            }
+        },
+        async {
+            if full {
+                Side::Set(client.list_ports(&ports_params).await.unwrap_or_default())
+            } else {
+                Side::Unchanged
+            }
+        },
+        async {
+            match midi_fetch {
+                MidiFetch::Include => Side::Set(fetch_midi_state(client).await.ok().flatten()),
+                MidiFetch::Skip => Side::Unchanged,
+            }
+        },
+        async {
+            if full {
+                Side::Set(client.get_config().await.ok())
+            } else {
+                Side::Unchanged
+            }
+        },
+    );
+    let snap = snap?;
+    Ok(SnapshotBundle {
+        version: daemon_version.to_owned(),
+        snapshot: Box::new(snap),
+        history,
+        ports,
+        midi,
+        settings,
+    })
+}
+
+async fn fetch_and_push_bundle(
+    client: &KlangClient,
+    daemon_version: &str,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+    scope: SnapshotScope,
+    history_fetch: HistoryFetch,
+    midi_fetch: MidiFetch,
+) -> Result<(), ClientError> {
+    let bundle = fetch_bundle(client, daemon_version, scope, history_fetch, midi_fetch).await?;
+    push_snapshot(mailbox, bundle);
+    Ok(())
+}
+
 async fn fetch_and_push_snapshot(
     client: &KlangClient,
     daemon_version: &str,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
     midi_fetch: MidiFetch,
 ) -> Result<(), ClientError> {
-    let ports_params = ListPortsParams::default();
-    let (snap, history, ports, midi, settings) = tokio::join!(
-        client.snapshot(),
-        client.history(),
-        client.list_ports(&ports_params),
-        async {
-            match midi_fetch {
-                MidiFetch::Include => Side::Set(client.midi_state().await.ok()),
-                MidiFetch::Skip => Side::Unchanged,
-            }
-        },
-        client.get_config(),
-    );
-    let snap = snap?;
-    push_snapshot(
+    fetch_and_push_bundle(
+        client,
+        daemon_version,
         mailbox,
-        SnapshotBundle {
-            version: daemon_version.to_owned(),
-            snapshot: Box::new(snap),
-            history: history.unwrap_or_default(),
-            ports: Side::Set(ports.unwrap_or_default()),
-            midi,
-            settings: Side::Set(settings.ok()),
-        },
-    );
-    Ok(())
+        SnapshotScope::Full,
+        HistoryFetch::Include,
+        midi_fetch,
+    )
+    .await
 }
 
-/// Lightweight refresh for `mixer`, `dsp`, and `history` events: skips `graph.list_ports`,
-/// `config.get`, and (unless `midi_fetch` includes it) the proxied `midi.state` round-trip to
-/// `klang-control`.
-async fn fetch_and_push_state_update(
-    client: &KlangClient,
-    daemon_version: &str,
-    mailbox: &Arc<Mutex<BridgeMailbox>>,
-    midi_fetch: MidiFetch,
-) -> Result<(), ClientError> {
-    let (snap, history, midi) = tokio::join!(client.snapshot(), client.history(), async {
-        match midi_fetch {
-            MidiFetch::Include => Side::Set(client.midi_state().await.ok()),
-            MidiFetch::Skip => Side::Unchanged,
-        }
-    });
-    let snap = snap?;
-    push_snapshot(
-        mailbox,
-        SnapshotBundle {
-            version: daemon_version.to_owned(),
-            snapshot: Box::new(snap),
-            history: history.unwrap_or_default(),
-            ports: Side::Unchanged,
-            midi,
-            settings: Side::Unchanged,
-        },
-    );
-    Ok(())
+fn midi_rpc_unavailable(err: &klang_protocol::RpcError) -> bool {
+    err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND
+        || err.code == klang_protocol::RpcErrorCode::SERVICE_UNAVAILABLE
+        || err.code == klang_protocol::RpcErrorCode::SERVICE_TIMEOUT
+}
+
+/// Fetches `midi.state`; an unregistered `klang-control` service maps to `Ok(None)`.
+async fn fetch_midi_state(client: &KlangClient) -> Result<Option<MidiState>, ClientError> {
+    match client.midi_state().await {
+        Ok(midi) => Ok(Some(midi)),
+        Err(ClientError::Rpc(err)) if midi_rpc_unavailable(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Applies a `midi` or `services` event by fetching the current `midi.state`.
 ///
-/// When no MIDI service is registered on `klangd` (`METHOD_NOT_FOUND` or `SERVICE_UNAVAILABLE`),
-/// resets the UI to `MidiState::default()` (`available = false`) without dropping the connection.
+/// When no MIDI service is registered on `klangd` (`METHOD_NOT_FOUND`, `SERVICE_UNAVAILABLE`,
+/// or `SERVICE_TIMEOUT`), resets the UI to `MidiState::default()` (`available = false`)
+/// without dropping the connection.
 async fn refresh_midi(
     client: &KlangClient,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> Result<(), ClientError> {
-    match client.midi_state().await {
-        Ok(midi) => {
-            push_midi(mailbox, midi);
-            Ok(())
-        }
-        Err(ClientError::Rpc(err))
-            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND
-                || err.code == klang_protocol::RpcErrorCode::SERVICE_UNAVAILABLE
-                || err.code == klang_protocol::RpcErrorCode::SERVICE_TIMEOUT =>
-        {
-            push_midi(mailbox, MidiState::default());
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
+    let midi = fetch_midi_state(client).await?;
+    push_midi(mailbox, midi.unwrap_or_default());
+    Ok(())
 }
 
 /// Snapshot plus `system.info`, for an explicit refresh.
@@ -863,6 +1187,48 @@ async fn refresh_all(
     fetch_and_push_info(client, mailbox).await
 }
 
+#[derive(Debug)]
+enum OptionalRpc<T> {
+    Answer(T),
+    Unsupported,
+    Ignored,
+}
+
+async fn fetch_optional_rpc<T, F>(
+    future: F,
+    what: &'static str,
+) -> Result<OptionalRpc<T>, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    match future.await {
+        Ok(value) => Ok(OptionalRpc::Answer(value)),
+        Err(ClientError::Rpc(err))
+            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND =>
+        {
+            Ok(OptionalRpc::Unsupported)
+        }
+        Err(ClientError::Json(err)) => {
+            debug!(
+                error = %err,
+                rpc = what,
+                "optional RPC answer did not parse; treating as unsupported"
+            );
+            Ok(OptionalRpc::Unsupported)
+        }
+        Err(ClientError::Rpc(err)) => {
+            warn!(
+                code = err.code.0,
+                error = %err.message,
+                rpc = what,
+                "optional RPC failed"
+            );
+            Ok(OptionalRpc::Ignored)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Reads `system.info`. Daemons that predate it (`METHOD_NOT_FOUND`, or an answer that does not
 /// parse) count as "no engine info", which hides the restart banner; other RPC errors keep the
 /// last answer. Only transport errors fail.
@@ -870,24 +1236,11 @@ async fn fetch_and_push_info(
     client: &KlangClient,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> Result<(), ClientError> {
-    let answer = match client.daemon_info().await {
-        Ok(info) => InfoAnswer::Ready(info),
-        Err(ClientError::Rpc(err))
-            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND =>
-        {
-            InfoAnswer::Unsupported
-        }
-        Err(ClientError::Json(err)) => {
-            debug!(error = %err, "system.info answer did not parse; treating as unsupported");
-            InfoAnswer::Unsupported
-        }
-        Err(ClientError::Rpc(err)) => {
-            warn!(code = err.code.0, error = %err.message, "system.info failed");
-            return Ok(());
-        }
-        Err(err) => return Err(err),
-    };
-    push_info(mailbox, answer);
+    match fetch_optional_rpc(client.daemon_info(), "system.info").await? {
+        OptionalRpc::Answer(info) => push_info(mailbox, InfoAnswer::Ready(info)),
+        OptionalRpc::Unsupported => push_info(mailbox, InfoAnswer::Unsupported),
+        OptionalRpc::Ignored => {}
+    }
     Ok(())
 }
 
@@ -904,24 +1257,15 @@ async fn fetch_and_push_metrics(
     client: &KlangClient,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
 ) -> Result<bool, ClientError> {
-    let (answer, supported) = match client.system_metrics().await {
-        Ok(metrics) => (MetricsAnswer::Ready(metrics), true),
-        Err(ClientError::Rpc(err))
-            if err.code == klang_protocol::RpcErrorCode::METHOD_NOT_FOUND =>
-        {
-            (MetricsAnswer::Unsupported, false)
-        }
-        Err(ClientError::Json(err)) => {
-            debug!(error = %err, "system.metrics answer did not parse; treating as unsupported");
-            (MetricsAnswer::Unsupported, false)
-        }
-        Err(ClientError::Rpc(err)) => {
-            warn!(code = err.code.0, error = %err.message, "system.metrics failed");
-            return Ok(true);
-        }
-        Err(err) => return Err(err),
-    };
-    if let Ok(mut guard) = mailbox.lock() {
+    let (answer, supported) =
+        match fetch_optional_rpc(client.system_metrics(), "system.metrics").await? {
+            OptionalRpc::Answer(metrics) => (Some(MetricsAnswer::Ready(metrics)), true),
+            OptionalRpc::Unsupported => (Some(MetricsAnswer::Unsupported), false),
+            OptionalRpc::Ignored => (None, true),
+        };
+    if let Some(answer) = answer
+        && let Ok(mut guard) = mailbox.lock()
+    {
         guard.latest_metrics = Some(answer);
         guard.wake();
     }
@@ -963,7 +1307,14 @@ fn push_settings(mailbox: &Arc<Mutex<BridgeMailbox>>, settings: GlobalSettings) 
 
 fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
+        if guard
+            .last_snapshot_revision
+            .is_some_and(|rev| bundle.snapshot.revision < rev)
+        {
+            return;
+        }
         if let Some(prev) = guard.latest_snapshot.take() {
+            bundle.history = bundle.history.or(prev.history);
             bundle.ports = bundle.ports.or(prev.ports);
             bundle.midi = bundle.midi.or(prev.midi);
             bundle.settings = bundle.settings.or(prev.settings);
@@ -976,8 +1327,19 @@ fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle
         if bundle.settings.is_set() {
             guard.latest_settings = None;
         }
+        guard.last_snapshot_revision = Some(bundle.snapshot.revision);
         guard.latest_snapshot = Some(bundle);
         guard.disconnected = false;
+        guard.wake();
+    }
+}
+
+fn push_offline_transfer_failure(mailbox: &Arc<Mutex<BridgeMailbox>>, op: TransferOp) {
+    if let Ok(mut guard) = mailbox.lock() {
+        guard.transfers.push(TransferResult::Failed {
+            op,
+            error: "Not connected to klangd.".to_owned(),
+        });
         guard.wake();
     }
 }
@@ -985,6 +1347,7 @@ fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle
 fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
     if let Ok(mut guard) = mailbox.lock() {
         guard.latest_snapshot = None;
+        guard.last_snapshot_revision = None;
         guard.latest_telemetry = None;
         guard.latest_midi = None;
         guard.latest_settings = None;
@@ -1250,16 +1613,16 @@ async fn dispatch_command(
             let file = client
                 .export_midi_surface(&MidiSurfaceIdParams { id })
                 .await?;
-            match std::fs::write(&path, file.toml) {
+            match write_file(&path, &file.toml).await {
                 Ok(()) => push_error(mailbox, format!("Saved {}", path.display())),
-                Err(err) => push_error(mailbox, format!("Writing {}: {err}", path.display())),
+                Err(err) => push_error(mailbox, err),
             }
             Ok(())
         }
-        UiCommand::ImportMidiSurface { path } => match std::fs::read_to_string(&path) {
+        UiCommand::ImportMidiSurface { path } => match read_file(&path).await {
             Ok(toml) => midi(client.import_midi_surface(&MidiSurfaceFile { toml }).await),
             Err(err) => {
-                push_error(mailbox, format!("Reading {}: {err}", path.display()));
+                push_error(mailbox, err);
                 Ok(())
             }
         },
@@ -1480,27 +1843,67 @@ async fn run_transfer(
     }
 }
 
-/// Largest file the GUI reads for an import (safely below `klang-protocol`'s 4 MiB line limit).
-const MAX_IMPORT_BYTES: u64 = 2 * 1024 * 1024;
-
-#[expect(clippy::unused_async, reason = "called inside async transfer match")]
-async fn read_file(path: &Path) -> Result<String, String> {
+fn read_file_blocking(path: &Path) -> Result<String, String> {
     let shown = path.display();
-    let meta = std::fs::metadata(path).map_err(|err| format!("Could not read {shown}: {err}"))?;
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK prevents opening a FIFO from blocking before fstat verifies it is a regular
+        // file, and has no effect on reads from regular files.
+        const O_NONBLOCK: i32 = 0o4000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|err| format!("Could not read {shown}: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Could not read {shown}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file."));
+    }
     if meta.len() > MAX_IMPORT_BYTES {
         return Err(format!(
             "{shown} is too large to import ({} bytes).",
             meta.len()
         ));
     }
-    let bytes = std::fs::read(path).map_err(|err| format!("Could not read {shown}: {err}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Could not read {shown}: {err}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "{shown} is too large to import ({} bytes).",
+            bytes.len()
+        ));
+    }
     String::from_utf8(bytes).map_err(|err| format!("{shown} is not a UTF-8 text file: {err}"))
 }
 
-#[expect(clippy::unused_async, reason = "called inside async transfer match")]
-async fn write_file(path: &Path, contents: &str) -> Result<(), String> {
+async fn read_file(path: &Path) -> Result<String, String> {
+    let shown = path.display().to_string();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_file_blocking(&path))
+        .await
+        .map_err(|err| format!("Could not read {shown}: file reader task failed: {err}"))?
+}
+
+fn write_file_blocking(path: &Path, contents: &str) -> Result<(), String> {
     std::fs::write(path, contents)
         .map_err(|err| format!("Could not write {}: {err}", path.display()))
+}
+
+async fn write_file(path: &Path, contents: &str) -> Result<(), String> {
+    let shown = path.display().to_string();
+    let path = path.to_path_buf();
+    let contents = contents.to_owned();
+    tokio::task::spawn_blocking(move || write_file_blocking(&path, &contents))
+        .await
+        .map_err(|err| format!("Could not write {shown}: writer task failed: {err}"))?
 }
 
 #[cfg(test)]
@@ -1509,7 +1912,7 @@ mod tests {
 
     fn empty_snapshot() -> DaemonSnapshot {
         DaemonSnapshot {
-            revision: klang_protocol::Revision(1),
+            revision: Revision(1),
             status: klang_protocol::AudioStatus {
                 pipewire_connected: true,
                 sample_rate: 48_000,
@@ -1518,7 +1921,7 @@ mod tests {
                 xruns: 0,
                 dsp_cpu_percent: 0.0,
                 active_profile: None,
-                revision: klang_protocol::Revision(1),
+                revision: Revision(1),
             },
             nodes: Vec::new(),
             links: Vec::new(),
@@ -1546,7 +1949,7 @@ mod tests {
             SnapshotBundle {
                 version: "test".to_owned(),
                 snapshot: Box::new(empty_snapshot()),
-                history: Vec::new(),
+                history: Side::Set(Vec::new()),
                 ports: Side::Unchanged,
                 midi: Side::Set(Some(MidiState {
                     idle_deadband: 2,
@@ -1587,7 +1990,7 @@ mod tests {
             SnapshotBundle {
                 version: "test".to_owned(),
                 snapshot: Box::new(empty_snapshot()),
-                history: Vec::new(),
+                history: Side::Set(Vec::new()),
                 ports: Side::Unchanged,
                 midi: Side::Unchanged,
                 settings: Side::Set(Some(GlobalSettings {
@@ -1605,17 +2008,24 @@ mod tests {
     #[test]
     fn light_update_keeps_side_lists_from_unapplied_full_snapshot() {
         let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
-        let full = |ports, midi| SnapshotBundle {
+        let full = |history, ports, midi| SnapshotBundle {
             version: "test".to_owned(),
             snapshot: Box::new(empty_snapshot()),
-            history: Vec::new(),
+            history,
             ports,
             midi,
             settings: Side::Unchanged,
         };
+        let saved_history = vec![HistoryEntry {
+            revision: Revision(7),
+            source: ClientSource::Control,
+            label: "Set gain".to_owned(),
+            timestamp_ms: 42,
+        }];
         push_snapshot(
             &mailbox,
             full(
+                Side::Set(saved_history),
                 Side::Set(Vec::new()),
                 Side::Set(Some(MidiState {
                     idle_deadband: 3,
@@ -1624,10 +2034,101 @@ mod tests {
             ),
         );
         // A mixer-only refresh lands before the UI thread applied the full one.
-        push_snapshot(&mailbox, full(Side::Unchanged, Side::Unchanged));
+        push_snapshot(
+            &mailbox,
+            full(Side::Unchanged, Side::Unchanged, Side::Unchanged),
+        );
         let bundle = mailbox.lock().unwrap().latest_snapshot.take().unwrap();
+        assert!(matches!(
+            bundle.history,
+            Side::Set(ref h)
+                if h.len() == 1 && h.first().is_some_and(|e| e.label == "Set gain")
+        ));
         assert!(matches!(bundle.ports, Side::Set(ref p) if p.is_empty()));
         assert!(matches!(bundle.midi, Side::Set(Some(ref m)) if m.idle_deadband == 3));
+    }
+
+    #[test]
+    fn refresh_need_coalesces_topics_and_debounces_live_midi_monitor() {
+        let mut monitor_need = RefreshNeed::default();
+        monitor_need.add_midi_monitor();
+        assert!(monitor_need.midi && !monitor_need.state && !monitor_need.full);
+        assert_eq!(monitor_need.debounce(), MIDI_MONITOR_DEBOUNCE);
+
+        monitor_need.add_topic(EventTopic::Midi);
+        assert_eq!(monitor_need.debounce(), EVENT_REFRESH_DEBOUNCE);
+
+        let mut history_need = RefreshNeed::default();
+        history_need.add_topic(EventTopic::History);
+        assert!(history_need.state && history_need.history);
+        assert_eq!(history_need.midi_fetch(), MidiFetch::Skip);
+
+        let mut burst = RefreshNeed::default();
+        burst.add_topic(EventTopic::Mixer);
+        let mut midi_burst = RefreshNeed::default();
+        midi_burst.add_midi_monitor();
+        burst.merge(&midi_burst);
+        assert!(burst.state && burst.midi && !burst.history);
+        assert_eq!(burst.midi_fetch(), MidiFetch::Include);
+    }
+
+    #[test]
+    fn read_file_blocking_rejects_non_regular_oversized_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("import.toml");
+        std::fs::write(&regular, "name = \"ok\"\n").unwrap();
+        assert_eq!(read_file_blocking(&regular).unwrap(), "name = \"ok\"\n");
+
+        let oversized = dir.path().join("huge.toml");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_IMPORT_BYTES + 1).unwrap();
+        let oversized_err = read_file_blocking(&oversized).unwrap_err();
+        assert!(oversized_err.contains("too large"), "{oversized_err}");
+
+        let dir_err = read_file_blocking(dir.path()).unwrap_err();
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        let invalid = dir.path().join("binary.bin");
+        std::fs::write(&invalid, [0xff, 0xfe]).unwrap();
+        let utf8_err = read_file_blocking(&invalid).unwrap_err();
+        assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
+    }
+
+    #[test]
+    fn write_file_blocking_reports_write_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.toml");
+        write_file_blocking(&path, "a = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1\n");
+        assert!(write_file_blocking(dir.path(), "x").is_err());
+    }
+
+    #[test]
+    fn offline_transfer_is_failed_instead_of_dropped() {
+        let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
+        push_offline_transfer_failure(&mailbox, TransferOp::ImportProfile);
+        let guard = mailbox.lock().unwrap();
+        assert!(matches!(
+            guard.transfers.as_slice(),
+            [TransferResult::Failed {
+                op: TransferOp::ImportProfile,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn midi_commands_request_authoritative_rollback() {
+        assert!(command_touches_midi(&UiCommand::SetMidiDeadband(3)));
+        assert!(command_touches_midi(&UiCommand::CancelMidiLearn));
+        assert!(command_touches_midi(&UiCommand::RemoveMidiSurface {
+            id: "s".to_owned(),
+        }));
+        assert!(!command_touches_midi(&UiCommand::Refresh));
+        assert!(!command_touches_midi(&UiCommand::SetGain {
+            target: "desktop".to_owned(),
+            gain_db: -3.0,
+        }));
     }
 
     #[test]
@@ -1645,6 +2146,59 @@ mod tests {
         let guard = mailbox.lock().unwrap();
         assert!(guard.disconnected);
         assert!(guard.latest_snapshot.is_none());
+        assert!(guard.last_snapshot_revision.is_none());
         assert!(guard.latest_telemetry.is_none());
+    }
+
+    #[test]
+    fn push_snapshot_rejects_older_revision_after_drain_until_disconnect() {
+        let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
+        let bundle_at = |rev: u64| {
+            let mut snapshot = empty_snapshot();
+            snapshot.revision = Revision(rev);
+            snapshot.status.revision = Revision(rev);
+            SnapshotBundle {
+                version: "test".to_owned(),
+                snapshot: Box::new(snapshot),
+                history: Side::Unchanged,
+                ports: Side::Unchanged,
+                midi: Side::Unchanged,
+                settings: Side::Unchanged,
+            }
+        };
+
+        push_snapshot(&mailbox, bundle_at(5));
+        // Simulate the UI thread draining `latest_snapshot`.
+        let drained = mailbox.lock().unwrap().latest_snapshot.take();
+        assert_eq!(drained.map(|b| b.snapshot.revision), Some(Revision(5)));
+
+        // An older in-flight snapshot must be rejected even though `latest_snapshot` is empty.
+        push_snapshot(&mailbox, bundle_at(4));
+        assert!(mailbox.lock().unwrap().latest_snapshot.is_none());
+
+        // Same or newer revision is accepted.
+        push_snapshot(&mailbox, bundle_at(5));
+        assert_eq!(
+            mailbox
+                .lock()
+                .unwrap()
+                .latest_snapshot
+                .take()
+                .map(|b| b.snapshot.revision),
+            Some(Revision(5))
+        );
+
+        // Reconnect clears `last_snapshot_revision`, so a new daemon starting at Revision(1) works.
+        push_disconnected(&mailbox);
+        push_snapshot(&mailbox, bundle_at(1));
+        assert_eq!(
+            mailbox
+                .lock()
+                .unwrap()
+                .latest_snapshot
+                .as_ref()
+                .map(|b| b.snapshot.revision),
+            Some(Revision(1))
+        );
     }
 }

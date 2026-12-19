@@ -85,22 +85,41 @@ enum PluginIsolation {
 fn build_dsp_host(
     mode: PluginIsolation,
     store: &ConfigStore,
-) -> Arc<dyn klang_dsp::ExternalPluginHost> {
+) -> Result<Arc<dyn klang_dsp::ExternalPluginHost>> {
     let isolate_plugins = matches!(mode, PluginIsolation::Isolated)
         || env_flag_enabled("KLANG_ISOLATE_PLUGINS")
-        || store.load_global().is_ok_and(|g| g.isolate_plugins);
-    if isolate_plugins {
-        match klang_plugin_host::IsolatedPluginHost::current_exe() {
-            Ok(isolated) => {
-                info!("native CLAP/LV2 DSP plugin crash isolation enabled");
-                return Arc::new(isolated);
-            }
+        || match store.load_global() {
+            Ok(global) => global.isolate_plugins,
             Err(err) => {
-                warn!(error = %err, "failed to initialize isolated plugin host; falling back to in-process");
+                warn!(
+                    error = %err,
+                    "failed to load global config for DSP plugin isolation mode; using default"
+                );
+                klang_config::GlobalConfig::default().isolate_plugins
             }
-        }
+        };
+    let selected_mode = if isolate_plugins {
+        PluginIsolation::Isolated
+    } else {
+        PluginIsolation::InProcess
+    };
+    build_dsp_host_with(selected_mode, || {
+        klang_plugin_host::IsolatedPluginHost::current_exe()
+    })
+}
+
+fn build_dsp_host_with(
+    mode: PluginIsolation,
+    resolve_isolated: impl FnOnce() -> std::io::Result<klang_plugin_host::IsolatedPluginHost>,
+) -> Result<Arc<dyn klang_dsp::ExternalPluginHost>> {
+    if matches!(mode, PluginIsolation::Isolated) {
+        let isolated = resolve_isolated().context(
+            "DSP plugin isolation was requested but the isolated worker host could not be initialized",
+        )?;
+        info!("native CLAP/LV2 DSP plugin crash isolation enabled");
+        return Ok(Arc::new(isolated));
     }
-    Arc::new(klang_plugin_host::NativePluginHost::new())
+    Ok(Arc::new(klang_plugin_host::NativePluginHost::new()))
 }
 
 fn main() -> Result<ExitCode> {
@@ -164,7 +183,7 @@ async fn run_daemon(args: Args) -> Result<ExitCode> {
     } else {
         PluginIsolation::InProcess
     };
-    let dsp_host = build_dsp_host(isolation, &store);
+    let dsp_host = build_dsp_host(isolation, &store)?;
     let (engine, startup) = match resume {
         Some(resume) => {
             let (engine, restored) = KlangEngine::with_resume_state_and_host(
@@ -477,5 +496,36 @@ mod tests {
             worker.dsp_worker,
             Some(PathBuf::from("/tmp/dsp-worker.sock"))
         );
+    }
+
+    #[test]
+    fn requested_isolation_fails_closed_when_worker_host_is_unavailable() {
+        let err = build_dsp_host_with(PluginIsolation::Isolated, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "test executable unavailable",
+            ))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("isolation was requested"),
+            "{err:#}"
+        );
+
+        let _native = build_dsp_host_with(PluginIsolation::InProcess, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "must not be called",
+            ))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn build_dsp_host_tolerates_malformed_global_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "not = [valid toml").unwrap();
+        let store = ConfigStore::new(dir.path());
+        let _host = build_dsp_host(PluginIsolation::InProcess, &store).unwrap();
     }
 }

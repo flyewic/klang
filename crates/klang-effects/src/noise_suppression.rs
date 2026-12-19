@@ -3,37 +3,17 @@
 use std::fmt;
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    ParameterDescriptor, ParameterUnit, sanitize_sample, sanitize_sample_rate,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, ParameterDescriptor,
+    sanitize_sample, sanitize_sample_rate,
 };
 use nnnoiseless::{DenoiseState, FRAME_SIZE};
 
-const PARAM_VAD_THRESHOLD: ParameterDescriptor = ParameterDescriptor {
-    id: "vad_threshold",
-    name: "VAD Threshold",
-    min: 0.0,
-    max: 1.0,
-    default: 0.5,
-    unit: ParameterUnit::Percent,
-};
-const PARAM_MIX: ParameterDescriptor = ParameterDescriptor {
-    id: "mix",
-    name: "Wet/Dry Mix",
-    min: 0.0,
-    max: 1.0,
-    default: 1.0,
-    unit: ParameterUnit::Percent,
-};
-
-const PARAMETERS: &[ParameterDescriptor] = &[PARAM_VAD_THRESHOLD, PARAM_MIX];
+const PARAM_VAD_THRESHOLD: ParameterDescriptor =
+    klang_dsp::builtin::NOISE_SUPPRESSION_VAD_THRESHOLD;
+const PARAM_MIX: ParameterDescriptor = klang_dsp::builtin::NOISE_SUPPRESSION_MIX;
 
 /// Static descriptor for [`NoiseSuppressionEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "noise_suppression",
-    name: "Noise Suppression",
-    category: EffectCategory::Restoration,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::NOISE_SUPPRESSION_DESCRIPTOR;
 
 const RNNOISE_SAMPLE_RATE_HZ: f32 = 48_000.0;
 const RNNOISE_SCALE: f32 = 32_768.0;
@@ -183,40 +163,28 @@ impl AudioEffect for NoiseSuppressionEffect {
             return;
         }
         if !self.rate_supported {
-            for (left, right) in buffer.iter_frames_mut() {
-                *left = sanitize_sample(*left);
-                *right = sanitize_sample(*right);
+            for channel in buffer.channels_mut() {
+                for sample in &mut **channel {
+                    *sample = sanitize_sample(*sample);
+                }
             }
             return;
         }
-        for (left, right) in buffer.iter_frames_mut() {
-            let l = sanitize_sample(*left);
-            let r = sanitize_sample(*right);
-            let idx = self.pos;
-
-            let out_l = self.out_l.get(idx).copied().unwrap_or(0.0);
-            let out_r = self.out_r.get(idx).copied().unwrap_or(0.0);
-
-            if let Some(slot) = self.in_l.get_mut(idx) {
-                *slot = l * RNNOISE_SCALE;
-            }
-            if let Some(slot) = self.in_r.get_mut(idx) {
-                *slot = r * RNNOISE_SCALE;
-            }
-            if let Some(slot) = self.dry_l.get_mut(idx) {
-                *slot = l;
-            }
-            if let Some(slot) = self.dry_r.get_mut(idx) {
-                *slot = r;
-            }
-
-            *left = out_l;
-            *right = out_r;
-
-            self.pos += 1;
-            if self.pos >= FRAME_SIZE {
-                self.pos = 0;
-                self.process_frame();
+        let chans = buffer.channels_mut();
+        if let Some((first, tail)) = chans.split_first_mut() {
+            if let Some(second) = tail.first_mut() {
+                for (left, right) in first.iter_mut().zip(second.iter_mut()) {
+                    self.process_pair_frame(left, right);
+                }
+                for extra in tail.iter_mut().skip(1) {
+                    for sample in &mut **extra {
+                        *sample = sanitize_sample(*sample);
+                    }
+                }
+            } else {
+                for sample in &mut **first {
+                    self.process_mono_frame(sample);
+                }
             }
         }
     }
@@ -256,6 +224,60 @@ impl AudioEffect for NoiseSuppressionEffect {
 }
 
 impl NoiseSuppressionEffect {
+    fn process_pair_frame(&mut self, left: &mut f32, right: &mut f32) {
+        let l = sanitize_sample(*left);
+        let r = sanitize_sample(*right);
+        let idx = self.pos;
+
+        let out_l = self.out_l.get(idx).copied().unwrap_or(0.0);
+        let out_r = self.out_r.get(idx).copied().unwrap_or(0.0);
+
+        if let Some(slot) = self.in_l.get_mut(idx) {
+            *slot = l * RNNOISE_SCALE;
+        }
+        if let Some(slot) = self.in_r.get_mut(idx) {
+            *slot = r * RNNOISE_SCALE;
+        }
+        if let Some(slot) = self.dry_l.get_mut(idx) {
+            *slot = l;
+        }
+        if let Some(slot) = self.dry_r.get_mut(idx) {
+            *slot = r;
+        }
+
+        *left = out_l;
+        *right = out_r;
+        self.advance_frame_pos();
+    }
+
+    fn process_mono_frame(&mut self, sample: &mut f32) {
+        let x = sanitize_sample(*sample);
+        let idx = self.pos;
+        let out_l = self.out_l.get(idx).copied().unwrap_or(0.0);
+        if let Some(slot) = self.in_l.get_mut(idx) {
+            *slot = x * RNNOISE_SCALE;
+        }
+        if let Some(slot) = self.in_r.get_mut(idx) {
+            *slot = x * RNNOISE_SCALE;
+        }
+        if let Some(slot) = self.dry_l.get_mut(idx) {
+            *slot = x;
+        }
+        if let Some(slot) = self.dry_r.get_mut(idx) {
+            *slot = x;
+        }
+        *sample = out_l;
+        self.advance_frame_pos();
+    }
+
+    fn advance_frame_pos(&mut self) {
+        self.pos += 1;
+        if self.pos >= FRAME_SIZE {
+            self.pos = 0;
+            self.process_frame();
+        }
+    }
+
     fn clear_buffers(&mut self) {
         self.in_l.fill(0.0);
         self.in_r.fill(0.0);

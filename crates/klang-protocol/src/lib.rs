@@ -4,6 +4,7 @@
 //! across `klangd`, `klang-engine`, `klang-client`, `klang` CLI, and third-party tools.
 
 mod error;
+mod glob;
 mod jsonrpc;
 pub mod methods;
 mod schema;
@@ -13,7 +14,45 @@ mod types;
 /// Current Klang wire protocol version string.
 pub const PROTOCOL_VERSION: &str = "1.0";
 
+/// Parses a strict `major.minor` or `major.minor.patch` numeric version and returns its major
+/// component. Rejects whitespace, signs (`+`/`-`), empty segments, and non-digit components.
+fn parse_protocol_major(version: &str) -> Option<u64> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_segment = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
+    if !valid_segment(major) || !valid_segment(minor) {
+        return None;
+    }
+    if let Some(p) = patch
+        && !valid_segment(p)
+    {
+        return None;
+    }
+    major.parse::<u64>().ok()
+}
+
+/// Returns whether `version` is a valid `major.minor[.patch]` version whose major component
+/// matches [`PROTOCOL_VERSION`].
+///
+/// The wire protocol is compatible across minor versions within one major version. Malformed or
+/// empty version strings are incompatible.
+pub fn protocol_is_compatible(version: &str) -> bool {
+    matches!(
+        (
+            parse_protocol_major(PROTOCOL_VERSION),
+            parse_protocol_major(version),
+        ),
+        (Some(expected), Some(actual)) if expected == actual
+    )
+}
+
 pub use error::{ProtocolError, Result, RpcError, RpcErrorCode};
+pub use glob::glob_matches_ignore_case;
 pub use jsonrpc::{
     JSONRPC_VERSION, MAX_LINE_BYTES, RequestId, RpcNotification, RpcOutcome, RpcRequest,
     RpcResponse, WireMessage, decode_line, encode_line, read_line, write_line,
@@ -70,3 +109,28 @@ pub use types::{
     default_runtime_dir, default_telemetry_socket_path, resolve_control_socket_path,
     resolve_telemetry_socket_path,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_compatibility_checks_major_version() {
+        assert!(protocol_is_compatible(PROTOCOL_VERSION));
+        assert!(protocol_is_compatible("1.9"));
+        assert!(protocol_is_compatible("1.0.3"));
+        assert!(!protocol_is_compatible("1"));
+        assert!(!protocol_is_compatible("1."));
+        assert!(!protocol_is_compatible("1.bad"));
+        assert!(!protocol_is_compatible("1.0."));
+        assert!(!protocol_is_compatible("1.0.3.4"));
+        assert!(!protocol_is_compatible("+1.0"));
+        assert!(!protocol_is_compatible(" 1.0"));
+        assert!(!protocol_is_compatible("1.0 "));
+        assert!(!protocol_is_compatible("2.0"));
+        assert!(!protocol_is_compatible("0.9"));
+        assert!(!protocol_is_compatible(""));
+        assert!(!protocol_is_compatible("v1.0"));
+        assert!(!protocol_is_compatible("1x.0"));
+    }
+}

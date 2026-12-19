@@ -19,6 +19,19 @@ use super::convert::{
 };
 use super::{KlangEngine, MixerTarget};
 
+/// Maximum accepted byte length of a user-supplied virtual-node label.
+pub(super) const MAX_VIRTUAL_LABEL_BYTES: usize = 256;
+
+pub(super) fn validate_virtual_label_length(label: &str) -> Result<(), RpcError> {
+    if label.len() > MAX_VIRTUAL_LABEL_BYTES {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!("virtual node label exceeds maximum of {MAX_VIRTUAL_LABEL_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 impl KlangEngine {
     pub(super) fn op_create_virtual(&mut self, p: CreateVirtualParams) -> Result<Value, RpcError> {
         if !klang_config::is_lowercase_slug(&p.id) {
@@ -36,6 +49,7 @@ impl KlangEngine {
                 "virtual node label must not be empty",
             ));
         }
+        validate_virtual_label_length(&p.label)?;
         if p.channels == 0 || p.channels > 8 {
             return Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
@@ -47,6 +61,10 @@ impl KlangEngine {
                 RpcErrorCode::INVALID_PARAMS,
                 format!("virtual node {:?} already exists", p.id),
             ));
+        }
+        for effect in &p.dsp {
+            validate_dsp_effect(effect)?;
+            self.check_dsp_effect_gain_ceiling(effect)?;
         }
         let pw_name = virtual_pw_name(p.kind, &p.id);
         let node_id = self
@@ -93,13 +111,14 @@ impl KlangEngine {
     }
 
     pub(super) fn op_update_virtual(&mut self, p: UpdateVirtualParams) -> Result<Value, RpcError> {
-        if let Some(ref label) = p.label
-            && label.trim().is_empty()
-        {
-            return Err(RpcError::new(
-                RpcErrorCode::INVALID_PARAMS,
-                "virtual node label must not be empty",
-            ));
+        if let Some(label) = &p.label {
+            if label.trim().is_empty() {
+                return Err(RpcError::new(
+                    RpcErrorCode::INVALID_PARAMS,
+                    "virtual node label must not be empty",
+                ));
+            }
+            validate_virtual_label_length(label)?;
         }
         let pos = self
             .state
@@ -381,6 +400,7 @@ impl KlangEngine {
 
     pub(super) fn op_add_effect(&mut self, p: AddEffectParams) -> Result<Value, RpcError> {
         validate_dsp_effect(&p.effect)?;
+        self.check_dsp_effect_gain_ceiling(&p.effect)?;
         let slot_id = self.alloc_slot_id();
         let slot = DspSlot {
             slot_id,
@@ -395,6 +415,7 @@ impl KlangEngine {
 
     pub(super) fn op_update_effect(&mut self, p: UpdateEffectParams) -> Result<Value, RpcError> {
         validate_dsp_effect(&p.effect)?;
+        self.check_dsp_effect_gain_ceiling(&p.effect)?;
         let chain = self.dsp_chain_mut(&p.target)?;
         let slot = chain
             .iter_mut()
@@ -491,6 +512,7 @@ impl KlangEngine {
         effect: DspEffectParams,
     ) -> Result<Value, RpcError> {
         validate_dsp_effect(&effect)?;
+        self.check_dsp_effect_gain_ceiling(&effect)?;
         let target_disc = std::mem::discriminant(&effect);
         let existing_idx = self
             .dsp_chain(target)?
@@ -519,9 +541,7 @@ impl KlangEngine {
 
     pub(super) fn op_import_autoeq(&mut self, p: &ImportAutoEqParams) -> Result<Value, RpcError> {
         let eq = parse_autoeq(&p.contents)?;
-        if let DspEffectParams::ParametricEq { preamp_db, .. } = &eq {
-            self.check_gain_ceiling(*preamp_db)?;
-        }
+        self.check_dsp_effect_gain_ceiling(&eq)?;
         self.op_upsert_effect(&p.target, eq)
     }
 

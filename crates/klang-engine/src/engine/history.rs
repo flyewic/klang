@@ -31,6 +31,35 @@ impl KlangEngine {
     where
         F: FnOnce(&mut Self) -> Result<Value, RpcError>,
     {
+        self.mutate_inner(source, label, coalesce_key, topic, None, op)
+    }
+
+    pub(super) fn mutate_with_history_before<F>(
+        &mut self,
+        source: ClientSource,
+        label: String,
+        topic: EventTopic,
+        history_before: Option<EngineState>,
+        op: F,
+    ) -> Result<(Value, Vec<EventNotification>), RpcError>
+    where
+        F: FnOnce(&mut Self) -> Result<Value, RpcError>,
+    {
+        self.mutate_inner(source, label, None, topic, history_before, op)
+    }
+
+    fn mutate_inner<F>(
+        &mut self,
+        source: ClientSource,
+        label: String,
+        coalesce_key: Option<String>,
+        topic: EventTopic,
+        history_before: Option<EngineState>,
+        op: F,
+    ) -> Result<(Value, Vec<EventNotification>), RpcError>
+    where
+        F: FnOnce(&mut Self) -> Result<Value, RpcError>,
+    {
         self.tx_log.clear();
         let mut before = self.snapshot_engine_state();
         let value = match op(self) {
@@ -41,16 +70,32 @@ impl KlangEngine {
             }
         };
         self.prune_device_chains();
-        let mut after = self.state.clone();
-        before.stream_targets = mem::take(&mut self.tx_log.before_streams);
-        before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
+        let mut after = self.capture_post_mutation_state();
+        let history_before = if let Some(override_before) = history_before {
+            self.history.prune_during_lease();
+            self.tx_log.before_streams.clear();
+            self.tx_log.before_hw.clear();
+            override_before
+        } else {
+            before.stream_targets = mem::take(&mut self.tx_log.before_streams);
+            before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
+            before
+        };
         after.stream_targets = mem::take(&mut self.tx_log.after_streams);
         after.hardware_volumes = mem::take(&mut self.tx_log.after_hw);
 
         let rev = self.bump_revision();
-        let entry = self
-            .history
-            .record(rev, source, label, before, after, coalesce_key, None);
+        let recorded_during_lease = self.lease_base_state.is_some();
+        let entry = self.history.record(
+            rev,
+            source,
+            label,
+            history_before,
+            after,
+            coalesce_key,
+            None,
+            recorded_during_lease,
+        );
         self.mark_profile_dirty();
         let events = vec![
             make_event(rev, topic, source, value.clone()),
@@ -61,6 +106,32 @@ impl KlangEngine {
                 serde_json::to_value(&entry).unwrap_or(Value::Null),
             ),
         ];
+        Ok((value, events))
+    }
+
+    /// Applies an automatic state transition (e.g. a profile lease apply/restore) without
+    /// recording it in user undo/redo history.
+    pub(super) fn mutate_automatic<F>(
+        &mut self,
+        source: ClientSource,
+        topic: EventTopic,
+        op: F,
+    ) -> Result<(Value, Vec<EventNotification>), RpcError>
+    where
+        F: FnOnce(&mut Self) -> Result<Value, RpcError>,
+    {
+        self.tx_log.clear();
+        let before = self.snapshot_engine_state();
+        let value = match op(self) {
+            Ok(v) => v,
+            Err(err) => {
+                self.reconcile_rollback(&before);
+                return Err(err);
+            }
+        };
+        self.prune_device_chains();
+        let rev = self.bump_revision();
+        let events = vec![make_event(rev, topic, source, value.clone())];
         Ok((value, events))
     }
 
@@ -91,7 +162,7 @@ impl KlangEngine {
         }
 
         self.prune_device_chains();
-        let mut after = self.state.clone();
+        let mut after = self.capture_post_mutation_state();
         before.stream_targets = mem::take(&mut self.tx_log.before_streams);
         before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
         after.stream_targets = mem::take(&mut self.tx_log.after_streams);
@@ -99,9 +170,17 @@ impl KlangEngine {
 
         let affected_topics = diff_state_topics(&before, &after);
         let rev = self.bump_revision();
-        let entry = self
-            .history
-            .record(rev, source, batch.label, before, after, None, None);
+        let recorded_during_lease = self.lease_base_state.is_some();
+        let entry = self.history.record(
+            rev,
+            source,
+            batch.label,
+            before,
+            after,
+            None,
+            None,
+            recorded_during_lease,
+        );
         self.mark_profile_dirty();
         let val = to_json_value(&entry)?;
         let mut events: Vec<EventNotification> = affected_topics
@@ -168,6 +247,12 @@ impl KlangEngine {
         source: ClientSource,
         count: usize,
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
+        if self.lease_base_state.is_some() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "history.undo is disabled while a profile lease is active",
+            ));
+        }
         let before_all = self.state.clone();
         let mut undone_records: Vec<UndoRecord> = Vec::new();
         let mut extra = ExtraTopics::default();
@@ -227,6 +312,12 @@ impl KlangEngine {
         source: ClientSource,
         count: usize,
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
+        if self.lease_base_state.is_some() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "history.redo is disabled while a profile lease is active",
+            ));
+        }
         let before_all = self.state.clone();
         let mut redone_records: Vec<UndoRecord> = Vec::new();
         let mut extra = ExtraTopics::default();
