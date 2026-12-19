@@ -55,7 +55,7 @@ When a plugin is enabled, `klangd` (or an optional standalone `systemd --user` u
 - `KLANG_PLUGIN_ID`: plugin identifier from `plugin.toml`
 - `KLANG_PLUGIN_CONFIG`: path to the plugin's TOML config file
 
-`klangd` supervises enabled plugins in their own process group with bounded exponential restart backoff, captures `stderr` (with bounded lossy UTF-8 framing) for `klang plugin logs <id>`, and terminates the entire process group (`SIGTERM`, then a `SIGKILL` sweep after a 2 s grace timeout) on disable, reload, natural exit, or daemon shutdown. Enable/disable transitions are serialized so a replacement does not start until the previous process group has exited. Enable state is runtime-only and is not persisted across daemon restarts.
+`klangd` supervises enabled plugins in their own process group with bounded exponential restart backoff, captures `stderr` (with bounded lossy UTF-8 framing) for `klang plugin logs <id>`, terminates the entire process group (`SIGTERM`, then a `SIGKILL` sweep after a 2 s grace timeout) on disable, reload, or daemon shutdown, and immediately sweeps surviving descendants (`SIGKILL`) after a natural exit. Enable/disable transitions are serialized so a replacement does not start until the previous process group has exited. Enable state is runtime-only and is not persisted across daemon restarts.
 
 ### Protocol & Undo Integration
 

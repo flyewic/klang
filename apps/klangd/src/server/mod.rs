@@ -305,16 +305,9 @@ pub(crate) async fn ensure_socket_path_available(socket_path: &Path) -> Result<(
                 socket_path.display()
             );
         }
-        // A reset or abort means the listener went away while we connected (e.g. a copy of
-        // its fd lingered in a forked child until `exec`): nobody is serving, so it is stale.
-        Ok(Err(err))
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-            ) =>
-        {
+        // Only ConnectionRefused proves no live listener is bound to the socket path.
+        // Treat ConnectionReset/ConnectionAborted as probe errors to avoid unlinking a live daemon.
+        Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionRefused => {
             recheck_removable_socket(socket_path, daemon_uid, expected_dev, expected_ino)?;
             match fs::remove_file(socket_path) {
                 Ok(()) => Ok(()),
@@ -369,6 +362,19 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
         .filter(|&p| p > 0)
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    remaining: u64,
+    buf: &mut Vec<u8>,
+    idle_timeout: Option<Duration>,
+) -> std::result::Result<io::Result<usize>, tokio::time::error::Elapsed> {
+    let mut bounded = reader.take(remaining);
+    match idle_timeout {
+        Some(limit) => tokio::time::timeout(limit, bounded.read_until(b'\n', buf)).await,
+        None => Ok(bounded.read_until(b'\n', buf).await),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "connection loop multiplexes reads, writes, events, and restart hand-off"
@@ -406,9 +412,11 @@ async fn handle_connection(stream: UnixStream, ctx: ConnectionCtx, daemon_uid: u
 
         let remaining =
             u64::try_from(max_frame_bytes.saturating_sub(buf.len())).unwrap_or(u64::MAX);
-        let mut bounded = (&mut reader).take(remaining);
+        // Passive event subscribers (e.g. `klang watch`, idle GUI) legitimately send no requests
+        // for long periods; only apply the idle timeout when no event subscription is active.
+        let idle_timeout = subscribed.is_empty().then_some(CONNECTION_IDLE_TIMEOUT);
         tokio::select! {
-            read_res = tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, bounded.read_until(b'\n', &mut buf)) => {
+            read_res = read_bounded_line(&mut reader, remaining, &mut buf, idle_timeout) => {
                 match read_res {
                     Ok(Ok(0)) => break,
                     Ok(Err(err)) => {

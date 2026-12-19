@@ -94,25 +94,20 @@ impl TelemetryHub {
         tap: AudioTapConsumer,
         sample_rate_hz: f32,
     ) {
-        let tap = Arc::new(Mutex::new(tap));
-        let enable = if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.inner.lock() {
             guard.meter_cache_seq = None;
-            let enable = guard.fft_counts.get(&node_id).copied().unwrap_or(0) > 0;
+            if guard.fft_counts.get(&node_id).copied().unwrap_or(0) > 0 {
+                tap.enable();
+            }
             guard.nodes.insert(
                 node_id,
                 TelemetryNodeEntry {
                     meter,
-                    tap: Arc::clone(&tap),
+                    tap: Arc::new(Mutex::new(tap)),
                     sample_rate_hz,
                     fft: None,
                 },
             );
-            enable
-        } else {
-            false
-        };
-        if enable && let Ok(guard) = tap.lock() {
-            guard.enable();
         }
     }
 

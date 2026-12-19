@@ -201,8 +201,17 @@ async fn run_sampler(
             }
             () = tokio::time::sleep(period) => {
                 seq = seq.wrapping_add(1);
-                let sample = hub.sample_tick(seq);
-                let tick = Arc::new(encode_sampled_tick(&sample, seq));
+                let Ok(tick) = tokio::task::spawn_blocking({
+                    let hub = Arc::clone(&hub);
+                    move || {
+                        let sample = hub.sample_tick(seq);
+                        Arc::new(encode_sampled_tick(&sample, seq))
+                    }
+                })
+                .await
+                else {
+                    break;
+                };
                 drop(latest_tx.send(Some(tick)));
             }
         }

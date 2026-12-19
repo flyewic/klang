@@ -11,6 +11,7 @@ use klang_protocol::{
     PROTOCOL_VERSION, ProtocolError, PublishServiceEventParams, RegisterServiceParams,
     RegisteredServiceResult, RequestId, RpcOutcome, RpcRequest, RpcResponse, ServiceLeaseParams,
     WireMessage, decode_line, default_control_socket_path, encode_line, methods::method,
+    protocol_is_compatible,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -222,21 +223,8 @@ impl Drop for PendingEntryGuard<'_> {
     }
 }
 
-fn protocol_major(version: &str) -> Option<u64> {
-    version
-        .trim()
-        .split(['-', '+'])
-        .next()?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
-}
-
 fn validate_protocol_version(daemon_protocol: &str) -> Result<()> {
-    let expected = protocol_major(PROTOCOL_VERSION);
-    let actual = protocol_major(daemon_protocol);
-    if expected.is_none() || actual != expected {
+    if !protocol_is_compatible(daemon_protocol) {
         return Err(ClientError::Protocol(ProtocolError::InvalidValue {
             field: "protocol",
             reason: format!(

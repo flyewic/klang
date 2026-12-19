@@ -86,9 +86,13 @@ fn build_dsp_host(
     mode: PluginIsolation,
     store: &ConfigStore,
 ) -> Result<Arc<dyn klang_dsp::ExternalPluginHost>> {
+    let config_isolate = store
+        .load_global()
+        .context("loading global config to determine DSP plugin isolation mode")?
+        .isolate_plugins;
     let isolate_plugins = matches!(mode, PluginIsolation::Isolated)
         || env_flag_enabled("KLANG_ISOLATE_PLUGINS")
-        || store.load_global().is_ok_and(|g| g.isolate_plugins);
+        || config_isolate;
     let selected_mode = if isolate_plugins {
         PluginIsolation::Isolated
     } else {

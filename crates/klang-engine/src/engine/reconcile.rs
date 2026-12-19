@@ -1101,12 +1101,26 @@ impl KlangEngine {
         let ceiling_f64 = f64::from(ceiling);
         for binding in self.devices.devices.values_mut() {
             for slot in &mut binding.dsp_chain {
-                if let Some(toml::Value::Float(value)) = slot.params.get_mut("preamp_db")
-                    && *value > ceiling_f64
-                {
-                    *value = ceiling_f64;
-                    devices_changed = true;
-                    outcome.dsp_changed = true;
+                if slot.effect != "parametric_eq" {
+                    continue;
+                }
+                if let Some(val) = slot.params.get_mut("preamp_db") {
+                    let exceeds = match val {
+                        toml::Value::Float(v) => *v > ceiling_f64,
+                        toml::Value::Integer(v) => {
+                            i32::try_from(*v).map_or(*v > 0, |i| f64::from(i) > ceiling_f64)
+                        }
+                        toml::Value::String(_)
+                        | toml::Value::Boolean(_)
+                        | toml::Value::Datetime(_)
+                        | toml::Value::Array(_)
+                        | toml::Value::Table(_) => false,
+                    };
+                    if exceeds {
+                        *val = toml::Value::Float(ceiling_f64);
+                        devices_changed = true;
+                        outcome.dsp_changed = true;
+                    }
                 }
             }
         }

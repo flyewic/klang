@@ -14,21 +14,41 @@ mod types;
 /// Current Klang wire protocol version string.
 pub const PROTOCOL_VERSION: &str = "1.0";
 
-/// Returns whether `version`'s major version component matches [`PROTOCOL_VERSION`].
+/// Parses a strict `major.minor` or `major.minor.patch` numeric version and returns its major
+/// component. Rejects whitespace, signs (`+`/`-`), empty segments, and non-digit components.
+fn parse_protocol_major(version: &str) -> Option<u64> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let valid_segment = |seg: &str| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
+    if !valid_segment(major) || !valid_segment(minor) {
+        return None;
+    }
+    if let Some(p) = patch
+        && !valid_segment(p)
+    {
+        return None;
+    }
+    major.parse::<u64>().ok()
+}
+
+/// Returns whether `version` is a valid `major.minor[.patch]` version whose major component
+/// matches [`PROTOCOL_VERSION`].
 ///
 /// The wire protocol is compatible across minor versions within one major version. Malformed or
 /// empty version strings are incompatible.
 pub fn protocol_is_compatible(version: &str) -> bool {
-    let expected = PROTOCOL_VERSION
-        .split('.')
-        .next()
-        .and_then(|v| v.parse::<u64>().ok());
-    let actual = version
-        .trim()
-        .split('.')
-        .next()
-        .and_then(|v| v.parse::<u64>().ok());
-    matches!((expected, actual), (Some(a), Some(b)) if a == b)
+    matches!(
+        (
+            parse_protocol_major(PROTOCOL_VERSION),
+            parse_protocol_major(version),
+        ),
+        (Some(expected), Some(actual)) if expected == actual
+    )
 }
 
 pub use error::{ProtocolError, Result, RpcError, RpcErrorCode};
@@ -99,7 +119,14 @@ mod tests {
         assert!(protocol_is_compatible(PROTOCOL_VERSION));
         assert!(protocol_is_compatible("1.9"));
         assert!(protocol_is_compatible("1.0.3"));
-        assert!(protocol_is_compatible("1"));
+        assert!(!protocol_is_compatible("1"));
+        assert!(!protocol_is_compatible("1."));
+        assert!(!protocol_is_compatible("1.bad"));
+        assert!(!protocol_is_compatible("1.0."));
+        assert!(!protocol_is_compatible("1.0.3.4"));
+        assert!(!protocol_is_compatible("+1.0"));
+        assert!(!protocol_is_compatible(" 1.0"));
+        assert!(!protocol_is_compatible("1.0 "));
         assert!(!protocol_is_compatible("2.0"));
         assert!(!protocol_is_compatible("0.9"));
         assert!(!protocol_is_compatible(""));

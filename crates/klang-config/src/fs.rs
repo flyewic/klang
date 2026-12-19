@@ -89,7 +89,24 @@ pub(crate) fn map_io_or_readonly(
 /// Returns [`ConfigError::Io`] for filesystem/UTF-8 read failures and [`ConfigError::Validation`]
 /// when the path is not a regular file or exceeds `max_bytes` bytes.
 pub fn read_bounded_string(path: &Path, max_bytes: u64) -> Result<String> {
-    let meta = fs::metadata(path).map_err(|source| ConfigError::Io {
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK prevents opening a FIFO from blocking before fstat verifies it is a regular
+        // file, and has no effect on reads from regular files.
+        const O_NONBLOCK: i32 = 0o4000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = fs::File::open(path);
+    let file = file.map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -105,10 +122,6 @@ pub fn read_bounded_string(path: &Path, max_bytes: u64) -> Result<String> {
             path.display()
         )));
     }
-    let file = fs::File::open(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
     let mut raw = String::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_string(&mut raw)
@@ -253,10 +266,12 @@ pub(crate) fn list_toml_stems(dir: &Path) -> Result<Vec<String>> {
         if validate_slug("file", stem).is_err() {
             continue;
         }
-        // Follow symlinks so valid read-only Nix store links are listed, but skip dangling
-        // links, directories named `*.toml`, and other non-regular anomalies.
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+        // Follow symlinks so valid read-only Nix store links are listed, skipping dangling
+        // links (NotFound) and non-regular entries while propagating other I/O errors.
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => return Err(ConfigError::Io { path, source }),
         };
         if !meta.is_file() {
             continue;

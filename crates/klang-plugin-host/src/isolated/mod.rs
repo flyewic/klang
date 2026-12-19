@@ -502,6 +502,7 @@ fn start_audio_pipeline(
         cmd_tx,
         input_tx,
         output_rx,
+        output_skip_frames: 0,
         faulted,
         plugin_latency,
         stop_ipc,
@@ -525,6 +526,9 @@ struct IsolatedAudioProcessor {
     cmd_tx: rtrb::Producer<RtCommand>,
     input_tx: rtrb::Producer<f32>,
     output_rx: rtrb::Consumer<f32>,
+    /// Frames previously underrun (passed dry) whose late worker output must be discarded so
+    /// pipeline latency never drifts or overflows `output_rx`.
+    output_skip_frames: usize,
     faulted: Arc<AtomicBool>,
     plugin_latency: Arc<AtomicUsize>,
     stop_ipc: Arc<AtomicBool>,
@@ -652,8 +656,17 @@ impl ExternalAudioProcessor for IsolatedAudioProcessor {
                 self.faulted.store(true, Ordering::Release);
                 return false;
             }
+            // Discard late worker frames from earlier underruns so ring backlog stays bounded.
+            while self.output_skip_frames > 0 && self.output_rx.slots() >= 2 {
+                if self.output_rx.pop().is_err() || self.output_rx.pop().is_err() {
+                    self.faulted.store(true, Ordering::Release);
+                    return false;
+                }
+                self.output_skip_frames -= 1;
+            }
             // Drain any completed output frames; not-yet-available frames stay dry while the
             // worker catches up rather than blocking the audio thread.
+            let mut drained = 0;
             for (l_dst, r_dst) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
                 if self.output_rx.slots() < 2 {
                     break;
@@ -667,7 +680,9 @@ impl ExternalAudioProcessor for IsolatedAudioProcessor {
                 };
                 *l_dst = out_l;
                 *r_dst = out_r;
+                drained += 1;
             }
+            self.output_skip_frames = self.output_skip_frames.saturating_add(chunk - drained);
             offset += chunk;
         }
         true
@@ -1309,7 +1324,7 @@ fn ensure_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
 fn signal_process_group(pgid: u32, sig: &str) -> bool {
     let target = format!("-{pgid}");
     Command::new("kill")
-        .args([sig, &target])
+        .args([sig, "--", &target])
         .env_clear()
         .env("PATH", KILL_COMMAND_PATH)
         .stdin(Stdio::null())

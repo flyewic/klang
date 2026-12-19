@@ -910,13 +910,15 @@ fn list_subdir_names(dir: &Path) -> Result<Vec<String>> {
             path: dir.to_path_buf(),
             source,
         })?;
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let path = entry.path();
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => return Err(ConfigError::Io { path, source }),
         };
-        if !file_type.is_dir() {
+        if !meta.is_dir() {
             continue;
         }
-        let path = entry.path();
         if let Some(name) = path.file_name().and_then(|s| s.to_str())
             && validate_slug("effect", name).is_ok()
         {

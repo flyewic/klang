@@ -880,6 +880,52 @@ fn learning_a_surface_attached_binding_updates_its_control_and_surface_device() 
         .unwrap();
     assert_eq!(saved_binding.matcher, expected_matcher);
     assert_eq!(saved_binding.control.as_ref(), Some(&at));
+
+    // Attach a sibling binding on layer 1 and re-learn from a different port:
+    // both bindings and `surface.device` must update together.
+    router.assign_control(
+        &at,
+        1,
+        Some(MidiAction::Gain {
+            target: "aux".to_owned(),
+            min_db: -60.0,
+            max_db: 0.0,
+            taper: MidiTaper::Linear,
+            takeover: MidiTakeover::Immediate,
+        }),
+    );
+    let sibling_id = router
+        .bindings()
+        .iter()
+        .find(|b| b.id != binding_id && b.control.as_ref() == Some(&at))
+        .unwrap()
+        .id
+        .clone();
+    router.start_learn(Some(binding_id), None).unwrap();
+    assert!(
+        !router
+            .handle_message("3:0", "Moved Port", cc(9, 40))
+            .learned
+    );
+    assert!(
+        router
+            .handle_message("3:0", "Moved Port", cc(9, 60))
+            .learned
+    );
+
+    let updated_matcher = MidiMatcher::Cc {
+        channel: 0,
+        controller: 9,
+    };
+    let sibling = router
+        .bindings()
+        .iter()
+        .find(|b| b.id == sibling_id)
+        .unwrap();
+    assert_eq!(sibling.matcher, updated_matcher);
+    assert_eq!(sibling.device.as_deref(), Some("Moved Port"));
+    let updated_surface = router.surfaces().iter().find(|s| s.id == "s").unwrap();
+    assert_eq!(updated_surface.device.as_deref(), Some("Moved Port"));
 }
 
 #[test]

@@ -38,8 +38,8 @@ use klang_dsp::{
 use tracing::warn;
 
 use crate::audio::{
-    copy_channel_iter_to_stereo, copy_stereo_to_channel_iter, process_stereo_blocks,
-    validate_plugin_id, validate_sample_rate, zero_channels,
+    copy_channels_to_stereo, copy_stereo_to_channels, process_stereo_blocks, validate_plugin_id,
+    validate_sample_rate, zero_channels,
 };
 
 const MAX_SCAN_DEPTH: usize = 6;
@@ -240,8 +240,6 @@ impl ClapHost {
             pending_params: pending,
             latency_samples: activated.latency_samples,
             max_frames: frames,
-            input_channel_count: total_in_ch,
-            output_channel_count: total_out_ch,
             input_buffers,
             output_buffers,
             input_ports: AudioPorts::with_capacity(
@@ -267,9 +265,6 @@ struct ClapAudioProcessor {
     latency_samples: usize,
     /// Fixed `max_frames_count` passed to `PluginInstance::activate`; larger blocks are chunked.
     max_frames: usize,
-    /// Total flattened input/output channel counts across all CLAP audio ports.
-    input_channel_count: usize,
-    output_channel_count: usize,
     /// Pre-allocated audio buffers indexed as `[port][channel][frame]`.
     input_buffers: Vec<Vec<Vec<f32>>>,
     output_buffers: Vec<Vec<Vec<f32>>>,
@@ -290,15 +285,12 @@ impl fmt::Debug for ClapAudioProcessor {
 
 impl ClapAudioProcessor {
     fn fill_inputs(&mut self, src_l: &[f32], src_r: &[f32], len: usize) {
-        copy_stereo_to_channel_iter(
-            src_l,
-            src_r,
-            self.input_buffers
-                .iter_mut()
-                .flat_map(|port| port.iter_mut()),
-            self.input_channel_count,
-            len,
-        );
+        if let Some(main_in) = self.input_buffers.first_mut() {
+            copy_stereo_to_channels(src_l, src_r, main_in, len);
+        }
+        for aux_port in self.input_buffers.iter_mut().skip(1) {
+            zero_channels(aux_port, len);
+        }
         for port_bufs in &mut self.output_buffers {
             zero_channels(port_bufs, len);
         }
@@ -369,15 +361,12 @@ impl ClapAudioProcessor {
             return false;
         };
 
-        let output_channel_count = self.output_channel_count;
-        if let (Some(dst_l), Some(dst_r)) = (left.get_mut(..len), right.get_mut(..len)) {
-            copy_channel_iter_to_stereo(
-                self.output_buffers.iter().flat_map(|port| port.iter()),
-                output_channel_count,
-                dst_l,
-                dst_r,
-                len,
-            );
+        if let (Some(main_out), Some(dst_l), Some(dst_r)) = (
+            self.output_buffers.first(),
+            left.get_mut(..len),
+            right.get_mut(..len),
+        ) {
+            copy_channels_to_stereo(main_out, dst_l, dst_r, len);
         }
         true
     }
@@ -649,27 +638,33 @@ fn inspect_clap_params(
     Ok(out)
 }
 
-fn clamped_channel_count(raw: u32) -> usize {
-    usize::try_from(raw)
-        .unwrap_or(MAX_CHANNELS_PER_PORT)
-        .clamp(1, MAX_CHANNELS_PER_PORT)
+fn validate_port_channel_count(
+    raw: u32,
+    plugin_id: &str,
+    direction: &str,
+) -> Result<usize, ExternalPluginError> {
+    let count = usize::try_from(raw).unwrap_or(usize::MAX);
+    if count == 0 || count > MAX_CHANNELS_PER_PORT {
+        return Err(ExternalPluginError::LoadFailed(format!(
+            "CLAP plugin {plugin_id} reports unsupported {direction} port channel count {raw} (expected 1..={MAX_CHANNELS_PER_PORT})"
+        )));
+    }
+    Ok(count)
 }
 
-fn clamp_total_channels(
-    channels: &mut [usize],
+fn validate_total_channels(
+    channels: &[usize],
     plugin_id: &str,
     direction: &str,
 ) -> Result<(), ExternalPluginError> {
-    let mut remaining = MAX_TOTAL_AUDIO_CHANNELS;
-    for channel_count in channels {
-        let allowed = remaining.min(*channel_count);
-        if allowed == 0 {
-            return Err(ExternalPluginError::LoadFailed(format!(
-                "CLAP plugin {plugin_id} reports too many {direction} audio channels (max {MAX_TOTAL_AUDIO_CHANNELS})"
-            )));
-        }
-        *channel_count = allowed;
-        remaining = remaining.saturating_sub(allowed);
+    let total = channels
+        .iter()
+        .try_fold(0_usize, |acc, &ch| acc.checked_add(ch))
+        .unwrap_or(usize::MAX);
+    if total == 0 || total > MAX_TOTAL_AUDIO_CHANNELS {
+        return Err(ExternalPluginError::LoadFailed(format!(
+            "CLAP plugin {plugin_id} reports too many {direction} audio channels ({total}, max {MAX_TOTAL_AUDIO_CHANNELS})"
+        )));
     }
     Ok(())
 }
@@ -689,25 +684,40 @@ fn query_audio_port_layout(
             "CLAP plugin {plugin_id} has unsupported audio ports ({in_count} in, {out_count} out)"
         )));
     }
-    let mut in_channels = Vec::new();
-    for idx in 0..in_count.min(u32::try_from(MAX_AUDIO_PORTS).unwrap_or(8)) {
-        if let Some(port) = audio_ports.get(&handle, idx, true, &mut buf) {
-            in_channels.push(clamped_channel_count(port.channel_count));
-        }
-    }
-    let mut out_channels = Vec::new();
-    for idx in 0..out_count.min(u32::try_from(MAX_AUDIO_PORTS).unwrap_or(8)) {
-        if let Some(port) = audio_ports.get(&handle, idx, false, &mut buf) {
-            out_channels.push(clamped_channel_count(port.channel_count));
-        }
-    }
-    if in_channels.is_empty() || out_channels.is_empty() {
+    let max_ports = u32::try_from(MAX_AUDIO_PORTS).unwrap_or(8);
+    if in_count > max_ports || out_count > max_ports {
         return Err(ExternalPluginError::LoadFailed(format!(
-            "CLAP plugin {plugin_id} reported no usable audio port channels"
+            "CLAP plugin {plugin_id} reports too many audio ports ({in_count} in, {out_count} out; max {MAX_AUDIO_PORTS})"
         )));
     }
-    clamp_total_channels(&mut in_channels, plugin_id, "input")?;
-    clamp_total_channels(&mut out_channels, plugin_id, "output")?;
+    let mut in_channels = Vec::with_capacity(usize::try_from(in_count).unwrap_or(0));
+    for idx in 0..in_count {
+        let Some(port) = audio_ports.get(&handle, idx, true, &mut buf) else {
+            return Err(ExternalPluginError::LoadFailed(format!(
+                "CLAP plugin {plugin_id} failed to describe input audio port {idx}"
+            )));
+        };
+        in_channels.push(validate_port_channel_count(
+            port.channel_count,
+            plugin_id,
+            "input",
+        )?);
+    }
+    let mut out_channels = Vec::with_capacity(usize::try_from(out_count).unwrap_or(0));
+    for idx in 0..out_count {
+        let Some(port) = audio_ports.get(&handle, idx, false, &mut buf) else {
+            return Err(ExternalPluginError::LoadFailed(format!(
+                "CLAP plugin {plugin_id} failed to describe output audio port {idx}"
+            )));
+        };
+        out_channels.push(validate_port_channel_count(
+            port.channel_count,
+            plugin_id,
+            "output",
+        )?);
+    }
+    validate_total_channels(&in_channels, plugin_id, "input")?;
+    validate_total_channels(&out_channels, plugin_id, "output")?;
     Ok((in_channels, out_channels))
 }
 
@@ -840,19 +850,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_channel_counts_are_bounded_before_allocation() {
-        assert_eq!(clamped_channel_count(0), 1);
-        assert_eq!(clamped_channel_count(u32::MAX), MAX_CHANNELS_PER_PORT);
+    fn audio_channel_counts_are_validated_before_allocation() {
+        assert_eq!(validate_port_channel_count(2, "test", "input").unwrap(), 2);
+        assert!(matches!(
+            validate_port_channel_count(0, "test", "input"),
+            Err(ExternalPluginError::LoadFailed(_))
+        ));
+        assert!(matches!(
+            validate_port_channel_count(u32::MAX, "test", "input"),
+            Err(ExternalPluginError::LoadFailed(_))
+        ));
 
-        let huge = [u32::MAX, u32::MAX];
-        let mut bounded: Vec<usize> = huge.iter().map(|&raw| clamped_channel_count(raw)).collect();
-        clamp_total_channels(&mut bounded, "test", "input").unwrap();
-        assert_eq!(bounded, vec![MAX_CHANNELS_PER_PORT, MAX_CHANNELS_PER_PORT]);
+        let valid = [MAX_CHANNELS_PER_PORT, MAX_CHANNELS_PER_PORT];
+        validate_total_channels(&valid, "test", "input").unwrap();
 
-        let mut too_many =
+        let too_many =
             vec![MAX_CHANNELS_PER_PORT; MAX_TOTAL_AUDIO_CHANNELS / MAX_CHANNELS_PER_PORT + 1];
         assert!(matches!(
-            clamp_total_channels(&mut too_many, "test", "output"),
+            validate_total_channels(&too_many, "test", "output"),
             Err(ExternalPluginError::LoadFailed(_))
         ));
     }

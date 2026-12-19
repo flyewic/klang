@@ -812,3 +812,110 @@ fn profile_lease_restores_manual_routes_hardware_volumes_and_excludes_history() 
     );
     assert_eq!(engine.active_profile(), Some("base"));
 }
+
+#[test]
+fn virtual_create_enforces_dsp_gain_ceiling_and_lease_blocks_undo() {
+    use klang_protocol::{AcquireProfileLeaseParams, HistoryEntry, ProfileLeaseInfo};
+
+    let (_tmp, mut engine) = test_engine();
+    // Initial DSP chain on virtual.create must respect the configured gain ceiling (default 12 dB).
+    let out = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "loud".to_owned(),
+            label: "Loud".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: vec![DspEffectParams::ParametricEq {
+                preamp_db: Decibels::new(20.0).unwrap(),
+                bands: Vec::new(),
+            }],
+        })
+        .unwrap(),
+    );
+    assert!(
+        matches!(out.response.outcome, RpcOutcome::Error(_)),
+        "virtual.create must reject initial DSP effect exceeding gain ceiling"
+    );
+
+    // Save two profiles, acquire a lease, and verify history.undo is rejected during the lease
+    // and manual profile.load prunes lease-tagged records.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "p1".to_owned(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "p2".to_owned(),
+        })
+        .unwrap(),
+    );
+    let _lease: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "p2".to_owned(),
+            owner: "desktop".to_owned(),
+            priority: 10,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    let undo_err = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    assert!(
+        matches!(undo_err.response.outcome, RpcOutcome::Error(_)),
+        "history.undo must be rejected while a profile lease is active"
+    );
+
+    // Manual edit during lease, then manual profile.load clears leases and prunes lease history.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "temp".to_owned(),
+            label: "Temp".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "p1".to_owned(),
+        })
+        .unwrap(),
+    );
+    let history: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert!(
+        history.iter().all(|e| !e.label.contains("temp")),
+        "manual profile.load must prune undo entries recorded during an active lease"
+    );
+}

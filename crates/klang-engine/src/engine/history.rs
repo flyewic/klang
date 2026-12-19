@@ -210,6 +210,12 @@ impl KlangEngine {
         source: ClientSource,
         count: usize,
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
+        if self.lease_base_state.is_some() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "history.undo is disabled while a profile lease is active",
+            ));
+        }
         let before_all = self.state.clone();
         let mut undone_records: Vec<UndoRecord> = Vec::new();
         let mut extra = ExtraTopics::default();
@@ -269,6 +275,12 @@ impl KlangEngine {
         source: ClientSource,
         count: usize,
     ) -> Result<(Value, Vec<EventNotification>), RpcError> {
+        if self.lease_base_state.is_some() {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "history.redo is disabled while a profile lease is active",
+            ));
+        }
         let before_all = self.state.clone();
         let mut redone_records: Vec<UndoRecord> = Vec::new();
         let mut extra = ExtraTopics::default();

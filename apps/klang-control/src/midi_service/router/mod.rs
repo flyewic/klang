@@ -937,13 +937,19 @@ impl MidiRouter {
                         let control = surface.controls.iter_mut().find(|c| c.id == r.control)?;
                         control.matcher = Some(matcher);
                         control.confirmed = true;
-                        if surface.device.is_none() {
-                            surface.device = Some(port_name.to_owned());
-                        }
+                        surface.device = Some(port_name.to_owned());
                         Some(())
                     })
                     .is_some();
-                if !updated && let Some(binding) = self.bindings.iter_mut().find(|b| b.id == id) {
+                if updated {
+                    for sibling in &mut self.bindings {
+                        if sibling.control.as_ref() == Some(&r) {
+                            sibling.matcher = matcher;
+                            sibling.device = Some(port_name.to_owned());
+                            self.picked_up.remove(&sibling.id);
+                        }
+                    }
+                } else if let Some(binding) = self.bindings.iter_mut().find(|b| b.id == id) {
                     // The referenced control disappeared; keep the binding alive detached.
                     binding.control = None;
                 }

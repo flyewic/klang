@@ -1,6 +1,7 @@
 //! Subcommand execution and output dispatch for `klang`.
 
 use std::fs;
+use std::io::Read as _;
 
 use anyhow::{Context as _, Result, bail};
 use klang_client::{ClientConfig, KlangClient};
@@ -8,7 +9,7 @@ use klang_protocol::{
     AddRuleParams, AssignAppParams, BatchOperation, BatchParams, CreateProfileParams,
     CreateVirtualParams, DaemonInfo, Decibels, DeleteVirtualParams, DiscoverEasyEffectsParams,
     EventNotification, ImportAutoEqParams, ImportEasyEffectsPresetParams, ImportProfileParams,
-    LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MidiBindingIdParams,
+    LinkId, LinkParams, ListNodesParams, LoadMidiPresetParams, MAX_LINE_BYTES, MidiBindingIdParams,
     MigrateEasyEffectsParams, NodeId, PluginIdParams, PluginInfo, PluginLogsParams,
     ProfileNameParams, RemoveDeviceBindingParams, RemoveRuleParams, Revision, SavePresetParams,
     ScriptCheckParams, ScriptInfo, SetDefaultParams, SetDeviceBindingParams, SetGainParams,
@@ -49,10 +50,14 @@ impl OutputMode {
 }
 
 fn read_stdin_text(stdin: &mut impl std::io::Read) -> Result<String> {
+    let max_bytes = u64::try_from(MAX_LINE_BYTES).unwrap_or(u64::MAX);
     let mut buf = String::new();
-    stdin
+    std::io::Read::take(stdin, max_bytes.saturating_add(1))
         .read_to_string(&mut buf)
         .context("reading batch operations JSON from stdin")?;
+    if buf.len() > MAX_LINE_BYTES {
+        bail!("batch operations JSON from stdin exceeds {MAX_LINE_BYTES} byte limit");
+    }
     Ok(buf)
 }
 
@@ -1460,6 +1465,17 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string().contains("disconnected from klangd"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn read_stdin_text_rejects_oversized_input() {
+        let oversized = vec![b' '; MAX_LINE_BYTES + 1];
+        let mut cursor = std::io::Cursor::new(oversized);
+        let err = read_stdin_text(&mut cursor).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
             "unexpected error: {err}"
         );
     }

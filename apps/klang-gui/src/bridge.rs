@@ -459,7 +459,7 @@ async fn run_connected_session(
     );
     metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (refresh_done_tx, mut refresh_done_rx) =
-        async_mpsc::unbounded_channel::<Result<(), ClientError>>();
+        async_mpsc::unbounded_channel::<Result<EventRefreshOutput, ClientError>>();
     let mut pending_need = RefreshNeed::default();
     let mut refresh_deadline: Option<tokio::time::Instant> = None;
     let mut refresh_in_flight = false;
@@ -500,16 +500,10 @@ async fn run_connected_session(
                     refresh_in_flight = true;
                     let refresh_client = client.clone();
                     let refresh_version = daemon_version.clone();
-                    let refresh_mailbox = Arc::clone(mailbox);
                     let done_tx = refresh_done_tx.clone();
                     tokio::spawn(async move {
-                        let result = run_event_refresh(
-                            &refresh_client,
-                            &refresh_version,
-                            &refresh_mailbox,
-                            need,
-                        )
-                        .await;
+                        let result =
+                            fetch_event_refresh(&refresh_client, &refresh_version, need).await;
                         drop(done_tx.send(result));
                     });
                 }
@@ -517,7 +511,13 @@ async fn run_connected_session(
             maybe_result = refresh_done_rx.recv(), if refresh_in_flight => {
                 refresh_in_flight = false;
                 match maybe_result {
-                    Some(Ok(())) => {}
+                    Some(Ok(EventRefreshOutput::None)) => {}
+                    Some(Ok(EventRefreshOutput::Snapshot(bundle))) => {
+                        push_snapshot(mailbox, bundle);
+                    }
+                    Some(Ok(EventRefreshOutput::Midi(midi))) => {
+                        push_midi(mailbox, midi);
+                    }
                     Some(Err(err)) => {
                         warn!(error = %err, "state refresh after event failed; reconnecting");
                         push_disconnected(mailbox);
@@ -710,26 +710,47 @@ fn collect_event_burst(
     }
 }
 
-async fn run_event_refresh(
+enum EventRefreshOutput {
+    None,
+    Snapshot(SnapshotBundle),
+    Midi(MidiState),
+}
+
+async fn fetch_event_refresh(
     client: &KlangClient,
     daemon_version: &str,
-    mailbox: &Arc<Mutex<BridgeMailbox>>,
     need: RefreshNeed,
-) -> Result<(), ClientError> {
+) -> Result<EventRefreshOutput, ClientError> {
     if need.full {
-        fetch_and_push_snapshot(client, daemon_version, mailbox, need.midi_fetch()).await
+        let bundle = fetch_bundle(
+            client,
+            daemon_version,
+            SnapshotScope::Full,
+            HistoryFetch::Include,
+            need.midi_fetch(),
+        )
+        .await?;
+        Ok(EventRefreshOutput::Snapshot(bundle))
     } else if need.state {
         let history = if need.history {
             HistoryFetch::Include
         } else {
             HistoryFetch::Skip
         };
-        fetch_and_push_state_update(client, daemon_version, mailbox, need.midi_fetch(), history)
-            .await
+        let bundle = fetch_bundle(
+            client,
+            daemon_version,
+            SnapshotScope::State,
+            history,
+            need.midi_fetch(),
+        )
+        .await?;
+        Ok(EventRefreshOutput::Snapshot(bundle))
     } else if need.midi {
-        refresh_midi(client, mailbox).await
+        let midi = fetch_midi_state(client).await?;
+        Ok(EventRefreshOutput::Midi(midi.unwrap_or_default()))
     } else {
-        Ok(())
+        Ok(EventRefreshOutput::None)
     }
 }
 
@@ -977,14 +998,13 @@ enum HistoryFetch {
     Skip,
 }
 
-async fn fetch_and_push_bundle(
+async fn fetch_bundle(
     client: &KlangClient,
     daemon_version: &str,
-    mailbox: &Arc<Mutex<BridgeMailbox>>,
     scope: SnapshotScope,
     history_fetch: HistoryFetch,
     midi_fetch: MidiFetch,
-) -> Result<(), ClientError> {
+) -> Result<SnapshotBundle, ClientError> {
     let full = scope == SnapshotScope::Full;
     let include_history = history_fetch == HistoryFetch::Include;
     let ports_params = ListPortsParams::default();
@@ -1019,17 +1039,26 @@ async fn fetch_and_push_bundle(
         },
     );
     let snap = snap?;
-    push_snapshot(
-        mailbox,
-        SnapshotBundle {
-            version: daemon_version.to_owned(),
-            snapshot: Box::new(snap),
-            history,
-            ports,
-            midi,
-            settings,
-        },
-    );
+    Ok(SnapshotBundle {
+        version: daemon_version.to_owned(),
+        snapshot: Box::new(snap),
+        history,
+        ports,
+        midi,
+        settings,
+    })
+}
+
+async fn fetch_and_push_bundle(
+    client: &KlangClient,
+    daemon_version: &str,
+    mailbox: &Arc<Mutex<BridgeMailbox>>,
+    scope: SnapshotScope,
+    history_fetch: HistoryFetch,
+    midi_fetch: MidiFetch,
+) -> Result<(), ClientError> {
+    let bundle = fetch_bundle(client, daemon_version, scope, history_fetch, midi_fetch).await?;
+    push_snapshot(mailbox, bundle);
     Ok(())
 }
 
@@ -1045,26 +1074,6 @@ async fn fetch_and_push_snapshot(
         mailbox,
         SnapshotScope::Full,
         HistoryFetch::Include,
-        midi_fetch,
-    )
-    .await
-}
-
-/// Lightweight refresh for `mixer`/`dsp`/`history` events: skips `graph.list_ports` and
-/// `config.get`; history and `midi.state` are only fetched when needed.
-async fn fetch_and_push_state_update(
-    client: &KlangClient,
-    daemon_version: &str,
-    mailbox: &Arc<Mutex<BridgeMailbox>>,
-    midi_fetch: MidiFetch,
-    history: HistoryFetch,
-) -> Result<(), ClientError> {
-    fetch_and_push_bundle(
-        client,
-        daemon_version,
-        mailbox,
-        SnapshotScope::State,
-        history,
         midi_fetch,
     )
     .await
@@ -1229,6 +1238,11 @@ fn push_settings(mailbox: &Arc<Mutex<BridgeMailbox>>, settings: GlobalSettings) 
 
 fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
+        if let Some(prev) = guard.latest_snapshot.as_ref()
+            && bundle.snapshot.revision < prev.snapshot.revision
+        {
+            return;
+        }
         if let Some(prev) = guard.latest_snapshot.take() {
             bundle.history = bundle.history.or(prev.history);
             bundle.ports = bundle.ports.or(prev.ports);
@@ -1759,7 +1773,20 @@ async fn run_transfer(
 
 fn read_file_blocking(path: &Path) -> Result<String, String> {
     let shown = path.display();
-    let file = std::fs::File::open(path).map_err(|err| format!("Could not read {shown}: {err}"))?;
+    #[cfg(target_os = "linux")]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NONBLOCK prevents opening a FIFO from blocking before fstat verifies it is a regular
+        // file, and has no effect on reads from regular files.
+        const O_NONBLOCK: i32 = 0o4000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|err| format!("Could not read {shown}: {err}"))?;
     let meta = file
         .metadata()
         .map_err(|err| format!("Could not read {shown}: {err}"))?;

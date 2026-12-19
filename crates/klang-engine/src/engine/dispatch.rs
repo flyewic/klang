@@ -14,7 +14,7 @@ use klang_protocol::{
     SaveChainPresetParams, SavePresetParams, SetBypassParams, SetClockParams, SetDefaultParams,
     SetGainParams, SetNodeVolumeParams, SetPanParams, SetSendParams, TargetNodeParams,
     ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams, UpdateVirtualParams,
-    methods::method, protocol_schema,
+    methods::method, protocol_is_compatible, protocol_schema,
 };
 use klang_pw::{
     LinkId as PwLinkId, NodeId as PwNodeId, PortDirection as PwPortDirection, PortId as PwPortId,
@@ -926,6 +926,7 @@ impl KlangEngine {
                 let res = self.handle_profile_load(source, &p)?;
                 self.profile_leases.clear();
                 self.lease_base_state = None;
+                self.history.prune_during_lease();
                 Ok(res)
             }
             method::PROFILE_LEASES_ACQUIRE => {
@@ -1331,29 +1332,11 @@ impl KlangEngine {
 }
 
 fn check_protocol_compatible(version: &str) -> Result<(), RpcError> {
-    fn major(value: &str) -> Option<&str> {
-        let first = value.split('.').next()?;
-        (!first.is_empty() && first.bytes().all(|byte| byte.is_ascii_digit())).then_some(first)
-    }
-    let Some(client_major) = major(version) else {
+    if !protocol_is_compatible(version) {
         return Err(RpcError::new(
             RpcErrorCode::INVALID_PARAMS,
             format!(
-                "invalid protocol version {version:?}; expected semantic version like {PROTOCOL_VERSION}"
-            ),
-        ));
-    };
-    let Some(daemon_major) = major(PROTOCOL_VERSION) else {
-        return Err(RpcError::new(
-            RpcErrorCode::INTERNAL_ERROR,
-            "daemon protocol version is malformed",
-        ));
-    };
-    if client_major != daemon_major {
-        return Err(RpcError::new(
-            RpcErrorCode::INVALID_PARAMS,
-            format!(
-                "incompatible protocol version {version:?}; daemon supports {PROTOCOL_VERSION} (major {daemon_major})"
+                "incompatible or malformed protocol version {version:?}; daemon supports {PROTOCOL_VERSION}"
             ),
         ));
     }

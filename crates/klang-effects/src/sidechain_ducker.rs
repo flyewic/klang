@@ -6,8 +6,8 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, EnvelopeFollower,
-    ParameterDescriptor, SidechainEnvelopeBus, db_to_linear, sanitize_param, sanitize_sample,
-    sanitize_sample_rate,
+    ParameterDescriptor, SidechainEnvelopeBus, db_to_linear, linear_to_db, sanitize_param,
+    sanitize_sample, sanitize_sample_rate,
 };
 
 const PARAM_THRESHOLD_DB: ParameterDescriptor = klang_dsp::builtin::SIDECHAIN_DUCKER_THRESHOLD_DB;
@@ -183,7 +183,8 @@ impl AudioEffect for SidechainDuckerEffect {
         }
 
         self.env.flush_denormals();
-        self.last_gr_db = self.reduction_db * max_amount;
+        let min_gain = (1.0 + reduction_span * max_amount).max(0.0);
+        self.last_gr_db = linear_to_db(min_gain).clamp(self.reduction_db, 0.0);
     }
 
     fn set_parameter(&mut self, id: &str, value: f32) -> bool {

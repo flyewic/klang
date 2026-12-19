@@ -295,19 +295,15 @@ impl AudioEffect for ExternalPluginBridge {
             sanitize_buffer(buffer);
             return;
         }
-        for pair in buffer.channels_mut().chunks_mut(2) {
-            if let Some((first, tail)) = pair.split_first_mut() {
-                if let Some(second) = tail.first_mut() {
-                    if !self.backend.process_stereo(first, second) {
-                        self.faulted.store(true, Ordering::Release);
-                        break;
-                    }
-                } else {
-                    self.process_odd_channel(first);
-                    if self.faulted.load(Ordering::Acquire) {
-                        break;
-                    }
+        // External plugin backends are single stereo instances; process only the main stereo
+        // pair (or mono ch0) so stateful filters/delays never cross-contaminate extra channels.
+        if let Some((first, tail)) = buffer.channels_mut().split_first_mut() {
+            if let Some(second) = tail.first_mut() {
+                if !self.backend.process_stereo(first, second) {
+                    self.faulted.store(true, Ordering::Release);
                 }
+            } else {
+                self.process_odd_channel(first);
             }
         }
         sanitize_buffer(buffer);
@@ -1102,6 +1098,8 @@ PREFIX doap: <http://usefulinc.com/ns/doap#> .
         }
         assert!(c0.iter().all(|&s| (s - 1.0).abs() < 1e-6));
         assert!(c1.iter().all(|&s| (s - 1.5).abs() < 1e-6));
-        assert!(c2.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+        // Channels beyond the main stereo pair pass through dry rather than re-entering the
+        // stateful stereo backend.
+        assert!(c2.iter().all(|&s| (s - 0.5).abs() < 1e-6));
     }
 }

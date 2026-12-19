@@ -62,6 +62,10 @@ impl KlangEngine {
                 format!("virtual node {:?} already exists", p.id),
             ));
         }
+        for effect in &p.dsp {
+            validate_dsp_effect(effect)?;
+            self.check_dsp_effect_gain_ceiling(effect)?;
+        }
         let pw_name = virtual_pw_name(p.kind, &p.id);
         let node_id = self
             .backend

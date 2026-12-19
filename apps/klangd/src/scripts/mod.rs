@@ -280,8 +280,8 @@ impl ScriptHost {
             .collect();
         if let Ok(mut guard) = self.scripts.lock() {
             *guard = slots;
+            self.hook_mask.store(mask, Ordering::Release);
         }
-        self.hook_mask.store(mask, Ordering::Release);
         infos
     }
 
