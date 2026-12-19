@@ -19,6 +19,8 @@ use crate::{db_to_linear, sanitize_sample, sanitize_sample_rate};
 const COMMAND_QUEUE_CAPACITY: usize = 64;
 const TRASH_QUEUE_CAPACITY: usize = 32;
 const MAX_PARAM_KEY_BYTES: usize = 64;
+/// Gain at or below this floor (matching `Decibels::MIN_FLOOR`) produces exact `0.0` silence.
+const SILENCE_FLOOR_DB: f32 = -120.0;
 
 /// Fixed-capacity UTF-8 parameter identifier safe to send across the RT ring buffer without
 /// heap allocations or drops on the audio thread.
@@ -266,7 +268,7 @@ impl DspNodeProcessor {
                 }
                 DspCommand::SetGainDb(db) => {
                     if db.is_finite() {
-                        self.gain_db = db.clamp(-96.0, 24.0);
+                        self.gain_db = db.clamp(SILENCE_FLOOR_DB, 24.0);
                         self.update_target_gain();
                     }
                 }
@@ -307,7 +309,7 @@ impl DspNodeProcessor {
     }
 
     fn update_target_gain(&mut self) {
-        let target = if self.muted {
+        let target = if self.muted || self.gain_db <= SILENCE_FLOOR_DB {
             0.0
         } else {
             db_to_linear(self.gain_db)
@@ -411,8 +413,8 @@ pub fn dsp_node_channel(
     let (tap_tx, tap_rx) = audio_tap(DEFAULT_TAP_CAPACITY);
     let atomic_meter = Arc::new(AtomicMeterSnapshot::new());
 
-    let gain_db = crate::sanitize_param(initial.gain_db, 0.0, -96.0, 24.0);
-    let initial_linear = if initial.muted {
+    let gain_db = crate::sanitize_param(initial.gain_db, 0.0, SILENCE_FLOOR_DB, 24.0);
+    let initial_linear = if initial.muted || gain_db <= SILENCE_FLOOR_DB {
         0.0
     } else {
         db_to_linear(gain_db)
@@ -494,6 +496,23 @@ mod tests {
             InitialNodeGain {
                 gain_db: 0.0,
                 muted: true,
+            },
+        );
+        let mut l = [1.0_f32; 16];
+        let mut r = [-1.0_f32; 16];
+        proc.process_planar(&mut l, &mut r);
+        assert!(l.iter().all(|&s| s == 0.0));
+        assert!(r.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn silence_floor_gain_outputs_exact_zero() {
+        let (mut proc, _ctrl, _tap) = dsp_node_channel(
+            48_000.0,
+            256,
+            InitialNodeGain {
+                gain_db: SILENCE_FLOOR_DB,
+                muted: false,
             },
         );
         let mut l = [1.0_f32; 16];
