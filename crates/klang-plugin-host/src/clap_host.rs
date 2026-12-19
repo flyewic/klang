@@ -32,8 +32,8 @@ use clack_host::events::event_types::ParamValueEvent;
 use clack_host::events::io::{EventBuffer, InputEvents, OutputEvents};
 use clack_host::prelude::*;
 use klang_dsp::{
-    ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginDescriptor, ExternalPluginError,
-    ExternalPluginFormat, ExternalPluginState, default_clap_paths,
+    ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginError, ExternalPluginState,
+    default_clap_paths,
 };
 use tracing::warn;
 
@@ -43,8 +43,10 @@ use crate::audio::{
 };
 
 const MAX_SCAN_DEPTH: usize = 6;
-const MAX_PENDING_PARAM_EVENTS: usize = 32;
 const MAX_AUDIO_PORTS: usize = 8;
+const MAX_CHANNELS_PER_PORT: usize = 32;
+const MAX_TOTAL_AUDIO_CHANNELS: usize = 64;
+const MAX_CLAP_PARAMS: u32 = 4096;
 
 struct KlangHostShared;
 
@@ -101,9 +103,6 @@ impl HostHandlers for KlangClapHost {
 }
 
 enum MainThreadCmd {
-    Discover {
-        reply: mpsc::Sender<Vec<ExternalPluginDescriptor>>,
-    },
     InspectParams {
         plugin_id: String,
         reply: mpsc::Sender<Result<Vec<ExternalParamDescriptor>, ExternalPluginError>>,
@@ -128,6 +127,7 @@ struct ActivatedClap {
     max_frames: usize,
     in_port_channels: Vec<usize>,
     out_port_channels: Vec<usize>,
+    param_count: usize,
     initial_params: Vec<(ClapId, f64)>,
 }
 
@@ -167,18 +167,6 @@ impl ClapHost {
                 tx
             })
             .clone()
-    }
-
-    pub(crate) fn discover(&self) -> Vec<ExternalPluginDescriptor> {
-        let tx = self.sender();
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if tx
-            .send(MainThreadCmd::Discover { reply: reply_tx })
-            .is_err()
-        {
-            return Vec::new();
-        }
-        reply_rx.recv().unwrap_or_default()
     }
 
     pub(crate) fn inspect_params(
@@ -221,7 +209,12 @@ impl ClapHost {
             ExternalPluginError::HostUnavailable("CLAP host thread dropped reply".into())
         })??;
 
-        let param_cap = MAX_PENDING_PARAM_EVENTS.max(activated.initial_params.len());
+        // One pending slot per plugin parameter (never fewer than the initial state) so bulk
+        // updates of more than 32 parameters are not silently dropped before the next block.
+        let param_cap = activated
+            .param_count
+            .max(activated.initial_params.len())
+            .max(1);
         let mut pending = Vec::with_capacity(param_cap);
         pending.extend(activated.initial_params);
 
@@ -368,10 +361,10 @@ impl ClapAudioProcessor {
             return false;
         };
 
-        if let (Some(dst_l), Some(dst_r), Some(main_out)) = (
+        if let (Some(main_out), Some(dst_l), Some(dst_r)) = (
+            self.output_buffers.first(),
             left.get_mut(..len),
             right.get_mut(..len),
-            self.output_buffers.first(),
         ) {
             copy_channels_to_stereo(main_out, dst_l, dst_r, len);
         }
@@ -442,10 +435,6 @@ fn run_clap_main_thread(rx: &mpsc::Receiver<MainThreadCmd>) {
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            MainThreadCmd::Discover { reply } => {
-                let found = discover_clap_bundles(&default_clap_paths());
-                drop(reply.send(found));
-            }
             MainThreadCmd::InspectParams { plugin_id, reply } => {
                 let res = inspect_clap_params(&plugin_id);
                 drop(reply.send(res));
@@ -519,7 +508,6 @@ fn collect_clap_bundle_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
             walk_clap_dir(root, 0, &mut visited, &mut found);
         }
     }
-    found.sort();
     found
 }
 
@@ -534,8 +522,9 @@ fn walk_clap_dir(dir: &Path, depth: usize, visited: &mut HashSet<PathBuf>, out: 
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
         let is_clap = path
             .extension()
             .and_then(|e| e.to_str())
@@ -548,50 +537,11 @@ fn walk_clap_dir(dir: &Path, depth: usize, visited: &mut HashSet<PathBuf>, out: 
     }
 }
 
-fn discover_clap_bundles(dirs: &[PathBuf]) -> Vec<ExternalPluginDescriptor> {
-    let mut descriptors = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for path in collect_clap_bundle_paths(dirs) {
-        let Ok(entry) = load_clap_entry(&path) else {
-            continue;
-        };
-        let Some(factory) = entry.get_plugin_factory() else {
-            continue;
-        };
-        for desc in factory.plugin_descriptors() {
-            let Some(id_str) = desc.id().and_then(|s| s.to_str().ok()) else {
-                continue;
-            };
-            if !seen_ids.insert(id_str.to_owned()) {
-                continue;
-            }
-            let name = desc
-                .name()
-                .and_then(|s| s.to_str().ok())
-                .unwrap_or(id_str)
-                .to_owned();
-            let vendor = desc
-                .vendor()
-                .and_then(|s| s.to_str().ok())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let version = desc
-                .version()
-                .and_then(|s| s.to_str().ok())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            descriptors.push(ExternalPluginDescriptor {
-                id: id_str.to_owned(),
-                name,
-                format: ExternalPluginFormat::Clap,
-                bundle_path: path.clone(),
-                vendor,
-                version,
-            });
-        }
-    }
-    descriptors.sort_by(|a, b| a.id.cmp(&b.id));
-    descriptors
+fn clap_stem_matches(plugin_id: &str, bundle_path: &Path) -> bool {
+    plugin_id
+        .strip_prefix("clap:")
+        .filter(|suffix| !suffix.is_empty())
+        .is_some_and(|stem| bundle_path.file_stem().and_then(|s| s.to_str()) == Some(stem))
 }
 
 fn find_clap_bundle_for_id(plugin_id: &str) -> Result<(PluginEntry, CString), ExternalPluginError> {
@@ -600,14 +550,27 @@ fn find_clap_bundle_for_id(plugin_id: &str) -> Result<(PluginEntry, CString), Ex
         let Ok(entry) = load_clap_entry(&path) else {
             continue;
         };
-        let Some(factory) = entry.get_plugin_factory() else {
-            continue;
+        let resolved_id = {
+            let Some(factory) = entry.get_plugin_factory() else {
+                continue;
+            };
+            let mut found_id = None;
+            if clap_stem_matches(plugin_id, &path) {
+                found_id = factory
+                    .plugin_descriptors()
+                    .find_map(|d| d.id().map(CString::from));
+            }
+            if found_id.is_none()
+                && factory
+                    .plugin_descriptors()
+                    .any(|d| d.id() == Some(target_cstr.as_c_str()))
+            {
+                found_id = Some(target_cstr.clone());
+            }
+            found_id
         };
-        if factory
-            .plugin_descriptors()
-            .any(|d| d.id() == Some(target_cstr.as_c_str()))
-        {
-            return Ok((entry, target_cstr));
+        if let Some(real_id) = resolved_id {
+            return Ok((entry, real_id));
         }
     }
     Err(ExternalPluginError::NotFound(format!(
@@ -637,7 +600,7 @@ fn inspect_clap_params(
     let Some(params_ext) = handle.get_extension::<PluginParams>() else {
         return Ok(Vec::new());
     };
-    let count = params_ext.count(&handle);
+    let count = params_ext.count(&handle).min(MAX_CLAP_PARAMS);
     let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     let mut buf = ParamInfoBuffer::new();
     for idx in 0..count {
@@ -675,6 +638,37 @@ fn inspect_clap_params(
     Ok(out)
 }
 
+fn validate_port_channel_count(
+    raw: u32,
+    plugin_id: &str,
+    direction: &str,
+) -> Result<usize, ExternalPluginError> {
+    let count = usize::try_from(raw).unwrap_or(usize::MAX);
+    if count == 0 || count > MAX_CHANNELS_PER_PORT {
+        return Err(ExternalPluginError::LoadFailed(format!(
+            "CLAP plugin {plugin_id} reports unsupported {direction} port channel count {raw} (expected 1..={MAX_CHANNELS_PER_PORT})"
+        )));
+    }
+    Ok(count)
+}
+
+fn validate_total_channels(
+    channels: &[usize],
+    plugin_id: &str,
+    direction: &str,
+) -> Result<(), ExternalPluginError> {
+    let total = channels
+        .iter()
+        .try_fold(0_usize, |acc, &ch| acc.checked_add(ch))
+        .unwrap_or(usize::MAX);
+    if total == 0 || total > MAX_TOTAL_AUDIO_CHANNELS {
+        return Err(ExternalPluginError::LoadFailed(format!(
+            "CLAP plugin {plugin_id} reports too many {direction} audio channels ({total}, max {MAX_TOTAL_AUDIO_CHANNELS})"
+        )));
+    }
+    Ok(())
+}
+
 fn query_audio_port_layout(
     handle: PluginMainThreadHandle<'_>,
     plugin_id: &str,
@@ -690,28 +684,47 @@ fn query_audio_port_layout(
             "CLAP plugin {plugin_id} has unsupported audio ports ({in_count} in, {out_count} out)"
         )));
     }
-    let mut in_channels = Vec::new();
-    for idx in 0..in_count.min(u32::try_from(MAX_AUDIO_PORTS).unwrap_or(8)) {
-        if let Some(port) = audio_ports.get(&handle, idx, true, &mut buf) {
-            let ch = usize::try_from(port.channel_count).unwrap_or(2).max(1);
-            in_channels.push(ch);
-        }
-    }
-    let mut out_channels = Vec::new();
-    for idx in 0..out_count.min(u32::try_from(MAX_AUDIO_PORTS).unwrap_or(8)) {
-        if let Some(port) = audio_ports.get(&handle, idx, false, &mut buf) {
-            let ch = usize::try_from(port.channel_count).unwrap_or(2).max(1);
-            out_channels.push(ch);
-        }
-    }
-    if in_channels.is_empty() || out_channels.is_empty() {
+    let max_ports = u32::try_from(MAX_AUDIO_PORTS).unwrap_or(8);
+    if in_count > max_ports || out_count > max_ports {
         return Err(ExternalPluginError::LoadFailed(format!(
-            "CLAP plugin {plugin_id} reported no usable audio port channels"
+            "CLAP plugin {plugin_id} reports too many audio ports ({in_count} in, {out_count} out; max {MAX_AUDIO_PORTS})"
         )));
     }
+    let mut in_channels = Vec::with_capacity(usize::try_from(in_count).unwrap_or(0));
+    for idx in 0..in_count {
+        let Some(port) = audio_ports.get(&handle, idx, true, &mut buf) else {
+            return Err(ExternalPluginError::LoadFailed(format!(
+                "CLAP plugin {plugin_id} failed to describe input audio port {idx}"
+            )));
+        };
+        in_channels.push(validate_port_channel_count(
+            port.channel_count,
+            plugin_id,
+            "input",
+        )?);
+    }
+    let mut out_channels = Vec::with_capacity(usize::try_from(out_count).unwrap_or(0));
+    for idx in 0..out_count {
+        let Some(port) = audio_ports.get(&handle, idx, false, &mut buf) else {
+            return Err(ExternalPluginError::LoadFailed(format!(
+                "CLAP plugin {plugin_id} failed to describe output audio port {idx}"
+            )));
+        };
+        out_channels.push(validate_port_channel_count(
+            port.channel_count,
+            plugin_id,
+            "output",
+        )?);
+    }
+    validate_total_channels(&in_channels, plugin_id, "input")?;
+    validate_total_channels(&out_channels, plugin_id, "output")?;
     Ok((in_channels, out_channels))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLAP activation, audio layout, parameter map, and state restore setup"
+)]
 fn instantiate_clap(
     instance_id: u64,
     state: &ExternalPluginState,
@@ -736,6 +749,7 @@ fn instantiate_clap(
 
     let mut param_map = HashMap::new();
     let mut initial_params = Vec::new();
+    let mut param_count = 0_usize;
     let mut latency_samples = 0_usize;
 
     let (in_port_channels, out_port_channels) = {
@@ -759,7 +773,8 @@ fn instantiate_clap(
         }
 
         if let Some(params_ext) = handle.get_extension::<PluginParams>() {
-            let count = params_ext.count(&handle);
+            let count = params_ext.count(&handle).min(MAX_CLAP_PARAMS);
+            param_count = usize::try_from(count).unwrap_or(0);
             let mut buf = ParamInfoBuffer::new();
             for idx in 0..count {
                 if let Some(pinfo) = params_ext.get_info(&handle, idx, &mut buf) {
@@ -779,7 +794,15 @@ fn instantiate_clap(
         if val.is_finite()
             && let Some(&clap_id) = param_map.get(key)
         {
-            initial_params.push((clap_id, f64::from(val)));
+            let value = f64::from(val);
+            if let Some(existing) = initial_params
+                .iter_mut()
+                .find(|(existing_id, _)| *existing_id == clap_id)
+            {
+                existing.1 = value;
+            } else {
+                initial_params.push((clap_id, value));
+            }
         }
     }
 
@@ -816,7 +839,45 @@ fn instantiate_clap(
         max_frames: usize::try_from(max_frames).unwrap_or(max_block_size.max(64)),
         in_port_channels,
         out_port_channels,
+        param_count,
         initial_params,
     };
     Ok((live, activated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_channel_counts_are_validated_before_allocation() {
+        assert_eq!(validate_port_channel_count(2, "test", "input").unwrap(), 2);
+        assert!(matches!(
+            validate_port_channel_count(0, "test", "input"),
+            Err(ExternalPluginError::LoadFailed(_))
+        ));
+        assert!(matches!(
+            validate_port_channel_count(u32::MAX, "test", "input"),
+            Err(ExternalPluginError::LoadFailed(_))
+        ));
+
+        let valid = [MAX_CHANNELS_PER_PORT, MAX_CHANNELS_PER_PORT];
+        validate_total_channels(&valid, "test", "input").unwrap();
+
+        let too_many =
+            vec![MAX_CHANNELS_PER_PORT; MAX_TOTAL_AUDIO_CHANNELS / MAX_CHANNELS_PER_PORT + 1];
+        assert!(matches!(
+            validate_total_channels(&too_many, "test", "output"),
+            Err(ExternalPluginError::LoadFailed(_))
+        ));
+    }
+
+    #[test]
+    fn recognizes_synthetic_clap_stem_ids() {
+        let bundle = Path::new("/plugins/MySynth.clap");
+        assert!(clap_stem_matches("clap:MySynth", bundle));
+        assert!(!clap_stem_matches("clap:Other", bundle));
+        assert!(!clap_stem_matches("com.vendor.MySynth", bundle));
+        assert!(!clap_stem_matches("clap:", bundle));
+    }
 }

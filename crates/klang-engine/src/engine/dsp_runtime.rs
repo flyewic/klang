@@ -19,7 +19,7 @@ use klang_protocol::{
     ClientSource, Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, EventNotification,
     EventTopic, NodeId, TestSignalKind, VirtualNodeKind,
 };
-use klang_pw::{AudioProcessor, MediaClass, NodeId as PwNodeId};
+use klang_pw::{AudioProcessor, GraphSnapshot, MediaClass, NodeId as PwNodeId};
 use tracing::warn;
 
 use super::{KlangEngine, convert::make_event};
@@ -903,35 +903,24 @@ impl KlangEngine {
         (virtual_sum + device_sum).clamp(0.0, 100.0)
     }
 
-    /// Current sample rate and the block size to prepare DSP chains for (never shrinks).
-    pub(super) fn dsp_frame_config(&mut self) -> (f32, usize) {
-        let (sample_rate_hz, quantum_frames) = self.backend.snapshot().map_or(
-            (
-                #[expect(
-                    clippy::as_conversions,
-                    clippy::cast_precision_loss,
-                    reason = "DEFAULT_SAMPLE_RATE_HZ (48_000) is exact in f32"
-                )]
-                {
-                    klang_dsp::DEFAULT_SAMPLE_RATE_HZ as f32
-                },
-                klang_dsp::DEFAULT_MAX_BLOCK_SIZE,
-            ),
-            |snap| {
-                #[expect(
-                    clippy::as_conversions,
-                    clippy::cast_precision_loss,
-                    reason = "audio sample rates (<= 384_000) are exact in f32"
-                )]
-                let sr = snap.sample_rate as f32;
-                let block = usize::try_from(snap.quantum)
-                    .unwrap_or(klang_dsp::DEFAULT_MAX_BLOCK_SIZE)
-                    .max(64);
-                (sr, block)
-            },
-        );
+    /// Refreshes cached sample rate and quantum from an already-fetched graph snapshot.
+    pub(super) fn refresh_dsp_frame_config_from(&mut self, snap: &GraphSnapshot) {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_precision_loss,
+            reason = "audio sample rates (<= 384_000) are exact in f32"
+        )]
+        let sample_rate_hz = snap.sample_rate as f32;
+        let quantum_frames = usize::try_from(snap.quantum)
+            .unwrap_or(klang_dsp::DEFAULT_MAX_BLOCK_SIZE)
+            .max(64);
+        self.dsp_sample_rate_hz = sample_rate_hz;
         self.dsp_block_frames = self.dsp_block_frames.max(quantum_frames);
-        (sample_rate_hz, self.dsp_block_frames)
+    }
+
+    /// Current cached sample rate and the block size to prepare DSP chains for (never shrinks).
+    pub(super) const fn dsp_frame_config(&self) -> (f32, usize) {
+        (self.dsp_sample_rate_hz, self.dsp_block_frames)
     }
 
     /// Reconciles attached inline DSP processors and [`crate::TelemetryHub`] entries with
@@ -942,14 +931,32 @@ impl KlangEngine {
     /// - Removed virtual nodes are unregistered from `self.telemetry` and dropped.
     /// - Modified DSP chains, bypasses, gains, or mutes are pushed lock-free via `rtrb`.
     pub(super) fn sync_all_virtual_dsp(&mut self) -> Vec<EventNotification> {
-        let events = self.sync_virtual_dsp_nodes();
         // A committed change may have fixed whatever made a device insert or send trim fail.
         self.failed_device_inserts.clear();
         self.failed_send_trims.clear();
-        self.sync_device_dsp();
-        self.sync_passive_taps();
-        self.sync_virtual_sends();
-        events
+        let snap = self.backend.snapshot().ok();
+        self.sync_dsp_passes_with_snapshot(snap.as_ref())
+    }
+
+    /// Runs all DSP/send reconciliation passes against one shared snapshot. Falls back to
+    /// per-pass snapshots only when the graph could not be read up front.
+    pub(super) fn sync_dsp_passes_with_snapshot(
+        &mut self,
+        snap: Option<&GraphSnapshot>,
+    ) -> Vec<EventNotification> {
+        if let Some(snap) = snap {
+            let events = self.sync_virtual_dsp_nodes_at_snapshot(Instant::now(), Some(snap));
+            self.sync_device_dsp_with_snapshot(snap);
+            self.sync_passive_taps_with_snapshot(snap);
+            self.sync_virtual_sends_with_snapshot(snap);
+            events
+        } else {
+            let events = self.sync_virtual_dsp_nodes();
+            self.sync_device_dsp();
+            self.sync_passive_taps();
+            self.sync_virtual_sends();
+            events
+        }
     }
 
     /// Reconciles inline DSP processors for virtual nodes without clearing failed device insert
@@ -961,11 +968,31 @@ impl KlangEngine {
         self.sync_virtual_dsp_nodes_at(Instant::now())
     }
 
+    pub(crate) fn sync_virtual_dsp_nodes_at(&mut self, now: Instant) -> Vec<EventNotification> {
+        let live_snap = if self.backend.is_live() {
+            self.backend.snapshot().ok()
+        } else {
+            None
+        };
+        self.sync_virtual_dsp_nodes_at_snapshot(now, live_snap.as_ref())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "reconciles virtual node DSP chains, sample rates, gain, pan, mono, and solo state"
     )]
-    pub(crate) fn sync_virtual_dsp_nodes_at(&mut self, now: Instant) -> Vec<EventNotification> {
+    pub(super) fn sync_virtual_dsp_nodes_at_snapshot(
+        &mut self,
+        now: Instant,
+        live_snap: Option<&GraphSnapshot>,
+    ) -> Vec<EventNotification> {
+        // Sinks always run fader/mute post-DSP inside DspNodeProcessor (on live PipeWire,
+        // `monitor.channel-volumes = false` keeps the adapter at unity). Sources apply native
+        // adapter volume post-DSP on live PipeWire, so only solo-mute runs inline on live sources.
+        let is_live = self.backend.is_live();
+        if let Some(snap) = live_snap {
+            self.refresh_dsp_frame_config_from(snap);
+        }
         let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
 
         let active_ids: HashSet<NodeId> = self
@@ -987,21 +1014,11 @@ impl KlangEngine {
             self.telemetry.unregister_node(id);
         }
 
-        // Sinks always run fader/mute post-DSP inside DspNodeProcessor (on live PipeWire,
-        // `monitor.channel-volumes = false` keeps the adapter at unity). Sources apply native
-        // adapter volume post-DSP on live PipeWire, so only solo-mute runs inline on live sources.
-        let is_live = self.backend.is_live();
-
         // On live PipeWire, external tools (wpctl, media keys, pavucontrol) write PipeWire Props
         // on our virtual sinks. Since sink faders run post-DSP inside DspNodeProcessor with
         // `monitor.channel-volumes = false`, pull any external Props changes into engine state.
         let mut external_mixer_targets: Vec<String> = Vec::new();
-        let live_snap = if is_live {
-            self.backend.snapshot().ok()
-        } else {
-            None
-        };
-        if let Some(snap) = live_snap.as_ref() {
+        if is_live && let Some(snap) = live_snap {
             let max_gain = self.global.max_gain_db.min(Decibels::HARD_MAX_GAIN.get());
             for v in &mut self.state.virtual_nodes {
                 if v.kind != VirtualNodeKind::Sink {
@@ -1113,6 +1130,7 @@ impl KlangEngine {
             }
         }
 
+        let gain_ceiling = self.gain_ceiling();
         for v in &self.state.virtual_nodes {
             let Some(node_id) = v.node_id else {
                 continue;
@@ -1123,7 +1141,7 @@ impl KlangEngine {
                 VirtualNodeKind::Source => any_source_solo && !v.solo,
             };
             let gain_db = if apply_inline_gain {
-                v.gain_db.get()
+                v.gain_db.get().min(gain_ceiling)
             } else {
                 0.0
             };
@@ -1256,11 +1274,32 @@ impl KlangEngine {
     /// Reconciles device FX processors with `self.state.device_chains` and the devices
     /// currently present: attaches new chains, swaps edited ones lock-free, and removes
     /// processors whose chain was cleared or whose device disappeared or changed ID.
+    fn device_sync_needed(&self) -> bool {
+        !self.device_dsp.is_empty()
+            || !self.state.device_chains.is_empty()
+            || self
+                .devices
+                .devices
+                .values()
+                .any(|binding| !binding.dsp_chain.is_empty())
+    }
+
     pub(super) fn sync_device_dsp(&mut self) {
+        if !self.device_sync_needed() {
+            return;
+        }
         let Ok(snap) = self.backend.snapshot() else {
             return;
         };
-        let effective = self.effective_device_chains(&snap);
+        self.sync_device_dsp_with_snapshot(&snap);
+    }
+
+    pub(super) fn sync_device_dsp_with_snapshot(&mut self, snap: &GraphSnapshot) {
+        if !self.device_sync_needed() {
+            return;
+        }
+        self.refresh_dsp_frame_config_from(snap);
+        let effective = self.effective_device_chains(snap);
         let live_device = |name: &str| {
             snap.node_by_name(name)
                 .filter(|n| {
@@ -1395,6 +1434,11 @@ impl KlangEngine {
         let Ok(snap) = self.backend.snapshot() else {
             return;
         };
+        self.sync_passive_taps_with_snapshot(&snap);
+    }
+
+    pub(super) fn sync_passive_taps_with_snapshot(&mut self, snap: &GraphSnapshot) {
+        self.refresh_dsp_frame_config_from(snap);
         let device_fx_ids: HashSet<NodeId> =
             self.device_dsp.values().map(|d| d.device_id).collect();
         let wanted: HashMap<NodeId, String> = snap

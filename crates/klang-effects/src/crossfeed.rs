@@ -6,38 +6,15 @@
 use std::f32::consts::TAU;
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    ParameterDescriptor, ParameterUnit, db_to_linear, sanitize_param, sanitize_sample,
-    sanitize_sample_rate,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, ParameterDescriptor,
+    db_to_linear, sanitize_param, sanitize_sample, sanitize_sample_rate,
 };
 
-const PARAM_FCUT_HZ: ParameterDescriptor = ParameterDescriptor {
-    id: "fcut_hz",
-    name: "Cutoff Frequency",
-    min: 300.0,
-    max: 2_000.0,
-    default: 700.0,
-    unit: ParameterUnit::Hertz,
-};
-
-const PARAM_FEED_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "feed_db",
-    name: "Feed Level",
-    min: 1.0,
-    max: 15.0,
-    default: 4.5,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAMS: &[ParameterDescriptor] = &[PARAM_FCUT_HZ, PARAM_FEED_DB];
+const PARAM_FCUT_HZ: ParameterDescriptor = klang_dsp::builtin::CROSSFEED_FCUT_HZ;
+const PARAM_FEED_DB: ParameterDescriptor = klang_dsp::builtin::CROSSFEED_FEED_DB;
 
 /// Static descriptor for the built-in BS2B crossfeed effect.
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "crossfeed",
-    name: "BS2B Crossfeed",
-    category: EffectCategory::Utility,
-    parameters: PARAMS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::CROSSFEED_DESCRIPTOR;
 
 /// Real-time safe BS2B 1st-order headphone crossfeed network.
 #[derive(Debug, Clone)]
@@ -118,15 +95,35 @@ impl AudioEffect for CrossfeedEffect {
         let k = self.feed_gain;
         let mut lp_l = self.lp_l;
         let mut lp_r = self.lp_r;
+        let chans = buffer.channels_mut();
 
-        for (l, r) in buffer.iter_frames_mut() {
-            let xl = sanitize_sample(*l);
-            let xr = sanitize_sample(*r);
-            lp_l = a * xl + b * lp_l;
-            lp_r = a * xr + b * lp_r;
-            let diff = k * (lp_r - lp_l);
-            *l = xl + diff;
-            *r = xr - diff;
+        if let Some((first, tail)) = chans.split_first_mut() {
+            if let Some(second) = tail.first_mut() {
+                for (l, r) in first.iter_mut().zip(second.iter_mut()) {
+                    let xl = sanitize_sample(*l);
+                    let xr = sanitize_sample(*r);
+                    lp_l = a * xl + b * lp_l;
+                    lp_r = a * xr + b * lp_r;
+                    let diff = k * (lp_r - lp_l);
+                    *l = xl + diff;
+                    *r = xr - diff;
+                }
+                for extra in tail.iter_mut().skip(1) {
+                    for sample in &mut **extra {
+                        *sample = sanitize_sample(*sample);
+                    }
+                }
+            } else {
+                // Mono is preserved at unity gain while keeping both filters state-aligned.
+                let mut lp = lp_l;
+                for sample in &mut **first {
+                    let x = sanitize_sample(*sample);
+                    lp = a * x + b * lp;
+                    *sample = x;
+                }
+                lp_l = lp;
+                lp_r = lp;
+            }
         }
 
         // Flush denormals once per block.

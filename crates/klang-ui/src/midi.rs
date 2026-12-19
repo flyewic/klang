@@ -47,6 +47,7 @@ pub(crate) enum MidiAct {
     SelectControl(Option<String>),
     SetLayer(u8),
     SetWalking(bool),
+    SetRewalking(bool),
     SetCreating(bool),
     SetEditingLayout(bool),
     SetLabelFocused(bool),
@@ -408,7 +409,13 @@ pub(crate) fn view_midi(state: &mut UiState, ui: &mut Ui<'_>) {
             }
             MidiAct::SelectControl(id) => state.midi_ui.control = id,
             MidiAct::SetLayer(layer) => state.midi_ui.layer = layer,
-            MidiAct::SetWalking(on) => state.midi_ui.walking = on,
+            MidiAct::SetWalking(on) => {
+                state.midi_ui.walking = on;
+                if !on {
+                    state.midi_ui.rewalking = false;
+                }
+            }
+            MidiAct::SetRewalking(on) => state.midi_ui.rewalking = on,
             MidiAct::SetCreating(on) => {
                 state.midi_ui.creating = on;
                 if on {

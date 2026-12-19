@@ -22,8 +22,23 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use crate::server::{event_fits_wire_limit, send_event_bounded};
+
 /// Maximum concurrent in-flight proxied requests allowed per registered service.
 const MAX_IN_FLIGHT_PER_SERVICE: usize = 64;
+/// Maximum total pending proxied requests across all registered services.
+const MAX_PENDING_CALLS_TOTAL: usize = 512;
+/// Maximum active services a single connection may own.
+const MAX_SERVICES_PER_CONNECTION: usize = 8;
+/// Maximum active services across the whole daemon.
+const MAX_SERVICES_TOTAL: usize = 64;
+const MAX_SERVICE_ID_BYTES: usize = 128;
+const MAX_SERVICE_NAMESPACE_BYTES: usize = 64;
+const MAX_SERVICE_CAPABILITIES: usize = 32;
+const MAX_SERVICE_CAPABILITY_BYTES: usize = 64;
+const MAX_SERVICE_METHODS: usize = 64;
+const MAX_SERVICE_METHOD_BYTES: usize = 128;
+const MAX_SERVICE_TOPICS: usize = 16;
 
 /// Interval at which the broker sweeps expired service leases.
 pub(crate) const LEASE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -232,30 +247,47 @@ impl ServiceBroker {
     ///
     /// Returns `None` if no registered service owns the namespace (caller should fall through to
     /// built-in dispatch).
-    pub(crate) async fn proxy_if_registered(&self, req: &RpcRequest) -> Option<RpcResponse> {
-        let (namespace, _) = req.method.split_once('.')?;
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps broker overload, method, timeout, and write-queue failures in one flow"
+    )]
+    pub(crate) async fn proxy_if_registered(&self, req: RpcRequest) -> Option<RpcResponse> {
+        let RpcRequest {
+            id, method, params, ..
+        } = req;
+        let namespace = method.split_once('.')?.0.to_owned();
         let prepared = {
             let mut guard = self.lock_state().ok()?;
             let now = Instant::now();
-            let svc = guard.by_namespace.get_mut(namespace)?;
-            if svc.expires_at <= now {
+            if guard
+                .by_namespace
+                .get(&namespace)
+                .is_none_or(|svc| svc.expires_at <= now)
+            {
                 return None;
             }
-            if !svc.allows_method(&req.method) {
+            if guard.pending.len() >= MAX_PENDING_CALLS_TOTAL {
                 return Some(RpcResponse::err(
-                    Some(req.id.clone()),
+                    Some(id.clone()),
+                    RpcError::new(
+                        RpcErrorCode::SERVICE_UNAVAILABLE,
+                        "service broker is overloaded",
+                    ),
+                ));
+            }
+            let svc = guard.by_namespace.get_mut(&namespace)?;
+            if !svc.allows_method(&method) {
+                return Some(RpcResponse::err(
+                    Some(id.clone()),
                     RpcError::new(
                         RpcErrorCode::METHOD_NOT_FOUND,
-                        format!(
-                            "service {:?} does not expose method {:?}",
-                            svc.id, req.method
-                        ),
+                        format!("service {:?} does not expose method {:?}", svc.id, method),
                     ),
                 ));
             }
             if svc.in_flight >= MAX_IN_FLIGHT_PER_SERVICE {
                 return Some(RpcResponse::err(
-                    Some(req.id.clone()),
+                    Some(id.clone()),
                     RpcError::new(
                         RpcErrorCode::SERVICE_UNAVAILABLE,
                         format!("service {:?} is overloaded", svc.id),
@@ -274,7 +306,7 @@ impl ServiceBroker {
             guard.pending.insert(
                 (conn_id, proxy_id),
                 PendingCall {
-                    namespace: namespace.to_owned(),
+                    namespace,
                     reply: reply_tx,
                 },
             );
@@ -282,12 +314,12 @@ impl ServiceBroker {
         };
 
         let (conn_id, service_id, proxy_id, timeout, writer_tx, reply_rx) = prepared;
-        let forwarded = RpcRequest::with_params(proxy_id, req.method.clone(), req.params.clone());
+        let forwarded = RpcRequest::with_params(proxy_id, method.clone(), params);
 
         if writer_tx.try_send(WireMessage::Request(forwarded)).is_err() {
             self.cancel_pending(conn_id, proxy_id);
             return Some(RpcResponse::err(
-                Some(req.id.clone()),
+                Some(id.clone()),
                 RpcError::new(
                     RpcErrorCode::SERVICE_UNAVAILABLE,
                     format!("service {service_id:?} write queue unavailable"),
@@ -297,26 +329,29 @@ impl ServiceBroker {
 
         match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(mut resp)) => {
-                resp.id = Some(req.id.clone());
+                resp.id = Some(id);
                 Some(resp)
             }
-            Ok(Err(_)) => Some(RpcResponse::err(
-                Some(req.id.clone()),
-                RpcError::new(
-                    RpcErrorCode::SERVICE_UNAVAILABLE,
-                    format!("service {service_id:?} disconnected before replying"),
-                ),
-            )),
+            Ok(Err(_)) => {
+                self.cancel_pending(conn_id, proxy_id);
+                Some(RpcResponse::err(
+                    Some(id.clone()),
+                    RpcError::new(
+                        RpcErrorCode::SERVICE_UNAVAILABLE,
+                        format!("service {service_id:?} disconnected before replying"),
+                    ),
+                ))
+            }
             Err(_) => {
                 self.cancel_pending(conn_id, proxy_id);
                 warn!(
                     service = %service_id,
-                    method = %req.method,
+                    method = %method,
                     timeout_ms = timeout.as_millis(),
                     "proxied service request timed out"
                 );
                 Some(RpcResponse::err(
-                    Some(req.id.clone()),
+                    Some(id.clone()),
                     RpcError::new(
                         RpcErrorCode::SERVICE_TIMEOUT,
                         format!(
@@ -467,6 +502,12 @@ impl ServiceBroker {
         writer_tx: mpsc::Sender<WireMessage>,
         params: RegisterServiceParams,
     ) -> Result<RegisteredServiceResult, RpcError> {
+        if matches!(source, ClientSource::Internal) {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "ClientSource::Internal is reserved for daemon-internal services",
+            ));
+        }
         let (ttl_secs, request_timeout_ms) = validate_register_params(&params)?;
 
         let ttl = Duration::from_secs(u64::from(ttl_secs));
@@ -493,6 +534,7 @@ impl ServiceBroker {
                     .pending
                     .retain(|(cid, _), call| *cid != stale_conn || call.namespace != stale_ns);
             }
+            check_service_limits(&guard, conn_id, &params.namespace, now)?;
             let lease_id = format!("lease-{}", guard.next_lease_seq);
             guard.next_lease_seq = guard.next_lease_seq.saturating_add(1);
             guard.by_namespace.insert(
@@ -589,6 +631,12 @@ impl ServiceBroker {
         conn_id: u64,
         params: PublishServiceEventParams,
     ) -> Result<(), RpcError> {
+        if matches!(params.topic, EventTopic::Services | EventTopic::History) {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("topic {:?} is reserved for klangd events", params.topic),
+            ));
+        }
         let source = {
             let guard = self.lock_state()?;
             let now = Instant::now();
@@ -615,12 +663,19 @@ impl ServiceBroker {
             svc.source
         };
 
-        drop(self.events_tx.send(EventNotification {
+        let event = EventNotification {
             revision: Revision(0),
             topic: params.topic,
             source,
             payload: params.payload,
-        }));
+        };
+        if !event_fits_wire_limit(&event) {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                "service event payload exceeds the 4 MiB wire frame limit",
+            ));
+        }
+        drop(self.events_tx.send(event));
         Ok(())
     }
 
@@ -636,16 +691,19 @@ impl ServiceBroker {
     }
 
     fn emit_service_event(&self, action: &str, id: &str, namespace: &str) {
-        drop(self.events_tx.send(EventNotification {
-            revision: Revision(0),
-            topic: EventTopic::Services,
-            source: ClientSource::Internal,
-            payload: serde_json::json!({
-                "action": action,
-                "id": id,
-                "namespace": namespace,
-            }),
-        }));
+        send_event_bounded(
+            &self.events_tx,
+            EventNotification {
+                revision: Revision(0),
+                topic: EventTopic::Services,
+                source: ClientSource::Internal,
+                payload: serde_json::json!({
+                    "action": action,
+                    "id": id,
+                    "namespace": namespace,
+                }),
+            },
+        );
     }
 
     fn lock_state(&self) -> Result<MutexGuard<'_, BrokerState>, RpcError> {
@@ -658,9 +716,44 @@ impl ServiceBroker {
     }
 }
 
+fn check_service_limits(
+    state: &BrokerState,
+    conn_id: u64,
+    namespace: &str,
+    now: Instant,
+) -> Result<(), RpcError> {
+    let active_total = state
+        .by_namespace
+        .values()
+        .filter(|svc| svc.expires_at > now && svc.namespace.as_str() != namespace)
+        .count();
+    if active_total >= MAX_SERVICES_TOTAL {
+        return Err(RpcError::new(
+            RpcErrorCode::SERVICE_UNAVAILABLE,
+            format!("service registry is full (max {MAX_SERVICES_TOTAL} services)"),
+        ));
+    }
+    let conn_services = state
+        .by_namespace
+        .values()
+        .filter(|svc| {
+            svc.conn_id == conn_id && svc.expires_at > now && svc.namespace.as_str() != namespace
+        })
+        .count();
+    if conn_services >= MAX_SERVICES_PER_CONNECTION {
+        return Err(RpcError::new(
+            RpcErrorCode::SERVICE_UNAVAILABLE,
+            format!(
+                "connection already owns the maximum of {MAX_SERVICES_PER_CONNECTION} services"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_register_params(params: &RegisterServiceParams) -> Result<(u32, u32), RpcError> {
-    validate_slug("id", &params.id)?;
-    validate_slug("namespace", &params.namespace)?;
+    validate_slug("id", &params.id, MAX_SERVICE_ID_BYTES)?;
+    validate_slug("namespace", &params.namespace, MAX_SERVICE_NAMESPACE_BYTES)?;
     if RESERVED_SERVICE_NAMESPACES.contains(&params.namespace.as_str()) {
         return Err(RpcError::new(
             RpcErrorCode::NAMESPACE_CONFLICT,
@@ -690,8 +783,40 @@ fn validate_register_params(params: &RegisterServiceParams) -> Result<(u32, u32)
             ),
         ));
     }
+    if params.capabilities.len() > MAX_SERVICE_CAPABILITIES {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!("capabilities must contain at most {MAX_SERVICE_CAPABILITIES} entries"),
+        ));
+    }
+    for capability in &params.capabilities {
+        if capability.len() > MAX_SERVICE_CAPABILITY_BYTES {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("capability {capability:?} exceeds {MAX_SERVICE_CAPABILITY_BYTES} bytes"),
+            ));
+        }
+    }
+    if params.methods.len() > MAX_SERVICE_METHODS {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!("methods must contain at most {MAX_SERVICE_METHODS} entries"),
+        ));
+    }
+    if params.topics.len() > MAX_SERVICE_TOPICS {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!("topics must contain at most {MAX_SERVICE_TOPICS} entries"),
+        ));
+    }
     let prefix = format!("{}.", params.namespace);
     for m in &params.methods {
+        if m.len() > MAX_SERVICE_METHOD_BYTES {
+            return Err(RpcError::new(
+                RpcErrorCode::INVALID_PARAMS,
+                format!("method {m:?} exceeds {MAX_SERVICE_METHOD_BYTES} bytes"),
+            ));
+        }
         if m != "*" && !m.starts_with(&prefix) {
             return Err(RpcError::new(
                 RpcErrorCode::INVALID_PARAMS,
@@ -705,10 +830,22 @@ fn validate_register_params(params: &RegisterServiceParams) -> Result<(u32, u32)
             "EventTopic::Services is reserved for klangd lifecycle notifications",
         ));
     }
+    if params.topics.contains(&EventTopic::History) {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            "EventTopic::History is reserved for klangd undo/redo notifications",
+        ));
+    }
     Ok((ttl_secs, request_timeout_ms))
 }
 
-fn validate_slug(field: &str, value: &str) -> Result<(), RpcError> {
+fn validate_slug(field: &str, value: &str, max_bytes: usize) -> Result<(), RpcError> {
+    if value.len() > max_bytes {
+        return Err(RpcError::new(
+            RpcErrorCode::INVALID_PARAMS,
+            format!("{field} exceeds {max_bytes} bytes"),
+        ));
+    }
     let valid = !value.is_empty()
         && value.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && value
@@ -795,6 +932,149 @@ mod lease_tests {
             broker
                 .register(9, ClientSource::Script, new_writer_tx, params(5))
                 .is_ok()
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all registration caps and reserved topics in one setup"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn register_caps_fields_services_and_reserved_topics() {
+        use klang_protocol::MAX_LINE_BYTES;
+
+        let (events_tx, _events_rx) = broadcast::channel(64);
+        let broker = ServiceBroker::new(events_tx);
+        let (writer_tx, _writer_rx) = mpsc::channel(8);
+
+        let mut long_id = params(5);
+        long_id.id = "a".repeat(MAX_SERVICE_ID_BYTES + 1);
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), long_id)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        let mut long_ns = params(5);
+        long_ns.namespace = "a".repeat(MAX_SERVICE_NAMESPACE_BYTES + 1);
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), long_ns)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        let mut many_caps = params(5);
+        many_caps.capabilities = vec!["cap.v1".to_owned(); MAX_SERVICE_CAPABILITIES + 1];
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), many_caps)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        let mut long_cap = params(5);
+        long_cap.capabilities = vec!["c".repeat(MAX_SERVICE_CAPABILITY_BYTES + 1)];
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), long_cap)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        let mut many_methods = params(5);
+        many_methods.methods = vec!["*".to_owned(); MAX_SERVICE_METHODS + 1];
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), many_methods)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        let mut many_topics = params(5);
+        many_topics.topics = vec![EventTopic::Midi; MAX_SERVICE_TOPICS + 1];
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), many_topics)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        let mut history_topic = params(5);
+        history_topic.namespace = "histtest".to_owned();
+        history_topic.topics = vec![EventTopic::History];
+        assert_eq!(
+            broker
+                .register(1, ClientSource::Control, writer_tx.clone(), history_topic)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+
+        for idx in 0..MAX_SERVICES_PER_CONNECTION {
+            let mut service = params(5);
+            service.id = format!("svc-{idx}");
+            service.namespace = format!("ns{idx}");
+            service.topics = vec![EventTopic::Midi];
+            assert!(
+                broker
+                    .register(7, ClientSource::Control, writer_tx.clone(), service)
+                    .is_ok(),
+                "service {idx} should register within the per-connection cap"
+            );
+        }
+        let mut extra = params(5);
+        extra.id = "svc-extra".to_owned();
+        extra.namespace = "nsextra".to_owned();
+        assert_eq!(
+            broker
+                .register(7, ClientSource::Control, writer_tx.clone(), extra)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::SERVICE_UNAVAILABLE
+        );
+
+        let mut lease_service = params(5);
+        lease_service.namespace = "eventsrc".to_owned();
+        lease_service.topics = vec![EventTopic::Midi];
+        let lease = broker
+            .register(9, ClientSource::Control, writer_tx, lease_service)
+            .unwrap()
+            .lease_id;
+        assert_eq!(
+            broker
+                .publish_event(
+                    9,
+                    PublishServiceEventParams {
+                        lease_id: lease.clone(),
+                        topic: EventTopic::History,
+                        payload: serde_json::json!({}),
+                    },
+                )
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
+        );
+        assert_eq!(
+            broker
+                .publish_event(
+                    9,
+                    PublishServiceEventParams {
+                        lease_id: lease,
+                        topic: EventTopic::Midi,
+                        payload: serde_json::Value::String("x".repeat(MAX_LINE_BYTES)),
+                    },
+                )
+                .unwrap_err()
+                .code,
+            RpcErrorCode::INVALID_PARAMS
         );
     }
 }

@@ -6,7 +6,9 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tempfile::NamedTempFile;
 
 use crate::bundle::{
     SETTINGS_BUNDLE_VERSION, SettingsBundle, SettingsImportMode, SettingsImportReport,
@@ -14,8 +16,8 @@ use crate::bundle::{
 use crate::devices::DevicesConfig;
 use crate::error::{ConfigError, Result};
 use crate::fs::{
-    ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional, validate_slug,
-    write_toml_atomic,
+    StagedToml, ensure_writable_target, list_toml_stems, map_io_or_readonly, read_toml_optional,
+    stage_raw, validate_slug, write_toml_atomic,
 };
 use crate::midi::{MidiConfig, MidiSurfaceConfig};
 use crate::model::{ChainPresetConfig, EffectPresetConfig, GlobalConfig, ProfileConfig};
@@ -115,11 +117,7 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if reading, parsing, or validating fails.
     pub fn load_global(&self) -> Result<GlobalConfig> {
-        let Some(cfg) = self.read_with_fallback::<GlobalConfig>(Path::new("config.toml"))? else {
-            return Ok(GlobalConfig::default());
-        };
-        cfg.validate()?;
-        Ok(cfg)
+        self.load_default(Path::new("config.toml"), GlobalConfig::validate)
     }
 
     /// Atomically writes `config.toml` after validating it.
@@ -127,8 +125,12 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if validation, serialization, or atomic write fails.
     pub fn save_global(&self, config: &GlobalConfig) -> Result<()> {
-        config.validate()?;
-        write_toml_atomic(&self.root.join("config.toml"), config)
+        Self::save_named(
+            &[],
+            &self.root.join("config.toml"),
+            config,
+            GlobalConfig::validate,
+        )
     }
 
     /// Loads `midi.toml`, checking the primary root first and then the fallback root.
@@ -137,11 +139,7 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if reading, parsing, or validating fails.
     pub fn load_midi(&self) -> Result<MidiConfig> {
-        let Some(cfg) = self.read_with_fallback::<MidiConfig>(Path::new("midi.toml"))? else {
-            return Ok(MidiConfig::default());
-        };
-        cfg.validate()?;
-        Ok(cfg)
+        self.load_default(Path::new("midi.toml"), MidiConfig::validate)
     }
 
     /// Atomically writes `midi.toml` after validating it.
@@ -149,8 +147,12 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if validation, serialization, or atomic write fails.
     pub fn save_midi(&self, config: &MidiConfig) -> Result<()> {
-        config.validate()?;
-        write_toml_atomic(&self.root.join("midi.toml"), config)
+        Self::save_named(
+            &[],
+            &self.root.join("midi.toml"),
+            config,
+            MidiConfig::validate,
+        )
     }
 
     /// Loads `devices.toml`, checking the primary root first and then the fallback root.
@@ -159,11 +161,7 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if reading, parsing, or validating fails.
     pub fn load_devices(&self) -> Result<DevicesConfig> {
-        let Some(cfg) = self.read_with_fallback::<DevicesConfig>(Path::new("devices.toml"))? else {
-            return Ok(DevicesConfig::default());
-        };
-        cfg.validate()?;
-        Ok(cfg)
+        self.load_default(Path::new("devices.toml"), DevicesConfig::validate)
     }
 
     /// Atomically writes `devices.toml` after validating it.
@@ -171,8 +169,12 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if validation, serialization, or atomic write fails.
     pub fn save_devices(&self, config: &DevicesConfig) -> Result<()> {
-        config.validate()?;
-        write_toml_atomic(&self.root.join("devices.toml"), config)
+        Self::save_named(
+            &[],
+            &self.root.join("devices.toml"),
+            config,
+            DevicesConfig::validate,
+        )
     }
 
     /// Lists saved profile names across primary and fallback directories in sorted order.
@@ -190,14 +192,7 @@ impl ConfigStore {
     pub fn load_profile(&self, name: &str) -> Result<ProfileConfig> {
         validate_slug("profile", name)?;
         let rel = PathBuf::from("profiles").join(format!("{name}.toml"));
-        let Some(profile) = self.read_with_fallback::<ProfileConfig>(&rel)? else {
-            return Err(ConfigError::NotFound {
-                kind: "profile",
-                name: name.to_owned(),
-            });
-        };
-        profile.validate()?;
-        Ok(profile)
+        self.load_required(&rel, "profile", name.to_owned(), ProfileConfig::validate)
     }
 
     /// Atomically saves `profiles/<name>.toml`.
@@ -205,9 +200,12 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if `name` or `profile` is invalid, read-only, or writing fails.
     pub fn save_profile(&self, name: &str, profile: &ProfileConfig) -> Result<()> {
-        validate_slug("profile", name)?;
-        profile.validate()?;
-        write_toml_atomic(&self.profile_path(name), profile)
+        Self::save_named(
+            &[("profile", name)],
+            &self.profile_path(name),
+            profile,
+            ProfileConfig::validate,
+        )
     }
 
     /// Deletes `profiles/<name>.toml` from the primary root.
@@ -217,31 +215,13 @@ impl ConfigStore {
     /// or I/O errors.
     pub fn delete_profile(&self, name: &str) -> Result<()> {
         validate_slug("profile", name)?;
-        let path = self.profile_path(name);
-        ensure_writable_target(&path)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == ErrorKind::NotFound => {
-                if let Some(fallback) = &self.fallback_root {
-                    let fb_path = fallback.join("profiles").join(format!("{name}.toml"));
-                    if fb_path.exists() {
-                        return Err(ConfigError::ReadOnly {
-                            path: fb_path,
-                            reason: "profile is defined in system fallback config and cannot be deleted",
-                        });
-                    }
-                }
-                Err(ConfigError::NotFound {
-                    kind: "profile",
-                    name: name.to_owned(),
-                })
-            }
-            Err(source) => Err(map_io_or_readonly(
-                &path,
-                source,
-                "filesystem or directory is read-only",
-            )),
-        }
+        let rel = PathBuf::from("profiles").join(format!("{name}.toml"));
+        self.delete_named(
+            "profile",
+            name.to_owned(),
+            &rel,
+            "profile is defined in system fallback config and cannot be deleted",
+        )
     }
 
     /// Lists saved preset names for `effect` under `presets/<effect>/` across primary and fallback.
@@ -263,14 +243,9 @@ impl ConfigStore {
         let rel = PathBuf::from("presets")
             .join(effect)
             .join(format!("{name}.toml"));
-        let Some(preset) = self.read_with_fallback::<EffectPresetConfig>(&rel)? else {
-            return Err(ConfigError::NotFound {
-                kind: "preset",
-                name: format!("{effect}/{name}"),
-            });
-        };
-        validate_preset_effect(effect, &preset)?;
-        Ok(preset)
+        self.load_required(&rel, "preset", format!("{effect}/{name}"), |preset| {
+            validate_preset_effect(effect, preset)
+        })
     }
 
     /// Atomically saves `presets/<effect>/<name>.toml`.
@@ -278,10 +253,12 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if names or preset effect are invalid or writing fails.
     pub fn save_preset(&self, effect: &str, name: &str, preset: &EffectPresetConfig) -> Result<()> {
-        validate_slug("effect", effect)?;
-        validate_slug("preset", name)?;
-        validate_preset_effect(effect, preset)?;
-        write_toml_atomic(&self.preset_path(effect, name), preset)
+        Self::save_named(
+            &[("effect", effect), ("preset", name)],
+            &self.preset_path(effect, name),
+            preset,
+            |preset| validate_preset_effect(effect, preset),
+        )
     }
 
     /// Deletes `presets/<effect>/<name>.toml` from the primary root.
@@ -292,20 +269,15 @@ impl ConfigStore {
     pub fn delete_preset(&self, effect: &str, name: &str) -> Result<()> {
         validate_slug("effect", effect)?;
         validate_slug("preset", name)?;
-        let path = self.preset_path(effect, name);
-        ensure_writable_target(&path)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == ErrorKind::NotFound => Err(ConfigError::NotFound {
-                kind: "preset",
-                name: format!("{effect}/{name}"),
-            }),
-            Err(source) => Err(map_io_or_readonly(
-                &path,
-                source,
-                "filesystem or directory is read-only",
-            )),
-        }
+        let rel = PathBuf::from("presets")
+            .join(effect)
+            .join(format!("{name}.toml"));
+        self.delete_named(
+            "preset",
+            format!("{effect}/{name}"),
+            &rel,
+            "preset is defined in system fallback config and cannot be deleted",
+        )
     }
 
     /// Lists effect subdirectories present under `presets/` across primary and fallback roots.
@@ -347,14 +319,7 @@ impl ConfigStore {
     pub fn load_chain_preset(&self, name: &str) -> Result<ChainPresetConfig> {
         validate_slug("chain", name)?;
         let rel = PathBuf::from("chains").join(format!("{name}.toml"));
-        let Some(preset) = self.read_with_fallback::<ChainPresetConfig>(&rel)? else {
-            return Err(ConfigError::NotFound {
-                kind: "chain",
-                name: name.to_owned(),
-            });
-        };
-        preset.validate()?;
-        Ok(preset)
+        self.load_required(&rel, "chain", name.to_owned(), ChainPresetConfig::validate)
     }
 
     /// Atomically saves `chains/<name>.toml`.
@@ -362,9 +327,12 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if `name` or slots are invalid or writing fails.
     pub fn save_chain_preset(&self, name: &str, preset: &ChainPresetConfig) -> Result<()> {
-        validate_slug("chain", name)?;
-        preset.validate()?;
-        write_toml_atomic(&self.chain_preset_path(name), preset)
+        Self::save_named(
+            &[("chain", name)],
+            &self.chain_preset_path(name),
+            preset,
+            ChainPresetConfig::validate,
+        )
     }
 
     /// Deletes `chains/<name>.toml` from the primary root.
@@ -374,20 +342,13 @@ impl ConfigStore {
     /// or I/O errors.
     pub fn delete_chain_preset(&self, name: &str) -> Result<()> {
         validate_slug("chain", name)?;
-        let path = self.chain_preset_path(name);
-        ensure_writable_target(&path)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == ErrorKind::NotFound => Err(ConfigError::NotFound {
-                kind: "chain",
-                name: name.to_owned(),
-            }),
-            Err(source) => Err(map_io_or_readonly(
-                &path,
-                source,
-                "filesystem or directory is read-only",
-            )),
-        }
+        let rel = PathBuf::from("chains").join(format!("{name}.toml"));
+        self.delete_named(
+            "chain",
+            name.to_owned(),
+            &rel,
+            "chain preset is defined in system fallback config and cannot be deleted",
+        )
     }
 
     /// Discovers declarative MIDI controller surface templates from
@@ -460,10 +421,7 @@ impl ConfigStore {
     /// # Errors
     /// Returns [`ConfigError`] if any config file fails to read or validate.
     pub fn export_bundle(&self) -> Result<SettingsBundle> {
-        let global = self.read_with_fallback::<GlobalConfig>(Path::new("config.toml"))?;
-        if let Some(cfg) = &global {
-            cfg.validate()?;
-        }
+        let global = self.load_optional(Path::new("config.toml"), GlobalConfig::validate)?;
 
         let mut profiles = BTreeMap::new();
         for name in self.list_profiles()? {
@@ -489,15 +447,8 @@ impl ConfigStore {
             chains.insert(name, chain);
         }
 
-        let midi = self.read_with_fallback::<MidiConfig>(Path::new("midi.toml"))?;
-        if let Some(cfg) = &midi {
-            cfg.validate()?;
-        }
-
-        let devices = self.read_with_fallback::<DevicesConfig>(Path::new("devices.toml"))?;
-        if let Some(cfg) = &devices {
-            cfg.validate()?;
-        }
+        let midi = self.load_optional(Path::new("midi.toml"), MidiConfig::validate)?;
+        let devices = self.load_optional(Path::new("devices.toml"), DevicesConfig::validate)?;
 
         Ok(SettingsBundle {
             version: SETTINGS_BUNDLE_VERSION,
@@ -530,73 +481,11 @@ impl ConfigStore {
         mode: SettingsImportMode,
     ) -> Result<SettingsImportReport> {
         bundle.validate()?;
-        let mut report = SettingsImportReport::default();
-
         if mode == SettingsImportMode::Replace {
-            for existing in list_toml_stems(&self.root.join("profiles"))? {
-                if !bundle.profiles.contains_key(&existing) {
-                    match self.delete_profile(&existing) {
-                        Ok(()) => {}
-                        Err(ConfigError::ReadOnly { path, reason }) => {
-                            report.warnings.push(format!(
-                                "could not remove read-only profile {existing:?} ({}): {reason}",
-                                path.display()
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            for effect in list_subdir_names(&self.root.join("presets"))? {
-                for existing in list_toml_stems(&self.root.join("presets").join(&effect))? {
-                    let keep = bundle
-                        .presets
-                        .get(&effect)
-                        .is_some_and(|m| m.contains_key(&existing));
-                    if !keep {
-                        match self.delete_preset(&effect, &existing) {
-                            Ok(()) => {}
-                            Err(ConfigError::ReadOnly { path, reason }) => {
-                                report.warnings.push(format!(
-                                    "could not remove read-only preset {effect}/{existing} ({}): {reason}",
-                                    path.display()
-                                ));
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                }
-            }
-            for existing in list_toml_stems(&self.root.join("chains"))? {
-                if !bundle.chains.contains_key(&existing) {
-                    match self.delete_chain_preset(&existing) {
-                        Ok(()) => {}
-                        Err(ConfigError::ReadOnly { path, reason }) => {
-                            report.warnings.push(format!(
-                                "could not remove read-only chain preset {existing:?} ({}): {reason}",
-                                path.display()
-                            ));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            if bundle.devices.is_none() && self.root.join("devices.toml").exists() {
-                match self.save_devices(&DevicesConfig::default()) {
-                    Ok(()) => {
-                        report.devices_updated = true;
-                    }
-                    Err(ConfigError::ReadOnly { path, reason }) => {
-                        report.warnings.push(format!(
-                            "could not clear read-only devices.toml ({}): {reason}",
-                            path.display()
-                        ));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+            return self.import_bundle_replace(bundle);
         }
 
+        let mut report = SettingsImportReport::default();
         if let Some(global) = &bundle.global {
             self.save_global(global)?;
             report.global_updated = true;
@@ -623,6 +512,189 @@ impl ConfigStore {
             self.save_chain_preset(name, chain)?;
         }
 
+        Ok(report)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "transactional replace performs validation, staging, backup, commit, and rollback"
+    )]
+    fn import_bundle_replace(&self, bundle: &SettingsBundle) -> Result<SettingsImportReport> {
+        let mut report = SettingsImportReport::default();
+        let mut deletes: Vec<PathBuf> = Vec::new();
+        let mut writes: Vec<(PathBuf, String)> = Vec::new();
+
+        for existing in list_toml_stems(&self.root.join("profiles"))? {
+            if !bundle.profiles.contains_key(&existing) {
+                let path = self.root.join("profiles").join(format!("{existing}.toml"));
+                match ensure_writable_target(&path) {
+                    Ok(()) => deletes.push(path),
+                    Err(ConfigError::ReadOnly { path, reason }) => {
+                        report.warnings.push(format!(
+                            "could not remove read-only profile {existing:?} ({}): {reason}",
+                            path.display()
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        for effect in list_subdir_names(&self.root.join("presets"))? {
+            for existing in list_toml_stems(&self.root.join("presets").join(&effect))? {
+                let keep = bundle
+                    .presets
+                    .get(&effect)
+                    .is_some_and(|m| m.contains_key(&existing));
+                if !keep {
+                    let path = self.preset_path(&effect, &existing);
+                    match ensure_writable_target(&path) {
+                        Ok(()) => deletes.push(path),
+                        Err(ConfigError::ReadOnly { path, reason }) => {
+                            report.warnings.push(format!(
+                                "could not remove read-only preset {effect}/{existing} ({}): {reason}",
+                                path.display()
+                            ));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        for existing in list_toml_stems(&self.root.join("chains"))? {
+            if !bundle.chains.contains_key(&existing) {
+                let path = self.chain_preset_path(&existing);
+                match ensure_writable_target(&path) {
+                    Ok(()) => deletes.push(path),
+                    Err(ConfigError::ReadOnly { path, reason }) => {
+                        report.warnings.push(format!(
+                            "could not remove read-only chain preset {existing:?} ({}): {reason}",
+                            path.display()
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        if let Some(global) = &bundle.global {
+            global.validate()?;
+            writes.push((
+                self.root.join("config.toml"),
+                toml::to_string_pretty(global)?,
+            ));
+        }
+        if let Some(midi) = &bundle.midi {
+            midi.validate()?;
+            writes.push((self.root.join("midi.toml"), toml::to_string_pretty(midi)?));
+        }
+        if let Some(devices) = &bundle.devices {
+            devices.validate()?;
+            writes.push((
+                self.root.join("devices.toml"),
+                toml::to_string_pretty(devices)?,
+            ));
+        }
+        let devices_path = self.root.join("devices.toml");
+        let mut clear_devices = bundle.devices.is_none() && devices_path.exists();
+        if clear_devices {
+            match ensure_writable_target(&devices_path) {
+                Ok(()) => {
+                    let defaults = DevicesConfig::default();
+                    defaults.validate()?;
+                    writes.push((devices_path, toml::to_string_pretty(&defaults)?));
+                }
+                Err(ConfigError::ReadOnly { path, reason }) => {
+                    report.warnings.push(format!(
+                        "could not clear read-only devices.toml ({}): {reason}",
+                        path.display()
+                    ));
+                    clear_devices = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        for (name, profile) in &bundle.profiles {
+            validate_slug("profile", name)?;
+            profile.validate()?;
+            writes.push((self.profile_path(name), toml::to_string_pretty(profile)?));
+        }
+        for (effect, entries) in &bundle.presets {
+            validate_slug("effect", effect)?;
+            for (name, preset) in entries {
+                validate_slug("preset", name)?;
+                validate_preset_effect(effect, preset)?;
+                writes.push((
+                    self.preset_path(effect, name),
+                    toml::to_string_pretty(preset)?,
+                ));
+            }
+        }
+        for (name, chain) in &bundle.chains {
+            validate_slug("chain", name)?;
+            chain.validate()?;
+            writes.push((self.chain_preset_path(name), toml::to_string_pretty(chain)?));
+        }
+
+        // Preflight every destination before any deletion or overwrite, including read-only
+        // symlinks, and reject anomalous non-file targets.
+        for (path, _) in &writes {
+            ensure_writable_target(path)?;
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+                && !meta.is_file()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "config target {} is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+
+        // Stage every new file (serialized and synced in its destination directory) before
+        // touching existing files.
+        let mut staged: Vec<(PathBuf, StagedToml)> = Vec::with_capacity(writes.len());
+        for (path, rendered) in &writes {
+            staged.push((path.clone(), stage_raw(path, rendered)?));
+        }
+
+        // Move existing affected files aside so a failed commit can restore them.
+        let mut backups = Vec::new();
+        let affected = deletes
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(writes.iter().map(|(path, _)| path.as_path()));
+        for path in affected {
+            match backup_target(path) {
+                Ok(Some(backup)) => backups.push(backup),
+                Ok(None) => {}
+                Err(err) => {
+                    restore_backups(&backups);
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut committed = Vec::new();
+        for (path, staged_file) in staged {
+            if let Err(err) = staged_file.commit() {
+                rollback_import(&committed, &backups);
+                return Err(err);
+            }
+            committed.push(path);
+        }
+        for backup in &backups {
+            let _removed_backup = fs::remove_file(&backup.backup);
+        }
+
+        report.global_updated = bundle.global.is_some();
+        report.midi_updated = bundle.midi.is_some();
+        report.devices_updated = bundle.devices.is_some() || clear_devices;
+        report.profiles_imported = bundle.profiles.keys().cloned().collect();
+        for (effect, entries) in &bundle.presets {
+            for name in entries.keys() {
+                report.presets_imported.push(format!("{effect}/{name}"));
+            }
+        }
         Ok(report)
     }
 
@@ -668,6 +740,81 @@ impl ConfigStore {
         write_toml_atomic(&self.root.join("gui.toml"), state)
     }
 
+    fn load_optional<T: DeserializeOwned>(
+        &self,
+        rel_path: &Path,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<Option<T>> {
+        let Some(config) = self.read_with_fallback::<T>(rel_path)? else {
+            return Ok(None);
+        };
+        validate(&config)?;
+        Ok(Some(config))
+    }
+
+    fn load_default<T: DeserializeOwned + Default>(
+        &self,
+        rel_path: &Path,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<T> {
+        Ok(self.load_optional(rel_path, validate)?.unwrap_or_default())
+    }
+
+    fn load_required<T: DeserializeOwned>(
+        &self,
+        rel_path: &Path,
+        kind: &'static str,
+        name: String,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<T> {
+        self.load_optional(rel_path, validate)?
+            .ok_or(ConfigError::NotFound { kind, name })
+    }
+
+    fn save_named<T: Serialize>(
+        slugs: &[(&'static str, &str)],
+        path: &Path,
+        value: &T,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<()> {
+        for &(kind, name) in slugs {
+            validate_slug(kind, name)?;
+        }
+        validate(value)?;
+        write_toml_atomic(path, value)
+    }
+
+    fn delete_named(
+        &self,
+        kind: &'static str,
+        name: String,
+        rel_path: &Path,
+        fallback_reason: &'static str,
+    ) -> Result<()> {
+        let path = self.root.join(rel_path);
+        ensure_writable_target(&path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == ErrorKind::NotFound => {
+                if let Some(fallback) = &self.fallback_root {
+                    let fallback_path = fallback.join(rel_path);
+                    if fallback_path.exists() {
+                        return Err(ConfigError::ReadOnly {
+                            path: fallback_path,
+                            reason: fallback_reason,
+                        });
+                    }
+                }
+                Err(ConfigError::NotFound { kind, name })
+            }
+            Err(source) => Err(map_io_or_readonly(
+                &path,
+                source,
+                "filesystem or directory is read-only",
+            )),
+        }
+    }
+
     fn read_with_fallback<T: DeserializeOwned>(&self, rel_path: &Path) -> Result<Option<T>> {
         if let Some(parsed) = read_toml_optional(&self.root.join(rel_path))? {
             return Ok(Some(parsed));
@@ -700,6 +847,52 @@ impl ConfigStore {
     }
 }
 
+struct BackupTarget {
+    original: PathBuf,
+    backup: PathBuf,
+}
+
+fn backup_target(path: &Path) -> Result<Option<BackupTarget>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = NamedTempFile::new_in(parent)
+        .map_err(|source| map_io_or_readonly(parent, source, "config directory is read-only"))?;
+    let backup = temp.path().to_path_buf();
+    temp.close().map_err(|source| ConfigError::Io {
+        path: backup.clone(),
+        source,
+    })?;
+    fs::rename(path, &backup)
+        .map_err(|source| map_io_or_readonly(path, source, "config path is read-only"))?;
+    Ok(Some(BackupTarget {
+        original: path.to_path_buf(),
+        backup,
+    }))
+}
+
+fn restore_backups(backups: &[BackupTarget]) {
+    for backup in backups {
+        let _removed_original = fs::remove_file(&backup.original);
+        let _restored_backup = fs::rename(&backup.backup, &backup.original);
+    }
+}
+
+fn rollback_import(committed: &[PathBuf], backups: &[BackupTarget]) {
+    for path in committed {
+        let _removed_new_file = fs::remove_file(path);
+    }
+    restore_backups(backups);
+}
+
 fn validate_preset_effect(effect: &str, preset: &EffectPresetConfig) -> Result<()> {
     if preset.effect != effect {
         return Err(ConfigError::Validation(format!(
@@ -728,8 +921,16 @@ fn list_subdir_names(dir: &Path) -> Result<Vec<String>> {
             source,
         })?;
         let path = entry.path();
-        if path.is_dir()
-            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => return Err(ConfigError::Io { path, source }),
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && validate_slug("effect", name).is_ok()
         {
             names.push(name.to_owned());
         }
@@ -986,5 +1187,182 @@ mod tests {
         assert_eq!(templates[0].description.as_deref(), Some("Custom"));
         assert_eq!(templates[1].id, "board-b");
         assert_eq!(templates[1].name, "System Only");
+    }
+
+    #[test]
+    fn lists_skip_invalid_slug_and_non_regular_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        fs::write(dir.path().join("profiles/good.toml"), "rule = []\n").unwrap();
+        fs::write(dir.path().join("profiles/Bad Name.toml"), "x = 1\n").unwrap();
+        fs::create_dir(dir.path().join("profiles/dir.toml")).unwrap();
+        assert_eq!(store.list_profiles().unwrap(), vec!["good"]);
+
+        fs::create_dir_all(dir.path().join("presets/good")).unwrap();
+        fs::write(dir.path().join("presets/good/preset.toml"), "x = 1\n").unwrap();
+        fs::write(dir.path().join("presets/good/bad name.toml"), "x = 1\n").unwrap();
+        fs::create_dir(dir.path().join("presets/Bad Effect")).unwrap();
+        assert_eq!(
+            store.list_preset_effects().unwrap(),
+            vec!["good".to_owned()]
+        );
+        assert_eq!(
+            store.list_presets("good").unwrap(),
+            vec!["preset".to_owned()]
+        );
+
+        fs::create_dir_all(dir.path().join("chains")).unwrap();
+        fs::write(dir.path().join("chains/chain.toml"), "slots = []\n").unwrap();
+        fs::write(dir.path().join("chains/Bad Chain.toml"), "slots = []\n").unwrap();
+        fs::create_dir(dir.path().join("chains/folder.toml")).unwrap();
+        assert_eq!(
+            store.list_chain_presets().unwrap(),
+            vec!["chain".to_owned()]
+        );
+    }
+
+    #[test]
+    fn deleting_fallback_preset_and_chain_returns_read_only() {
+        let primary = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let fb = ConfigStore::new(fallback.path());
+        let preset = EffectPresetConfig {
+            effect: "gain".to_owned(),
+            description: None,
+            params: toml::Table::new(),
+        };
+        fb.save_preset("gain", "pad", &preset).unwrap();
+        fb.save_chain_preset("chain", &ChainPresetConfig::default())
+            .unwrap();
+
+        let store = ConfigStore::with_fallback(primary.path(), fallback.path());
+        assert!(matches!(
+            store.delete_preset("gain", "pad"),
+            Err(ConfigError::ReadOnly { .. })
+        ));
+        assert!(matches!(
+            store.delete_chain_preset("chain"),
+            Err(ConfigError::ReadOnly { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_import_preflights_read_only_target_and_leaves_old_config_intact() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        let old_global = GlobalConfig {
+            default_profile: "old".to_owned(),
+            ..GlobalConfig::default()
+        };
+        store.save_global(&old_global).unwrap();
+        store
+            .save_profile("old", &ProfileConfig::default())
+            .unwrap();
+
+        let store_dir = tempfile::tempdir().unwrap();
+        let locked = store_dir.path().join("locked.toml");
+        fs::write(&locked, "virtual_nodes = []\nrules = []\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        let profiles = dir.path().join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        std::os::unix::fs::symlink(&locked, profiles.join("incoming.toml")).unwrap();
+
+        let mut bundle = SettingsBundle {
+            global: Some(GlobalConfig {
+                default_profile: "incoming".to_owned(),
+                ..GlobalConfig::default()
+            }),
+            ..SettingsBundle::default()
+        };
+        bundle
+            .profiles
+            .insert("incoming".to_owned(), ProfileConfig::default());
+
+        let err = store
+            .import_bundle(&bundle, SettingsImportMode::Replace)
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::ReadOnly { .. }), "{err}");
+        assert_eq!(store.load_global().unwrap().default_profile, "old");
+        assert!(store.load_profile("old").is_ok());
+        assert!(profiles.join("old.toml").exists());
+    }
+
+    #[test]
+    fn replace_import_ignores_invalid_stray_entries_without_partial_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store
+            .save_profile("old", &ProfileConfig::default())
+            .unwrap();
+        let profiles = dir.path().join("profiles");
+        fs::write(profiles.join("Bad Name.toml"), "x = 1\n").unwrap();
+        fs::create_dir(profiles.join("dir.toml")).unwrap();
+
+        let old_effect_dir = dir.path().join("presets/gain");
+        fs::create_dir_all(&old_effect_dir).unwrap();
+        fs::write(old_effect_dir.join("old.toml"), "effect = \"gain\"\n").unwrap();
+        let invalid_effect_dir = dir.path().join("presets/Bad Effect");
+        fs::create_dir_all(&invalid_effect_dir).unwrap();
+        fs::write(invalid_effect_dir.join("stray.toml"), "x = 1\n").unwrap();
+
+        let mut bundle = SettingsBundle::default();
+        bundle
+            .profiles
+            .insert("fresh".to_owned(), ProfileConfig::default());
+
+        let report = store
+            .import_bundle(&bundle, SettingsImportMode::Replace)
+            .unwrap();
+        assert_eq!(report.warnings.len(), 0);
+        assert_eq!(store.list_profiles().unwrap(), vec!["fresh"]);
+        assert!(matches!(
+            store.load_profile("old"),
+            Err(ConfigError::NotFound { .. })
+        ));
+        assert!(profiles.join("Bad Name.toml").exists());
+        assert!(profiles.join("dir.toml").is_dir());
+        assert!(!old_effect_dir.join("old.toml").exists());
+        assert!(invalid_effect_dir.join("stray.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_import_warns_and_succeeds_when_clearing_read_only_devices_toml() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store
+            .save_profile("old", &ProfileConfig::default())
+            .unwrap();
+
+        let ro_dir = tempfile::tempdir().unwrap();
+        let locked = ro_dir.path().join("devices.toml");
+        fs::write(&locked, "").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(&locked, dir.path().join("devices.toml")).unwrap();
+
+        let mut bundle = SettingsBundle::default();
+        bundle
+            .profiles
+            .insert("fresh".to_owned(), ProfileConfig::default());
+
+        let report = store
+            .import_bundle(&bundle, SettingsImportMode::Replace)
+            .unwrap();
+        assert!(!report.devices_updated);
+        assert_eq!(report.profiles_imported, vec!["fresh"]);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not clear read-only devices.toml")),
+            "{:?}",
+            report.warnings
+        );
     }
 }

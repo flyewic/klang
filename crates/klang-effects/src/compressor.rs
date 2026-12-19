@@ -1,76 +1,21 @@
 //! Soft-knee dynamic range compressor implementing [`AudioEffect`].
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    EnvelopeFollower, OnePoleSmoother, ParameterDescriptor, ParameterUnit, db_to_linear,
-    linear_to_db, sanitize_sample, sanitize_sample_rate,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, EnvelopeFollower,
+    OnePoleSmoother, ParameterDescriptor, db_to_linear, sanitize_sample, sanitize_sample_rate,
 };
 
-const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "threshold_db",
-    name: "Threshold",
-    min: -60.0,
-    max: 0.0,
-    default: -18.0,
-    unit: ParameterUnit::Decibels,
-};
-const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
-    id: "ratio",
-    name: "Ratio",
-    min: 1.0,
-    max: 20.0,
-    default: 4.0,
-    unit: ParameterUnit::Ratio,
-};
-const PARAM_KNEE_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "knee_db",
-    name: "Knee",
-    min: 0.0,
-    max: 24.0,
-    default: 6.0,
-    unit: ParameterUnit::Decibels,
-};
-const PARAM_ATTACK_MS: ParameterDescriptor = ParameterDescriptor {
-    id: "attack_ms",
-    name: "Attack",
-    min: 0.1,
-    max: 200.0,
-    default: 10.0,
-    unit: ParameterUnit::Milliseconds,
-};
-const PARAM_RELEASE_MS: ParameterDescriptor = ParameterDescriptor {
-    id: "release_ms",
-    name: "Release",
-    min: 5.0,
-    max: 2_000.0,
-    default: 100.0,
-    unit: ParameterUnit::Milliseconds,
-};
-const PARAM_MAKEUP_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "makeup_db",
-    name: "Makeup Gain",
-    min: -12.0,
-    max: 24.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
+use crate::fast_math::{LOG2_TO_DB, fast_db_to_linear, fast_log2};
 
-const PARAMETERS: &[ParameterDescriptor] = &[
-    PARAM_THRESHOLD_DB,
-    PARAM_RATIO,
-    PARAM_KNEE_DB,
-    PARAM_ATTACK_MS,
-    PARAM_RELEASE_MS,
-    PARAM_MAKEUP_DB,
-];
+const PARAM_THRESHOLD_DB: ParameterDescriptor = klang_dsp::builtin::COMPRESSOR_THRESHOLD_DB;
+const PARAM_RATIO: ParameterDescriptor = klang_dsp::builtin::COMPRESSOR_RATIO;
+const PARAM_KNEE_DB: ParameterDescriptor = klang_dsp::builtin::COMPRESSOR_KNEE_DB;
+const PARAM_ATTACK_MS: ParameterDescriptor = klang_dsp::builtin::COMPRESSOR_ATTACK_MS;
+const PARAM_RELEASE_MS: ParameterDescriptor = klang_dsp::builtin::COMPRESSOR_RELEASE_MS;
+const PARAM_MAKEUP_DB: ParameterDescriptor = klang_dsp::builtin::COMPRESSOR_MAKEUP_DB;
 
 /// Static descriptor for [`CompressorEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "compressor",
-    name: "Compressor",
-    category: EffectCategory::Dynamics,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::COMPRESSOR_DESCRIPTOR;
 
 /// Real-time safe stereo feed-forward soft-knee compressor with linear peak envelope detection
 /// and smoothed makeup gain.
@@ -79,7 +24,11 @@ pub struct CompressorEffect {
     threshold_db: f32,
     ratio: f32,
     inv_ratio: f32,
+    inv_threshold_linear: f32,
     knee_db: f32,
+    half_knee: f32,
+    knee_low_linear: f32,
+    slope: f32,
     attack_ms: f32,
     release_ms: f32,
     makeup_db: f32,
@@ -118,7 +67,11 @@ impl CompressorEffect {
             threshold_db: PARAM_THRESHOLD_DB.sanitize(threshold_db),
             ratio,
             inv_ratio: 1.0 / ratio,
+            inv_threshold_linear: 1.0,
             knee_db: PARAM_KNEE_DB.sanitize(knee_db),
+            half_knee: 0.0,
+            knee_low_linear: 1.0,
+            slope: 0.0,
             attack_ms: PARAM_ATTACK_MS.sanitize(attack_ms),
             release_ms: PARAM_RELEASE_MS.sanitize(release_ms),
             makeup_db: makeup,
@@ -129,6 +82,7 @@ impl CompressorEffect {
         };
         comp.makeup_smoother.prepare(DEFAULT_SAMPLE_RATE_F32);
         comp.update_coeffs();
+        comp.update_dynamics();
         comp
     }
 
@@ -137,21 +91,31 @@ impl CompressorEffect {
             .set_times(self.attack_ms, self.release_ms, self.sample_rate_hz);
     }
 
+    fn update_dynamics(&mut self) {
+        self.inv_threshold_linear = 1.0 / db_to_linear(self.threshold_db).max(1e-12);
+        self.half_knee = self.knee_db * 0.5;
+        self.knee_low_linear = db_to_linear(self.threshold_db - self.half_knee);
+        self.slope = self.inv_ratio - 1.0;
+    }
+
     #[inline]
-    fn compute_gain_reduction_db(&self, input_db: f32) -> f32 {
-        let over = input_db - self.threshold_db;
-        let half_knee = self.knee_db * 0.5;
-        if self.knee_db <= 0.001 || over >= half_knee {
-            if over <= 0.0 {
-                0.0
-            } else {
-                over * (self.inv_ratio - 1.0)
-            }
-        } else if over <= -half_knee {
+    fn compute_gain(&self, env_lin: f32) -> (f32, f32) {
+        if env_lin <= self.knee_low_linear {
+            return (1.0, 0.0);
+        }
+        let over = fast_log2(env_lin * self.inv_threshold_linear) * LOG2_TO_DB;
+        let gr_db = if self.knee_db <= 0.001 || over >= self.half_knee {
+            if over <= 0.0 { 0.0 } else { over * self.slope }
+        } else if over <= -self.half_knee {
             0.0
         } else {
-            let x = over + half_knee;
-            (self.inv_ratio - 1.0) * x * x / (2.0 * self.knee_db)
+            let x = over + self.half_knee;
+            self.slope * x * x / (2.0 * self.knee_db)
+        };
+        if gr_db < -1e-4 {
+            (fast_db_to_linear(gr_db), gr_db)
+        } else {
+            (1.0, 0.0)
         }
     }
 }
@@ -165,6 +129,7 @@ impl AudioEffect for CompressorEffect {
         self.sample_rate_hz = sanitize_sample_rate(sample_rate_hz);
         self.makeup_smoother.prepare(self.sample_rate_hz);
         self.update_coeffs();
+        self.update_dynamics();
     }
 
     fn reset(&mut self) {
@@ -194,20 +159,11 @@ impl AudioEffect for CompressorEffect {
             // Smooth the linear peak envelope before converting to dB so waveform zero-crossings
             // do not cause 2x-frequency gain ripple.
             let env_lin = env.process_sample(peak);
-
-            let gr_db = if env_lin > 1e-6 {
-                self.compute_gain_reduction_db(linear_to_db(env_lin))
-            } else {
-                0.0
-            };
+            let (gain_linear, gr_db) = self.compute_gain(env_lin);
             if gr_db < min_gr_db {
                 min_gr_db = gr_db;
             }
-            let gain = if gr_db < -1e-4 {
-                db_to_linear(gr_db)
-            } else {
-                1.0
-            } * self.makeup_smoother.next_sample();
+            let gain = gain_linear * self.makeup_smoother.next_sample();
             for ch in &mut *chans {
                 if let Some(sample) = ch.get_mut(frame_idx) {
                     *sample *= gain;
@@ -225,12 +181,19 @@ impl AudioEffect for CompressorEffect {
             return false;
         }
         match id {
-            "threshold_db" => self.threshold_db = PARAM_THRESHOLD_DB.clamp(value),
+            "threshold_db" => {
+                self.threshold_db = PARAM_THRESHOLD_DB.clamp(value);
+                self.update_dynamics();
+            }
             "ratio" => {
                 self.ratio = PARAM_RATIO.clamp(value);
                 self.inv_ratio = 1.0 / self.ratio;
+                self.update_dynamics();
             }
-            "knee_db" => self.knee_db = PARAM_KNEE_DB.clamp(value),
+            "knee_db" => {
+                self.knee_db = PARAM_KNEE_DB.clamp(value);
+                self.update_dynamics();
+            }
             "attack_ms" => {
                 self.attack_ms = PARAM_ATTACK_MS.clamp(value);
                 self.update_coeffs();

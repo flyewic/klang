@@ -17,6 +17,10 @@
         "code": -32601,
         "message": "The requested method does not exist or is not available."
       },
+      "NAMESPACE_CONFLICT": {
+        "code": -32008,
+        "message": "Requested service namespace is reserved or already claimed."
+      },
       "NOTHING_TO_UNDO": {
         "code": -32005,
         "message": "Undo or redo stack is empty."
@@ -40,6 +44,14 @@
       "SAFETY_LIMIT": {
         "code": -32003,
         "message": "Parameter exceeded daemon safety guardrails (e.g. gain ceiling)."
+      },
+      "SERVICE_TIMEOUT": {
+        "code": -32007,
+        "message": "Proxied service did not respond within its request timeout."
+      },
+      "SERVICE_UNAVAILABLE": {
+        "code": -32006,
+        "message": "Proxied service is disconnected, expired, or overloaded."
       }
     },
     "schemas": {
@@ -2806,7 +2818,7 @@
             "type": "string"
           },
           "port_match": {
-            "description": "Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this\ncontroller on hotplug.",
+            "description": "Case-insensitive glob (`*` and `?` wildcards) matched against MIDI port names to recognise\nthis controller on hotplug.",
             "type": [
               "string",
               "null"
@@ -4409,7 +4421,7 @@
           "type": "array"
         }
       },
-      "summary": "Create a channel-matched link between two nodes or explicit port pairs.",
+      "summary": "Create a channel-matched link between two nodes, or explicit `port_pairs` when provided.",
       "tags": [
         {
           "name": "graph"
@@ -4421,44 +4433,27 @@
       "paramStructure": "by-name",
       "params": [
         {
-          "description": "Parameters for `graph.unlink`.",
-          "name": "params",
-          "required": true,
+          "description": "Input node ID.",
+          "name": "input_node",
+          "required": false,
           "schema": {
-            "anyOf": [
-              {
-                "description": "Destroy a single link by its [`LinkId`].",
-                "properties": {
-                  "link_id": {
-                    "$ref": "#/components/schemas/LinkId",
-                    "description": "Link ID to destroy."
-                  }
-                },
-                "required": [
-                  "link_id"
-                ],
-                "type": "object"
-              },
-              {
-                "description": "Remove all links between `output_node` and `input_node`.",
-                "properties": {
-                  "input_node": {
-                    "$ref": "#/components/schemas/NodeId",
-                    "description": "Input node ID."
-                  },
-                  "output_node": {
-                    "$ref": "#/components/schemas/NodeId",
-                    "description": "Output node ID."
-                  }
-                },
-                "required": [
-                  "output_node",
-                  "input_node"
-                ],
-                "type": "object"
-              }
-            ],
-            "title": "UnlinkParams"
+            "$ref": "#/components/schemas/NodeId"
+          }
+        },
+        {
+          "description": "Link ID to destroy.",
+          "name": "link_id",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/LinkId"
+          }
+        },
+        {
+          "description": "Output node ID.",
+          "name": "output_node",
+          "required": false,
+          "schema": {
+            "$ref": "#/components/schemas/NodeId"
           }
         }
       ],
@@ -5050,7 +5045,7 @@
           "type": "null"
         }
       },
-      "summary": "Set node gain in dB (clamped to the daemon safety ceiling).",
+      "summary": "Set node gain in dB; gains above the daemon safety ceiling are rejected with SAFETY_LIMIT rather than clamped.",
       "tags": [
         {
           "name": "mixer"
@@ -7105,7 +7100,7 @@
           }
         },
         {
-          "description": "Case-insensitive glob (`*` wildcard) matched against MIDI port names to recognise this\ncontroller on hotplug.",
+          "description": "Case-insensitive glob (`*` and `?` wildcards) matched against MIDI port names to recognise\nthis controller on hotplug.",
           "name": "port_match",
           "required": false,
           "schema": {

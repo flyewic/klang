@@ -56,27 +56,31 @@ where
 }
 
 /// Maps stereo input slices into a plugin's channel buffers (mono downmix for 1ch, stereo +
-/// zeroed extra channels for >= 2ch).
-pub(crate) fn copy_stereo_to_channels(
+/// zeroed extra channels for >= 2ch), flattening channels across ports in port order.
+pub(crate) fn copy_stereo_to_channel_iter<'a, I>(
     src_l: &[f32],
     src_r: &[f32],
-    channels: &mut [Vec<f32>],
+    channels: I,
+    total_channels: usize,
     len: usize,
-) {
-    if channels.len() == 1 {
-        if let Some(mono) = channels.first_mut().and_then(|b| b.get_mut(..len)) {
+) where
+    I: IntoIterator<Item = &'a mut Vec<f32>>,
+{
+    let mut channels = channels.into_iter();
+    if total_channels == 1 {
+        if let Some(mono) = channels.next().and_then(|b| b.get_mut(..len)) {
             for ((dst, &l), &r) in mono.iter_mut().zip(src_l).zip(src_r) {
                 *dst = f32::midpoint(l, r);
             }
         }
     } else {
-        if let Some(in_l) = channels.first_mut().and_then(|b| b.get_mut(..len)) {
+        if let Some(in_l) = channels.next().and_then(|b| b.get_mut(..len)) {
             in_l.copy_from_slice(src_l);
         }
-        if let Some(in_r) = channels.get_mut(1).and_then(|b| b.get_mut(..len)) {
+        if let Some(in_r) = channels.next().and_then(|b| b.get_mut(..len)) {
             in_r.copy_from_slice(src_r);
         }
-        for extra in channels.iter_mut().skip(2) {
+        for extra in channels {
             if let Some(slice) = extra.get_mut(..len) {
                 slice.fill(0.0);
             }
@@ -84,26 +88,55 @@ pub(crate) fn copy_stereo_to_channels(
     }
 }
 
-/// Maps a plugin's output channel buffers back to stereo slices (mono duplicated to both L and R).
+/// Maps stereo input slices into a plugin's flat channel buffers (mono downmix for 1ch,
+/// stereo + zeroed extra channels for >= 2ch).
+pub(crate) fn copy_stereo_to_channels(
+    src_l: &[f32],
+    src_r: &[f32],
+    channels: &mut [Vec<f32>],
+    len: usize,
+) {
+    let total = channels.len();
+    copy_stereo_to_channel_iter(src_l, src_r, channels.iter_mut(), total, len);
+}
+
+/// Maps a plugin's output channel buffers back to stereo slices (mono duplicated to both L
+/// and R), flattening channels across ports in port order.
+pub(crate) fn copy_channel_iter_to_stereo<'a, I>(
+    channels: I,
+    total_channels: usize,
+    dst_l: &mut [f32],
+    dst_r: &mut [f32],
+    len: usize,
+) where
+    I: IntoIterator<Item = &'a Vec<f32>>,
+{
+    let mut channels = channels.into_iter();
+    if total_channels == 1 {
+        if let Some(mono) = channels.next().and_then(|b| b.get(..len)) {
+            dst_l.copy_from_slice(mono);
+            dst_r.copy_from_slice(mono);
+        }
+    } else {
+        if let Some(out_l) = channels.next().and_then(|b| b.get(..len)) {
+            dst_l.copy_from_slice(out_l);
+        }
+        if let Some(out_r) = channels.next().and_then(|b| b.get(..len)) {
+            dst_r.copy_from_slice(out_r);
+        }
+    }
+}
+
+/// Maps a plugin's flat output channel buffers back to stereo slices (mono duplicated to both
+/// L and R).
 pub(crate) fn copy_channels_to_stereo(
     channels: &[Vec<f32>],
     dst_l: &mut [f32],
     dst_r: &mut [f32],
     len: usize,
 ) {
-    if channels.len() == 1 {
-        if let Some(mono) = channels.first().and_then(|b| b.get(..len)) {
-            dst_l.copy_from_slice(mono);
-            dst_r.copy_from_slice(mono);
-        }
-    } else {
-        if let Some(out_l) = channels.first().and_then(|b| b.get(..len)) {
-            dst_l.copy_from_slice(out_l);
-        }
-        if let Some(out_r) = channels.get(1).and_then(|b| b.get(..len)) {
-            dst_r.copy_from_slice(out_r);
-        }
-    }
+    let total = channels.len();
+    copy_channel_iter_to_stereo(channels.iter(), total, dst_l, dst_r, len);
 }
 
 /// Zeroes the first `len` frames of every channel buffer.
@@ -162,5 +195,38 @@ mod tests {
         assert_eq!(quad[1], src_r);
         assert_eq!(quad[2], [0.0; 3]);
         assert_eq!(quad[3], [0.0; 3]);
+    }
+
+    #[test]
+    fn stereo_routing_flattens_multiport_channels() {
+        let src_l = [0.25_f32; 2];
+        let src_r = [-0.5_f32; 2];
+        let mut ports = [
+            vec![vec![1.0_f32; 2]],
+            vec![vec![1.0_f32; 2], vec![1.0_f32; 2]],
+        ];
+        let total = ports.iter().map(Vec::len).sum::<usize>();
+        copy_stereo_to_channel_iter(
+            &src_l,
+            &src_r,
+            ports.iter_mut().flat_map(|port| port.iter_mut()),
+            total,
+            2,
+        );
+        assert_eq!(ports[0][0], src_l);
+        assert_eq!(ports[1][0], src_r);
+        assert_eq!(ports[1][1], [0.0; 2]);
+
+        let mut dst_l = [0.0_f32; 2];
+        let mut dst_r = [0.0_f32; 2];
+        copy_channel_iter_to_stereo(
+            ports.iter().flat_map(|port| port.iter()),
+            total,
+            &mut dst_l,
+            &mut dst_r,
+            2,
+        );
+        assert_eq!(dst_l, src_l);
+        assert_eq!(dst_r, src_r);
     }
 }

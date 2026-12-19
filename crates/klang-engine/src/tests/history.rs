@@ -227,3 +227,133 @@ fn unrelated_undo_and_failed_rpc_do_not_overwrite_external_hardware_volumes() {
     let hp = nodes.iter().find(|n| n.id.0 == headphones_id.0).unwrap();
     assert!((hp.gain_db.get() - (-6.0)).abs() < 1e-4);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression builds redo state, lowers undo_limit, and verifies both stack trims"
+)]
+fn config_update_undo_limit_trims_undo_and_redo_stacks() {
+    use klang_protocol::{GlobalSettings, UpdateGlobalSettingsParams};
+
+    let (_dir, mut engine) = test_engine();
+    for id in ["one", "two", "three"] {
+        call_ok::<serde_json::Value>(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+    }
+    let entries: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(entries.len(), 3);
+
+    let updated: GlobalSettings = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::CONFIG_UPDATE,
+        serde_json::to_value(UpdateGlobalSettingsParams {
+            undo_limit: Some(1),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    assert_eq!(updated.undo_limit, 1);
+    let trimmed: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(trimmed.len(), 1);
+    assert_eq!(trimmed[0].label, "Create virtual node \"three\"");
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let again = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    assert!(matches!(
+        again.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::NOTHING_TO_UNDO
+    ));
+
+    // Raise the limit, build two redo entries, then lower it again to trim redo.
+    call_ok::<GlobalSettings>(
+        &mut engine,
+        ClientSource::Cli,
+        method::CONFIG_UPDATE,
+        serde_json::to_value(UpdateGlobalSettingsParams {
+            undo_limit: Some(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    for id in ["four", "five"] {
+        call_ok::<serde_json::Value>(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: id.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+    }
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 2 }).unwrap(),
+    );
+    let before: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(before.len(), 2);
+
+    call_ok::<GlobalSettings>(
+        &mut engine,
+        ClientSource::Cli,
+        method::CONFIG_UPDATE,
+        serde_json::to_value(UpdateGlobalSettingsParams {
+            undo_limit: Some(1),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let after: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(after.len(), 1);
+}

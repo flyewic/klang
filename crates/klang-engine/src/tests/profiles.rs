@@ -2,8 +2,8 @@
 
 use crate::KlangEngine;
 use klang_config::{
-    ConfigStore, ProfileConfig, RoutingRuleConfig, RuleMatchFieldConfig, VirtualNodeConfig,
-    VirtualNodeKindConfig,
+    ConfigStore, DeviceFxConfig, DspSlotConfig, ProfileConfig, RoutingRuleConfig,
+    RuleMatchFieldConfig, VirtualNodeConfig, VirtualNodeKindConfig,
 };
 use klang_protocol::{
     AddEffectParams, AddRuleParams, AudioStatus, ClientSource, CreateVirtualParams, Decibels,
@@ -342,6 +342,98 @@ fn profile_load_rejects_gain_above_ceiling_and_startup_clamps() {
 }
 
 #[test]
+fn profile_preamp_ceilings_reject_on_load_and_clamp_on_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path());
+    let hot_params: toml::Table = toml::from_str("preamp_db = 20.0\nbands = []\n").unwrap();
+    let hot_slot = || DspSlotConfig {
+        slot_id: "slot-1".to_owned(),
+        effect: "parametric_eq".to_owned(),
+        bypassed: false,
+        params: hot_params.clone(),
+    };
+    let profile = ProfileConfig {
+        virtual_nodes: vec![VirtualNodeConfig {
+            id: "mix".to_owned(),
+            label: "Mix".to_owned(),
+            kind: VirtualNodeKindConfig::Sink,
+            channels: 2,
+            color: None,
+            gain_db: 0.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            mono: false,
+            sends: std::collections::BTreeMap::new(),
+            dsp_chain: vec![hot_slot()],
+        }],
+        rules: Vec::new(),
+        patchbay_rules: Vec::new(),
+        device_fx: vec![DeviceFxConfig {
+            node_name: "alsa_output.usb-headphones".to_owned(),
+            dsp_chain: vec![hot_slot()],
+        }],
+    };
+    store.save_profile("hot_fx", &profile).unwrap();
+    store.save_profile("default", &profile).unwrap();
+
+    let mut engine = KlangEngine::new(
+        Box::new(MockPipeWire::seeded_desktop()),
+        ConfigStore::new(dir.path()),
+    );
+    let virtual_chain: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_GET_CHAIN,
+        serde_json::to_value(TargetNodeParams {
+            target: "mix".to_owned(),
+        })
+        .unwrap(),
+    );
+    let DspEffectParams::ParametricEq {
+        preamp_db: virtual_preamp,
+        ..
+    } = &virtual_chain[0].effect
+    else {
+        panic!("expected virtual EQ");
+    };
+    assert!((virtual_preamp.get() - 12.0).abs() < 1e-4);
+
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let hp = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap();
+    let DspEffectParams::ParametricEq {
+        preamp_db: hp_preamp,
+        ..
+    } = &hp.dsp_chain[0].effect
+    else {
+        panic!("expected device EQ");
+    };
+    assert!((hp_preamp.get() - 12.0).abs() < 1e-4);
+
+    let res = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "hot_fx".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        res.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end profile lease priority, heartbeat, release, and manual-load clear test"
@@ -474,4 +566,356 @@ fn profile_leases_arbitrate_priority_restore_base_and_clear_on_manual_load() {
     );
     assert_eq!(remaining, []);
     assert_eq!(engine.active_profile(), Some("music"));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end lease restore of manual routes, hardware volumes, history, and expiry events"
+)]
+fn profile_lease_restores_manual_routes_hardware_volumes_and_excludes_history() {
+    use klang_protocol::{
+        AcquireProfileLeaseParams, AppStreamInfo, AssignAppParams, EventTopic, HistoryEntry,
+        ProfileLeaseInfo, ProfileLeaseTokenParams, SetGainParams, VirtualNodeInfo,
+    };
+
+    let (dir, mut engine) = test_engine();
+    let _base = call_ok::<VirtualNodeInfo>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "basebus".to_owned(),
+            label: "Base Bus".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let nodes: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let headphones_id = nodes
+        .iter()
+        .find(|n| n.name == "alsa_output.usb-headphones")
+        .unwrap()
+        .id;
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_GAIN,
+        serde_json::to_value(SetGainParams {
+            target: headphones_id.0.to_string(),
+            gain_db: Decibels::new(-6.0).unwrap(),
+        })
+        .unwrap(),
+    );
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap()
+        .node_id;
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "basebus".to_owned(),
+            remember: false,
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "base".to_owned(),
+        })
+        .unwrap(),
+    );
+    // Build the leased profile on disk so the live base state remains untouched.
+    let store = ConfigStore::new(dir.path());
+    let mut music_profile = store.load_profile("base").unwrap();
+    music_profile.virtual_nodes.push(VirtualNodeConfig {
+        id: "musicbus".to_owned(),
+        label: "Music Bus".to_owned(),
+        kind: VirtualNodeKindConfig::Sink,
+        channels: 2,
+        color: None,
+        gain_db: 0.0,
+        pan: 0.0,
+        muted: false,
+        solo: false,
+        mono: false,
+        sends: std::collections::BTreeMap::new(),
+        dsp_chain: Vec::new(),
+    });
+    store.save_profile("music", &music_profile).unwrap();
+    assert_eq!(engine.active_profile(), Some("base"));
+
+    let lease: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "music".to_owned(),
+            owner: "mpris".to_owned(),
+            priority: 10,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    assert_eq!(engine.active_profile(), Some("music"));
+
+    // Change manual routing and hardware volume while the lease is active.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "musicbus".to_owned(),
+            remember: false,
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_GAIN,
+        serde_json::to_value(SetGainParams {
+            target: headphones_id.0.to_string(),
+            gain_db: Decibels::new(-20.0).unwrap(),
+        })
+        .unwrap(),
+    );
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_RELEASE,
+        serde_json::to_value(ProfileLeaseTokenParams {
+            token: lease.token,
+            ttl_secs: None,
+        })
+        .unwrap(),
+    );
+    assert_eq!(engine.active_profile(), Some("base"));
+
+    let apps_restored: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_restored = apps_restored
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap();
+    assert_eq!(
+        discord_restored.target_virtual_id.as_deref(),
+        Some("basebus")
+    );
+    let nodes_restored: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    let hp_restored = nodes_restored
+        .iter()
+        .find(|n| n.id == headphones_id)
+        .unwrap();
+    assert!((hp_restored.gain_db.get() - (-6.0)).abs() < 1e-4);
+
+    let entries: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !entry.label.contains("leased") && !entry.label.contains("pre-lease")),
+        "automatic lease transitions must not enter user undo history"
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    assert_eq!(
+        engine.active_profile(),
+        Some("base"),
+        "undo after lease release must not restore the leased profile"
+    );
+    let nodes_after_undo: Vec<NodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::GRAPH_LIST_NODES,
+        serde_json::Value::Null,
+    );
+    assert!(
+        nodes_after_undo
+            .iter()
+            .all(|node| node.name != "klang.sink.musicbus"),
+        "undo after lease release must not restore leased virtual nodes"
+    );
+
+    // Expired leases reconciled via profile.leases.list return their emitted events.
+    let second: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "music".to_owned(),
+            owner: "mpris".to_owned(),
+            priority: 10,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    assert!(second.active);
+    if let Some(active) = engine.profile_leases.first_mut() {
+        active.expires_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+    let list_out = call(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_LIST,
+        serde_json::Value::Null,
+    );
+    assert!(matches!(list_out.response.outcome, RpcOutcome::Result(_)));
+    assert!(
+        list_out
+            .events
+            .iter()
+            .any(|event| event.topic == EventTopic::Profile),
+        "expiring a lease during profile.leases.list should return profile events"
+    );
+    assert_eq!(engine.active_profile(), Some("base"));
+}
+
+#[test]
+fn virtual_create_enforces_dsp_gain_ceiling_and_lease_blocks_undo() {
+    use klang_protocol::{AcquireProfileLeaseParams, HistoryEntry, ProfileLeaseInfo};
+
+    let (_tmp, mut engine) = test_engine();
+    // Initial DSP chain on virtual.create must respect the configured gain ceiling (default 12 dB).
+    let out = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "loud".to_owned(),
+            label: "Loud".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: vec![DspEffectParams::ParametricEq {
+                preamp_db: Decibels::new(20.0).unwrap(),
+                bands: Vec::new(),
+            }],
+        })
+        .unwrap(),
+    );
+    assert!(
+        matches!(out.response.outcome, RpcOutcome::Error(_)),
+        "virtual.create must reject initial DSP effect exceeding gain ceiling"
+    );
+
+    // Save two profiles, acquire a lease, and verify history.undo is rejected during the lease
+    // and manual profile.load prunes lease-tagged records.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "p1".to_owned(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_SAVE,
+        serde_json::to_value(ProfileNameParams {
+            name: "p2".to_owned(),
+        })
+        .unwrap(),
+    );
+    let _lease: ProfileLeaseInfo = call_ok(
+        &mut engine,
+        ClientSource::Control,
+        method::PROFILE_LEASES_ACQUIRE,
+        serde_json::to_value(AcquireProfileLeaseParams {
+            profile: "p2".to_owned(),
+            owner: "desktop".to_owned(),
+            priority: 10,
+            ttl_secs: Some(30),
+        })
+        .unwrap(),
+    );
+    let undo_err = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    assert!(
+        matches!(undo_err.response.outcome, RpcOutcome::Error(_)),
+        "history.undo must be rejected while a profile lease is active"
+    );
+
+    // Manual edit during lease, then manual profile.load clears leases and prunes lease history.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "temp".to_owned(),
+            label: "Temp".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::PROFILE_LOAD,
+        serde_json::to_value(ProfileNameParams {
+            name: "p1".to_owned(),
+        })
+        .unwrap(),
+    );
+    let history: Vec<HistoryEntry> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_LIST,
+        serde_json::Value::Null,
+    );
+    assert!(
+        history.iter().all(|e| !e.label.contains("temp")),
+        "manual profile.load must prune undo entries recorded during an active lease"
+    );
 }

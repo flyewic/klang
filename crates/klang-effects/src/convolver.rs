@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, EffectCategory, EffectDescriptor, ParameterDescriptor, ParameterUnit,
-    db_to_linear, sanitize_param, sanitize_sample,
+    AudioBuffer, AudioEffect, EffectDescriptor, ParameterDescriptor, db_to_linear, sanitize_param,
+    sanitize_sample,
 };
 use realfft::num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -25,33 +25,11 @@ const SPECTRUM_LEN: usize = PART_SIZE + 1;
 const MAX_IR_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IR_SAMPLES_PER_CHANNEL: usize = 384_000;
 
-const PARAM_GAIN_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "gain_db",
-    name: "IR Gain",
-    min: -24.0,
-    max: 24.0,
-    default: 0.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAM_MIX: ParameterDescriptor = ParameterDescriptor {
-    id: "mix",
-    name: "Wet/Dry Mix",
-    min: 0.0,
-    max: 1.0,
-    default: 1.0,
-    unit: ParameterUnit::Ratio,
-};
-
-const PARAMS: &[ParameterDescriptor] = &[PARAM_GAIN_DB, PARAM_MIX];
+const PARAM_GAIN_DB: ParameterDescriptor = klang_dsp::builtin::CONVOLVER_GAIN_DB;
+const PARAM_MIX: ParameterDescriptor = klang_dsp::builtin::CONVOLVER_MIX;
 
 /// Static descriptor for [`ConvolverEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "convolver",
-    name: "Convolver",
-    category: EffectCategory::Utility,
-    parameters: PARAMS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::CONVOLVER_DESCRIPTOR;
 
 struct ChannelConvolver {
     ir_parts: Vec<Box<[Complex32]>>,
@@ -255,10 +233,14 @@ impl ConvolverEffect {
         let mut planner = RealFftPlanner::<f32>::new();
         let r2c = planner.plan_fft_forward(FFT_SIZE);
         let c2r = planner.plan_fft_inverse(FFT_SIZE);
-        let left =
-            (!ir_l.is_empty()).then(|| ChannelConvolver::new(ir_l, r2c.as_ref(), c2r.as_ref()));
-        let right =
-            (!ir_r.is_empty()).then(|| ChannelConvolver::new(ir_r, r2c.as_ref(), c2r.as_ref()));
+        // A mono impulse response is mirrored to both channels; a single provided side is
+        // treated as mono rather than silently disabling convolution.
+        let left_ir = if ir_l.is_empty() { ir_r } else { ir_l };
+        let right_ir = if ir_r.is_empty() { ir_l } else { ir_r };
+        let left = (!left_ir.is_empty())
+            .then(|| ChannelConvolver::new(left_ir, r2c.as_ref(), c2r.as_ref()));
+        let right = (!right_ir.is_empty())
+            .then(|| ChannelConvolver::new(right_ir, r2c.as_ref(), c2r.as_ref()));
         Self {
             gain_db: sanitize_param(
                 gain_db,
@@ -271,8 +253,8 @@ impl ConvolverEffect {
             c2r,
             ir_sample_rate_hz,
             prepared_rate_hz: ir_sample_rate_hz,
-            raw_left: ir_l.to_vec(),
-            raw_right: ir_r.to_vec(),
+            raw_left: left_ir.to_vec(),
+            raw_right: right_ir.to_vec(),
             left,
             right,
             dry_delay_l: vec![0.0; PART_SIZE].into_boxed_slice(),
@@ -331,10 +313,10 @@ impl AudioEffect for ConvolverEffect {
     }
 
     fn reset(&mut self) {
-        if let Some(ref mut ch) = self.left {
+        if let Some(ch) = self.left.as_mut() {
             ch.reset();
         }
-        if let Some(ref mut ch) = self.right {
+        if let Some(ch) = self.right.as_mut() {
             ch.reset();
         }
         self.dry_delay_l.fill(0.0);
@@ -346,32 +328,16 @@ impl AudioEffect for ConvolverEffect {
         if buffer.is_empty() {
             return;
         }
-        let (Some(left_conv), Some(right_conv)) = (self.left.as_mut(), self.right.as_mut()) else {
-            for (l, r) in buffer.iter_frames_mut() {
-                *l = sanitize_sample(*l);
-                *r = sanitize_sample(*r);
+        let chans = buffer.channels_mut();
+        if let Some((left, tail)) = chans.split_first_mut() {
+            if let Some(right) = tail.first_mut() {
+                self.process_stereo_pair(left, right);
+                for extra in tail.iter_mut().skip(1) {
+                    sanitize_channel(extra);
+                }
+            } else {
+                self.process_mono_channel(left);
             }
-            return;
-        };
-        let wet_gain = db_to_linear(self.gain_db) * self.mix;
-        let dry_gain = 1.0 - self.mix;
-
-        for (l, r) in buffer.iter_frames_mut() {
-            let xl = sanitize_sample(*l);
-            let xr = sanitize_sample(*r);
-            let dry_l = self.dry_delay_l.get(self.dry_pos).copied().unwrap_or(0.0);
-            let dry_r = self.dry_delay_r.get(self.dry_pos).copied().unwrap_or(0.0);
-            if let Some(slot) = self.dry_delay_l.get_mut(self.dry_pos) {
-                *slot = xl;
-            }
-            if let Some(slot) = self.dry_delay_r.get_mut(self.dry_pos) {
-                *slot = xr;
-            }
-            self.dry_pos = (self.dry_pos + 1) % PART_SIZE;
-            let wl = left_conv.process_sample(xl, self.r2c.as_ref(), self.c2r.as_ref());
-            let wr = right_conv.process_sample(xr, self.r2c.as_ref(), self.c2r.as_ref());
-            *l = dry_l * dry_gain + sanitize_sample(wl) * wet_gain;
-            *r = dry_r * dry_gain + sanitize_sample(wr) * wet_gain;
         }
     }
 
@@ -401,11 +367,77 @@ impl AudioEffect for ConvolverEffect {
     }
 
     fn latency_samples(&self) -> usize {
-        if self.left.is_some() && self.right.is_some() {
+        if self.left.is_some() || self.right.is_some() {
             PART_SIZE
         } else {
             0
         }
+    }
+}
+
+impl ConvolverEffect {
+    fn process_stereo_pair(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let (Some(left_conv), Some(right_conv)) = (self.left.as_mut(), self.right.as_mut()) else {
+            sanitize_channel(left);
+            sanitize_channel(right);
+            return;
+        };
+        let wet_gain = db_to_linear(self.gain_db) * self.mix;
+        let dry_gain = 1.0 - self.mix;
+
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let xl = sanitize_sample(*l);
+            let xr = sanitize_sample(*r);
+            let dry_l = self.dry_delay_l.get(self.dry_pos).copied().unwrap_or(0.0);
+            let dry_r = self.dry_delay_r.get(self.dry_pos).copied().unwrap_or(0.0);
+            if let Some(slot) = self.dry_delay_l.get_mut(self.dry_pos) {
+                *slot = xl;
+            }
+            if let Some(slot) = self.dry_delay_r.get_mut(self.dry_pos) {
+                *slot = xr;
+            }
+            self.dry_pos = (self.dry_pos + 1) % PART_SIZE;
+            let wl = left_conv.process_sample(xl, self.r2c.as_ref(), self.c2r.as_ref());
+            let wr = right_conv.process_sample(xr, self.r2c.as_ref(), self.c2r.as_ref());
+            *l = dry_l * dry_gain + sanitize_sample(wl) * wet_gain;
+            *r = dry_r * dry_gain + sanitize_sample(wr) * wet_gain;
+        }
+    }
+
+    fn process_mono_channel(&mut self, mono: &mut [f32]) {
+        let wet_gain = db_to_linear(self.gain_db) * self.mix;
+        let dry_gain = 1.0 - self.mix;
+        if let Some(left_conv) = self.left.as_mut() {
+            for sample in &mut *mono {
+                let x = sanitize_sample(*sample);
+                let dry = self.dry_delay_l.get(self.dry_pos).copied().unwrap_or(0.0);
+                if let Some(slot) = self.dry_delay_l.get_mut(self.dry_pos) {
+                    *slot = x;
+                }
+                self.dry_pos = (self.dry_pos + 1) % PART_SIZE;
+                let wet = left_conv.process_sample(x, self.r2c.as_ref(), self.c2r.as_ref());
+                *sample = dry * dry_gain + sanitize_sample(wet) * wet_gain;
+            }
+        } else if let Some(right_conv) = self.right.as_mut() {
+            for sample in &mut *mono {
+                let x = sanitize_sample(*sample);
+                let dry = self.dry_delay_r.get(self.dry_pos).copied().unwrap_or(0.0);
+                if let Some(slot) = self.dry_delay_r.get_mut(self.dry_pos) {
+                    *slot = x;
+                }
+                self.dry_pos = (self.dry_pos + 1) % PART_SIZE;
+                let wet = right_conv.process_sample(x, self.r2c.as_ref(), self.c2r.as_ref());
+                *sample = dry * dry_gain + sanitize_sample(wet) * wet_gain;
+            }
+        } else {
+            sanitize_channel(mono);
+        }
+    }
+}
+
+fn sanitize_channel(channel: &mut [f32]) {
+    for sample in channel {
+        *sample = sanitize_sample(*sample);
     }
 }
 

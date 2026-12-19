@@ -1,61 +1,14 @@
 //! Real-time safe stereo utility effect (Mid/Side width, L/R channel swap, phase invert).
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    OnePoleSmoother, ParameterDescriptor, ParameterUnit, sanitize_param, sanitize_sample,
-    sanitize_sample_rate,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, OnePoleSmoother,
+    ParameterDescriptor, sanitize_param, sanitize_sample, sanitize_sample_rate,
 };
 
-const PARAM_WIDTH: ParameterDescriptor = ParameterDescriptor {
-    id: "width",
-    name: "Stereo Width",
-    min: 0.0,
-    max: 2.0,
-    default: 1.0,
-    unit: ParameterUnit::Ratio,
-};
-
-const PARAM_SWAP_CHANNELS: ParameterDescriptor = ParameterDescriptor {
-    id: "swap_channels",
-    name: "Swap L/R",
-    min: 0.0,
-    max: 1.0,
-    default: 0.0,
-    unit: ParameterUnit::Unitless,
-};
-
-const PARAM_INVERT_LEFT: ParameterDescriptor = ParameterDescriptor {
-    id: "invert_left",
-    name: "Invert Left",
-    min: 0.0,
-    max: 1.0,
-    default: 0.0,
-    unit: ParameterUnit::Unitless,
-};
-
-const PARAM_INVERT_RIGHT: ParameterDescriptor = ParameterDescriptor {
-    id: "invert_right",
-    name: "Invert Right",
-    min: 0.0,
-    max: 1.0,
-    default: 0.0,
-    unit: ParameterUnit::Unitless,
-};
-
-const PARAMS: &[ParameterDescriptor] = &[
-    PARAM_WIDTH,
-    PARAM_SWAP_CHANNELS,
-    PARAM_INVERT_LEFT,
-    PARAM_INVERT_RIGHT,
-];
+const PARAM_WIDTH: ParameterDescriptor = klang_dsp::builtin::STEREO_TOOLS_WIDTH;
 
 /// Static descriptor for the built-in stereo tools effect.
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "stereo_tools",
-    name: "Stereo Tools",
-    category: EffectCategory::Utility,
-    parameters: PARAMS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::STEREO_TOOLS_DESCRIPTOR;
 
 /// Real-time safe stereo width, channel swap, and polarity inversion processor.
 #[derive(Debug, Clone)]
@@ -113,20 +66,37 @@ impl AudioEffect for StereoToolsEffect {
         }
         let inv_l = if self.invert_left { -1.0_f32 } else { 1.0_f32 };
         let inv_r = if self.invert_right { -1.0_f32 } else { 1.0_f32 };
+        let chans = buffer.channels_mut();
 
-        for (l, r) in buffer.iter_frames_mut() {
-            let (mut xl, mut xr) = (sanitize_sample(*l), sanitize_sample(*r));
-            if self.swap_channels {
-                std::mem::swap(&mut xl, &mut xr);
+        if let Some((first, tail)) = chans.split_first_mut() {
+            if let Some(second) = tail.first_mut() {
+                for (l, r) in first.iter_mut().zip(second.iter_mut()) {
+                    let (mut xl, mut xr) = (sanitize_sample(*l), sanitize_sample(*r));
+                    if self.swap_channels {
+                        std::mem::swap(&mut xl, &mut xr);
+                    }
+                    xl *= inv_l;
+                    xr *= inv_r;
+
+                    let w = self.width_smoother.next_sample();
+                    let mid = f32::midpoint(xl, xr);
+                    let side = 0.5 * (xl - xr) * w;
+                    *l = mid + side;
+                    *r = mid - side;
+                }
+                for extra in tail.iter_mut().skip(1) {
+                    for sample in &mut **extra {
+                        *sample = sanitize_sample(*sample);
+                    }
+                }
+            } else {
+                // Mono has no stereo width; apply the left polarity flag to channel 0.
+                for sample in &mut **first {
+                    self.width_smoother.next_sample();
+                    let x = sanitize_sample(*sample);
+                    *sample = x * inv_l;
+                }
             }
-            xl *= inv_l;
-            xr *= inv_r;
-
-            let w = self.width_smoother.next_sample();
-            let mid = f32::midpoint(xl, xr);
-            let side = 0.5 * (xl - xr) * w;
-            *l = mid + side;
-            *r = mid - side;
         }
     }
 

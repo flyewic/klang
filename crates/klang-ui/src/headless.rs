@@ -282,10 +282,9 @@ pub const SCENES: &[(&str, SceneFn)] = &[
     ("plugins-empty", |s| {
         *s = UiState::demo_console();
         s.view = ActiveView::Plugins;
-        s.plugins = crate::state::PluginLibrary {
-            scan: crate::state::Fetch::Ready(Vec::new()),
-            ..crate::state::PluginLibrary::default()
-        };
+        let mut plugins = crate::state::PluginLibrary::default();
+        plugins.set_scan(crate::state::Fetch::Ready(Vec::new()));
+        s.plugins = plugins;
     }),
     ("patchbay-fx-plugin", |s| {
         *s = UiState::demo_console();

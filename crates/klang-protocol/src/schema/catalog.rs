@@ -140,7 +140,7 @@ fn graph_methods() -> Vec<MethodSchema> {
         ),
         entry(
             method::GRAPH_LINK,
-            "Create a channel-matched link between two nodes or explicit port pairs.",
+            "Create a channel-matched link between two nodes, or explicit `port_pairs` when provided.",
             Some(schema_value::<LinkParams>()),
             Some(schema_value::<Vec<LinkInfo>>()),
         ),
@@ -251,7 +251,7 @@ fn mixer_methods() -> Vec<MethodSchema> {
     vec![
         entry(
             method::MIXER_SET_GAIN,
-            "Set node gain in dB (clamped to the daemon safety ceiling).",
+            "Set node gain in dB; gains above the daemon safety ceiling are rejected with SAFETY_LIMIT rather than clamped.",
             Some(schema_value::<SetGainParams>()),
             None,
         ),

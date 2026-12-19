@@ -2,44 +2,25 @@
 
 use klang_dsp::{
     AudioBuffer, AudioEffect, BiquadCoeffs, BiquadFilter, BiquadKind, DEFAULT_SAMPLE_RATE_F32,
-    EffectCategory, EffectDescriptor, OnePoleSmoother, ParameterDescriptor, ParameterUnit,
-    db_to_linear, exp_decay_coeff, linear_to_db, sanitize_param, sanitize_sample,
-    sanitize_sample_rate,
+    EffectDescriptor, OnePoleSmoother, ParameterDescriptor, db_to_linear, exp_decay_coeff,
+    linear_to_db, sanitize_param, sanitize_sample, sanitize_sample_rate,
 };
 
-const PARAM_TARGET_LUFS: ParameterDescriptor = ParameterDescriptor {
-    id: "target_lufs",
-    name: "Target Loudness",
-    min: -36.0,
-    max: -6.0,
-    default: -16.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAM_MAX_BOOST_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "max_boost_db",
-    name: "Max Boost",
-    min: 0.0,
-    max: 18.0,
-    default: 9.0,
-    unit: ParameterUnit::Decibels,
-};
-
-const PARAMS: &[ParameterDescriptor] = &[PARAM_TARGET_LUFS, PARAM_MAX_BOOST_DB];
+const PARAM_TARGET_LUFS: ParameterDescriptor = klang_dsp::builtin::LOUDNESS_TARGET_LUFS;
+const PARAM_MAX_BOOST_DB: ParameterDescriptor = klang_dsp::builtin::LOUDNESS_MAX_BOOST_DB;
 
 /// Static descriptor for [`LoudnessEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "loudness",
-    name: "Loudness Auto-Gain",
-    category: EffectCategory::Dynamics,
-    parameters: PARAMS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::LOUDNESS_DESCRIPTOR;
 
 /// Real-time safe EBU R128 K-weighted automatic loudness normalizer.
 #[derive(Debug, Clone)]
 pub struct LoudnessEffect {
     target_lufs: f32,
     max_boost_db: f32,
+    target_linear_scale: f32,
+    min_gain_linear: f32,
+    max_gain_linear: f32,
+    gate_energy_linear: f32,
     sample_rate_hz: f32,
     k_shelf: BiquadFilter,
     k_highpass: BiquadFilter,
@@ -72,6 +53,10 @@ impl LoudnessEffect {
                 PARAM_MAX_BOOST_DB.min,
                 PARAM_MAX_BOOST_DB.max,
             ),
+            target_linear_scale: 1.0,
+            min_gain_linear: db_to_linear(-24.0),
+            max_gain_linear: 1.0,
+            gate_energy_linear: 1.0,
             sample_rate_hz: DEFAULT_SAMPLE_RATE_F32,
             k_shelf: BiquadFilter::default(),
             k_highpass: BiquadFilter::default(),
@@ -82,6 +67,16 @@ impl LoudnessEffect {
         };
         fx.prepare(DEFAULT_SAMPLE_RATE_F32, 256);
         fx
+    }
+
+    fn update_target(&mut self) {
+        // measured_lufs = -0.691 + 10 log10(mean_sq); desired linear gain is
+        // 10^((target_lufs + 0.691) / 20) / sqrt(mean_sq), with the -24 dB .. max boost clamp.
+        self.target_linear_scale = db_to_linear(self.target_lufs + 0.691);
+        self.min_gain_linear = db_to_linear(-24.0);
+        self.max_gain_linear = db_to_linear(self.max_boost_db);
+        // Gate silence below -70 LUFS so the noise floor is not boosted.
+        self.gate_energy_linear = 10.0_f32.powf((-70.0 + 0.691) * 0.1);
     }
 
     fn update_filters(&mut self) {
@@ -114,6 +109,7 @@ impl AudioEffect for LoudnessEffect {
     fn prepare(&mut self, sample_rate_hz: f32, _max_block_size: usize) {
         self.sample_rate_hz = sanitize_sample_rate(sample_rate_hz);
         self.update_filters();
+        self.update_target();
     }
 
     fn reset(&mut self) {
@@ -131,33 +127,45 @@ impl AudioEffect for LoudnessEffect {
         let c = self.rms_coeff;
         let one_minus_c = 1.0 - c;
         let mut mean_sq = self.mean_sq;
+        let frames = buffer.frames();
+        let chans = buffer.channels_mut();
+        let ch_count = chans.len().min(klang_dsp::MAX_AUDIO_CHANNELS);
+        let mut last_gain = 1.0_f32;
 
-        for (l, r) in buffer.iter_frames_mut() {
-            let xl = sanitize_sample(*l);
-            let xr = sanitize_sample(*r);
-
-            // Sidechain K-weighting measurement (ITU-R BS.1770-4 stereo channel sum: G_L = G_R = 1.0).
-            let (mut kl, mut kr) = (xl, xr);
-            self.k_shelf.process_stereo(&mut kl, &mut kr);
-            self.k_highpass.process_stereo(&mut kl, &mut kr);
-            let energy = kl * kl + kr * kr;
+        for frame_idx in 0..frames {
+            let mut energy = 0.0_f32;
+            for (ch_idx, ch) in chans.iter_mut().take(ch_count).enumerate() {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    let x = sanitize_sample(*sample);
+                    *sample = x;
+                    // Sidechain K-weighting measurement (ITU-R BS.1770-4 channel power sum).
+                    let mut weighted = x;
+                    self.k_shelf.process_channel(ch_idx, &mut weighted);
+                    self.k_highpass.process_channel(ch_idx, &mut weighted);
+                    energy += weighted * weighted;
+                }
+            }
             mean_sq = c * mean_sq + one_minus_c * energy;
 
-            // Gate silence below -70 LUFS so noise floor is not boosted.
-            let measured_lufs = -0.691 + linear_to_db(mean_sq.max(0.0).sqrt());
-            let desired_db = if measured_lufs > -70.0 {
-                (self.target_lufs - measured_lufs).clamp(-24.0, self.max_boost_db)
+            let desired_gain = if mean_sq > self.gate_energy_linear {
+                (self.target_linear_scale / mean_sq.sqrt())
+                    .clamp(self.min_gain_linear, self.max_gain_linear)
             } else {
-                0.0
+                1.0
             };
-            self.gain_smoother.set_target(db_to_linear(desired_db));
-            let g = self.gain_smoother.next_sample();
-            *l = xl * g;
-            *r = xr * g;
-            self.last_gr_db = linear_to_db(g).min(0.0);
+            self.gain_smoother.set_target(desired_gain);
+            let gain = self.gain_smoother.next_sample();
+            last_gain = gain;
+
+            for ch in chans.iter_mut().take(ch_count) {
+                if let Some(sample) = ch.get_mut(frame_idx) {
+                    *sample *= gain;
+                }
+            }
         }
 
         self.mean_sq = if mean_sq < 1e-18 { 0.0 } else { mean_sq };
+        self.last_gr_db = linear_to_db(last_gain).min(0.0);
     }
 
     fn set_parameter(&mut self, id: &str, value: f32) -> bool {
@@ -167,10 +175,12 @@ impl AudioEffect for LoudnessEffect {
         match id {
             "target_lufs" => {
                 self.target_lufs = PARAM_TARGET_LUFS.clamp(value);
+                self.update_target();
                 true
             }
             "max_boost_db" => {
                 self.max_boost_db = PARAM_MAX_BOOST_DB.clamp(value);
+                self.update_target();
                 true
             }
             _ => false,

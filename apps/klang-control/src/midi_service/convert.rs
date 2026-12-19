@@ -153,10 +153,17 @@ pub(crate) fn surface_from_config(s: &MidiSurfaceConfig) -> MidiSurface {
 }
 
 pub(crate) fn surface_to_config(s: &MidiSurface) -> MidiSurfaceConfig {
+    surface_to_config_with_description(s, None)
+}
+
+pub(crate) fn surface_to_config_with_description(
+    s: &MidiSurface,
+    description: Option<&str>,
+) -> MidiSurfaceConfig {
     MidiSurfaceConfig {
         id: s.id.clone(),
         name: s.name.clone(),
-        description: None,
+        description: description.map(str::to_owned),
         port_match: s.port_match.clone(),
         device: s.device.clone(),
         shift: s.shift.clone(),
@@ -166,23 +173,42 @@ pub(crate) fn surface_to_config(s: &MidiSurface) -> MidiSurfaceConfig {
 
 /// Validates a surface with the same rules `midi.toml` loading applies.
 pub(crate) fn validate_surface(s: &MidiSurface) -> Result<(), String> {
-    surface_to_config(s).validate().map_err(|e| e.to_string())
+    surface_to_config_with_description(s, None)
+        .validate()
+        .map_err(|e| e.to_string())
 }
 
 /// Serializes a surface as a standalone, shareable TOML file. The concrete `device` is dropped
 /// so the file works on any machine.
 pub(crate) fn surface_to_toml(s: &MidiSurface) -> Result<String, String> {
-    let mut cfg = surface_to_config(s);
+    surface_to_toml_with_description(s, None)
+}
+
+pub(crate) fn surface_to_toml_with_description(
+    s: &MidiSurface,
+    description: Option<&str>,
+) -> Result<String, String> {
+    let mut cfg = surface_to_config_with_description(s, description);
     cfg.device = None;
     toml::to_string_pretty(&cfg).map_err(|e| format!("encoding surface TOML: {e}"))
 }
 
 /// Parses and validates a standalone surface TOML file.
+#[cfg(test)]
 pub(crate) fn surface_from_toml(raw: &str) -> Result<MidiSurface, String> {
+    surface_from_toml_with_description(raw).map(|(surface, _)| surface)
+}
+
+/// Parses and validates a standalone surface TOML file, also returning its optional description
+/// (the protocol surface itself has no description field).
+pub(crate) fn surface_from_toml_with_description(
+    raw: &str,
+) -> Result<(MidiSurface, Option<String>), String> {
     let cfg: MidiSurfaceConfig =
         toml::from_str(raw).map_err(|e| format!("invalid surface file: {e}"))?;
     cfg.validate().map_err(|e| e.to_string())?;
-    Ok(surface_from_config(&cfg))
+    let description = cfg.description.clone();
+    Ok((surface_from_config(&cfg), description))
 }
 
 #[cfg(test)]
@@ -190,7 +216,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surface_toml_roundtrip_drops_device() {
+    fn surface_toml_roundtrip_drops_device_and_keeps_description() {
         let surface = MidiSurface {
             id: "nano".to_owned(),
             name: "nano".to_owned(),
@@ -216,9 +242,12 @@ mod tests {
                 feedback: Some(MidiFeedback::default()),
             }],
         };
-        let raw = surface_to_toml(&surface).unwrap();
+        let raw =
+            surface_to_toml_with_description(&surface, Some("Studio desk controller")).unwrap();
+        assert!(raw.contains("description = \"Studio desk controller\""));
         assert!(raw.contains("[[control]]"));
-        let back = surface_from_toml(&raw).unwrap();
+        let (back, description) = surface_from_toml_with_description(&raw).unwrap();
+        assert_eq!(description.as_deref(), Some("Studio desk controller"));
         assert_eq!(back.device, None);
         assert_eq!(back.controls, surface.controls);
         assert!(surface_from_toml("id = 3").is_err());

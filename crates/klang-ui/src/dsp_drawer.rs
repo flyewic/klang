@@ -7,7 +7,7 @@ use cpui::{
     Color, FileDialog, FillRule, Font, IconName, Painter, Path, Rect, Sizing, StrokeStyle, Theme,
     Ui,
 };
-use klang_dsp::{BiquadCoeffs, BiquadKind};
+use klang_dsp::{BiquadCoeffs, BiquadKind, ParameterUnit};
 use std::collections::BTreeMap;
 
 use klang_protocol::{
@@ -975,6 +975,7 @@ fn render_band_row(
     };
     let mut next_bands: Option<Vec<EqBand>> = None;
     let mut next_preamp = preamp_db;
+    let preamp_spec = param_spec("parametric_eq", "preamp_db");
 
     ui.row()
         .w_fill()
@@ -1088,9 +1089,9 @@ fn render_band_row(
                 .max_w(200)
                 .children(|ui| {
                     label(ui, "Preamp");
-                    ui.slider(&mut next_preamp, -18.0..=6.0)
+                    ui.slider(&mut next_preamp, preamp_spec.min..=preamp_spec.max)
                         .w_fill()
-                        .aria_label("EQ preamp");
+                        .aria_label(preamp_spec.name);
                     readout(ui, &format!("{preamp_db:+.1} dB"), 56.0);
                 });
         });
@@ -1159,6 +1160,67 @@ pub(crate) const fn effect_title(effect: &DspEffectParams) -> &'static str {
     }
 }
 
+/// Display name, range, and unit of one built-in effect parameter, from its DSP descriptor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ParamSpec {
+    name: &'static str,
+    min: f32,
+    max: f32,
+    unit: ParameterUnit,
+}
+
+/// Descriptor-backed spec for `(effect_id, param_id)`, with a generic safe fallback only if the
+/// descriptor table has no entry for a built-in parameter.
+fn param_spec(effect_id: &'static str, param_id: &'static str) -> ParamSpec {
+    let Some(descriptor) = klang_dsp::builtin::parameter(effect_id, param_id) else {
+        return ParamSpec {
+            name: param_id,
+            min: 0.0,
+            max: 1.0,
+            unit: ParameterUnit::Unitless,
+        };
+    };
+    ParamSpec {
+        name: descriptor.name,
+        min: descriptor.min,
+        max: descriptor.max,
+        unit: descriptor.unit,
+    }
+}
+
+const fn unit_label(unit: ParameterUnit) -> &'static str {
+    match unit {
+        ParameterUnit::Decibels => "dB",
+        ParameterUnit::Hertz => "Hz",
+        ParameterUnit::Milliseconds => "ms",
+        ParameterUnit::Ratio => ":1",
+        ParameterUnit::Percent => "%",
+        ParameterUnit::Unitless => "",
+    }
+}
+
+impl ParamSpec {
+    fn slider(self, value: &mut f32, readout: String) -> Param<'_> {
+        Param {
+            name: self.name,
+            value,
+            min: self.min,
+            max: self.max,
+            readout,
+        }
+    }
+
+    fn slider_bounded(self, value: &mut f32, min: f32, max: f32, readout: String) -> Param<'_> {
+        Param {
+            name: self.name,
+            value,
+            min,
+            max,
+            readout,
+        }
+    }
+}
+
 /// One labelled slider in an effect editor: `(name, value, range, readout)`.
 struct Param<'a> {
     name: &'static str,
@@ -1194,7 +1256,6 @@ fn changed(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() > eps
 }
 
-#[expect(clippy::too_many_lines, reason = "one editor arm per built-in effect")]
 fn render_effect_editor(
     state: &UiState,
     editing: &Editing<'_>,
@@ -1203,7 +1264,8 @@ fn render_effect_editor(
     actions: &mut Vec<MixerAction>,
     ui: &mut Ui<'_>,
 ) {
-    let mut updated: Option<DspEffectParams> = None;
+    let effect = &editing.slot.effect;
+    let mut updated = None;
     ui.row()
         .fill()
         .px(14)
@@ -1211,825 +1273,890 @@ fn render_effect_editor(
         .pt(4)
         .gap(18)
         .items_center()
-        .children(|ui| match &editing.slot.effect {
-            DspEffectParams::NoiseGate {
-                threshold_db,
-                ratio,
-                attack_ms,
-                hold_ms,
-                release_ms,
-            } => {
-                let t = threshold_db.get();
-                transfer_canvas(
-                    theme,
-                    curve,
-                    "Noise gate transfer curve",
-                    t,
-                    |x| gate_transfer_db(x, t, *ratio),
-                    ui,
-                );
-                let (mut thr, mut rat, mut atk, mut hld, mut rel) =
-                    (t, *ratio, *attack_ms, *hold_ms, *release_ms);
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Threshold",
-                                value: &mut thr,
-                                min: -80.0,
-                                max: 0.0,
-                                readout: format!("{t:.1} dB"),
-                            },
-                            Param {
-                                name: "Ratio",
-                                value: &mut rat,
-                                min: 1.0,
-                                max: 20.0,
-                                readout: format!("{ratio:.1}:1"),
-                            },
-                            Param {
-                                name: "Attack",
-                                value: &mut atk,
-                                min: 0.5,
-                                max: 100.0,
-                                readout: format!("{attack_ms:.1} ms"),
-                            },
-                        ],
-                    );
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Hold",
-                                value: &mut hld,
-                                min: 0.0,
-                                max: 500.0,
-                                readout: format!("{hold_ms:.0} ms"),
-                            },
-                            Param {
-                                name: "Release",
-                                value: &mut rel,
-                                min: 10.0,
-                                max: 1000.0,
-                                readout: format!("{release_ms:.0} ms"),
-                            },
-                        ],
-                    );
-                });
-                if changed(thr, t, 0.05)
-                    || changed(rat, *ratio, 0.05)
-                    || changed(atk, *attack_ms, 0.1)
-                    || changed(hld, *hold_ms, 0.5)
-                    || changed(rel, *release_ms, 0.5)
-                {
-                    updated = Some(DspEffectParams::NoiseGate {
-                        threshold_db: db(round_tenth(thr)),
-                        ratio: round_tenth(rat),
-                        attack_ms: round_tenth(atk),
-                        hold_ms: hld.round(),
-                        release_ms: rel.round(),
-                    });
+        .children(|ui| {
+            updated = match effect {
+                DspEffectParams::NoiseGate { .. } => {
+                    render_noise_gate_editor(effect, theme, curve, ui)
                 }
-            }
-            DspEffectParams::Compressor {
-                threshold_db,
-                ratio,
-                knee_db,
-                attack_ms,
-                release_ms,
-                makeup_db,
-            } => {
-                let (t, mk0) = (threshold_db.get(), makeup_db.get());
-                transfer_canvas(
-                    theme,
-                    curve,
-                    "Compressor transfer curve",
-                    t,
-                    |x| compressor_transfer_db(x, t, *ratio, *knee_db, mk0),
-                    ui,
-                );
-                let (mut thr, mut rat, mut knee, mut atk, mut rel, mut mk) =
-                    (t, *ratio, *knee_db, *attack_ms, *release_ms, mk0);
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Threshold",
-                                value: &mut thr,
-                                min: -60.0,
-                                max: 0.0,
-                                readout: format!("{t:.1} dB"),
-                            },
-                            Param {
-                                name: "Ratio",
-                                value: &mut rat,
-                                min: 1.0,
-                                max: 20.0,
-                                readout: format!("{ratio:.1}:1"),
-                            },
-                            Param {
-                                name: "Knee",
-                                value: &mut knee,
-                                min: 0.0,
-                                max: 24.0,
-                                readout: format!("{knee_db:.1} dB"),
-                            },
-                        ],
-                    );
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Attack",
-                                value: &mut atk,
-                                min: 0.5,
-                                max: 100.0,
-                                readout: format!("{attack_ms:.1} ms"),
-                            },
-                            Param {
-                                name: "Release",
-                                value: &mut rel,
-                                min: 10.0,
-                                max: 1000.0,
-                                readout: format!("{release_ms:.0} ms"),
-                            },
-                            Param {
-                                name: "Makeup",
-                                value: &mut mk,
-                                min: -12.0,
-                                max: 18.0,
-                                readout: format!("{mk0:+.1} dB"),
-                            },
-                        ],
-                    );
-                });
-                if changed(thr, t, 0.05)
-                    || changed(rat, *ratio, 0.05)
-                    || changed(knee, *knee_db, 0.05)
-                    || changed(atk, *attack_ms, 0.1)
-                    || changed(rel, *release_ms, 0.5)
-                    || changed(mk, mk0, 0.05)
-                {
-                    updated = Some(DspEffectParams::Compressor {
-                        threshold_db: db(round_tenth(thr)),
-                        ratio: round_tenth(rat),
-                        knee_db: round_tenth(knee),
-                        attack_ms: round_tenth(atk),
-                        release_ms: rel.round(),
-                        makeup_db: db(round_tenth(mk)),
-                    });
+                DspEffectParams::Compressor { .. } => {
+                    render_compressor_editor(effect, theme, curve, ui)
                 }
-            }
-            DspEffectParams::Limiter {
-                ceiling_db,
-                release_ms,
-            } => {
-                let c = ceiling_db.get();
-                transfer_canvas(theme, curve, "Limiter transfer curve", c, |x| x.min(c), ui);
-                let (mut ceil, mut rel) = (c, *release_ms);
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Ceiling",
-                                value: &mut ceil,
-                                min: -24.0,
-                                max: 0.0,
-                                readout: format!("{c:.1} dBFS"),
-                            },
-                            Param {
-                                name: "Release",
-                                value: &mut rel,
-                                min: 5.0,
-                                max: 500.0,
-                                readout: format!("{release_ms:.0} ms"),
-                            },
-                        ],
-                    );
-                });
-                if changed(ceil, c, 0.05) || changed(rel, *release_ms, 0.5) {
-                    updated = Some(DspEffectParams::Limiter {
-                        ceiling_db: db(round_tenth(ceil)),
-                        release_ms: rel.round(),
-                    });
+                DspEffectParams::Limiter { .. } => render_limiter_editor(effect, theme, curve, ui),
+                DspEffectParams::NoiseSuppression { .. } => {
+                    render_noise_suppression_editor(effect, theme, ui)
                 }
-            }
-            DspEffectParams::NoiseSuppression { vad_threshold, mix } => {
-                let (mut vad, mut wet) = (*vad_threshold, *mix);
-                ui.column().fill().gap(10).children(|ui| {
-                    ui.text("RNNoise neural speech denoiser (48 kHz, 10 ms frames)")
-                        .text_size(11)
-                        .text_color(theme.muted_foreground);
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "VAD threshold",
-                                value: &mut vad,
-                                min: 0.0,
-                                max: 1.0,
-                                readout: format!("{:.0}%", vad_threshold * 100.0),
-                            },
-                            Param {
-                                name: "Wet / dry",
-                                value: &mut wet,
-                                min: 0.0,
-                                max: 1.0,
-                                readout: format!("{:.0}%", mix * 100.0),
-                            },
-                        ],
-                    );
-                });
-                if changed(vad, *vad_threshold, 0.005) || changed(wet, *mix, 0.005) {
-                    updated = Some(DspEffectParams::NoiseSuppression {
-                        vad_threshold: (vad * 100.0).round() / 100.0,
-                        mix: (wet * 100.0).round() / 100.0,
-                    });
+                DspEffectParams::DeEsser { .. } => render_de_esser_editor(effect, theme, ui),
+                DspEffectParams::Crossfeed { .. } => render_crossfeed_editor(effect, theme, ui),
+                DspEffectParams::StereoTools { .. } => {
+                    render_stereo_tools_editor(effect, theme, ui)
                 }
-            }
-            DspEffectParams::DeEsser {
-                freq_hz,
-                threshold_db,
-                ratio,
-                max_reduction_db,
-            } => {
-                let t = threshold_db.get();
-                let (mut freq, mut thr, mut rat, mut max_red) =
-                    (*freq_hz, t, *ratio, *max_reduction_db);
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Frequency",
-                                value: &mut freq,
-                                min: 2_000.0,
-                                max: 12_000.0,
-                                readout: format_freq(*freq_hz),
-                            },
-                            Param {
-                                name: "Threshold",
-                                value: &mut thr,
-                                min: -60.0,
-                                max: 0.0,
-                                readout: format!("{t:.1} dB"),
-                            },
-                            Param {
-                                name: "Ratio",
-                                value: &mut rat,
-                                min: 1.0,
-                                max: 12.0,
-                                readout: format!("{ratio:.1}:1"),
-                            },
-                        ],
-                    );
-                    param_row(
-                        ui,
-                        theme,
-                        vec![Param {
-                            name: "Max reduction",
-                            value: &mut max_red,
-                            min: 0.0,
-                            max: 24.0,
-                            readout: format!("{max_reduction_db:.1} dB"),
-                        }],
-                    );
-                });
-                if changed(freq, *freq_hz, 0.9)
-                    || changed(thr, t, 0.05)
-                    || changed(rat, *ratio, 0.05)
-                    || changed(max_red, *max_reduction_db, 0.05)
-                {
-                    updated = Some(DspEffectParams::DeEsser {
-                        freq_hz: freq.round(),
-                        threshold_db: db(round_tenth(thr)),
-                        ratio: round_tenth(rat),
-                        max_reduction_db: round_tenth(max_red),
-                    });
+                DspEffectParams::SignalGenerator { .. } => {
+                    render_signal_generator_editor(effect, theme, ui)
                 }
-            }
-            DspEffectParams::Crossfeed { fcut_hz, feed_db } => {
-                let mut fcut = *fcut_hz;
-                let mut feed = *feed_db;
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Cutoff",
-                                value: &mut fcut,
-                                min: 300.0,
-                                max: 2_000.0,
-                                readout: format!("{fcut_hz:.0} Hz"),
-                            },
-                            Param {
-                                name: "Feed",
-                                value: &mut feed,
-                                min: 1.0,
-                                max: 15.0,
-                                readout: format!("{feed_db:.1} dB"),
-                            },
-                        ],
-                    );
-                });
-                if changed(fcut, *fcut_hz, 0.9) || changed(feed, *feed_db, 0.05) {
-                    updated = Some(DspEffectParams::Crossfeed {
-                        fcut_hz: fcut.round(),
-                        feed_db: round_tenth(feed),
-                    });
+                DspEffectParams::Loudness { .. } => render_loudness_editor(effect, theme, ui),
+                DspEffectParams::MultibandCompressor { .. } => {
+                    render_multiband_compressor_editor(effect, theme, ui)
                 }
-            }
-            DspEffectParams::StereoTools {
-                width,
-                swap_channels,
-                invert_left,
-                invert_right,
-            } => {
-                let mut w = *width;
-                let mut swap = *swap_channels;
-                let mut inv_l = *invert_left;
-                let mut inv_r = *invert_right;
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![Param {
-                            name: "Width",
-                            value: &mut w,
-                            min: 0.0,
-                            max: 2.0,
-                            readout: format!("{:.0}%", width * 100.0),
-                        }],
-                    );
-                    ui.row().gap(10).children(|ui| {
-                        drop(ui.checkbox(&mut swap, "Swap L/R"));
-                        drop(ui.checkbox(&mut inv_l, "Invert L"));
-                        drop(ui.checkbox(&mut inv_r, "Invert R"));
-                    });
-                });
-                if changed(w, *width, 0.01)
-                    || swap != *swap_channels
-                    || inv_l != *invert_left
-                    || inv_r != *invert_right
-                {
-                    updated = Some(DspEffectParams::StereoTools {
-                        width: (w * 100.0).round() / 100.0,
-                        swap_channels: swap,
-                        invert_left: inv_l,
-                        invert_right: inv_r,
-                    });
+                DspEffectParams::Convolver { .. } => {
+                    render_convolver_editor(editing, effect, theme, ui)
                 }
-            }
-            DspEffectParams::SignalGenerator {
-                kind,
-                freq_hz,
-                level_db,
-                channel,
-            } => {
-                let mut next_kind = *kind;
-                let mut next_channel = *channel;
-                let mut freq = *freq_hz;
-                let mut lvl = level_db.get();
-                ui.column().fill().gap(8).children(|ui| {
-                    ui.row().gap(6).children(|ui| {
-                        for (label, k) in [
-                            ("Pink", klang_protocol::TestSignalKind::PinkNoise),
-                            ("White", klang_protocol::TestSignalKind::WhiteNoise),
-                            ("Sine", klang_protocol::TestSignalKind::Sine),
-                        ] {
-                            let btn = ui.button(label).small();
-                            let clicked = if next_kind == k {
-                                btn.primary().clicked()
-                            } else {
-                                btn.ghost().clicked()
-                            };
-                            if clicked {
-                                next_kind = k;
-                            }
-                        }
-                        for (label, ch) in [
-                            ("Both", klang_protocol::EqChannel::Both),
-                            ("L", klang_protocol::EqChannel::Left),
-                            ("R", klang_protocol::EqChannel::Right),
-                        ] {
-                            let btn = ui.button(label).small();
-                            let clicked = if next_channel == ch {
-                                btn.primary().clicked()
-                            } else {
-                                btn.ghost().clicked()
-                            };
-                            if clicked {
-                                next_channel = ch;
-                            }
-                        }
-                    });
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Freq",
-                                value: &mut freq,
-                                min: 20.0,
-                                max: 20_000.0,
-                                readout: format!("{:.0} Hz", *freq_hz),
-                            },
-                            Param {
-                                name: "Level",
-                                value: &mut lvl,
-                                min: -60.0,
-                                max: -3.0,
-                                readout: format!("{:+.1} dB", level_db.get()),
-                            },
-                        ],
-                    );
-                });
-                if next_kind != *kind
-                    || next_channel != *channel
-                    || changed(freq, *freq_hz, 1.0)
-                    || changed(lvl, level_db.get(), 0.25)
-                {
-                    updated = Some(DspEffectParams::SignalGenerator {
-                        kind: next_kind,
-                        freq_hz: freq.round(),
-                        level_db: db((lvl * 2.0).round() / 2.0),
-                        channel: next_channel,
-                    });
+                DspEffectParams::SidechainDucker { .. } => {
+                    render_sidechain_ducker_editor(state, editing, effect, theme, ui)
                 }
-            }
-            DspEffectParams::Loudness {
-                target_lufs,
-                max_boost_db,
-            } => {
-                let mut tgt = *target_lufs;
-                let mut boost = *max_boost_db;
-                param_row(
-                    ui,
-                    theme,
-                    vec![
-                        Param {
-                            name: "Target",
-                            value: &mut tgt,
-                            min: -36.0,
-                            max: -6.0,
-                            readout: format!("{target_lufs:.1} LUFS"),
-                        },
-                        Param {
-                            name: "Max boost",
-                            value: &mut boost,
-                            min: 0.0,
-                            max: 18.0,
-                            readout: format!("+{max_boost_db:.1} dB"),
-                        },
-                    ],
-                );
-                if changed(tgt, *target_lufs, 0.25) || changed(boost, *max_boost_db, 0.25) {
-                    updated = Some(DspEffectParams::Loudness {
-                        target_lufs: (tgt * 2.0).round() / 2.0,
-                        max_boost_db: (boost * 2.0).round() / 2.0,
-                    });
-                }
-            }
-            DspEffectParams::MultibandCompressor {
-                low_crossover_hz,
-                high_crossover_hz,
-                threshold_db,
-                ratio,
-                makeup_db,
-            } => {
-                let mut lo = *low_crossover_hz;
-                let mut hi = *high_crossover_hz;
-                let mut thr = threshold_db.get();
-                let mut r = *ratio;
-                let mut mk = makeup_db.get();
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Low XO",
-                                value: &mut lo,
-                                min: 60.0,
-                                max: (hi * 0.8).clamp(60.0, 1_000.0),
-                                readout: format!("{low_crossover_hz:.0} Hz"),
-                            },
-                            Param {
-                                name: "High XO",
-                                value: &mut hi,
-                                min: 1_000.0,
-                                max: 12_000.0,
-                                readout: format!("{high_crossover_hz:.0} Hz"),
-                            },
-                        ],
-                    );
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Threshold",
-                                value: &mut thr,
-                                min: -60.0,
-                                max: 0.0,
-                                readout: format!("{:.1} dB", threshold_db.get()),
-                            },
-                            Param {
-                                name: "Ratio",
-                                value: &mut r,
-                                min: 1.0,
-                                max: 20.0,
-                                readout: format!("{ratio:.1}:1"),
-                            },
-                            Param {
-                                name: "Makeup",
-                                value: &mut mk,
-                                min: -12.0,
-                                max: 24.0,
-                                readout: format!("{:+.1} dB", makeup_db.get()),
-                            },
-                        ],
-                    );
-                });
-                if changed(lo, *low_crossover_hz, 5.0)
-                    || changed(hi, *high_crossover_hz, 20.0)
-                    || changed(thr, threshold_db.get(), 0.25)
-                    || changed(r, *ratio, 0.1)
-                    || changed(mk, makeup_db.get(), 0.25)
-                {
-                    let clamped_hi = hi.round().clamp(1_000.0, 12_000.0);
-                    let clamped_lo = lo.round().clamp(60.0, (clamped_hi * 0.8).min(1_000.0));
-                    updated = Some(DspEffectParams::MultibandCompressor {
-                        low_crossover_hz: clamped_lo,
-                        high_crossover_hz: clamped_hi,
-                        threshold_db: db((thr * 2.0).round() / 2.0),
-                        ratio: (r * 10.0).round() / 10.0,
-                        makeup_db: db((mk * 2.0).round() / 2.0),
-                    });
-                }
-            }
-            DspEffectParams::Convolver {
-                ir_path,
-                gain_db,
-                mix,
-            } => {
-                let mut g = gain_db.get();
-                let mut m = *mix;
-                let mut next_path = ir_path.clone();
-                let dialog_key = (
-                    "convolver-ir",
-                    editing.target.to_owned(),
-                    editing.slot.slot_id.clone(),
-                );
-                if let Some([path]) = ui.file_dialog_result(dialog_key.clone()) {
-                    next_path = path.to_string_lossy().into_owned();
-                }
-                ui.column().fill().gap(6).children(|ui| {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        let ir_label = if next_path.trim().is_empty() {
-                            "IR file: (none)".to_owned()
-                        } else {
-                            format!("IR file: {next_path}")
-                        };
-                        ui.text(&ir_label).muted();
-                        ui.spacer();
-                        if ui
-                            .button("Choose IR…")
-                            .ghost()
-                            .icon(IconName::FolderOpen)
-                            .clicked()
-                        {
-                            ui.show_file_dialog(
-                                dialog_key,
-                                FileDialog::open_file()
-                                    .title("Choose Impulse Response WAV")
-                                    .filter("Impulse Response", &["wav", "irs"]),
-                            );
-                        }
-                    });
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Gain",
-                                value: &mut g,
-                                min: -24.0,
-                                max: 24.0,
-                                readout: format!("{:+.1} dB", gain_db.get()),
-                            },
-                            Param {
-                                name: "Mix",
-                                value: &mut m,
-                                min: 0.0,
-                                max: 1.0,
-                                readout: format!("{:.0}%", mix * 100.0),
-                            },
-                        ],
-                    );
-                });
-                if next_path != *ir_path
-                    || changed(g, gain_db.get(), 0.25)
-                    || changed(m, *mix, 0.01)
-                {
-                    updated = Some(DspEffectParams::Convolver {
-                        ir_path: next_path,
-                        gain_db: db((g * 2.0).round() / 2.0),
-                        mix: (m * 100.0).round() / 100.0,
-                    });
-                }
-            }
-            DspEffectParams::SidechainDucker {
-                key_target,
-                threshold_db,
-                reduction_db,
-                attack_ms,
-                release_ms,
-            } => {
-                let mut thr = threshold_db.get();
-                let mut red = reduction_db.get();
-                let mut atk = *attack_ms;
-                let mut rel = *release_ms;
-                let mut next_key = key_target.clone();
-                ui.column().fill().gap(8).children(|ui| {
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text("Key source:").muted();
-                        let hw_devices: Vec<&klang_protocol::NodeInfo> = state
-                            .nodes
-                            .iter()
-                            .filter(|n| {
-                                !n.klang_managed
-                                    && matches!(
-                                        n.kind,
-                                        klang_protocol::NodeKind::Sink
-                                            | klang_protocol::NodeKind::Source
-                                    )
-                            })
-                            .collect();
-                        let current_label = state
-                            .virtual_nodes
-                            .iter()
-                            .find(|v| v.id == next_key)
-                            .map(|v| v.label.as_str())
-                            .or_else(|| {
-                                hw_devices
-                                    .iter()
-                                    .find(|d| d.name == next_key)
-                                    .map(|d| d.label.as_str())
-                            })
-                            .unwrap_or(next_key.as_str());
-                        let trigger = ui.button(current_label).ghost().response();
-                        ui.dropdown_menu(&trigger).children(|ui| {
-                            if !state.virtual_nodes.is_empty() {
-                                ui.menu_label("Virtual Nodes");
-                                for v in &state.virtual_nodes {
-                                    if v.id == editing.target {
-                                        continue;
-                                    }
-                                    if ui.menu_item(&v.label).clicked() {
-                                        next_key.clone_from(&v.id);
-                                    }
-                                }
-                            }
-                            if !hw_devices.is_empty() {
-                                ui.menu_separator();
-                                ui.menu_label("Hardware Devices");
-                                for d in &hw_devices {
-                                    if d.name == editing.target {
-                                        continue;
-                                    }
-                                    if ui.menu_item(&d.label).clicked() {
-                                        next_key.clone_from(&d.name);
-                                    }
-                                }
-                            }
-                        });
-                    });
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Threshold",
-                                value: &mut thr,
-                                min: -60.0,
-                                max: 0.0,
-                                readout: format!("{:.1} dB", threshold_db.get()),
-                            },
-                            Param {
-                                name: "Reduction",
-                                value: &mut red,
-                                min: -48.0,
-                                max: 0.0,
-                                readout: format!("{:.1} dB", reduction_db.get()),
-                            },
-                        ],
-                    );
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Attack",
-                                value: &mut atk,
-                                min: 1.0,
-                                max: 200.0,
-                                readout: format!("{attack_ms:.0} ms"),
-                            },
-                            Param {
-                                name: "Release",
-                                value: &mut rel,
-                                min: 20.0,
-                                max: 2_000.0,
-                                readout: format!("{release_ms:.0} ms"),
-                            },
-                        ],
-                    );
-                });
-                if next_key != *key_target
-                    || changed(thr, threshold_db.get(), 0.25)
-                    || changed(red, reduction_db.get(), 0.25)
-                    || changed(atk, *attack_ms, 1.0)
-                    || changed(rel, *release_ms, 5.0)
-                {
-                    updated = Some(DspEffectParams::SidechainDucker {
-                        key_target: next_key,
-                        threshold_db: db((thr * 2.0).round() / 2.0),
-                        reduction_db: db((red * 2.0).round() / 2.0),
-                        attack_ms: atk.round(),
-                        release_ms: rel.round(),
-                    });
-                }
-            }
-            DspEffectParams::Crossover {
-                crossover_hz,
-                low_gain_db,
-                high_gain_db,
-                invert_high,
-            } => {
-                let mut xo = *crossover_hz;
-                let mut lo = low_gain_db.get();
-                let mut hi = high_gain_db.get();
-                let mut inv = *invert_high;
-                ui.column().fill().gap(8).children(|ui| {
-                    param_row(
-                        ui,
-                        theme,
-                        vec![
-                            Param {
-                                name: "Freq",
-                                value: &mut xo,
-                                min: 40.0,
-                                max: 16_000.0,
-                                readout: format!("{crossover_hz:.0} Hz"),
-                            },
-                            Param {
-                                name: "Low",
-                                value: &mut lo,
-                                min: -24.0,
-                                max: 12.0,
-                                readout: format!("{:+.1} dB", low_gain_db.get()),
-                            },
-                            Param {
-                                name: "High",
-                                value: &mut hi,
-                                min: -24.0,
-                                max: 12.0,
-                                readout: format!("{:+.1} dB", high_gain_db.get()),
-                            },
-                        ],
-                    );
-                    drop(ui.checkbox(&mut inv, "Invert high band"));
-                });
-                if changed(xo, *crossover_hz, 2.0)
-                    || changed(lo, low_gain_db.get(), 0.25)
-                    || changed(hi, high_gain_db.get(), 0.25)
-                    || inv != *invert_high
-                {
-                    updated = Some(DspEffectParams::Crossover {
-                        crossover_hz: xo.round(),
-                        low_gain_db: db((lo * 2.0).round() / 2.0),
-                        high_gain_db: db((hi * 2.0).round() / 2.0),
-                        invert_high: inv,
-                    });
-                }
-            }
-            DspEffectParams::ParametricEq { .. } | DspEffectParams::External { .. } => {}
+                DspEffectParams::Crossover { .. } => render_crossover_editor(effect, theme, ui),
+                DspEffectParams::ParametricEq { .. } | DspEffectParams::External { .. } => None,
+            };
         });
+    if let Some(updated_effect) = updated {
+        actions.push(editing.update(updated_effect));
+    }
+}
 
-    if let Some(effect) = updated {
-        actions.push(editing.update(effect));
+fn render_noise_gate_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    curve: Color,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::NoiseGate {
+        threshold_db,
+        ratio,
+        attack_ms,
+        hold_ms,
+        release_ms,
+    } = effect
+    else {
+        return None;
+    };
+    let t = threshold_db.get();
+    transfer_canvas(
+        theme,
+        curve,
+        "Noise gate transfer curve",
+        t,
+        |x| gate_transfer_db(x, t, *ratio),
+        ui,
+    );
+    let (mut thr, mut rat, mut atk, mut hld, mut rel) =
+        (t, *ratio, *attack_ms, *hold_ms, *release_ms);
+    let thr_spec = param_spec("noise_gate", "threshold_db");
+    let rat_spec = param_spec("noise_gate", "ratio");
+    let atk_spec = param_spec("noise_gate", "attack_ms");
+    let hld_spec = param_spec("noise_gate", "hold_ms");
+    let release_spec = param_spec("noise_gate", "release_ms");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                thr_spec.slider(&mut thr, format!("{t:.1} {}", unit_label(thr_spec.unit))),
+                rat_spec.slider(&mut rat, format!("{ratio:.1}{}", unit_label(rat_spec.unit))),
+                atk_spec.slider(
+                    &mut atk,
+                    format!("{attack_ms:.1} {}", unit_label(atk_spec.unit)),
+                ),
+            ],
+        );
+        param_row(
+            ui,
+            theme,
+            vec![
+                hld_spec.slider(
+                    &mut hld,
+                    format!("{hold_ms:.0} {}", unit_label(hld_spec.unit)),
+                ),
+                release_spec.slider(
+                    &mut rel,
+                    format!("{release_ms:.0} {}", unit_label(release_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if changed(thr, t, 0.05)
+        || changed(rat, *ratio, 0.05)
+        || changed(atk, *attack_ms, 0.1)
+        || changed(hld, *hold_ms, 0.5)
+        || changed(rel, *release_ms, 0.5)
+    {
+        Some(DspEffectParams::NoiseGate {
+            threshold_db: db(round_tenth(thr)),
+            ratio: round_tenth(rat),
+            attack_ms: round_tenth(atk),
+            hold_ms: hld.round(),
+            release_ms: rel.round(),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_compressor_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    curve: Color,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::Compressor {
+        threshold_db,
+        ratio,
+        knee_db,
+        attack_ms,
+        release_ms,
+        makeup_db,
+    } = effect
+    else {
+        return None;
+    };
+    let (t, mk0) = (threshold_db.get(), makeup_db.get());
+    transfer_canvas(
+        theme,
+        curve,
+        "Compressor transfer curve",
+        t,
+        |x| compressor_transfer_db(x, t, *ratio, *knee_db, mk0),
+        ui,
+    );
+    let (mut thr, mut rat, mut knee, mut atk, mut rel, mut mk) =
+        (t, *ratio, *knee_db, *attack_ms, *release_ms, mk0);
+    let thr_spec = param_spec("compressor", "threshold_db");
+    let rat_spec = param_spec("compressor", "ratio");
+    let knee_spec = param_spec("compressor", "knee_db");
+    let atk_spec = param_spec("compressor", "attack_ms");
+    let release_spec = param_spec("compressor", "release_ms");
+    let mk_spec = param_spec("compressor", "makeup_db");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                thr_spec.slider(&mut thr, format!("{t:.1} {}", unit_label(thr_spec.unit))),
+                rat_spec.slider(&mut rat, format!("{ratio:.1}{}", unit_label(rat_spec.unit))),
+                knee_spec.slider(
+                    &mut knee,
+                    format!("{knee_db:.1} {}", unit_label(knee_spec.unit)),
+                ),
+            ],
+        );
+        param_row(
+            ui,
+            theme,
+            vec![
+                atk_spec.slider(
+                    &mut atk,
+                    format!("{attack_ms:.1} {}", unit_label(atk_spec.unit)),
+                ),
+                release_spec.slider(
+                    &mut rel,
+                    format!("{release_ms:.0} {}", unit_label(release_spec.unit)),
+                ),
+                mk_spec.slider(&mut mk, format!("{mk0:+.1} {}", unit_label(mk_spec.unit))),
+            ],
+        );
+    });
+    if changed(thr, t, 0.05)
+        || changed(rat, *ratio, 0.05)
+        || changed(knee, *knee_db, 0.05)
+        || changed(atk, *attack_ms, 0.1)
+        || changed(rel, *release_ms, 0.5)
+        || changed(mk, mk0, 0.05)
+    {
+        Some(DspEffectParams::Compressor {
+            threshold_db: db(round_tenth(thr)),
+            ratio: round_tenth(rat),
+            knee_db: round_tenth(knee),
+            attack_ms: round_tenth(atk),
+            release_ms: rel.round(),
+            makeup_db: db(round_tenth(mk)),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_limiter_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    curve: Color,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::Limiter {
+        ceiling_db,
+        release_ms,
+    } = effect
+    else {
+        return None;
+    };
+    let c = ceiling_db.get();
+    transfer_canvas(theme, curve, "Limiter transfer curve", c, |x| x.min(c), ui);
+    let (mut ceil, mut rel) = (c, *release_ms);
+    let ceil_spec = param_spec("limiter", "ceiling_db");
+    let release_spec = param_spec("limiter", "release_ms");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                ceil_spec.slider(&mut ceil, format!("{c:.1} dBFS")),
+                release_spec.slider(
+                    &mut rel,
+                    format!("{release_ms:.0} {}", unit_label(release_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if changed(ceil, c, 0.05) || changed(rel, *release_ms, 0.5) {
+        Some(DspEffectParams::Limiter {
+            ceiling_db: db(round_tenth(ceil)),
+            release_ms: rel.round(),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_noise_suppression_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::NoiseSuppression { vad_threshold, mix } = effect else {
+        return None;
+    };
+    let (mut vad, mut wet) = (*vad_threshold, *mix);
+    let vad_spec = param_spec("noise_suppression", "vad_threshold");
+    let mix_spec = param_spec("noise_suppression", "mix");
+    ui.column().fill().gap(10).children(|ui| {
+        ui.text("RNNoise neural speech denoiser (48 kHz, 10 ms frames)")
+            .text_size(11)
+            .text_color(theme.muted_foreground);
+        param_row(
+            ui,
+            theme,
+            vec![
+                vad_spec.slider(
+                    &mut vad,
+                    format!("{:.0}{}", vad_threshold * 100.0, unit_label(vad_spec.unit)),
+                ),
+                mix_spec.slider(
+                    &mut wet,
+                    format!("{:.0}{}", mix * 100.0, unit_label(mix_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if changed(vad, *vad_threshold, 0.005) || changed(wet, *mix, 0.005) {
+        Some(DspEffectParams::NoiseSuppression {
+            vad_threshold: (vad * 100.0).round() / 100.0,
+            mix: (wet * 100.0).round() / 100.0,
+        })
+    } else {
+        None
+    }
+}
+
+fn render_de_esser_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::DeEsser {
+        freq_hz,
+        threshold_db,
+        ratio,
+        max_reduction_db,
+    } = effect
+    else {
+        return None;
+    };
+    let t = threshold_db.get();
+    let (mut freq, mut thr, mut rat, mut max_red) = (*freq_hz, t, *ratio, *max_reduction_db);
+    let freq_spec = param_spec("de_esser", "freq_hz");
+    let thr_spec = param_spec("de_esser", "threshold_db");
+    let rat_spec = param_spec("de_esser", "ratio");
+    let max_spec = param_spec("de_esser", "max_reduction_db");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                freq_spec.slider(&mut freq, format_freq(*freq_hz)),
+                thr_spec.slider(&mut thr, format!("{t:.1} {}", unit_label(thr_spec.unit))),
+                rat_spec.slider(&mut rat, format!("{ratio:.1}{}", unit_label(rat_spec.unit))),
+            ],
+        );
+        param_row(
+            ui,
+            theme,
+            vec![max_spec.slider(
+                &mut max_red,
+                format!("{max_reduction_db:.1} {}", unit_label(max_spec.unit)),
+            )],
+        );
+    });
+    if changed(freq, *freq_hz, 0.9)
+        || changed(thr, t, 0.05)
+        || changed(rat, *ratio, 0.05)
+        || changed(max_red, *max_reduction_db, 0.05)
+    {
+        Some(DspEffectParams::DeEsser {
+            freq_hz: freq.round(),
+            threshold_db: db(round_tenth(thr)),
+            ratio: round_tenth(rat),
+            max_reduction_db: round_tenth(max_red),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_crossfeed_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::Crossfeed { fcut_hz, feed_db } = effect else {
+        return None;
+    };
+    let mut fcut = *fcut_hz;
+    let mut feed = *feed_db;
+    let fcut_spec = param_spec("crossfeed", "fcut_hz");
+    let feed_spec = param_spec("crossfeed", "feed_db");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                fcut_spec.slider(
+                    &mut fcut,
+                    format!("{fcut_hz:.0} {}", unit_label(fcut_spec.unit)),
+                ),
+                feed_spec.slider(
+                    &mut feed,
+                    format!("{feed_db:.1} {}", unit_label(feed_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if changed(fcut, *fcut_hz, 0.9) || changed(feed, *feed_db, 0.05) {
+        Some(DspEffectParams::Crossfeed {
+            fcut_hz: fcut.round(),
+            feed_db: round_tenth(feed),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_stereo_tools_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::StereoTools {
+        width,
+        swap_channels,
+        invert_left,
+        invert_right,
+    } = effect
+    else {
+        return None;
+    };
+    let mut w = *width;
+    let mut swap = *swap_channels;
+    let mut inv_l = *invert_left;
+    let mut inv_r = *invert_right;
+    let width_spec = param_spec("stereo_tools", "width");
+    let swap_spec = param_spec("stereo_tools", "swap_channels");
+    let left_spec = param_spec("stereo_tools", "invert_left");
+    let right_spec = param_spec("stereo_tools", "invert_right");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![width_spec.slider(&mut w, format!("{:.0}%", width * 100.0))],
+        );
+        ui.row().gap(10).children(|ui| {
+            drop(ui.checkbox(&mut swap, swap_spec.name));
+            drop(ui.checkbox(&mut inv_l, left_spec.name));
+            drop(ui.checkbox(&mut inv_r, right_spec.name));
+        });
+    });
+    if changed(w, *width, 0.01)
+        || swap != *swap_channels
+        || inv_l != *invert_left
+        || inv_r != *invert_right
+    {
+        Some(DspEffectParams::StereoTools {
+            width: (w * 100.0).round() / 100.0,
+            swap_channels: swap,
+            invert_left: inv_l,
+            invert_right: inv_r,
+        })
+    } else {
+        None
+    }
+}
+
+fn render_signal_generator_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::SignalGenerator {
+        kind,
+        freq_hz,
+        level_db,
+        channel,
+    } = effect
+    else {
+        return None;
+    };
+    let mut next_kind = *kind;
+    let mut next_channel = *channel;
+    let mut freq = *freq_hz;
+    let mut lvl = level_db.get();
+    let freq_spec = param_spec("signal_generator", "freq_hz");
+    let level_spec = param_spec("signal_generator", "level_db");
+    ui.column().fill().gap(8).children(|ui| {
+        ui.row().gap(6).children(|ui| {
+            for (label, k) in [
+                ("Pink", klang_protocol::TestSignalKind::PinkNoise),
+                ("White", klang_protocol::TestSignalKind::WhiteNoise),
+                ("Sine", klang_protocol::TestSignalKind::Sine),
+            ] {
+                let btn = ui.button(label).small();
+                let clicked = if next_kind == k {
+                    btn.primary().clicked()
+                } else {
+                    btn.ghost().clicked()
+                };
+                if clicked {
+                    next_kind = k;
+                }
+            }
+            for (label, ch) in [
+                ("Both", klang_protocol::EqChannel::Both),
+                ("L", klang_protocol::EqChannel::Left),
+                ("R", klang_protocol::EqChannel::Right),
+            ] {
+                let btn = ui.button(label).small();
+                let clicked = if next_channel == ch {
+                    btn.primary().clicked()
+                } else {
+                    btn.ghost().clicked()
+                };
+                if clicked {
+                    next_channel = ch;
+                }
+            }
+        });
+        param_row(
+            ui,
+            theme,
+            vec![
+                freq_spec.slider(
+                    &mut freq,
+                    format!("{:.0} {}", *freq_hz, unit_label(freq_spec.unit)),
+                ),
+                level_spec.slider(
+                    &mut lvl,
+                    format!("{:+.1} {}", level_db.get(), unit_label(level_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if next_kind != *kind
+        || next_channel != *channel
+        || changed(freq, *freq_hz, 1.0)
+        || changed(lvl, level_db.get(), 0.25)
+    {
+        Some(DspEffectParams::SignalGenerator {
+            kind: next_kind,
+            freq_hz: freq.round(),
+            level_db: db((lvl * 2.0).round() / 2.0),
+            channel: next_channel,
+        })
+    } else {
+        None
+    }
+}
+
+fn render_loudness_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::Loudness {
+        target_lufs,
+        max_boost_db,
+    } = effect
+    else {
+        return None;
+    };
+    let mut tgt = *target_lufs;
+    let mut boost = *max_boost_db;
+    let target_spec = param_spec("loudness", "target_lufs");
+    let boost_spec = param_spec("loudness", "max_boost_db");
+    param_row(
+        ui,
+        theme,
+        vec![
+            target_spec.slider(&mut tgt, format!("{target_lufs:.1} LUFS")),
+            boost_spec.slider(
+                &mut boost,
+                format!("{max_boost_db:+.1} {}", unit_label(boost_spec.unit)),
+            ),
+        ],
+    );
+    if changed(tgt, *target_lufs, 0.25) || changed(boost, *max_boost_db, 0.25) {
+        Some(DspEffectParams::Loudness {
+            target_lufs: (tgt * 2.0).round() / 2.0,
+            max_boost_db: (boost * 2.0).round() / 2.0,
+        })
+    } else {
+        None
+    }
+}
+
+fn render_multiband_compressor_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::MultibandCompressor {
+        low_crossover_hz,
+        high_crossover_hz,
+        threshold_db,
+        ratio,
+        makeup_db,
+    } = effect
+    else {
+        return None;
+    };
+    let mut lo = *low_crossover_hz;
+    let mut hi = *high_crossover_hz;
+    let mut thr = threshold_db.get();
+    let mut r = *ratio;
+    let mut mk = makeup_db.get();
+    let lo_spec = param_spec("multiband_compressor", "low_crossover_hz");
+    let hi_spec = param_spec("multiband_compressor", "high_crossover_hz");
+    let thr_spec = param_spec("multiband_compressor", "threshold_db");
+    let rat_spec = param_spec("multiband_compressor", "ratio");
+    let mk_spec = param_spec("multiband_compressor", "makeup_db");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                lo_spec.slider_bounded(
+                    &mut lo,
+                    lo_spec.min,
+                    (hi * 0.8).clamp(lo_spec.min, lo_spec.max),
+                    format!("{low_crossover_hz:.0} {}", unit_label(lo_spec.unit)),
+                ),
+                hi_spec.slider(
+                    &mut hi,
+                    format!("{high_crossover_hz:.0} {}", unit_label(hi_spec.unit)),
+                ),
+            ],
+        );
+        param_row(
+            ui,
+            theme,
+            vec![
+                thr_spec.slider(
+                    &mut thr,
+                    format!("{:.1} {}", threshold_db.get(), unit_label(thr_spec.unit)),
+                ),
+                rat_spec.slider(&mut r, format!("{ratio:.1}{}", unit_label(rat_spec.unit))),
+                mk_spec.slider(
+                    &mut mk,
+                    format!("{:+.1} {}", makeup_db.get(), unit_label(mk_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if changed(lo, *low_crossover_hz, 5.0)
+        || changed(hi, *high_crossover_hz, 20.0)
+        || changed(thr, threshold_db.get(), 0.25)
+        || changed(r, *ratio, 0.1)
+        || changed(mk, makeup_db.get(), 0.25)
+    {
+        let clamped_hi = hi.round().clamp(hi_spec.min, hi_spec.max);
+        let clamped_lo = lo
+            .round()
+            .clamp(lo_spec.min, (clamped_hi * 0.8).min(lo_spec.max));
+        Some(DspEffectParams::MultibandCompressor {
+            low_crossover_hz: clamped_lo,
+            high_crossover_hz: clamped_hi,
+            threshold_db: db((thr * 2.0).round() / 2.0),
+            ratio: (r * 10.0).round() / 10.0,
+            makeup_db: db((mk * 2.0).round() / 2.0),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_convolver_editor(
+    editing: &Editing<'_>,
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::Convolver {
+        ir_path,
+        gain_db,
+        mix,
+    } = effect
+    else {
+        return None;
+    };
+    let mut g = gain_db.get();
+    let mut m = *mix;
+    let mut next_path = ir_path.clone();
+    let dialog_key = (
+        "convolver-ir",
+        editing.target.to_owned(),
+        editing.slot.slot_id.clone(),
+    );
+    if let Some([path]) = ui.file_dialog_result(dialog_key.clone()) {
+        next_path = path.to_string_lossy().into_owned();
+    }
+    let gain_spec = param_spec("convolver", "gain_db");
+    let mix_spec = param_spec("convolver", "mix");
+    ui.column().fill().gap(6).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            let ir_label = if next_path.trim().is_empty() {
+                "IR file: (none)".to_owned()
+            } else {
+                format!("IR file: {next_path}")
+            };
+            ui.text(&ir_label).muted();
+            ui.spacer();
+            if ui
+                .button("Choose IR…")
+                .ghost()
+                .icon(IconName::FolderOpen)
+                .clicked()
+            {
+                ui.show_file_dialog(
+                    dialog_key,
+                    FileDialog::open_file()
+                        .title("Choose Impulse Response WAV")
+                        .filter("Impulse Response", &["wav", "irs"]),
+                );
+            }
+        });
+        param_row(
+            ui,
+            theme,
+            vec![
+                gain_spec.slider(
+                    &mut g,
+                    format!("{:+.1} {}", gain_db.get(), unit_label(gain_spec.unit)),
+                ),
+                mix_spec.slider(&mut m, format!("{:.0}%", mix * 100.0)),
+            ],
+        );
+    });
+    if next_path != *ir_path || changed(g, gain_db.get(), 0.25) || changed(m, *mix, 0.01) {
+        Some(DspEffectParams::Convolver {
+            ir_path: next_path,
+            gain_db: db((g * 2.0).round() / 2.0),
+            mix: (m * 100.0).round() / 100.0,
+        })
+    } else {
+        None
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sidechain key picker plus four descriptor-backed parameter sliders"
+)]
+fn render_sidechain_ducker_editor(
+    state: &UiState,
+    editing: &Editing<'_>,
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::SidechainDucker {
+        key_target,
+        threshold_db,
+        reduction_db,
+        attack_ms,
+        release_ms,
+    } = effect
+    else {
+        return None;
+    };
+    let mut thr = threshold_db.get();
+    let mut red = reduction_db.get();
+    let mut atk = *attack_ms;
+    let mut rel = *release_ms;
+    let mut next_key = key_target.clone();
+    let thr_spec = param_spec("sidechain_ducker", "threshold_db");
+    let red_spec = param_spec("sidechain_ducker", "reduction_db");
+    let atk_spec = param_spec("sidechain_ducker", "attack_ms");
+    let release_spec = param_spec("sidechain_ducker", "release_ms");
+    ui.column().fill().gap(8).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text("Key source:").muted();
+            let hw_devices: Vec<&klang_protocol::NodeInfo> = state
+                .nodes
+                .iter()
+                .filter(|n| {
+                    !n.klang_managed
+                        && matches!(
+                            n.kind,
+                            klang_protocol::NodeKind::Sink | klang_protocol::NodeKind::Source
+                        )
+                })
+                .collect();
+            let current_label = state
+                .virtual_nodes
+                .iter()
+                .find(|v| v.id == next_key)
+                .map(|v| v.label.as_str())
+                .or_else(|| {
+                    hw_devices
+                        .iter()
+                        .find(|d| d.name == next_key)
+                        .map(|d| d.label.as_str())
+                })
+                .unwrap_or(next_key.as_str());
+            let trigger = ui.button(current_label).ghost().response();
+            ui.dropdown_menu(&trigger).children(|ui| {
+                if !state.virtual_nodes.is_empty() {
+                    ui.menu_label("Virtual Nodes");
+                    for v in &state.virtual_nodes {
+                        if v.id == editing.target {
+                            continue;
+                        }
+                        if ui.menu_item(&v.label).clicked() {
+                            next_key.clone_from(&v.id);
+                        }
+                    }
+                }
+                if !hw_devices.is_empty() {
+                    ui.menu_separator();
+                    ui.menu_label("Hardware Devices");
+                    for d in &hw_devices {
+                        if d.name == editing.target {
+                            continue;
+                        }
+                        if ui.menu_item(&d.label).clicked() {
+                            next_key.clone_from(&d.name);
+                        }
+                    }
+                }
+            });
+        });
+        param_row(
+            ui,
+            theme,
+            vec![
+                thr_spec.slider(
+                    &mut thr,
+                    format!("{:.1} {}", threshold_db.get(), unit_label(thr_spec.unit)),
+                ),
+                red_spec.slider(
+                    &mut red,
+                    format!("{:.1} {}", reduction_db.get(), unit_label(red_spec.unit)),
+                ),
+            ],
+        );
+        param_row(
+            ui,
+            theme,
+            vec![
+                atk_spec.slider(
+                    &mut atk,
+                    format!("{attack_ms:.0} {}", unit_label(atk_spec.unit)),
+                ),
+                release_spec.slider(
+                    &mut rel,
+                    format!("{release_ms:.0} {}", unit_label(release_spec.unit)),
+                ),
+            ],
+        );
+    });
+    if next_key != *key_target
+        || changed(thr, threshold_db.get(), 0.25)
+        || changed(red, reduction_db.get(), 0.25)
+        || changed(atk, *attack_ms, 1.0)
+        || changed(rel, *release_ms, 5.0)
+    {
+        Some(DspEffectParams::SidechainDucker {
+            key_target: next_key,
+            threshold_db: db((thr * 2.0).round() / 2.0),
+            reduction_db: db((red * 2.0).round() / 2.0),
+            attack_ms: atk.round(),
+            release_ms: rel.round(),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_crossover_editor(
+    effect: &DspEffectParams,
+    theme: &Theme,
+    ui: &mut Ui<'_>,
+) -> Option<DspEffectParams> {
+    let DspEffectParams::Crossover {
+        crossover_hz,
+        low_gain_db,
+        high_gain_db,
+        invert_high,
+    } = effect
+    else {
+        return None;
+    };
+    let mut xo = *crossover_hz;
+    let mut lo = low_gain_db.get();
+    let mut hi = high_gain_db.get();
+    let mut inv = *invert_high;
+    let xo_spec = param_spec("crossover", "crossover_hz");
+    let lo_spec = param_spec("crossover", "low_gain_db");
+    let hi_spec = param_spec("crossover", "high_gain_db");
+    let inv_spec = param_spec("crossover", "invert_high");
+    ui.column().fill().gap(8).children(|ui| {
+        param_row(
+            ui,
+            theme,
+            vec![
+                xo_spec.slider(
+                    &mut xo,
+                    format!("{crossover_hz:.0} {}", unit_label(xo_spec.unit)),
+                ),
+                lo_spec.slider(
+                    &mut lo,
+                    format!("{:+.1} {}", low_gain_db.get(), unit_label(lo_spec.unit)),
+                ),
+                hi_spec.slider(
+                    &mut hi,
+                    format!("{:+.1} {}", high_gain_db.get(), unit_label(hi_spec.unit)),
+                ),
+            ],
+        );
+        drop(ui.checkbox(&mut inv, inv_spec.name));
+    });
+    if changed(xo, *crossover_hz, 2.0)
+        || changed(lo, low_gain_db.get(), 0.25)
+        || changed(hi, high_gain_db.get(), 0.25)
+        || inv != *invert_high
+    {
+        Some(DspEffectParams::Crossover {
+            crossover_hz: xo.round(),
+            low_gain_db: db((lo * 2.0).round() / 2.0),
+            high_gain_db: db((hi * 2.0).round() / 2.0),
+            invert_high: inv,
+        })
+    } else {
+        None
     }
 }
 
@@ -2083,7 +2210,7 @@ fn render_external_editor(
                     actions,
                     ui,
                 );
-                if info.is_none() && state.plugins.scan.ready().is_some() {
+                if info.is_none() && state.plugins.scan().ready().is_some() {
                     render_missing_plugin_banner(plugin_id, ui);
                 }
                 match render_param_fetch_status(fetch, theme, ParamStatusPadding::None, ui) {
@@ -2385,6 +2512,75 @@ mod tests {
         assert!((gate_transfer_db(-50.0, -40.0, 2.0) + 60.0).abs() < 1e-6);
         assert!((compressor_transfer_db(-10.0, -20.0, 2.0, 0.0, 0.0) + 15.0).abs() < 1e-6);
         assert!((compressor_transfer_db(-40.0, -20.0, 4.0, 6.0, 3.0) + 37.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn effect_editor_ranges_and_names_match_builtin_descriptors() {
+        let edited = [
+            ("parametric_eq", "preamp_db"),
+            ("noise_suppression", "vad_threshold"),
+            ("noise_suppression", "mix"),
+            ("noise_gate", "threshold_db"),
+            ("noise_gate", "ratio"),
+            ("noise_gate", "attack_ms"),
+            ("noise_gate", "hold_ms"),
+            ("noise_gate", "release_ms"),
+            ("compressor", "threshold_db"),
+            ("compressor", "ratio"),
+            ("compressor", "knee_db"),
+            ("compressor", "attack_ms"),
+            ("compressor", "release_ms"),
+            ("compressor", "makeup_db"),
+            ("limiter", "ceiling_db"),
+            ("limiter", "release_ms"),
+            ("de_esser", "freq_hz"),
+            ("de_esser", "threshold_db"),
+            ("de_esser", "ratio"),
+            ("de_esser", "max_reduction_db"),
+            ("crossfeed", "fcut_hz"),
+            ("crossfeed", "feed_db"),
+            ("stereo_tools", "width"),
+            ("stereo_tools", "swap_channels"),
+            ("stereo_tools", "invert_left"),
+            ("stereo_tools", "invert_right"),
+            ("signal_generator", "freq_hz"),
+            ("signal_generator", "level_db"),
+            ("loudness", "target_lufs"),
+            ("loudness", "max_boost_db"),
+            ("multiband_compressor", "low_crossover_hz"),
+            ("multiband_compressor", "high_crossover_hz"),
+            ("multiband_compressor", "threshold_db"),
+            ("multiband_compressor", "ratio"),
+            ("multiband_compressor", "makeup_db"),
+            ("convolver", "gain_db"),
+            ("convolver", "mix"),
+            ("sidechain_ducker", "threshold_db"),
+            ("sidechain_ducker", "reduction_db"),
+            ("sidechain_ducker", "attack_ms"),
+            ("sidechain_ducker", "release_ms"),
+            ("crossover", "crossover_hz"),
+            ("crossover", "low_gain_db"),
+            ("crossover", "high_gain_db"),
+            ("crossover", "invert_high"),
+        ];
+        for (effect_id, param_id) in edited {
+            let ui_spec = param_spec(effect_id, param_id);
+            let descriptor = klang_dsp::builtin::parameter(effect_id, param_id)
+                .unwrap_or_else(|| panic!("missing descriptor for {effect_id}.{param_id}"));
+            assert_eq!(ui_spec.name, descriptor.name, "{effect_id}.{param_id}");
+            assert_eq!(ui_spec.min, descriptor.min, "{effect_id}.{param_id}");
+            assert_eq!(ui_spec.max, descriptor.max, "{effect_id}.{param_id}");
+            assert_eq!(ui_spec.unit, descriptor.unit, "{effect_id}.{param_id}");
+        }
+        // The editor must cover the full engine ranges, not the old narrower UI constants.
+        assert_eq!(param_spec("compressor", "attack_ms").min, 0.1);
+        assert_eq!(param_spec("compressor", "attack_ms").max, 200.0);
+        assert_eq!(param_spec("compressor", "release_ms").max, 2_000.0);
+        assert_eq!(param_spec("compressor", "makeup_db").max, 24.0);
+        assert_eq!(param_spec("noise_gate", "attack_ms").min, 0.1);
+        assert_eq!(param_spec("noise_gate", "release_ms").max, 2_000.0);
+        assert_eq!(param_spec("parametric_eq", "preamp_db").min, -24.0);
+        assert_eq!(param_spec("parametric_eq", "preamp_db").max, 24.0);
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub use easyeffects::{
     migrate_easyeffects_dirs, parse_easyeffects_autoload, sanitize_slug,
 };
 pub use error::{ConfigError, Result};
-pub use fs::validate_slug;
+pub use fs::{read_bounded_string, validate_slug};
 pub use midi::{
     DEFAULT_MIDI_IDLE_DEADBAND, MAX_MIDI_IDLE_DEADBAND, MAX_MIDI_LAYER, MidiActionConfig,
     MidiBindingConfig, MidiButtonModeConfig, MidiConfig, MidiControlConfig, MidiControlKindConfig,

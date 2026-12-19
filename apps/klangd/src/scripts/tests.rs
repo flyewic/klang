@@ -3,6 +3,19 @@ use klang_protocol::Revision;
 use super::*;
 
 #[test]
+fn undo_redo_payload_detection_matches_history_events() {
+    assert!(is_undo_redo_payload(&serde_json::json!({ "undo": [] })));
+    assert!(is_undo_redo_payload(&serde_json::json!({ "redo": [] })));
+    assert!(!is_undo_redo_payload(
+        &serde_json::json!({ "action": "undo" })
+    ));
+    assert!(!is_undo_redo_payload(&JsonValue::Null));
+    assert!(!is_undo_redo_payload(
+        &serde_json::json!({ "gain_db": -6.0 })
+    ));
+}
+
+#[test]
 fn luau_strict_script_loads_and_dispatches_mutations() {
     let dir = tempfile::tempdir().unwrap();
     let script_path = dir.path().join("auto-duck.luau");
@@ -246,7 +259,7 @@ end)
             revision: Revision(2),
             topic: EventTopic::Mixer,
             source: ClientSource::Cli,
-            payload: serde_json::json!({ "action": "undo" }),
+            payload: serde_json::json!({ "undo": [] }),
         },
         &handle,
         &events_tx,

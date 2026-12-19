@@ -1,6 +1,5 @@
 //! Declarative TOML configuration for `klang-control` (`control.toml`).
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -139,12 +138,15 @@ pub(crate) enum ConfigPresence {
     Required,
 }
 
+/// Largest `control.toml` accepted (defends against device/FIFO or oversized config files).
+const MAX_CONTROL_CONFIG_BYTES: u64 = 1024 * 1024;
+
 /// Loads `control.toml` from `path`.
 pub(crate) fn load_config(path: &Path, presence: ConfigPresence) -> Result<ControlConfig> {
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound && presence == ConfigPresence::Optional =>
+    let raw = match klang_config::read_bounded_string(path, MAX_CONTROL_CONFIG_BYTES) {
+        Ok(raw) => raw,
+        Err(klang_config::ConfigError::Io { source, .. })
+            if source.kind() == io::ErrorKind::NotFound && presence == ConfigPresence::Optional =>
         {
             return Ok(ControlConfig::default());
         }

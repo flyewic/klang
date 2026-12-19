@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -16,8 +15,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use klang_dsp::{
-    ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginDescriptor, ExternalPluginError,
-    ExternalPluginFormat, ExternalPluginState,
+    ExternalAudioProcessor, ExternalParamDescriptor, ExternalPluginError, ExternalPluginState,
 };
 use livi::event::LV2AtomSequence;
 use livi::{
@@ -85,39 +83,6 @@ impl Lv2Host {
                 warn!(error = %err, "failed to spawn LV2 worker thread");
             }
         });
-    }
-
-    pub(crate) fn discover() -> Vec<ExternalPluginDescriptor> {
-        let world = World::new();
-        let mut out = Vec::new();
-        for plugin in world.iter_plugins() {
-            let counts = plugin.port_counts();
-            if counts.audio_inputs == 0 || counts.audio_outputs == 0 {
-                continue;
-            }
-            let uri = plugin.uri();
-            let name = plugin.name();
-            let bundle_path = plugin
-                .raw()
-                .bundle_uri()
-                .path()
-                .map_or_default(|(path, _host)| PathBuf::from(path));
-            let vendor = plugin
-                .raw()
-                .author_name()
-                .and_then(|n| n.as_str().map(ToOwned::to_owned))
-                .filter(|s| !s.is_empty());
-            out.push(ExternalPluginDescriptor {
-                id: uri,
-                name,
-                format: ExternalPluginFormat::Lv2,
-                bundle_path,
-                vendor,
-                version: None,
-            });
-        }
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        out
     }
 
     pub(crate) fn inspect_params(

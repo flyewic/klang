@@ -1286,3 +1286,253 @@ fn dsp_ab_store_swap_clear_and_undo() {
         RpcOutcome::Error(err) if err.code == RpcErrorCode::NOT_FOUND
     ));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers gain ceiling enforcement across all DSP mutation RPC entry points"
+)]
+fn dsp_mutation_entry_points_enforce_param_eq_preamp_gain_ceiling() {
+    use klang_config::{ChainPresetConfig, ConfigStore, DspSlotConfig, EffectPresetConfig};
+    use klang_protocol::{AddEffectParams, LoadChainPresetParams, LoadPresetParams};
+
+    let (dir, mut engine) = test_engine();
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "hp".to_owned(),
+            label: "HP".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let hot_eq = DspEffectParams::ParametricEq {
+        preamp_db: Decibels::new(20.0).unwrap(),
+        bands: Vec::new(),
+    };
+    let safe_eq = DspEffectParams::ParametricEq {
+        preamp_db: Decibels::ZERO,
+        bands: Vec::new(),
+    };
+
+    let add_hot = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "hp".to_owned(),
+            effect: hot_eq.clone(),
+            index: None,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        add_hot.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    let slot: DspSlot = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_ADD_EFFECT,
+        serde_json::to_value(AddEffectParams {
+            target: "hp".to_owned(),
+            effect: safe_eq,
+            index: None,
+        })
+        .unwrap(),
+    );
+
+    let update_hot = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_UPDATE_EFFECT,
+        serde_json::to_value(klang_protocol::UpdateEffectParams {
+            target: "hp".to_owned(),
+            slot_id: slot.slot_id,
+            effect: hot_eq.clone(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        update_hot.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    let save_hot = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_SAVE,
+        serde_json::to_value(klang_protocol::SavePresetParams {
+            effect: "parametric_eq".to_owned(),
+            name: "hot".to_owned(),
+            params: hot_eq.clone(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        save_hot.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    let hot_params: toml::Table = toml::from_str("preamp_db = 20.0\nbands = []\n").unwrap();
+    let store = ConfigStore::new(dir.path());
+    store
+        .save_preset(
+            "parametric_eq",
+            "manual-hot",
+            &EffectPresetConfig {
+                effect: "parametric_eq".to_owned(),
+                description: None,
+                params: hot_params.clone(),
+            },
+        )
+        .unwrap();
+    let load_preset_hot = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_PRESETS_LOAD,
+        serde_json::to_value(LoadPresetParams {
+            target: "hp".to_owned(),
+            effect: "parametric_eq".to_owned(),
+            name: "manual-hot".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        load_preset_hot.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    store
+        .save_chain_preset(
+            "manual-hot",
+            &ChainPresetConfig {
+                description: None,
+                slots: vec![DspSlotConfig {
+                    slot_id: "hot".to_owned(),
+                    effect: "parametric_eq".to_owned(),
+                    bypassed: false,
+                    params: hot_params,
+                }],
+            },
+        )
+        .unwrap();
+    let load_chain_hot = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_CHAINS_LOAD,
+        serde_json::to_value(LoadChainPresetParams {
+            target: "hp".to_owned(),
+            name: "manual-hot".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        load_chain_hot.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    let device_hot = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_SET,
+        serde_json::json!({
+            "alias": "hp-dev",
+            "node_name": "alsa_output.usb-headphones",
+            "dsp_chain": [{
+                "slot_id": "hot",
+                "bypassed": false,
+                "effect": hot_eq,
+            }],
+        }),
+    );
+    assert!(matches!(
+        device_hot.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::SAFETY_LIMIT
+    ));
+
+    let chain: Vec<DspSlot> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::DSP_GET_CHAIN,
+        serde_json::to_value(TargetNodeParams {
+            target: "hp".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(chain.len(), 1);
+    let DspEffectParams::ParametricEq { preamp_db, .. } = &chain[0].effect else {
+        panic!("expected EQ slot");
+    };
+    assert_eq!(*preamp_db, Decibels::ZERO);
+}
+
+#[test]
+fn virtual_node_labels_are_capped_on_create_and_update() {
+    use klang_protocol::UpdateVirtualParams;
+
+    let (_dir, mut engine) = test_engine();
+    let oversized = "x".repeat(300);
+    let rejected_create = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "evil".to_owned(),
+            label: oversized.clone(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        rejected_create.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_CREATE,
+        serde_json::to_value(CreateVirtualParams {
+            id: "safe".to_owned(),
+            label: "Safe".to_owned(),
+            kind: VirtualNodeKind::Sink,
+            channels: 2,
+            color: None,
+            dsp: Vec::new(),
+        })
+        .unwrap(),
+    );
+    let rejected_update = call(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_UPDATE,
+        serde_json::to_value(UpdateVirtualParams {
+            id: "safe".to_owned(),
+            label: Some(oversized),
+            color: None,
+            position: None,
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        rejected_update.response.outcome,
+        RpcOutcome::Error(err) if err.code == RpcErrorCode::INVALID_PARAMS
+    ));
+    let nodes: Vec<klang_protocol::VirtualNodeInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::VIRTUAL_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(nodes[0].label, "Safe");
+}

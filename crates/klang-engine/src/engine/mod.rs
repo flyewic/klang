@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use klang_config::{ConfigError, ConfigStore, DevicesConfig, GlobalConfig, ResumeState};
 use klang_dsp::{ExternalPluginHost, PassthroughPluginHost, SidechainEnvelopeBus};
 use klang_protocol::{
-    ClientSource, Decibels, DspSlot, EventNotification, NodeId, Revision, RpcError, RpcErrorCode,
-    RpcRequest, RpcResponse, VirtualNodeInfo,
+    ClientSource, Decibels, DspEffectParams, DspSlot, EventNotification, NodeId, Revision,
+    RpcError, RpcErrorCode, RpcRequest, RpcResponse, VirtualNodeInfo,
 };
 use klang_pw::{MediaClass, NodeId as PwNodeId, PipeWireBackend};
 use serde_json::Value;
@@ -137,6 +137,8 @@ pub struct KlangEngine {
     /// `(node.name, node ID)` device inserts that failed to attach; retried only after the next
     /// committed change or when the device reappears under a new ID.
     failed_device_inserts: HashSet<(String, NodeId)>,
+    /// Cached PipeWire sample rate for DSP sync (refreshed whenever a snapshot is fetched).
+    dsp_sample_rate_hz: f32,
     /// Largest block size any DSP chain has been prepared for. It never shrinks, so a
     /// processor's first-reported block size fits every chain it later receives.
     dsp_block_frames: usize,
@@ -159,6 +161,9 @@ pub struct KlangEngine {
     pub(super) next_lease_seq: u64,
     /// Shared wait-free sidechain envelope buses keyed by virtual node ID or hardware `node.name`.
     pub(super) sidechain_buses: HashMap<String, SidechainEnvelopeBus>,
+    /// Optional EasyEffects root override used only by headless tests.
+    #[cfg(test)]
+    pub(super) easyeffects_roots_override: Option<Vec<std::path::PathBuf>>,
 }
 
 /// Minimum idle window after the latest mutation before periodic auto-save writes to disk.
@@ -308,7 +313,17 @@ impl KlangEngine {
             managed_send_trims: HashMap::new(),
             failed_send_trims: HashSet::new(),
             failed_device_inserts: HashSet::new(),
-            dsp_block_frames: 0,
+            dsp_sample_rate_hz: {
+                #[expect(
+                    clippy::as_conversions,
+                    clippy::cast_precision_loss,
+                    reason = "DEFAULT_SAMPLE_RATE_HZ (48_000) is exact in f32"
+                )]
+                {
+                    klang_dsp::DEFAULT_SAMPLE_RATE_HZ as f32
+                }
+            },
+            dsp_block_frames: klang_dsp::DEFAULT_MAX_BLOCK_SIZE,
             plugin_host,
             telemetry: Arc::new(TelemetryHub::new()),
             next_rule_seq: 1,
@@ -320,6 +335,8 @@ impl KlangEngine {
             lease_base_state: None,
             next_lease_seq: 1,
             sidechain_buses: HashMap::new(),
+            #[cfg(test)]
+            easyeffects_roots_override: None,
         }
     }
 
@@ -384,10 +401,8 @@ impl KlangEngine {
             .unwrap_or_default();
         // Devices come and go (hotplug, profile switches) and PipeWire's clock rate can change;
         // keep virtual DSP, device FX, and send links in sync.
-        events.extend(self.sync_virtual_dsp_nodes());
-        self.sync_device_dsp();
-        self.sync_passive_taps();
-        self.sync_virtual_sends();
+        let snap = self.backend.snapshot().ok();
+        events.extend(self.sync_dsp_passes_with_snapshot(snap.as_ref()));
         self.flush_autosave_if_due();
         let patchbay_changes = self.apply_patchbay_rules().unwrap_or(0);
         let stream_changes = self.apply_routing_rules()?;
@@ -595,6 +610,57 @@ impl KlangEngine {
         Ok(())
     }
 
+    /// Clamps a decibel value to the configured safety ceiling.
+    pub(super) fn clamp_gain_to_ceiling(&self, gain: Decibels) -> Decibels {
+        let ceiling = self.gain_ceiling();
+        if gain.get() > ceiling {
+            Decibels::new(ceiling).unwrap_or(Decibels::ZERO)
+        } else {
+            gain
+        }
+    }
+
+    /// Enforces the gain ceiling on a `ParametricEq` slot's preamp.
+    pub(super) fn check_dsp_effect_gain_ceiling(
+        &self,
+        effect: &DspEffectParams,
+    ) -> Result<(), RpcError> {
+        if let DspEffectParams::ParametricEq { preamp_db, .. } = effect {
+            self.check_gain_ceiling(*preamp_db)?;
+        }
+        Ok(())
+    }
+
+    /// Clamps a `ParametricEq` slot's preamp to the configured safety ceiling; returns `true`
+    /// when the value changed.
+    pub(super) fn clamp_dsp_effect_gain_ceiling(&self, effect: &mut DspEffectParams) -> bool {
+        let DspEffectParams::ParametricEq { preamp_db, .. } = effect else {
+            return false;
+        };
+        let clamped = self.clamp_gain_to_ceiling(*preamp_db);
+        if clamped == *preamp_db {
+            return false;
+        }
+        *preamp_db = clamped;
+        true
+    }
+
+    /// Applies [`GainCeilingPolicy`] to a `ParametricEq` slot's preamp; returns `true` when
+    /// clamping changed the value.
+    pub(super) fn enforce_dsp_effect_gain_policy(
+        &self,
+        effect: &mut DspEffectParams,
+        policy: GainCeilingPolicy,
+    ) -> Result<bool, RpcError> {
+        match policy {
+            GainCeilingPolicy::Reject => {
+                self.check_dsp_effect_gain_ceiling(effect)?;
+                Ok(false)
+            }
+            GainCeilingPolicy::Clamp => Ok(self.clamp_dsp_effect_gain_ceiling(effect)),
+        }
+    }
+
     pub(super) fn find_virtual(&self, id: &str) -> Result<&VirtualNodeInfo, RpcError> {
         self.state
             .virtual_nodes
@@ -717,23 +783,28 @@ impl KlangEngine {
     /// fallback chain in `devices.toml` (where the empty entry acts as an explicit override,
     /// preserved even while the hardware device is unplugged).
     pub(super) fn prune_device_chains(&mut self) {
+        if self.state.device_chains.is_empty() {
+            return;
+        }
         let fallback_devices = self
             .backend
             .snapshot()
             .map_or_default(|snap| self.devices_toml_chain_names(&snap));
-        let configured_patterns: Vec<String> = self
+        let configured_bindings: Vec<&klang_config::DeviceBindingConfig> = self
             .devices
             .devices
             .values()
             .filter(|b| !b.dsp_chain.is_empty())
-            .filter_map(|b| b.node_name.clone())
             .collect();
         self.state.device_chains.retain(|name, chain| {
             !chain.is_empty()
                 || fallback_devices.contains(name)
-                || configured_patterns
-                    .iter()
-                    .any(|pat| klang_pw::glob_matches_ignore_case(pat, name))
+                || configured_bindings.iter().any(|binding| {
+                    binding
+                        .node_name
+                        .as_deref()
+                        .is_none_or(|pat| klang_pw::glob_matches_ignore_case(pat, name))
+                })
         });
     }
 

@@ -444,15 +444,18 @@ mod tests {
             "graph.list_ports must not be treated as a union param:\n{list_ports}"
         );
 
-        // True union-shaped params (graph.unlink) must expand each variant's fields.
+        // Union-shaped object params (graph.unlink) are flattened into one parameter table.
         let unlink = md
             .split("### `graph.unlink`")
             .nth(1)
             .and_then(|s| s.split("### `graph.set_default`").next())
             .unwrap();
-        assert!(unlink.contains("**Variant 1:**"));
         assert!(unlink.contains("| `link_id` |"));
-        assert!(unlink.contains("**Variant 2:**"));
         assert!(unlink.contains("| `output_node` |"));
+        assert!(unlink.contains("| `input_node` |"));
+        assert!(
+            !unlink.contains("`params`"),
+            "unexpected nested params:\n{unlink}"
+        );
     }
 }

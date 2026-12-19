@@ -5,6 +5,7 @@
 
 mod biquad;
 mod buffer;
+pub mod builtin;
 mod chain;
 mod descriptor;
 mod effect;

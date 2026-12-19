@@ -1,73 +1,29 @@
 //! Noise gate / downward expander implementing [`AudioEffect`].
 
 use klang_dsp::{
-    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectCategory, EffectDescriptor,
-    EnvelopeFollower, ParameterDescriptor, ParameterUnit, db_to_linear, exp_decay_coeff,
-    linear_to_db, sanitize_sample, sanitize_sample_rate,
+    AudioBuffer, AudioEffect, DEFAULT_SAMPLE_RATE_F32, EffectDescriptor, EnvelopeFollower,
+    ParameterDescriptor, db_to_linear, exp_decay_coeff, sanitize_sample, sanitize_sample_rate,
 };
 
-const PARAM_THRESHOLD_DB: ParameterDescriptor = ParameterDescriptor {
-    id: "threshold_db",
-    name: "Threshold",
-    min: -80.0,
-    max: 0.0,
-    default: -40.0,
-    unit: ParameterUnit::Decibels,
-};
-const PARAM_RATIO: ParameterDescriptor = ParameterDescriptor {
-    id: "ratio",
-    name: "Ratio",
-    min: 1.0,
-    max: 20.0,
-    default: 6.0,
-    unit: ParameterUnit::Ratio,
-};
-const PARAM_ATTACK_MS: ParameterDescriptor = ParameterDescriptor {
-    id: "attack_ms",
-    name: "Attack",
-    min: 0.1,
-    max: 100.0,
-    default: 2.0,
-    unit: ParameterUnit::Milliseconds,
-};
-const PARAM_HOLD_MS: ParameterDescriptor = ParameterDescriptor {
-    id: "hold_ms",
-    name: "Hold",
-    min: 0.0,
-    max: 500.0,
-    default: 40.0,
-    unit: ParameterUnit::Milliseconds,
-};
-const PARAM_RELEASE_MS: ParameterDescriptor = ParameterDescriptor {
-    id: "release_ms",
-    name: "Release",
-    min: 5.0,
-    max: 2_000.0,
-    default: 120.0,
-    unit: ParameterUnit::Milliseconds,
-};
+use crate::fast_math::{fast_db_to_linear, fast_linear_to_db};
 
-const PARAMETERS: &[ParameterDescriptor] = &[
-    PARAM_THRESHOLD_DB,
-    PARAM_RATIO,
-    PARAM_ATTACK_MS,
-    PARAM_HOLD_MS,
-    PARAM_RELEASE_MS,
-];
+const PARAM_THRESHOLD_DB: ParameterDescriptor = klang_dsp::builtin::NOISE_GATE_THRESHOLD_DB;
+const PARAM_RATIO: ParameterDescriptor = klang_dsp::builtin::NOISE_GATE_RATIO;
+const PARAM_ATTACK_MS: ParameterDescriptor = klang_dsp::builtin::NOISE_GATE_ATTACK_MS;
+const PARAM_HOLD_MS: ParameterDescriptor = klang_dsp::builtin::NOISE_GATE_HOLD_MS;
+const PARAM_RELEASE_MS: ParameterDescriptor = klang_dsp::builtin::NOISE_GATE_RELEASE_MS;
 
 /// Static descriptor for [`NoiseGateEffect`].
-pub const DESCRIPTOR: EffectDescriptor = EffectDescriptor {
-    id: "noise_gate",
-    name: "Noise Gate",
-    category: EffectCategory::Dynamics,
-    parameters: PARAMETERS,
-};
+pub const DESCRIPTOR: EffectDescriptor = klang_dsp::builtin::NOISE_GATE_DESCRIPTOR;
 
 /// Real-time safe stereo noise gate / downward expander with peak-envelope detector and hold timer.
 #[derive(Debug, Clone)]
 pub struct NoiseGateEffect {
     threshold_db: f32,
+    threshold_linear: f32,
+    inv_threshold_linear: f32,
     ratio: f32,
+    slope: f32,
     attack_ms: f32,
     hold_ms: f32,
     release_ms: f32,
@@ -103,7 +59,10 @@ impl NoiseGateEffect {
     ) -> Self {
         let mut gate = Self {
             threshold_db: PARAM_THRESHOLD_DB.sanitize(threshold_db),
+            threshold_linear: 0.01,
+            inv_threshold_linear: 100.0,
             ratio: PARAM_RATIO.sanitize(ratio),
+            slope: 0.0,
             attack_ms: PARAM_ATTACK_MS.sanitize(attack_ms),
             hold_ms: PARAM_HOLD_MS.sanitize(hold_ms),
             release_ms: PARAM_RELEASE_MS.sanitize(release_ms),
@@ -116,7 +75,15 @@ impl NoiseGateEffect {
             gain_db: 0.0,
         };
         gate.update_coeffs();
+        gate.update_dynamics();
         gate
+    }
+
+    fn update_dynamics(&mut self) {
+        let threshold_linear = db_to_linear(self.threshold_db);
+        self.threshold_linear = threshold_linear;
+        self.inv_threshold_linear = 1.0 / threshold_linear.max(1e-12);
+        self.slope = 1.0 - self.ratio;
     }
 
     fn update_coeffs(&mut self) {
@@ -146,6 +113,7 @@ impl AudioEffect for NoiseGateEffect {
     fn prepare(&mut self, sample_rate_hz: f32, _max_block_size: usize) {
         self.sample_rate_hz = sanitize_sample_rate(sample_rate_hz);
         self.update_coeffs();
+        self.update_dynamics();
     }
 
     fn reset(&mut self) {
@@ -158,8 +126,9 @@ impl AudioEffect for NoiseGateEffect {
         if buffer.is_empty() {
             return;
         }
-        let thresh = self.threshold_db;
-        let slope = 1.0 - self.ratio;
+        let threshold_linear = self.threshold_linear;
+        let inv_threshold_linear = self.inv_threshold_linear;
+        let slope = self.slope;
         let att = self.attack_coeff;
         let rel = self.release_coeff;
         let hold_max = self.hold_samples;
@@ -181,21 +150,21 @@ impl AudioEffect for NoiseGateEffect {
             }
             let env_lin = detector.process_sample(peak);
 
-            let level_db = linear_to_db(env_lin);
-            let target_db = if level_db >= thresh {
+            let target_db = if env_lin >= threshold_linear {
                 hold_rem = hold_max;
                 0.0
             } else if hold_rem > 0 {
                 hold_rem -= 1;
                 0.0
             } else {
-                ((thresh - level_db) * slope).clamp(-80.0, 0.0)
+                let below_db = -fast_linear_to_db(env_lin * inv_threshold_linear);
+                (below_db * slope).clamp(-80.0, 0.0)
             };
 
             let coeff = if target_db > gain_db { att } else { rel };
             gain_db = coeff * gain_db + (1.0 - coeff) * target_db;
             let lin = if gain_db < -1e-4 {
-                db_to_linear(gain_db)
+                fast_db_to_linear(gain_db)
             } else {
                 1.0
             };
@@ -217,8 +186,14 @@ impl AudioEffect for NoiseGateEffect {
             return false;
         }
         match id {
-            "threshold_db" => self.threshold_db = PARAM_THRESHOLD_DB.clamp(value),
-            "ratio" => self.ratio = PARAM_RATIO.clamp(value),
+            "threshold_db" => {
+                self.threshold_db = PARAM_THRESHOLD_DB.clamp(value);
+                self.update_dynamics();
+            }
+            "ratio" => {
+                self.ratio = PARAM_RATIO.clamp(value);
+                self.update_dynamics();
+            }
             "attack_ms" => {
                 self.attack_ms = PARAM_ATTACK_MS.clamp(value);
                 self.update_coeffs();
