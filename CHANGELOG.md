@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security, IPC & subprocess hardening (`klangd`, `klang-config`, `klang-client`, `klang-plugin-host`):**
   - Hardened `control.sock` with peer UID verification, `0700` runtime directories, stale-socket owner/inode checks, connection caps, idle/write timeouts, and bounded blocking pools.
   - Hardened the `services.*` broker (bounded fields/services/pending calls, blocked `Internal` source spoofing and reserved topics), subprocess env allowlisting and process-group reaping (`kill -- -<pgid>` with inherited `PATH` fallback for NixOS), `O_NONBLOCK` bounded file reads, and fail-closed isolation startup.
-- **Tooling & dependencies:** removed `justfile` in favor of `Makefile`, kept hicolor icon PNGs in Nix `cleanSourceWith`, and updated `mlua` (0.12), `rtrb` (0.4), `toml` (1.2), and `base64` (0.23).
+- **Tooling & dependencies:** upgraded `cpui` / `cpui-desktop` / `cpui-test` to `0.4.0` (Wayland `xdg_activation_v1` single-instance window raising via `focus_window_with_token`, live `track_pointer` hover on EQ and patchbay canvases, `IconName::Plug`, plus partial-redraw and idle-buffer RSS wins), removed `justfile` in favor of `Makefile`, kept hicolor icon PNGs in Nix `cleanSourceWith`, and updated `mlua` (0.12), `rtrb` (0.4), `toml` (1.2), and `base64` (0.23).
 
 ### Fixed
 - **PipeWire & WirePlumber volume consistency across reboots (`klang-pw`, `klang-engine`):**

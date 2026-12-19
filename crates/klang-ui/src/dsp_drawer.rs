@@ -566,7 +566,7 @@ pub(crate) fn add_effect_items(
     }
     if ui
         .menu_item("Browse plugins…")
-        .icon(IconName::Modules)
+        .icon(IconName::Plug)
         .clicked()
     {
         actions.push(MixerAction::BrowsePlugins(target.to_owned()));
@@ -791,6 +791,7 @@ fn render_eq_canvas(
 
     let resp = ui
         .canvas(Sizing::FILL, Sizing::FILL)
+        .track_pointer()
         .aria_role(Role::Image)
         .aria_label("Parametric EQ response")
         .aria_value(format!("{} bands, preamp {preamp_db:+.1} dB", bands.len()))
@@ -2315,7 +2316,7 @@ fn render_external_header(
         }
         if ui
             .button("Show in library")
-            .icon(IconName::Modules)
+            .icon(IconName::Plug)
             .ghost()
             .small()
             .icon_only()

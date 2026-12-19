@@ -508,7 +508,7 @@ fn render_rail(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
                 (
                     ActiveView::Plugins,
                     "Plugins",
-                    IconName::Modules,
+                    IconName::Plug,
                     "Plugins · Ctrl+4",
                 ),
             ] {

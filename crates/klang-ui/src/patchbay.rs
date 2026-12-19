@@ -2491,6 +2491,7 @@ fn render_wires(
     let zoom = view.zoom;
     let total: usize = graph.wires.iter().map(|w| w.links.len()).sum();
     ui.canvas(Sizing::FILL, Sizing::FILL)
+        .track_pointer()
         .aria_role(Role::Group)
         .aria_label("Patchbay graph")
         .aria_value(format!("{} nodes, {total} links", graph.nodes.len()))

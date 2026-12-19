@@ -154,7 +154,7 @@ pub(crate) fn view_plugins(state: &mut UiState, ui: &mut Ui<'_>) {
         if !state.connected {
             ui.column().fill().center().children(|ui| {
                 ui.empty("Not connected")
-                    .icon(IconName::Modules)
+                    .icon(IconName::Plug)
                     .description("CLAP and LV2 plugins appear here once klang-gui reaches klangd.");
             });
             return;
@@ -238,7 +238,7 @@ fn render_scan_failed(err: &str, acts: &mut Vec<PluginAct>, ui: &mut Ui<'_>) {
 fn render_no_plugins(state: &UiState, acts: &mut Vec<PluginAct>, ui: &mut Ui<'_>) {
     ui.column().fill().center().children(|ui| {
         ui.empty("No plugins found")
-            .icon(IconName::Modules)
+            .icon(IconName::Plug)
             .description(
                 "Install CLAP plugins into ~/.clap or /usr/lib/clap and LV2 bundles into ~/.lv2 \
                  or /usr/lib/lv2 (or point CLAP_PATH / LV2_PATH at them), then rescan.",
@@ -299,7 +299,7 @@ fn render_library(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>, ui:
                 .items_center()
                 .gap(8)
                 .children(|ui| {
-                    ui.icon(IconName::Modules)
+                    ui.icon(IconName::Plug)
                         .size(14)
                         .text_color(theme.muted_foreground);
                     ui.text("Plugin library")
@@ -534,7 +534,7 @@ fn render_detail(state: &UiState, theme: &Theme, acts: &mut Vec<PluginAct>, ui: 
     else {
         ui.column().fill().center().children(|ui| {
             ui.empty("Pick a plugin")
-                .icon(IconName::Modules)
+                .icon(IconName::Plug)
                 .description("Its parameters and the chains using it show here.");
         });
         return;
