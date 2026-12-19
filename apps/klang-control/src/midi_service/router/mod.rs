@@ -943,7 +943,12 @@ impl MidiRouter {
                     let sample = continuous_sample?;
                     self.eval_pickup(&binding.id, sample, *takeover, soft_norm)?
                 };
-                let gain_db = evaluate_gain_taper(*taper, lo, hi, norm).clamp(-120.0, 18.0);
+                let gain_db = if norm <= 0.0 && lo <= -60.0 {
+                    klang_protocol::Decibels::MIN_FLOOR.get()
+                } else {
+                    evaluate_gain_taper(*taper, lo, hi, norm)
+                        .clamp(klang_protocol::Decibels::MIN_FLOOR.get(), 18.0)
+                };
                 if relative_ticks.is_some() {
                     // Encoders step from the last value they produced, without waiting for
                     // the engine round-trip.
@@ -1064,7 +1069,8 @@ impl MidiRouter {
                 let norm = f32::from(value) / 127.0;
                 if let Some(state) = self.continuous.get_mut(&key) {
                     let diff = value.abs_diff(state.last_raw);
-                    if !state.active && diff < self.idle_deadband {
+                    let at_endpoint = value == 0 || value == 127;
+                    if !state.active && (diff == 0 || (!at_endpoint && diff < self.idle_deadband)) {
                         return ContinuousSampleOutcome::FilteredDeadband;
                     }
                     let prev = state.last_norm;
@@ -1281,7 +1287,7 @@ pub(crate) fn build_preset(
                         min_db: -60.0,
                         max_db: 12.0,
                         taper: MidiTaper::AudioDb,
-                        takeover: MidiTakeover::Pickup,
+                        takeover: MidiTakeover::Immediate,
                     },
                     control: None,
                     layer: 0,

@@ -815,3 +815,61 @@ fn latching_mute_toggles_on_both_on_and_off_messages() {
         );
     }
 }
+
+#[test]
+fn idle_deadband_exempts_endpoints_and_fader_min_maps_to_silence_floor() {
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    router.set_idle_deadband(2);
+    router.add_binding(MidiBinding {
+        id: "fader".to_owned(),
+        label: None,
+        enabled: true,
+        device: None,
+        matcher: MidiMatcher::Cc {
+            channel: 0,
+            controller: 3,
+        },
+        action: MidiAction::Gain {
+            target: "desktop".to_owned(),
+            min_db: -60.0,
+            max_db: 12.0,
+            taper: MidiTaper::AudioDb,
+            takeover: MidiTakeover::Immediate,
+        },
+        control: None,
+        layer: 0,
+        input: MidiInputMode::Absolute,
+    });
+
+    // Establish baseline at 126, go idle, then move 1 tick to endpoint 127.
+    drop(router.handle_message("1:0", "Board", cc(3, 126)));
+    router.mark_all_idle();
+    let max_res = router.handle_message("1:0", "Board", cc(3, 127));
+    assert!(!max_res.suppressed_jitter);
+    assert_eq!(
+        max_res.dispatches,
+        vec![MidiDispatch::SetGain {
+            target: "desktop".to_owned(),
+            gain_db: 12.0,
+        }]
+    );
+
+    // Repeated identical endpoint while idle stays filtered.
+    router.mark_all_idle();
+    let repeat_max = router.handle_message("1:0", "Board", cc(3, 127));
+    assert!(repeat_max.suppressed_jitter);
+    assert_eq!(repeat_max.dispatches, Vec::new());
+
+    // Move to 1, go idle, then move 1 tick to endpoint 0 -> maps to true silence (-120 dB).
+    drop(router.handle_message("1:0", "Board", cc(3, 1)));
+    router.mark_all_idle();
+    let min_res = router.handle_message("1:0", "Board", cc(3, 0));
+    assert!(!min_res.suppressed_jitter);
+    assert_eq!(
+        min_res.dispatches,
+        vec![MidiDispatch::SetGain {
+            target: "desktop".to_owned(),
+            gain_db: klang_protocol::Decibels::MIN_FLOOR.get(),
+        }]
+    );
+}
