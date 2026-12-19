@@ -236,7 +236,7 @@ fn render_toolbar(
             if !state.patchbay.fx_floating
                 && ui
                     .button("Close effects")
-                    .icon(IconName::Close)
+                    .icon(IconName::PanelBottomCollapsed)
                     .ghost()
                     .small()
                     .icon_only()
@@ -1026,6 +1026,7 @@ fn render_band_row(
                         label(ui, "Freq");
                         ui.slider(&mut x, 0.0..=1.0)
                             .w_fill()
+                            .min_h(22.0)
                             .aria_label("Band frequency");
                         readout(ui, &format_freq(band.freq_hz), 64.0);
                     });
@@ -1040,6 +1041,7 @@ fn render_band_row(
                             label(ui, "Gain");
                             ui.slider(&mut gain, -EQ_RANGE_DB..=EQ_RANGE_DB)
                                 .w_fill()
+                                .min_h(22.0)
                                 .aria_label("Band gain");
                             readout(ui, &format!("{:+.1} dB", band.gain_db.get()), 56.0);
                         });
@@ -1052,7 +1054,10 @@ fn render_band_row(
                     .max_w(140)
                     .children(|ui| {
                         label(ui, "Q");
-                        ui.slider(&mut q, 0.1..=10.0).w_fill().aria_label("Band Q");
+                        ui.slider(&mut q, 0.1..=10.0)
+                            .w_fill()
+                            .min_h(22.0)
+                            .aria_label("Band Q");
                         readout(ui, &format!("{:.2}", band.q), 34.0);
                     });
                 let on_label = if band.enabled { "On" } else { "Off" };
@@ -1092,6 +1097,7 @@ fn render_band_row(
                     label(ui, "Preamp");
                     ui.slider(&mut next_preamp, preamp_spec.min..=preamp_spec.max)
                         .w_fill()
+                        .min_h(22.0)
                         .aria_label(preamp_spec.name);
                     readout(ui, &format!("{preamp_db:+.1} dB"), 56.0);
                 });
@@ -1247,6 +1253,7 @@ fn param_row(ui: &mut Ui<'_>, theme: &Theme, params: Vec<Param<'_>>) {
                 });
                 ui.slider(p.value, p.min..=p.max)
                     .w_fill()
+                    .min_h(22.0)
                     .aria_label(p.name);
             });
         }
@@ -2353,7 +2360,13 @@ fn external_param(
             ui.spacer();
             if p.is_toggle {
                 let mut on = value > f32::midpoint(p.min, p.max);
-                if ui.switch(&mut on, "").aria_label(&p.name).changed() {
+                if ui
+                    .switch(&mut on, "")
+                    .min_w(36.0)
+                    .min_h(24.0)
+                    .aria_label(&p.name)
+                    .changed()
+                {
                     out = Some(if on { p.max } else { p.min });
                 }
             } else {

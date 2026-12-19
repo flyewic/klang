@@ -343,6 +343,7 @@ fn build_theme(
         (&mut ui.tooltip, c.tooltip),
         (&mut ui.tooltip_foreground, c.tooltip_foreground),
         (&mut ui.selection, c.selection),
+        (&mut ui.switch_thumb_off, c.switch_thumb_off),
     ] {
         if let Some(value) = value {
             *slot = color(value);

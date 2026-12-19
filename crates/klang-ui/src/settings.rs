@@ -207,7 +207,13 @@ fn render_tray(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
     };
     setting_row(theme, ui, "Tray icon", &description, |ui| {
         let mut on = state.tray.enabled;
-        if ui.switch(&mut on, "").aria_label("Tray icon").changed() {
+        if ui
+            .switch(&mut on, "")
+            .min_w(36.0)
+            .min_h(24.0)
+            .aria_label("Tray icon")
+            .changed()
+        {
             state.toggle_tray();
         }
     });
@@ -700,19 +706,18 @@ fn render_engine_details(
             ),
         ),
     ];
-    ui.column().w_fill().px(16).py(12).gap(6).children(|ui| {
-        for (label, value) in rows {
-            ui.row().w_fill().gap(12).items_center().children(|ui| {
-                ui.text(label)
-                    .text_size(11)
-                    .w(120)
-                    .text_color(theme.muted_foreground);
-                ui.text(value)
-                    .text_size(11)
-                    .tabular_nums(true)
-                    .text_color(theme.foreground);
-            });
-        }
+    ui.column().w_fill().px(16).py(12).children(|ui| {
+        ui.description_list().children(|list| {
+            for (label, value) in rows {
+                list.item(label).children(|item_ui| {
+                    item_ui
+                        .text(value)
+                        .text_size(11)
+                        .tabular_nums(true)
+                        .text_color(theme.foreground);
+                });
+            }
+        });
     });
 }
 
