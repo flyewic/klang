@@ -1014,6 +1014,7 @@ fn empty_edit_cell(
     };
     let clicked = ui.key(("midi-empty-cell", col, row), |ui| {
         ui.canvas(w, h)
+            .track_pointer()
             .aria_role(Role::Button)
             .aria_label(aria)
             .paint(|p| {
@@ -1125,6 +1126,7 @@ fn control_cell(
     };
     let resp = ui
         .canvas(cell_w, height)
+        .track_pointer()
         .aria_role(Role::Button)
         .aria_label(name)
         .aria_value(label)

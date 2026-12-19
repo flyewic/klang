@@ -189,6 +189,8 @@ token_table! {
         tooltip_foreground,
         /// Text selection.
         selection,
+        /// Switch thumb color when off.
+        switch_thumb_off,
     }
 }
 
