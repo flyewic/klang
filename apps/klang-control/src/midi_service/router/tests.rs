@@ -929,6 +929,96 @@ fn learning_a_surface_attached_binding_updates_its_control_and_surface_device() 
 }
 
 #[test]
+fn finish_learn_changing_surface_device_updates_all_surface_controls() {
+    use klang_protocol::MidiControlKind::Fader;
+
+    let mut router = MidiRouter::from_config(&MidiConfig::default());
+    router.upsert_surface(&MidiSurface {
+        id: "s".to_owned(),
+        name: "S".to_owned(),
+        port_match: None,
+        device: Some("Old Port".to_owned()),
+        shift: None,
+        controls: vec![
+            surface_control("fader1", Fader, 1, MidiInputMode::Absolute),
+            surface_control("fader2", Fader, 2, MidiInputMode::Absolute),
+        ],
+    });
+    let fader1 = MidiControlRef {
+        surface: "s".to_owned(),
+        control: "fader1".to_owned(),
+    };
+    let fader2 = MidiControlRef {
+        surface: "s".to_owned(),
+        control: "fader2".to_owned(),
+    };
+    router.assign_control(
+        &fader1,
+        0,
+        Some(MidiAction::Gain {
+            target: "mic".to_owned(),
+            min_db: -60.0,
+            max_db: 0.0,
+            taper: MidiTaper::Linear,
+            takeover: MidiTakeover::Immediate,
+        }),
+    );
+    router.assign_control(
+        &fader2,
+        0,
+        Some(MidiAction::Gain {
+            target: "aux".to_owned(),
+            min_db: -60.0,
+            max_db: 0.0,
+            taper: MidiTaper::Linear,
+            takeover: MidiTakeover::Pickup,
+        }),
+    );
+    let fader1_id = router
+        .bindings()
+        .iter()
+        .find(|b| b.control.as_ref() == Some(&fader1))
+        .unwrap()
+        .id
+        .clone();
+    let fader2_id = router
+        .bindings()
+        .iter()
+        .find(|b| b.control.as_ref() == Some(&fader2))
+        .unwrap()
+        .id
+        .clone();
+
+    // Pick up `fader2` on `Old Port` so it enters `picked_up`.
+    let mut gains = HashMap::new();
+    gains.insert("aux".to_owned(), -30.0); // 50% of -60..0
+    router.sync_software_state(gains, HashMap::new(), HashMap::new());
+    let picked = router.handle_message("1:0", "Old Port", cc(2, 64));
+    assert_eq!(picked.dispatches.len(), 1);
+    assert!(router.picked_up.contains_key(&fader2_id));
+
+    // Re-learning `fader1` on `New Port` moves `surface.device` and must also update `fader2`.
+    router.start_learn(Some(fader1_id), None).unwrap();
+    assert!(!router.handle_message("2:0", "New Port", cc(11, 20)).learned);
+    assert!(router.handle_message("2:0", "New Port", cc(11, 40)).learned);
+
+    let fader2_binding = router
+        .bindings()
+        .iter()
+        .find(|b| b.id == fader2_id)
+        .unwrap();
+    assert_eq!(fader2_binding.device.as_deref(), Some("New Port"));
+    assert_eq!(
+        fader2_binding.matcher,
+        MidiMatcher::Cc {
+            channel: 0,
+            controller: 2,
+        }
+    );
+    assert!(!router.picked_up.contains_key(&fader2_id));
+}
+
+#[test]
 fn router_config_roundtrips_surface_descriptions() {
     let mut cfg = MidiConfig::default();
     cfg.surfaces.push(klang_config::MidiSurfaceConfig {

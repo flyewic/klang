@@ -35,6 +35,13 @@ use tracing_subscriber::{
 
 use crate::config::{DesktopConfig, rule_matches_any_stream};
 
+/// Cap lease heartbeat intervals below `klangd`'s 300 s `CONNECTION_IDLE_TIMEOUT`.
+const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 120;
+
+fn heartbeat_interval_for_ttl(ttl_secs: u64) -> Duration {
+    Duration::from_secs((ttl_secs / 2).clamp(2, MAX_HEARTBEAT_INTERVAL_SECS))
+}
+
 /// Optional Tier 1 desktop session bridge for `klangd` profile override leases.
 #[derive(Debug, Parser)]
 #[command(
@@ -215,7 +222,7 @@ async fn run_hold_command(
         }
     };
 
-    let heartbeat_interval = Duration::from_secs((ttl / 2).max(2));
+    let heartbeat_interval = heartbeat_interval_for_ttl(ttl);
     let mut ticker = tokio::time::interval(heartbeat_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -282,7 +289,7 @@ async fn run_daemon(client: &KlangClient, cfg: &DesktopConfig) -> Result<DaemonE
     let ttl = cfg
         .lease_ttl_secs
         .clamp(MIN_PROFILE_LEASE_TTL_SECS, MAX_PROFILE_LEASE_TTL_SECS);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs((ttl / 2).max(2)));
+    let mut heartbeat = tokio::time::interval(heartbeat_interval_for_ttl(ttl));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     heartbeat.tick().await;
 
@@ -410,5 +417,15 @@ mod tests {
         assert_eq!(args.hold.as_deref(), Some("gaming"));
         assert_eq!(args.priority, 80);
         assert_eq!(args.command, vec!["gamemoderun", "echo", "hi"]);
+    }
+
+    #[test]
+    fn heartbeat_interval_is_clamped_below_idle_timeout() {
+        assert_eq!(heartbeat_interval_for_ttl(2), Duration::from_secs(2));
+        assert_eq!(heartbeat_interval_for_ttl(60), Duration::from_secs(30));
+        assert_eq!(
+            heartbeat_interval_for_ttl(1000),
+            Duration::from_secs(MAX_HEARTBEAT_INTERVAL_SECS)
+        );
     }
 }

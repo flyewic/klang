@@ -4,18 +4,19 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use klang_config::{
-    EasyEffectsDirection as CfgEeDirection, EffectPresetConfig,
+    EasyEffectsDirection as CfgEeDirection, EffectPresetConfig, ProfileConfig, SettingsBundle,
     SettingsImportMode as CfgImportMode, convert_easyeffects_preset, discover_easyeffects,
     migrate_easyeffects_dirs, sanitize_slug, validate_slug,
 };
 use klang_protocol::{
-    ClientSource, DiscoverEasyEffectsParams, DspSlot, EasyEffectsAutoloadInfo,
-    EasyEffectsDirection, EasyEffectsDiscoveryResult, EasyEffectsPresetInfo, EventNotification,
-    EventTopic, GlobalSettings, ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult,
-    ImportProfileParams, MigrateEasyEffectsParams, MigrateEasyEffectsResult, ProfileNameParams,
-    ProfileSummary, RpcError, RpcErrorCode, SettingsExportResult, SettingsImportMode,
-    SettingsImportParams, SettingsImportResult, SkippedEasyEffectsPluginInfo,
-    UpdateGlobalSettingsParams, methods::method,
+    ClientSource, Decibels, DiscoverEasyEffectsParams, DspEffectParams, DspSlot,
+    EasyEffectsAutoloadInfo, EasyEffectsDirection, EasyEffectsDiscoveryResult,
+    EasyEffectsPresetInfo, EventNotification, EventTopic, GlobalSettings,
+    ImportEasyEffectsPresetParams, ImportEasyEffectsPresetResult, ImportProfileParams,
+    MigrateEasyEffectsParams, MigrateEasyEffectsResult, ProfileNameParams, ProfileSummary,
+    RpcError, RpcErrorCode, SettingsExportResult, SettingsImportMode, SettingsImportParams,
+    SettingsImportResult, SkippedEasyEffectsPluginInfo, UpdateGlobalSettingsParams,
+    methods::method,
 };
 use serde_json::Value;
 
@@ -150,10 +151,25 @@ impl KlangEngine {
             SettingsImportMode::Merge => CfgImportMode::Merge,
             SettingsImportMode::Replace => CfgImportMode::Replace,
         };
+        let bundle = SettingsBundle::from_toml_str(&p.toml).map_err(map_cfg_err)?;
         let old_global = self.global.clone();
+        let target_max_gain_db = bundle
+            .global
+            .as_ref()
+            .map_or(old_global.max_gain_db, |g| g.max_gain_db);
+        let will_lower_ceiling = target_max_gain_db < old_global.max_gain_db;
+        if p.reload_active_profile
+            && !will_lower_ceiling
+            && let Some(active) = &self.state.active_profile
+            && let Some(profile) = bundle.profiles.get(active)
+        {
+            let target_ceiling = target_max_gain_db.min(Decibels::HARD_MAX_GAIN.get());
+            validate_profile_against_ceiling(profile, target_ceiling)?;
+        }
+
         let report = self
             .store
-            .import_bundle_toml(&p.toml, mode)
+            .import_bundle(&bundle, mode)
             .map_err(map_cfg_err)?;
 
         if report.global_updated {
@@ -170,11 +186,20 @@ impl KlangEngine {
         let lowered_ceiling = self.global.max_gain_db < old_global.max_gain_db;
         let ceiling_changed = self.global.max_gain_db.to_bits() != old_global.max_gain_db.to_bits();
 
-        if p.mode == SettingsImportMode::Replace
-            && let Some(active) = &self.state.active_profile
-            && !report.profiles_imported.contains(active)
-        {
-            self.state.active_profile = None;
+        if p.mode == SettingsImportMode::Replace {
+            if let Some(active) = &self.state.active_profile
+                && !report.profiles_imported.contains(active)
+            {
+                self.state.active_profile = None;
+            }
+            self.profile_leases
+                .retain(|l| report.profiles_imported.contains(&l.profile));
+            if let Some(base) = &mut self.lease_base_state
+                && let Some(base_active) = &base.active_profile
+                && !report.profiles_imported.contains(base_active)
+            {
+                base.active_profile = None;
+            }
         }
 
         let mut events = Vec::new();
@@ -324,8 +349,7 @@ impl KlangEngine {
         for slot_cfg in &converted.dsp_chain {
             let slot = dsp_slot_from_config(slot_cfg)?;
             if p.target.is_some()
-                && let klang_protocol::DspEffectParams::ParametricEq { preamp_db, .. } =
-                    &slot.effect
+                && let DspEffectParams::ParametricEq { preamp_db, .. } = &slot.effect
             {
                 self.check_gain_ceiling(*preamp_db)?;
             }
@@ -667,4 +691,42 @@ fn global_settings_from_config(cfg: &klang_config::GlobalConfig) -> GlobalSettin
         remember_app_routes: cfg.remember_app_routes,
         auto_save: cfg.auto_save,
     }
+}
+
+fn check_gain_against_ceiling(gain: Decibels, ceiling: f32) -> Result<(), RpcError> {
+    if gain.get() > ceiling {
+        return Err(RpcError::new(
+            RpcErrorCode::SAFETY_LIMIT,
+            format!("gain {gain} exceeds safety ceiling +{ceiling:.1} dB"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_profile_against_ceiling(profile: &ProfileConfig, ceiling: f32) -> Result<(), RpcError> {
+    for device in &profile.device_fx {
+        for slot_cfg in &device.dsp_chain {
+            let slot = dsp_slot_from_config(slot_cfg)?;
+            if let DspEffectParams::ParametricEq { preamp_db, .. } = slot.effect {
+                check_gain_against_ceiling(preamp_db, ceiling)?;
+            }
+        }
+    }
+    for v in &profile.virtual_nodes {
+        super::ops::validate_virtual_label_length(&v.label)?;
+        let raw_gain = Decibels::new(v.gain_db).unwrap_or(Decibels::ZERO);
+        check_gain_against_ceiling(raw_gain, ceiling)?;
+        for &db in v.sends.values() {
+            if let Ok(raw_send) = Decibels::new(db) {
+                check_gain_against_ceiling(raw_send, ceiling)?;
+            }
+        }
+        for slot_cfg in &v.dsp_chain {
+            let slot = dsp_slot_from_config(slot_cfg)?;
+            if let DspEffectParams::ParametricEq { preamp_db, .. } = slot.effect {
+                check_gain_against_ceiling(preamp_db, ceiling)?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -28,7 +28,7 @@ use super::convert::{
     parse_optional_params, parse_params, to_ok, validate_dsp_effect,
 };
 use super::{GainCeilingPolicy, KlangEngine, ProfileLease};
-use crate::state::ProfileDiskOp;
+use crate::state::{EngineState, ProfileDiskOp};
 
 type RpcResult = Result<(Value, Vec<EventNotification>), RpcError>;
 
@@ -923,10 +923,15 @@ impl KlangEngine {
             }
             method::PROFILE_LOAD => {
                 let p: ProfileNameParams = parse_params(params)?;
-                let res = self.handle_profile_load(source, &p)?;
+                let pre_lease_base = self.lease_base_state.take();
+                let res = match self.handle_profile_load(source, &p, pre_lease_base.clone()) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.lease_base_state = pre_lease_base;
+                        return Err(err);
+                    }
+                };
                 self.profile_leases.clear();
-                self.lease_base_state = None;
-                self.history.prune_during_lease();
                 Ok(res)
             }
             method::PROFILE_LEASES_ACQUIRE => {
@@ -956,7 +961,11 @@ impl KlangEngine {
                 if self.state.active_profile.as_deref() == Some(p.name.as_str()) {
                     self.state.active_profile = None;
                 }
+                let prev_winner = self.winning_lease_token().map(str::to_owned);
+                let had_leases = !self.profile_leases.is_empty();
                 self.profile_leases.retain(|l| l.profile != p.name);
+                let lease_changed = self.winning_lease_token() != prev_winner.as_deref()
+                    || (had_leases && self.profile_leases.is_empty());
                 if let Some(base) = &mut self.lease_base_state
                     && base.active_profile.as_deref() == Some(p.name.as_str())
                 {
@@ -964,7 +973,6 @@ impl KlangEngine {
                 }
                 let after = self.capture_post_mutation_state();
                 let rev = self.bump_revision();
-                let recorded_during_lease = self.lease_base_state.is_some();
                 let entry = self.history.record(
                     rev,
                     source,
@@ -976,31 +984,46 @@ impl KlangEngine {
                         name: p.name.clone(),
                         config: Box::new(deleted_config),
                     }),
-                    recorded_during_lease,
+                    false,
                 );
-                Ok((
-                    Value::Null,
-                    vec![
-                        make_event(
-                            rev,
-                            EventTopic::Profile,
-                            source,
-                            serde_json::json!({ "deleted": p.name }),
-                        ),
-                        make_event(
-                            rev,
-                            EventTopic::History,
-                            source,
-                            serde_json::to_value(&entry).unwrap_or(Value::Null),
-                        ),
-                    ],
-                ))
+                let mut events = vec![
+                    make_event(
+                        rev,
+                        EventTopic::Profile,
+                        source,
+                        serde_json::json!({ "deleted": p.name }),
+                    ),
+                    make_event(
+                        rev,
+                        EventTopic::History,
+                        source,
+                        serde_json::to_value(&entry).unwrap_or(Value::Null),
+                    ),
+                ];
+                if lease_changed {
+                    match self.reconcile_profile_leases(source) {
+                        Ok(lease_events) => events.extend(lease_events),
+                        Err(err) => {
+                            tracing::warn!(
+                                profile = %p.name,
+                                error = %err.message,
+                                "failed to reconcile profile leases after profile delete"
+                            );
+                        }
+                    }
+                }
+                Ok((Value::Null, events))
             }
             _ => unknown_method(method_name),
         }
     }
 
-    fn handle_profile_load(&mut self, source: ClientSource, p: &ProfileNameParams) -> RpcResult {
+    fn handle_profile_load(
+        &mut self,
+        source: ClientSource,
+        p: &ProfileNameParams,
+        pre_lease_base: Option<EngineState>,
+    ) -> RpcResult {
         if self.global.auto_save
             && self.dirty_profile
             && self.state.active_profile.as_deref() != Some(p.name.as_str())
@@ -1008,11 +1031,11 @@ impl KlangEngine {
             self.flush_autosave();
         }
         let profile = self.store.load_profile(&p.name).map_err(map_cfg_err)?;
-        let outcome = self.mutate(
+        let outcome = self.mutate_with_history_before(
             source,
             format!("Load profile {:?}", p.name),
-            None,
             EventTopic::Profile,
+            pre_lease_base,
             |engine| {
                 engine.apply_profile_config(
                     Some(p.name.clone()),
@@ -1100,7 +1123,7 @@ impl KlangEngine {
         if let Some(base_state) = self.lease_base_state.clone() {
             let restored_profile = base_state.active_profile.clone();
             let (_val, events) = self.mutate_automatic(source, EventTopic::Profile, |engine| {
-                let current = engine.state.clone();
+                let current = engine.snapshot_engine_state();
                 engine.reconcile_transition(
                     &current,
                     &base_state,

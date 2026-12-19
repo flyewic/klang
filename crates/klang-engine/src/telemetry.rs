@@ -140,26 +140,20 @@ impl TelemetryHub {
 
     /// Increments the FFT subscriber count for `node_id` and enables RT sample tapping.
     pub fn acquire_fft(&self, node_id: NodeId) {
-        let tap = if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.inner.lock() {
             let count = guard.fft_counts.entry(node_id).or_insert(0);
             *count = count.saturating_add(1);
-            guard
-                .nodes
-                .get(&node_id)
-                .map(|entry| Arc::clone(&entry.tap))
-        } else {
-            None
-        };
-        if let Some(tap) = tap
-            && let Ok(guard) = tap.lock()
-        {
-            guard.enable();
+            if let Some(entry) = guard.nodes.get(&node_id)
+                && let Ok(tap_guard) = entry.tap.lock()
+            {
+                tap_guard.enable();
+            }
         }
     }
 
     /// Decrements the FFT subscriber count for `node_id` and disables RT tapping when zero.
     pub fn release_fft(&self, node_id: NodeId) {
-        let tap = if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.inner.lock() {
             let remaining = if let Some(count) = guard.fft_counts.get_mut(&node_id) {
                 *count = count.saturating_sub(1);
                 *count
@@ -168,20 +162,13 @@ impl TelemetryHub {
             };
             if remaining == 0 {
                 guard.fft_counts.remove(&node_id);
-                guard.nodes.get_mut(&node_id).map(|entry| {
+                if let Some(entry) = guard.nodes.get_mut(&node_id) {
                     entry.fft = None;
-                    Arc::clone(&entry.tap)
-                })
-            } else {
-                None
+                    if let Ok(tap_guard) = entry.tap.lock() {
+                        tap_guard.disable();
+                    }
+                }
             }
-        } else {
-            None
-        };
-        if let Some(tap) = tap
-            && let Ok(guard) = tap.lock()
-        {
-            guard.disable();
         }
     }
 

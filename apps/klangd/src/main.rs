@@ -86,13 +86,18 @@ fn build_dsp_host(
     mode: PluginIsolation,
     store: &ConfigStore,
 ) -> Result<Arc<dyn klang_dsp::ExternalPluginHost>> {
-    let config_isolate = store
-        .load_global()
-        .context("loading global config to determine DSP plugin isolation mode")?
-        .isolate_plugins;
     let isolate_plugins = matches!(mode, PluginIsolation::Isolated)
         || env_flag_enabled("KLANG_ISOLATE_PLUGINS")
-        || config_isolate;
+        || match store.load_global() {
+            Ok(global) => global.isolate_plugins,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to load global config for DSP plugin isolation mode; using default"
+                );
+                klang_config::GlobalConfig::default().isolate_plugins
+            }
+        };
     let selected_mode = if isolate_plugins {
         PluginIsolation::Isolated
     } else {
@@ -514,5 +519,13 @@ mod tests {
             ))
         })
         .unwrap();
+    }
+
+    #[test]
+    fn build_dsp_host_tolerates_malformed_global_config() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), "not = [valid toml").unwrap();
+        let store = ConfigStore::new(dir.path());
+        let _host = build_dsp_host(PluginIsolation::InProcess, &store).unwrap();
     }
 }

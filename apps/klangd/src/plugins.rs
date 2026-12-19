@@ -684,13 +684,17 @@ fn spawn_stderr_drainer(
 }
 
 async fn terminate_child_group(child: &mut Child, pid: Option<u32>) {
-    if let Some(pgid) = pid {
-        let _ = signal_process_group(pgid, "-TERM").await;
+    if let Some(pgid) = pid
+        && let Err(err) = signal_process_group(pgid, "-TERM").await
+    {
+        warn!(?pgid, error = %err, "failed to invoke `kill` for plugin process group SIGTERM");
     }
     let exited = tokio::time::timeout(Duration::from_millis(STOP_GRACE_MS), child.wait()).await;
     if exited.is_err() {
-        if let Some(pgid) = pid {
-            let _ = signal_process_group(pgid, "-KILL").await;
+        if let Some(pgid) = pid
+            && let Err(err) = signal_process_group(pgid, "-KILL").await
+        {
+            warn!(?pgid, error = %err, "failed to invoke `kill` for plugin process group SIGKILL");
         }
         drop(child.kill().await);
         drop(child.wait().await);
@@ -703,9 +707,25 @@ async fn terminate_child_group(child: &mut Child, pid: Option<u32>) {
 
 async fn sweep_process_group(pgid: u32) {
     for attempt in 0..PROCESS_GROUP_SWEEP_ATTEMPTS {
-        let _ = signal_process_group(pgid, "-KILL").await;
-        if !signal_process_group(pgid, "-0").await {
+        if let Err(err) = signal_process_group(pgid, "-KILL").await {
+            warn!(
+                ?pgid,
+                error = %err,
+                "failed to invoke `kill` while sweeping plugin process group; cannot verify cleanup"
+            );
             return;
+        }
+        match signal_process_group(pgid, "-0").await {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(err) => {
+                warn!(
+                    ?pgid,
+                    error = %err,
+                    "failed to probe plugin process group with `kill`; cannot verify cleanup"
+                );
+                return;
+            }
         }
         if attempt + 1 < PROCESS_GROUP_SWEEP_ATTEMPTS {
             tokio::time::sleep(Duration::from_millis(PROCESS_GROUP_SWEEP_INTERVAL_MS)).await;
@@ -717,18 +737,21 @@ async fn sweep_process_group(pgid: u32) {
     );
 }
 
-async fn signal_process_group(pgid: u32, sig: &str) -> bool {
+async fn signal_process_group(pgid: u32, sig: &str) -> std::io::Result<bool> {
     let target = format!("-{pgid}");
-    Command::new("kill")
+    let path = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from(KILL_COMMAND_PATH));
+    let status = Command::new("kill")
         .args([sig, "--", &target])
         .env_clear()
-        .env("PATH", KILL_COMMAND_PATH)
+        .env("PATH", path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .await
-        .is_ok_and(|status| status.success())
+        .await?;
+    Ok(status.success())
 }
 
 #[cfg(test)]

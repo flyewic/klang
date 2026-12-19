@@ -17,10 +17,10 @@ use klang_protocol::{
     ImportEasyEffectsPresetParams, ImportProfileParams, LinkParams, ListPortsParams,
     LoadMidiPresetParams, MidiBindingIdParams, MidiState, MidiSurfaceFile, MidiSurfaceIdParams,
     NodeId, Pan, PortInfo, ProfileNameParams, RemoveEffectParams, RemoveRuleParams,
-    ReorderEffectsParams, SetBypassParams, SetGainParams, SetMidiConfigParams, SetMidiPortParams,
-    SetPanParams, SettingsImportParams, StartMidiCaptureParams, StartMidiLearnParams,
-    SystemMetrics, TargetNodeParams, TelemetryFrame, TelemetrySubscribe, ToggleAction,
-    ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
+    ReorderEffectsParams, Revision, SetBypassParams, SetGainParams, SetMidiConfigParams,
+    SetMidiPortParams, SetPanParams, SettingsImportParams, StartMidiCaptureParams,
+    StartMidiLearnParams, SystemMetrics, TargetNodeParams, TelemetryFrame, TelemetrySubscribe,
+    ToggleAction, ToggleTargetParams, UndoRedoParams, UnlinkParams, UpdateEffectParams,
     UpdateGlobalSettingsParams, UpdateVirtualParams,
 };
 use klang_ui::{PluginKey, TransferCommand, TransferOp, TransferResult, UiCommand, UiState};
@@ -124,6 +124,9 @@ enum MetricsAnswer {
 struct BridgeMailbox {
     waker: Option<Waker>,
     latest_snapshot: Option<SnapshotBundle>,
+    /// Highest snapshot revision pushed on this connection, kept even after the UI thread drains
+    /// `latest_snapshot` so a late refresh cannot roll back to an older revision.
+    last_snapshot_revision: Option<Revision>,
     latest_telemetry: Option<TelemetryFrame>,
     latest_midi: Option<MidiState>,
     /// Latest `config.update` answer, newer than the last snapshot's settings.
@@ -462,15 +465,36 @@ async fn run_connected_session(
         async_mpsc::unbounded_channel::<Result<EventRefreshOutput, ClientError>>();
     let mut pending_need = RefreshNeed::default();
     let mut refresh_deadline: Option<tokio::time::Instant> = None;
-    let mut refresh_in_flight = false;
+    let mut refresh_gen: u64 = 0;
+    let mut in_flight_refresh: Option<(u64, RefreshNeed)> = None;
     loop {
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     return true;
                 };
-                if !handle_client_command(client, &daemon_version, cmd, cmd_rx, fft_tx, mailbox).await {
-                    return false;
+                match handle_client_command(
+                    client,
+                    &daemon_version,
+                    cmd,
+                    cmd_rx,
+                    fft_tx,
+                    mailbox,
+                )
+                .await
+                {
+                    CommandOutcome::Continue => {}
+                    CommandOutcome::PushedState => {
+                        refresh_gen = refresh_gen.wrapping_add(1);
+                    }
+                    CommandOutcome::RefreshedAll => {
+                        refresh_gen = refresh_gen.wrapping_add(1);
+                        if let Some((_, need)) = &mut in_flight_refresh {
+                            // `refresh_all` already fetched everything this in-flight task was after.
+                            *need = RefreshNeed::default();
+                        }
+                    }
+                    CommandOutcome::Disconnect => return false,
                 }
             }
             ev = events.recv() => {
@@ -480,7 +504,7 @@ async fn run_connected_session(
                     EventBurst::Refresh(need) => {
                         if !need.is_empty() {
                             pending_need.merge(&need);
-                            if !refresh_in_flight {
+                            if in_flight_refresh.is_none() {
                                 let candidate =
                                     tokio::time::Instant::now() + pending_need.debounce();
                                 refresh_deadline = Some(
@@ -493,11 +517,12 @@ async fn run_connected_session(
             }
             () = tokio::time::sleep_until(
                 refresh_deadline.unwrap_or_else(tokio::time::Instant::now),
-            ), if refresh_deadline.is_some() && !refresh_in_flight => {
+            ), if refresh_deadline.is_some() && in_flight_refresh.is_none() => {
                 refresh_deadline = None;
                 let need = std::mem::take(&mut pending_need);
                 if !need.is_empty() {
-                    refresh_in_flight = true;
+                    let started_gen = refresh_gen;
+                    in_flight_refresh = Some((started_gen, need.clone()));
                     let refresh_client = client.clone();
                     let refresh_version = daemon_version.clone();
                     let done_tx = refresh_done_tx.clone();
@@ -508,9 +533,19 @@ async fn run_connected_session(
                     });
                 }
             }
-            maybe_result = refresh_done_rx.recv(), if refresh_in_flight => {
-                refresh_in_flight = false;
+            maybe_result = refresh_done_rx.recv(), if in_flight_refresh.is_some() => {
+                let Some((started_gen, started_need)) = in_flight_refresh.take() else {
+                    continue;
+                };
+                let stale = started_gen != refresh_gen;
                 match maybe_result {
+                    Some(Ok(
+                        EventRefreshOutput::None
+                        | EventRefreshOutput::Snapshot(_)
+                        | EventRefreshOutput::Midi(_),
+                    )) if stale => {
+                        pending_need.merge(&started_need);
+                    }
                     Some(Ok(EventRefreshOutput::None)) => {}
                     Some(Ok(EventRefreshOutput::Snapshot(bundle))) => {
                         push_snapshot(mailbox, bundle);
@@ -573,7 +608,7 @@ async fn run_connected_session(
 }
 
 /// Which state a burst of daemon events invalidated.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "coalesces independent dirty flags from event topics"
@@ -754,6 +789,17 @@ async fn fetch_event_refresh(
     }
 }
 
+enum CommandOutcome {
+    /// Command(s) handled without pushing MIDI, settings, or a full refresh.
+    Continue,
+    /// Command(s) pushed newer MIDI or settings state.
+    PushedState,
+    /// Explicit `Refresh` completed, superseding any in-flight event refresh.
+    RefreshedAll,
+    /// Transport lost; reconnect.
+    Disconnect,
+}
+
 async fn handle_client_command(
     client: &KlangClient,
     daemon_version: &str,
@@ -761,7 +807,8 @@ async fn handle_client_command(
     cmd_rx: &mut async_mpsc::UnboundedReceiver<UiCommand>,
     fft_tx: &watch::Sender<Option<NodeId>>,
     mailbox: &Arc<Mutex<BridgeMailbox>>,
-) -> bool {
+) -> CommandOutcome {
+    let mut pushed_state = false;
     if let Some(key) = coalesce_key(&cmd) {
         while let Ok(next) = cmd_rx.try_recv() {
             if coalesce_key(&next).as_ref() == Some(&key) {
@@ -770,14 +817,16 @@ async fn handle_client_command(
                 fft_tx.send_replace(node_id);
             } else {
                 let touches_midi = command_touches_midi(&cmd);
+                let updates_mailbox = command_pushes_state(&cmd);
                 if let Err(err) = dispatch_command(client, cmd, mailbox).await {
                     if !report_command_error(mailbox, &err) {
-                        return false;
+                        return CommandOutcome::Disconnect;
                     }
                     if touches_midi && !refresh_midi_after_command_error(client, mailbox).await {
-                        return false;
+                        return CommandOutcome::Disconnect;
                     }
                 }
+                pushed_state |= updates_mailbox;
                 cmd = next;
                 break;
             }
@@ -785,23 +834,43 @@ async fn handle_client_command(
     }
     if let UiCommand::InspectFft(node_id) = cmd {
         fft_tx.send_replace(node_id);
-        return true;
+        return if pushed_state {
+            CommandOutcome::PushedState
+        } else {
+            CommandOutcome::Continue
+        };
     }
     let force_refresh = matches!(cmd, UiCommand::Refresh);
     let touches_midi = command_touches_midi(&cmd);
+    let updates_mailbox = command_pushes_state(&cmd);
     if let Err(err) = dispatch_command(client, cmd, mailbox).await {
         if !report_command_error(mailbox, &err) {
-            return false;
+            return CommandOutcome::Disconnect;
         }
         if touches_midi && !refresh_midi_after_command_error(client, mailbox).await {
-            return false;
+            return CommandOutcome::Disconnect;
         }
-    } else if force_refresh && let Err(err) = refresh_all(client, daemon_version, mailbox).await {
-        warn!(error = %err, "snapshot refresh failed; reconnecting");
-        push_disconnected(mailbox);
-        return false;
+        pushed_state |= updates_mailbox;
+    } else if force_refresh {
+        if let Err(err) = refresh_all(client, daemon_version, mailbox).await {
+            warn!(error = %err, "snapshot refresh failed; reconnecting");
+            push_disconnected(mailbox);
+            return CommandOutcome::Disconnect;
+        }
+        return CommandOutcome::RefreshedAll;
+    } else {
+        pushed_state |= updates_mailbox;
     }
-    true
+    if pushed_state {
+        CommandOutcome::PushedState
+    } else {
+        CommandOutcome::Continue
+    }
+}
+
+/// Commands that push newer `midi` or `settings` state directly into the mailbox.
+fn command_pushes_state(cmd: &UiCommand) -> bool {
+    command_touches_midi(cmd) || matches!(cmd, UiCommand::SetAutoSave(_))
 }
 
 /// Commands whose UI-side optimistic mutation of `midi` must be rolled back by refetching
@@ -1238,8 +1307,9 @@ fn push_settings(mailbox: &Arc<Mutex<BridgeMailbox>>, settings: GlobalSettings) 
 
 fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle) {
     if let Ok(mut guard) = mailbox.lock() {
-        if let Some(prev) = guard.latest_snapshot.as_ref()
-            && bundle.snapshot.revision < prev.snapshot.revision
+        if guard
+            .last_snapshot_revision
+            .is_some_and(|rev| bundle.snapshot.revision < rev)
         {
             return;
         }
@@ -1257,6 +1327,7 @@ fn push_snapshot(mailbox: &Arc<Mutex<BridgeMailbox>>, mut bundle: SnapshotBundle
         if bundle.settings.is_set() {
             guard.latest_settings = None;
         }
+        guard.last_snapshot_revision = Some(bundle.snapshot.revision);
         guard.latest_snapshot = Some(bundle);
         guard.disconnected = false;
         guard.wake();
@@ -1276,6 +1347,7 @@ fn push_offline_transfer_failure(mailbox: &Arc<Mutex<BridgeMailbox>>, op: Transf
 fn push_disconnected(mailbox: &Arc<Mutex<BridgeMailbox>>) {
     if let Ok(mut guard) = mailbox.lock() {
         guard.latest_snapshot = None;
+        guard.last_snapshot_revision = None;
         guard.latest_telemetry = None;
         guard.latest_midi = None;
         guard.latest_settings = None;
@@ -1840,7 +1912,7 @@ mod tests {
 
     fn empty_snapshot() -> DaemonSnapshot {
         DaemonSnapshot {
-            revision: klang_protocol::Revision(1),
+            revision: Revision(1),
             status: klang_protocol::AudioStatus {
                 pipewire_connected: true,
                 sample_rate: 48_000,
@@ -1849,7 +1921,7 @@ mod tests {
                 xruns: 0,
                 dsp_cpu_percent: 0.0,
                 active_profile: None,
-                revision: klang_protocol::Revision(1),
+                revision: Revision(1),
             },
             nodes: Vec::new(),
             links: Vec::new(),
@@ -1945,7 +2017,7 @@ mod tests {
             settings: Side::Unchanged,
         };
         let saved_history = vec![HistoryEntry {
-            revision: klang_protocol::Revision(7),
+            revision: Revision(7),
             source: ClientSource::Control,
             label: "Set gain".to_owned(),
             timestamp_ms: 42,
@@ -2074,6 +2146,59 @@ mod tests {
         let guard = mailbox.lock().unwrap();
         assert!(guard.disconnected);
         assert!(guard.latest_snapshot.is_none());
+        assert!(guard.last_snapshot_revision.is_none());
         assert!(guard.latest_telemetry.is_none());
+    }
+
+    #[test]
+    fn push_snapshot_rejects_older_revision_after_drain_until_disconnect() {
+        let mailbox = Arc::new(Mutex::new(BridgeMailbox::default()));
+        let bundle_at = |rev: u64| {
+            let mut snapshot = empty_snapshot();
+            snapshot.revision = Revision(rev);
+            snapshot.status.revision = Revision(rev);
+            SnapshotBundle {
+                version: "test".to_owned(),
+                snapshot: Box::new(snapshot),
+                history: Side::Unchanged,
+                ports: Side::Unchanged,
+                midi: Side::Unchanged,
+                settings: Side::Unchanged,
+            }
+        };
+
+        push_snapshot(&mailbox, bundle_at(5));
+        // Simulate the UI thread draining `latest_snapshot`.
+        let drained = mailbox.lock().unwrap().latest_snapshot.take();
+        assert_eq!(drained.map(|b| b.snapshot.revision), Some(Revision(5)));
+
+        // An older in-flight snapshot must be rejected even though `latest_snapshot` is empty.
+        push_snapshot(&mailbox, bundle_at(4));
+        assert!(mailbox.lock().unwrap().latest_snapshot.is_none());
+
+        // Same or newer revision is accepted.
+        push_snapshot(&mailbox, bundle_at(5));
+        assert_eq!(
+            mailbox
+                .lock()
+                .unwrap()
+                .latest_snapshot
+                .take()
+                .map(|b| b.snapshot.revision),
+            Some(Revision(5))
+        );
+
+        // Reconnect clears `last_snapshot_revision`, so a new daemon starting at Revision(1) works.
+        push_disconnected(&mailbox);
+        push_snapshot(&mailbox, bundle_at(1));
+        assert_eq!(
+            mailbox
+                .lock()
+                .unwrap()
+                .latest_snapshot
+                .as_ref()
+                .map(|b| b.snapshot.revision),
+            Some(Revision(1))
+        );
     }
 }

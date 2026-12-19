@@ -31,6 +31,35 @@ impl KlangEngine {
     where
         F: FnOnce(&mut Self) -> Result<Value, RpcError>,
     {
+        self.mutate_inner(source, label, coalesce_key, topic, None, op)
+    }
+
+    pub(super) fn mutate_with_history_before<F>(
+        &mut self,
+        source: ClientSource,
+        label: String,
+        topic: EventTopic,
+        history_before: Option<EngineState>,
+        op: F,
+    ) -> Result<(Value, Vec<EventNotification>), RpcError>
+    where
+        F: FnOnce(&mut Self) -> Result<Value, RpcError>,
+    {
+        self.mutate_inner(source, label, None, topic, history_before, op)
+    }
+
+    fn mutate_inner<F>(
+        &mut self,
+        source: ClientSource,
+        label: String,
+        coalesce_key: Option<String>,
+        topic: EventTopic,
+        history_before: Option<EngineState>,
+        op: F,
+    ) -> Result<(Value, Vec<EventNotification>), RpcError>
+    where
+        F: FnOnce(&mut Self) -> Result<Value, RpcError>,
+    {
         self.tx_log.clear();
         let mut before = self.snapshot_engine_state();
         let value = match op(self) {
@@ -42,8 +71,16 @@ impl KlangEngine {
         };
         self.prune_device_chains();
         let mut after = self.capture_post_mutation_state();
-        before.stream_targets = mem::take(&mut self.tx_log.before_streams);
-        before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
+        let history_before = if let Some(override_before) = history_before {
+            self.history.prune_during_lease();
+            self.tx_log.before_streams.clear();
+            self.tx_log.before_hw.clear();
+            override_before
+        } else {
+            before.stream_targets = mem::take(&mut self.tx_log.before_streams);
+            before.hardware_volumes = mem::take(&mut self.tx_log.before_hw);
+            before
+        };
         after.stream_targets = mem::take(&mut self.tx_log.after_streams);
         after.hardware_volumes = mem::take(&mut self.tx_log.after_hw);
 
@@ -53,7 +90,7 @@ impl KlangEngine {
             rev,
             source,
             label,
-            before,
+            history_before,
             after,
             coalesce_key,
             None,

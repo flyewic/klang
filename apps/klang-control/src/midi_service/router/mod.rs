@@ -929,7 +929,7 @@ impl MidiRouter {
                 control_ref.clone_from(&binding.control);
             }
             if let Some(r) = control_ref {
-                let updated = self
+                let device_changed = self
                     .surfaces
                     .iter_mut()
                     .find(|s| s.id == r.surface)
@@ -937,14 +937,22 @@ impl MidiRouter {
                         let control = surface.controls.iter_mut().find(|c| c.id == r.control)?;
                         control.matcher = Some(matcher);
                         control.confirmed = true;
+                        let changed = surface.device.as_deref() != Some(port_name);
                         surface.device = Some(port_name.to_owned());
-                        Some(())
-                    })
-                    .is_some();
-                if updated {
+                        Some(changed)
+                    });
+                if let Some(surface_device_changed) = device_changed {
                     for sibling in &mut self.bindings {
                         if sibling.control.as_ref() == Some(&r) {
                             sibling.matcher = matcher;
+                            sibling.device = Some(port_name.to_owned());
+                            self.picked_up.remove(&sibling.id);
+                        } else if surface_device_changed
+                            && sibling
+                                .control
+                                .as_ref()
+                                .is_some_and(|c| c.surface == r.surface)
+                        {
                             sibling.device = Some(port_name.to_owned());
                             self.picked_up.remove(&sibling.id);
                         }

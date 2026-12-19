@@ -57,7 +57,7 @@ const MAX_INSPECT_PARAM_NAME_BYTES: usize = 1024;
 const MAX_INSPECT_PARAM_UNIT_BYTES: usize = 128;
 const MAX_INSPECT_TOTAL_STRING_BYTES: usize = 512 * 1024;
 const MAX_ERROR_STRING_BYTES: usize = 4096;
-const MAX_RT_PARAM_ID_BYTES: usize = 128;
+const MAX_RT_PARAM_ID_BYTES: usize = MAX_INSPECT_PARAM_ID_BYTES;
 const COMMAND_RING_CAPACITY: usize = 256;
 const PIPELINE_QUEUED_BLOCKS: usize = 2;
 const PIPELINE_MIN_QUEUE_FRAMES: usize = 8192;
@@ -345,6 +345,12 @@ impl ExternalPluginHost for IsolatedPluginHost {
                 state.plugin_id
             )));
         }
+        if state.parameters.len() > MAX_IPC_PARAMS {
+            return Err(ExternalPluginError::LoadFailed(format!(
+                "plugin state has too many parameters ({} > {MAX_IPC_PARAMS})",
+                state.parameters.len()
+            )));
+        }
         let max_block = max_block_size.clamp(1, MAX_IPC_FRAMES);
         let (mut child, mut stream) = self.spawn_worker()?;
         let pgid = child.id();
@@ -390,7 +396,7 @@ impl ExternalPluginHost for IsolatedPluginHost {
         };
 
         let processor = start_audio_pipeline(
-            &state.plugin_id,
+            state,
             child,
             pgid,
             stream,
@@ -403,7 +409,7 @@ impl ExternalPluginHost for IsolatedPluginHost {
 }
 
 fn start_audio_pipeline(
-    plugin_id: &str,
+    state: &ExternalPluginState,
     mut child: Child,
     pgid: u32,
     stream: UnixStream,
@@ -416,22 +422,21 @@ fn start_audio_pipeline(
     let queue_frames = max_block
         .saturating_mul(PIPELINE_QUEUED_BLOCKS + 1)
         .max(PIPELINE_MIN_QUEUE_FRAMES);
+    let max_supported_block = (queue_frames / (PIPELINE_QUEUED_BLOCKS + 1))
+        .min(MAX_IPC_FRAMES)
+        .max(max_block);
     let input_capacity = queue_frames.saturating_mul(2);
-    let output_capacity = queue_frames.saturating_add(max_block).saturating_mul(2);
-    let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(COMMAND_RING_CAPACITY);
+    let output_capacity = queue_frames
+        .saturating_add(max_supported_block)
+        .saturating_mul(2);
+    let cmd_capacity = COMMAND_RING_CAPACITY.max(state.parameters.len().saturating_add(64));
+    let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(cmd_capacity);
     let (input_tx, input_rx) = rtrb::RingBuffer::new(input_capacity);
     let (mut output_tx, output_rx) = rtrb::RingBuffer::new(output_capacity);
     // Prime the output stream with one max_block of silence so the worker processes
     // asynchronously with a fixed one-block pipeline delay.
     let prime_samples = max_block.saturating_mul(2);
-    let mut primed = 0_usize;
-    while primed < prime_samples {
-        if output_tx.push(0.0).is_err() {
-            break;
-        }
-        primed += 1;
-    }
-    if primed < prime_samples {
+    if !(0..prime_samples).all(|_| output_tx.push(0.0).is_ok()) {
         drop(stream);
         reap_worker(&mut child, pgid, ReapMode::Immediate);
         return Err(ExternalPluginError::HostUnavailable(
@@ -455,7 +460,7 @@ fn start_audio_pipeline(
     let thread_fault = Arc::clone(&faulted);
     let thread_latency = Arc::clone(&plugin_latency);
     let spawn_res = std::thread::Builder::new()
-        .name(format!("klang-dsp-ipc-{plugin_id}"))
+        .name(format!("klang-dsp-ipc-{}", state.plugin_id))
         .spawn(move || {
             run_ipc_thread(&handoff_rx, &thread_stop, &thread_fault, &thread_latency);
             let _send_result = done_tx.send(());
@@ -496,9 +501,10 @@ fn start_audio_pipeline(
     }
 
     Ok(IsolatedAudioProcessor {
-        plugin_id: plugin_id.to_owned(),
+        plugin_id: state.plugin_id.clone(),
         pgid,
         max_block,
+        max_supported_block,
         cmd_tx,
         input_tx,
         output_rx,
@@ -523,6 +529,7 @@ struct IsolatedAudioProcessor {
     plugin_id: String,
     pgid: u32,
     max_block: usize,
+    max_supported_block: usize,
     cmd_tx: rtrb::Producer<RtCommand>,
     input_tx: rtrb::Producer<f32>,
     output_rx: rtrb::Consumer<f32>,
@@ -582,16 +589,20 @@ impl Drop for IsolatedAudioProcessor {
 }
 
 impl ExternalAudioProcessor for IsolatedAudioProcessor {
-    fn prepare(&mut self, sample_rate_hz: f32, _max_block_size: usize) {
+    fn prepare(&mut self, sample_rate_hz: f32, max_block_size: usize) {
         if self.faulted.load(Ordering::Acquire) {
             return;
         }
-        let max_block = u32::try_from(self.max_block).unwrap_or(0);
+        let target_max_block = max_block_size
+            .max(self.max_block)
+            .min(self.max_supported_block);
+        let max_block = u32::try_from(target_max_block).unwrap_or(0);
         let cmd = RtCommand::Prepare {
             sample_rate_hz,
             max_block,
         };
         if self.cmd_tx.push(cmd).is_ok() {
+            self.max_block = target_max_block;
             return;
         }
         // `prepare` is off-RT: retry briefly if the IPC command ring is temporarily full.
@@ -602,6 +613,7 @@ impl ExternalAudioProcessor for IsolatedAudioProcessor {
             }
             std::thread::sleep(REAP_POLL);
             if self.cmd_tx.push(cmd).is_ok() {
+                self.max_block = target_max_block;
                 return;
             }
         }
@@ -625,66 +637,70 @@ impl ExternalAudioProcessor for IsolatedAudioProcessor {
         if total_frames == 0 {
             return true;
         }
-        let mut offset = 0;
-        while offset < total_frames {
-            let chunk = (total_frames - offset).min(self.max_block);
-            let Some(l_slice) = left.get_mut(offset..offset + chunk) else {
-                self.faulted.store(true, Ordering::Release);
-                return false;
-            };
-            let Some(r_slice) = right.get_mut(offset..offset + chunk) else {
-                self.faulted.store(true, Ordering::Release);
-                return false;
-            };
-            let sample_count = chunk.saturating_mul(2);
-            if self.cmd_tx.is_full() || self.input_tx.slots() < sample_count {
-                self.faulted.store(true, Ordering::Release);
-                return false;
-            }
-            let frames_u32 = u32::try_from(chunk).unwrap_or(0);
-            for (&l, &r) in l_slice.iter().zip(r_slice.iter()) {
-                if self.input_tx.push(l).is_err() || self.input_tx.push(r).is_err() {
-                    self.faulted.store(true, Ordering::Release);
-                    return false;
-                }
-            }
-            if self
-                .cmd_tx
-                .push(RtCommand::Audio { frames: frames_u32 })
-                .is_err()
-            {
-                self.faulted.store(true, Ordering::Release);
-                return false;
-            }
-            // Discard late worker frames from earlier underruns so ring backlog stays bounded.
-            while self.output_skip_frames > 0 && self.output_rx.slots() >= 2 {
-                if self.output_rx.pop().is_err() || self.output_rx.pop().is_err() {
-                    self.faulted.store(true, Ordering::Release);
-                    return false;
-                }
-                self.output_skip_frames -= 1;
-            }
-            // Drain any completed output frames; not-yet-available frames stay dry while the
-            // worker catches up rather than blocking the audio thread.
-            let mut drained = 0;
-            for (l_dst, r_dst) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
-                if self.output_rx.slots() < 2 {
-                    break;
-                }
-                let Ok(out_l) = self.output_rx.pop() else {
-                    break;
-                };
-                let Ok(out_r) = self.output_rx.pop() else {
-                    self.faulted.store(true, Ordering::Release);
-                    return false;
-                };
-                *l_dst = out_l;
-                *r_dst = out_r;
-                drained += 1;
-            }
-            self.output_skip_frames = self.output_skip_frames.saturating_add(chunk - drained);
-            offset += chunk;
+        // The async pipeline is primed with `self.max_block` frames of latency, so a single RT
+        // callback cannot drain more than `self.max_block` frames without perpetually underrunning
+        // the tail and alternating wet/dry output. Fault cleanly to bypass dry instead.
+        if total_frames > self.max_block {
+            self.faulted.store(true, Ordering::Release);
+            return false;
         }
+        let Some(l_slice) = left.get_mut(..total_frames) else {
+            self.faulted.store(true, Ordering::Release);
+            return false;
+        };
+        let Some(r_slice) = right.get_mut(..total_frames) else {
+            self.faulted.store(true, Ordering::Release);
+            return false;
+        };
+        let sample_count = total_frames.saturating_mul(2);
+        if self.cmd_tx.is_full() || self.input_tx.slots() < sample_count {
+            self.faulted.store(true, Ordering::Release);
+            return false;
+        }
+        let frames_u32 = u32::try_from(total_frames).unwrap_or(0);
+        for (&l, &r) in l_slice.iter().zip(r_slice.iter()) {
+            if self.input_tx.push(l).is_err() || self.input_tx.push(r).is_err() {
+                self.faulted.store(true, Ordering::Release);
+                return false;
+            }
+        }
+        if self
+            .cmd_tx
+            .push(RtCommand::Audio { frames: frames_u32 })
+            .is_err()
+        {
+            self.faulted.store(true, Ordering::Release);
+            return false;
+        }
+        // Discard late worker frames from earlier underruns so ring backlog stays bounded.
+        while self.output_skip_frames > 0 && self.output_rx.slots() >= 2 {
+            if self.output_rx.pop().is_err() || self.output_rx.pop().is_err() {
+                self.faulted.store(true, Ordering::Release);
+                return false;
+            }
+            self.output_skip_frames -= 1;
+        }
+        // Drain any completed output frames; not-yet-available frames stay dry while the
+        // worker catches up rather than blocking the audio thread.
+        let mut drained = 0;
+        for (l_dst, r_dst) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
+            if self.output_rx.slots() < 2 {
+                break;
+            }
+            let Ok(out_l) = self.output_rx.pop() else {
+                break;
+            };
+            let Ok(out_r) = self.output_rx.pop() else {
+                self.faulted.store(true, Ordering::Release);
+                return false;
+            };
+            *l_dst = out_l;
+            *r_dst = out_r;
+            drained += 1;
+        }
+        self.output_skip_frames = self
+            .output_skip_frames
+            .saturating_add(total_frames - drained);
         true
     }
 
@@ -725,6 +741,10 @@ struct ParamId {
     bytes: [u8; MAX_RT_PARAM_ID_BYTES],
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "RT-safe ring buffer command cannot heap-allocate ParamId"
+)]
 #[derive(Clone, Copy)]
 enum RtCommand {
     Audio { frames: u32 },
@@ -797,7 +817,7 @@ fn run_ipc_thread(
                     sample_rate_hz,
                     max_block,
                 } => handle_prepare_command(
-                    &mut resources.stream,
+                    &mut resources,
                     plugin_latency,
                     sample_rate_hz,
                     max_block,
@@ -959,7 +979,7 @@ fn handle_reset_command(stream: &mut UnixStream) -> io::Result<()> {
 }
 
 fn handle_prepare_command(
-    stream: &mut UnixStream,
+    resources: &mut IpcResources,
     plugin_latency: &AtomicUsize,
     sample_rate_hz: f32,
     max_block: u32,
@@ -974,9 +994,9 @@ fn handle_prepare_command(
     if let Some(mb_slot) = req.get_mut(5..9) {
         mb_slot.copy_from_slice(&max_block.to_le_bytes());
     }
-    stream.write_all(&req)?;
+    resources.stream.write_all(&req)?;
     let mut resp = [0_u8; 5];
-    stream.read_exact(&mut resp)?;
+    resources.stream.read_exact(&mut resp)?;
     if resp.first().copied() != Some(1) {
         return Err(io::Error::other("isolated DSP worker prepare failed"));
     }
@@ -988,6 +1008,39 @@ fn handle_prepare_command(
     };
     let latency = u32::from_le_bytes(raw);
     plugin_latency.store(usize::try_from(latency).unwrap_or(0), Ordering::Relaxed);
+
+    let new_max_block = usize::try_from(max_block)
+        .map_err(|_err| io::Error::other("invalid isolated prepare max_block"))?;
+    if new_max_block > resources.max_block {
+        let extra_frames = new_max_block - resources.max_block;
+        let byte_count = new_max_block
+            .checked_mul(8)
+            .ok_or_else(|| io::Error::other("isolated prepare max_block overflow"))?;
+        let wire_in_needed = 5_usize
+            .checked_add(byte_count)
+            .ok_or_else(|| io::Error::other("isolated prepare max_block overflow"))?;
+        let wire_out_needed = 1_usize
+            .checked_add(byte_count)
+            .ok_or_else(|| io::Error::other("isolated prepare max_block overflow"))?;
+        resources.scratch.left.resize(new_max_block, 0.0);
+        resources.scratch.right.resize(new_max_block, 0.0);
+        if resources.scratch.wire_in.capacity() < wire_in_needed {
+            resources
+                .scratch
+                .wire_in
+                .reserve(wire_in_needed.saturating_sub(resources.scratch.wire_in.len()));
+        }
+        resources.scratch.wire_out.resize(wire_out_needed, 0);
+        let extra_samples = extra_frames.saturating_mul(2);
+        for _ in 0..extra_samples {
+            if resources.output_tx.push(0.0).is_err() {
+                return Err(io::Error::other(
+                    "isolated audio output ring overflow while resizing pipeline",
+                ));
+            }
+        }
+        resources.max_block = new_max_block;
+    }
     Ok(())
 }
 
@@ -1105,14 +1158,20 @@ fn serve_processor(stream: &mut UnixStream, host: &dyn ExternalPluginHost) {
     let Ok(blob_raw) = read_string(stream) else {
         return;
     };
-    let Ok(param_count) = read_u32(stream) else {
+    let Ok(raw_param_count) = read_u32(stream) else {
         return;
     };
+    let param_count = usize::try_from(raw_param_count).unwrap_or(usize::MAX);
+    if param_count > MAX_IPC_PARAMS {
+        write_error_response(
+            stream,
+            STATUS_LOAD_FAILED,
+            &format!("too many plugin parameters ({param_count} > {MAX_IPC_PARAMS})"),
+        );
+        return;
+    }
     let mut parameters = BTreeMap::new();
-    for _ in 0..usize::try_from(param_count)
-        .unwrap_or(0)
-        .min(MAX_IPC_PARAMS)
-    {
+    for _ in 0..param_count {
         let Ok(k) = read_string(stream) else {
             return;
         };
@@ -1323,15 +1382,29 @@ fn ensure_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
 
 fn signal_process_group(pgid: u32, sig: &str) -> bool {
     let target = format!("-{pgid}");
-    Command::new("kill")
-        .args([sig, "--", &target])
+    let mut cmd = Command::new("kill");
+    cmd.args([sig, "--", &target])
         .env_clear()
-        .env("PATH", KILL_COMMAND_PATH)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .stderr(Stdio::null());
+    if let Some(path) = std::env::var_os("PATH").filter(|v| !v.is_empty()) {
+        cmd.env("PATH", path);
+    } else {
+        cmd.env("PATH", KILL_COMMAND_PATH);
+    }
+    match cmd.status() {
+        Ok(status) => status.success(),
+        Err(err) => {
+            warn!(
+                pgid,
+                signal = sig,
+                error = %err,
+                "failed to invoke kill for dsp worker process group"
+            );
+            false
+        }
+    }
 }
 
 fn wait_bounded(child: &mut Child, timeout: Duration) -> bool {

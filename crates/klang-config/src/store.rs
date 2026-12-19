@@ -594,14 +594,24 @@ impl ConfigStore {
                 toml::to_string_pretty(devices)?,
             ));
         }
-        let clear_devices = bundle.devices.is_none() && self.root.join("devices.toml").exists();
+        let devices_path = self.root.join("devices.toml");
+        let mut clear_devices = bundle.devices.is_none() && devices_path.exists();
         if clear_devices {
-            let defaults = DevicesConfig::default();
-            defaults.validate()?;
-            writes.push((
-                self.root.join("devices.toml"),
-                toml::to_string_pretty(&defaults)?,
-            ));
+            match ensure_writable_target(&devices_path) {
+                Ok(()) => {
+                    let defaults = DevicesConfig::default();
+                    defaults.validate()?;
+                    writes.push((devices_path, toml::to_string_pretty(&defaults)?));
+                }
+                Err(ConfigError::ReadOnly { path, reason }) => {
+                    report.warnings.push(format!(
+                        "could not clear read-only devices.toml ({}): {reason}",
+                        path.display()
+                    ));
+                    clear_devices = false;
+                }
+                Err(err) => return Err(err),
+            }
         }
         for (name, profile) in &bundle.profiles {
             validate_slug("profile", name)?;
@@ -1317,5 +1327,42 @@ mod tests {
         assert!(profiles.join("dir.toml").is_dir());
         assert!(!old_effect_dir.join("old.toml").exists());
         assert!(invalid_effect_dir.join("stray.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_import_warns_and_succeeds_when_clearing_read_only_devices_toml() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store
+            .save_profile("old", &ProfileConfig::default())
+            .unwrap();
+
+        let ro_dir = tempfile::tempdir().unwrap();
+        let locked = ro_dir.path().join("devices.toml");
+        fs::write(&locked, "").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(&locked, dir.path().join("devices.toml")).unwrap();
+
+        let mut bundle = SettingsBundle::default();
+        bundle
+            .profiles
+            .insert("fresh".to_owned(), ProfileConfig::default());
+
+        let report = store
+            .import_bundle(&bundle, SettingsImportMode::Replace)
+            .unwrap();
+        assert!(!report.devices_updated);
+        assert_eq!(report.profiles_imported, vec!["fresh"]);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not clear read-only devices.toml")),
+            "{:?}",
+            report.warnings
+        );
     }
 }

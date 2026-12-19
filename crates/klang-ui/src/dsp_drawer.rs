@@ -1265,30 +1265,48 @@ fn render_effect_editor(
     ui: &mut Ui<'_>,
 ) {
     let effect = &editing.slot.effect;
-    let updated = match effect {
-        DspEffectParams::NoiseGate { .. } => render_noise_gate_editor(effect, theme, curve, ui),
-        DspEffectParams::Compressor { .. } => render_compressor_editor(effect, theme, curve, ui),
-        DspEffectParams::Limiter { .. } => render_limiter_editor(effect, theme, curve, ui),
-        DspEffectParams::NoiseSuppression { .. } => {
-            render_noise_suppression_editor(effect, theme, ui)
-        }
-        DspEffectParams::DeEsser { .. } => render_de_esser_editor(effect, theme, ui),
-        DspEffectParams::Crossfeed { .. } => render_crossfeed_editor(effect, theme, ui),
-        DspEffectParams::StereoTools { .. } => render_stereo_tools_editor(effect, theme, ui),
-        DspEffectParams::SignalGenerator { .. } => {
-            render_signal_generator_editor(effect, theme, ui)
-        }
-        DspEffectParams::Loudness { .. } => render_loudness_editor(effect, theme, ui),
-        DspEffectParams::MultibandCompressor { .. } => {
-            render_multiband_compressor_editor(effect, theme, ui)
-        }
-        DspEffectParams::Convolver { .. } => render_convolver_editor(editing, effect, theme, ui),
-        DspEffectParams::SidechainDucker { .. } => {
-            render_sidechain_ducker_editor(state, editing, effect, theme, ui)
-        }
-        DspEffectParams::Crossover { .. } => render_crossover_editor(effect, theme, ui),
-        DspEffectParams::ParametricEq { .. } | DspEffectParams::External { .. } => None,
-    };
+    let mut updated = None;
+    ui.row()
+        .fill()
+        .px(14)
+        .pb(10)
+        .pt(4)
+        .gap(18)
+        .items_center()
+        .children(|ui| {
+            updated = match effect {
+                DspEffectParams::NoiseGate { .. } => {
+                    render_noise_gate_editor(effect, theme, curve, ui)
+                }
+                DspEffectParams::Compressor { .. } => {
+                    render_compressor_editor(effect, theme, curve, ui)
+                }
+                DspEffectParams::Limiter { .. } => render_limiter_editor(effect, theme, curve, ui),
+                DspEffectParams::NoiseSuppression { .. } => {
+                    render_noise_suppression_editor(effect, theme, ui)
+                }
+                DspEffectParams::DeEsser { .. } => render_de_esser_editor(effect, theme, ui),
+                DspEffectParams::Crossfeed { .. } => render_crossfeed_editor(effect, theme, ui),
+                DspEffectParams::StereoTools { .. } => {
+                    render_stereo_tools_editor(effect, theme, ui)
+                }
+                DspEffectParams::SignalGenerator { .. } => {
+                    render_signal_generator_editor(effect, theme, ui)
+                }
+                DspEffectParams::Loudness { .. } => render_loudness_editor(effect, theme, ui),
+                DspEffectParams::MultibandCompressor { .. } => {
+                    render_multiband_compressor_editor(effect, theme, ui)
+                }
+                DspEffectParams::Convolver { .. } => {
+                    render_convolver_editor(editing, effect, theme, ui)
+                }
+                DspEffectParams::SidechainDucker { .. } => {
+                    render_sidechain_ducker_editor(state, editing, effect, theme, ui)
+                }
+                DspEffectParams::Crossover { .. } => render_crossover_editor(effect, theme, ui),
+                DspEffectParams::ParametricEq { .. } | DspEffectParams::External { .. } => None,
+            };
+        });
     if let Some(updated_effect) = updated {
         actions.push(editing.update(updated_effect));
     }

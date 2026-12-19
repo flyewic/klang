@@ -640,7 +640,7 @@ impl KlangEngine {
     }
 
     pub(super) fn reconcile_rollback(&mut self, before: &EngineState) {
-        let mut current = self.state.clone();
+        let mut current = self.snapshot_engine_state();
         current.stream_targets = std::mem::take(&mut self.tx_log.after_streams);
         current.hardware_volumes = std::mem::take(&mut self.tx_log.after_hw);
 
@@ -682,43 +682,9 @@ impl KlangEngine {
         if preserve_active {
             next.active_profile = current_active;
         }
-        let ceiling_db = Decibels::new(ceiling).unwrap_or(Decibels::ZERO);
-        for vnode in &mut next.virtual_nodes {
-            if vnode.gain_db > ceiling_db {
-                vnode.gain_db = ceiling_db;
-            }
-            for gain in vnode.sends.values_mut() {
-                if *gain > ceiling_db {
-                    *gain = ceiling_db;
-                }
-            }
-            for slot in &mut vnode.dsp_chain {
-                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
-                    && *preamp_db > ceiling_db
-                {
-                    *preamp_db = ceiling_db;
-                }
-            }
-        }
-        for chain in next.device_chains.values_mut() {
-            for slot in chain {
-                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
-                    && *preamp_db > ceiling_db
-                {
-                    *preamp_db = ceiling_db;
-                }
-            }
-        }
-        for chain in next.ab_chains.values_mut() {
-            for slot in chain {
-                if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
-                    && *preamp_db > ceiling_db
-                {
-                    *preamp_db = ceiling_db;
-                }
-            }
-        }
+        clamp_state_gains(&mut next, ceiling);
         let pre_snap = self.backend.snapshot().ok();
+        let mut recreated_pw_names: HashSet<String> = HashSet::new();
         for vnode in &mut next.virtual_nodes {
             let pw_name = virtual_pw_name(vnode.kind, &vnode.id);
             let existing_id = pre_snap.as_ref().and_then(|snap| {
@@ -731,13 +697,16 @@ impl KlangEngine {
                 Some(id)
             } else {
                 let res = self.backend.create_virtual_node(&VirtualNodeSpec {
-                    node_name: pw_name,
+                    node_name: pw_name.clone(),
                     description: vnode.label.clone(),
                     kind: convert_virtual_kind(vnode.kind),
                     channels: vnode.channels,
                 });
                 match (res, error_mode) {
-                    (Ok(id), _) => Some(NodeId(id.0)),
+                    (Ok(id), _) => {
+                        recreated_pw_names.insert(pw_name);
+                        Some(NodeId(id.0))
+                    }
                     (Err(err), ReconcileErrorMode::Strict) => return Err(map_pw_err(err)),
                     (Err(err), ReconcileErrorMode::BestEffort) => {
                         warn!(virtual_id = %vnode.id, error = %err, "failed to recreate virtual node");
@@ -761,7 +730,7 @@ impl KlangEngine {
         next.stream_targets.clear();
         next.hardware_volumes.clear();
         self.state = next;
-        self.restore_links_and_overrides(from, to, ceiling);
+        self.restore_links_and_overrides(from, to, ceiling, &recreated_pw_names);
         Ok(())
     }
 
@@ -769,13 +738,45 @@ impl KlangEngine {
         clippy::too_many_lines,
         reason = "reconciles virtual link diffs, removed patchbay rules, stream targets, and hardware volumes"
     )]
-    fn restore_links_and_overrides(&mut self, from: &EngineState, to: &EngineState, ceiling: f32) {
-        let links_changed = from.virtual_links != to.virtual_links;
+    fn restore_links_and_overrides(
+        &mut self,
+        from: &EngineState,
+        to: &EngineState,
+        ceiling: f32,
+        recreated_pw_names: &HashSet<String>,
+    ) {
+        let patchbay_changed = from.patchbay_rules != to.patchbay_rules;
+        // Tear down links created by `Connect` rules that disappeared or changed in the
+        // destination state before restoring `to.virtual_links`, so pre-existing manual links
+        // in `to.virtual_links` that matched a removed rule are recreated below.
+        let removed_connects: Vec<PatchbayRule> = if patchbay_changed {
+            let dest_connects: Vec<&PatchbayRule> = to
+                .patchbay_rules
+                .iter()
+                .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
+                .collect();
+            let removed: Vec<PatchbayRule> = from
+                .patchbay_rules
+                .iter()
+                .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
+                .filter(|r| !dest_connects.contains(r))
+                .cloned()
+                .collect();
+            for rule in &removed {
+                self.disconnect_links_for_removed_patchbay_rule(rule);
+            }
+            removed
+        } else {
+            Vec::new()
+        };
+
+        let links_changed = from.virtual_links != to.virtual_links
+            || !recreated_pw_names.is_empty()
+            || !removed_connects.is_empty();
         let overrides_changed = !from.stream_targets.is_empty()
             || !to.stream_targets.is_empty()
             || !from.hardware_volumes.is_empty()
             || !to.hardware_volumes.is_empty();
-        let patchbay_changed = from.patchbay_rules != to.patchbay_rules;
         let post_snap = if links_changed || overrides_changed || patchbay_changed {
             self.backend.snapshot().ok()
         } else {
@@ -797,29 +798,26 @@ impl KlangEngine {
                 .map(|(out, input)| (out.as_str(), input.as_str()))
                 .collect();
             let virtual_ids = self.patchbay_virtual_id_map();
-            let managed_by_connect = |out_name: &str, in_name: &str| -> bool {
+            let matches_connect_rules = |rules: &[PatchbayRule],
+                                         out_name: &str,
+                                         in_name: &str|
+             -> bool {
                 let (Some(out_node), Some(in_node)) =
                     (index.node_by_name(out_name), index.node_by_name(in_name))
                 else {
                     return false;
                 };
-                from.patchbay_rules
-                    .iter()
-                    .chain(&to.patchbay_rules)
-                    .any(|rule| {
-                        rule.enabled
-                            && rule.action == PatchbayRuleAction::Connect
-                            && Self::node_matches_patchbay(
-                                out_node,
-                                &rule.output_node,
-                                &virtual_ids,
-                            )
-                            && Self::node_matches_patchbay(in_node, &rule.input_node, &virtual_ids)
-                    })
+                rules.iter().any(|rule| {
+                    rule.enabled
+                        && rule.action == PatchbayRuleAction::Connect
+                        && Self::node_matches_patchbay(out_node, &rule.output_node, &virtual_ids)
+                        && Self::node_matches_patchbay(in_node, &rule.input_node, &virtual_ids)
+                })
             };
             for (out_name, in_name) in &from.virtual_links {
                 if to_links.contains(&(out_name.as_str(), in_name.as_str()))
-                    || managed_by_connect(out_name, in_name)
+                    || matches_connect_rules(&from.patchbay_rules, out_name, in_name)
+                    || matches_connect_rules(&to.patchbay_rules, out_name, in_name)
                 {
                     continue;
                 }
@@ -842,9 +840,14 @@ impl KlangEngine {
                 }
             }
             for (out_name, in_name) in &to.virtual_links {
-                if from_links.contains(&(out_name.as_str(), in_name.as_str()))
-                    || managed_by_connect(out_name, in_name)
-                {
+                let endpoint_recreated =
+                    recreated_pw_names.contains(out_name) || recreated_pw_names.contains(in_name);
+                let disconnected_by_removed_rule =
+                    matches_connect_rules(&removed_connects, out_name, in_name);
+                let keep_existing = !endpoint_recreated
+                    && !disconnected_by_removed_rule
+                    && from_links.contains(&(out_name.as_str(), in_name.as_str()));
+                if keep_existing || matches_connect_rules(&to.patchbay_rules, out_name, in_name) {
                     continue;
                 }
                 if let (Some(out_node), Some(in_node)) =
@@ -853,26 +856,6 @@ impl KlangEngine {
                 {
                     warn!(out_name, in_name, error = %err, "failed to restore virtual link");
                 }
-            }
-        }
-
-        // Tear down links created by `Connect` rules that disappeared or changed in the
-        // destination state before applying the destination rules against `self.state`.
-        if patchbay_changed {
-            let dest_connects: Vec<&PatchbayRule> = to
-                .patchbay_rules
-                .iter()
-                .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
-                .collect();
-            let removed_connects: Vec<PatchbayRule> = from
-                .patchbay_rules
-                .iter()
-                .filter(|r| r.enabled && r.action == PatchbayRuleAction::Connect)
-                .filter(|r| !dest_connects.contains(r))
-                .cloned()
-                .collect();
-            for removed in &removed_connects {
-                self.disconnect_links_for_removed_patchbay_rule(removed);
             }
         }
 
@@ -1277,4 +1260,35 @@ fn changed_map_keys<K: Copy + Eq + Hash + Ord, V: PartialEq>(
         }
     }
     changed
+}
+
+fn clamp_state_gains(state: &mut EngineState, ceiling: f32) {
+    let ceiling_db = Decibels::new(ceiling).unwrap_or(Decibels::ZERO);
+    for vnode in &mut state.virtual_nodes {
+        if vnode.gain_db > ceiling_db {
+            vnode.gain_db = ceiling_db;
+        }
+        for gain in vnode.sends.values_mut() {
+            if *gain > ceiling_db {
+                *gain = ceiling_db;
+            }
+        }
+        clamp_chain_preamps(&mut vnode.dsp_chain, ceiling_db);
+    }
+    for chain in state.device_chains.values_mut() {
+        clamp_chain_preamps(chain, ceiling_db);
+    }
+    for chain in state.ab_chains.values_mut() {
+        clamp_chain_preamps(chain, ceiling_db);
+    }
+}
+
+fn clamp_chain_preamps(chain: &mut [klang_protocol::DspSlot], ceiling_db: Decibels) {
+    for slot in chain {
+        if let DspEffectParams::ParametricEq { preamp_db, .. } = &mut slot.effect
+            && *preamp_db > ceiling_db
+        {
+            *preamp_db = ceiling_db;
+        }
+    }
 }

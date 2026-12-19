@@ -51,14 +51,14 @@ impl OutputMode {
 
 fn read_stdin_text(stdin: &mut impl std::io::Read) -> Result<String> {
     let max_bytes = u64::try_from(MAX_LINE_BYTES).unwrap_or(u64::MAX);
-    let mut buf = String::new();
+    let mut bytes = Vec::new();
     std::io::Read::take(stdin, max_bytes.saturating_add(1))
-        .read_to_string(&mut buf)
+        .read_to_end(&mut bytes)
         .context("reading batch operations JSON from stdin")?;
-    if buf.len() > MAX_LINE_BYTES {
+    if bytes.len() > MAX_LINE_BYTES {
         bail!("batch operations JSON from stdin exceeds {MAX_LINE_BYTES} byte limit");
     }
-    Ok(buf)
+    String::from_utf8(bytes).context("reading batch operations JSON from stdin")
 }
 
 fn read_batch_operations_from(
@@ -1473,6 +1473,18 @@ mod tests {
     fn read_stdin_text_rejects_oversized_input() {
         let oversized = vec![b' '; MAX_LINE_BYTES + 1];
         let mut cursor = std::io::Cursor::new(oversized);
+        let err = read_stdin_text(&mut cursor).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn read_stdin_text_reports_size_limit_when_multibyte_utf8_straddles_boundary() {
+        let mut straddling = vec![b' '; MAX_LINE_BYTES];
+        straddling.extend_from_slice("é".as_bytes());
+        let mut cursor = std::io::Cursor::new(straddling);
         let err = read_stdin_text(&mut cursor).unwrap_err();
         assert!(
             err.to_string().contains("exceeds"),
