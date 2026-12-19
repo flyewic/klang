@@ -421,7 +421,7 @@ fn drain_resync_events(
 }
 
 /// Whether an event warrants a pickup/feedback resync. Control-source events are resynced
-/// too (for example `klang-desktop` profile-lease changes); only this service's own echoed
+/// too (for example external profile-lease changes); only this service's own echoed
 /// mixer/DSP dispatches are skipped so fast fader moves don't trigger a snapshot storm.
 fn should_resync_for_event(notif: &EventNotification) -> bool {
     matches!(

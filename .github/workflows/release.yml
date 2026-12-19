@@ -55,8 +55,7 @@ jobs:
             -p klangd --bin klangd \
             -p klang --bin klang \
             -p klang-gui --bin klang-gui \
-            -p klang-control --bin klang-control \
-            -p klang-desktop --bin klang-desktop
+            -p klang-control --bin klang-control
 
       - name: Package release tarball
         env:
@@ -69,10 +68,10 @@ jobs:
             "dist/${stage}/systemd" \
             "dist/${stage}/share/applications" \
             "dist/${stage}/share/icons/hicolor"
-          for bin in klangd klang klang-gui klang-control klang-desktop; do
+          for bin in klangd klang klang-gui klang-control; do
             install -m755 "target/${TARGET}/release/${bin}" "dist/${stage}/bin/${bin}"
           done
-          for unit in klangd.service klang-control.service klang-desktop.service; do
+          for unit in klangd.service klang-control.service klang-profile-watch.service; do
             install -m644 "assets/systemd/${unit}" "dist/${stage}/systemd/${unit}"
           done
           install -m644 "assets/desktop/klang.desktop" "dist/${stage}/share/applications/dev.klang.Klang.desktop"

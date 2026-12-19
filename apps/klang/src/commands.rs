@@ -724,6 +724,9 @@ async fn handle_profile(
                 println!("imported profile {:?}{state}", s.name);
             })?;
         }
+        ProfileCommand::Hold { .. } | ProfileCommand::Watch { .. } => {
+            bail!("profile hold/watch is handled before command dispatch");
+        }
     }
     Ok(())
 }

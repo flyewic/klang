@@ -1,5 +1,5 @@
 [Unit]
-Description=Klang desktop active-app profile daemon
+Description=Klang active-app profile rule watcher
 Documentation=https://github.com/flyewic/klang
 After=klangd.service
 Wants=klangd.service
@@ -7,7 +7,7 @@ PartOf=klangd.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/klang-desktop
+ExecStart=%h/.local/bin/klang profile watch
 Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=info

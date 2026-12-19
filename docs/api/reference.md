@@ -2612,7 +2612,7 @@ Role of a process reported by `system.metrics`.
 - `"daemon"`: The central `klangd` daemon.
 - `"service"`: An external service registered via `services.register` (e.g. `klang-control`).
 - `"plugin"`: A Tier 1 integration plugin supervised by `klangd`.
-- `"client"`: A connected `control.sock` client (e.g. `klang-gui`, `klang-desktop`).
+- `"client"`: A connected `control.sock` client (e.g. `klang-gui`, `klang-cli`).
 
 ### `ProcessMetrics` <a id="type-processmetrics"></a>
 

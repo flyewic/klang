@@ -400,6 +400,29 @@ pub(crate) enum ProfileCommand {
         #[arg(long)]
         load: bool,
     },
+    /// Hold a profile override lease while running COMMAND, then release it.
+    Hold {
+        /// Saved profile name to activate while COMMAND runs.
+        profile: String,
+        /// Lease owner tag (defaults to `"klang-cli"`).
+        #[arg(long, default_value = "klang-cli")]
+        owner: String,
+        /// Lease priority (higher wins when multiple leases are active).
+        #[arg(long, default_value_t = 50, allow_hyphen_values = true)]
+        priority: i32,
+        /// Lease TTL in seconds (renewed automatically while COMMAND runs).
+        #[arg(long, default_value_t = klang_protocol::DEFAULT_PROFILE_LEASE_TTL_SECS)]
+        ttl_secs: u64,
+        /// Command and arguments to execute while holding the profile lease.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Watch active audio streams and hold profile leases according to `rules.toml`.
+    Watch {
+        /// Override Klang config directory (defaults to `$XDG_CONFIG_HOME/klang`).
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -926,6 +949,59 @@ mod tests {
             eng_restart.command,
             Some(Command::Engine {
                 action: EngineCommand::Restart { no_wait: true }
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_profile_lease_commands() {
+        let prof_hold = Cli::try_parse_from([
+            "klang",
+            "profile",
+            "hold",
+            "gaming",
+            "--priority",
+            "-10",
+            "--owner",
+            "steam",
+            "--ttl-secs",
+            "90",
+            "--",
+            "gamemoderun",
+            "--verbose",
+            "echo",
+            "hi",
+        ])
+        .unwrap();
+        assert!(matches!(
+            prof_hold.command,
+            Some(Command::Profile {
+                action: ProfileCommand::Hold {
+                    ref profile,
+                    ref owner,
+                    priority: -10,
+                    ttl_secs: 90,
+                    ref command,
+                }
+            }) if profile == "gaming"
+                && owner == "steam"
+                && command == &["gamemoderun", "--verbose", "echo", "hi"]
+        ));
+
+        let prof_watch = Cli::try_parse_from([
+            "klang",
+            "profile",
+            "watch",
+            "--config-dir",
+            "/tmp/klang-cfg",
+        ])
+        .unwrap();
+        assert!(matches!(
+            prof_watch.command,
+            Some(Command::Profile {
+                action: ProfileCommand::Watch {
+                    config_dir: Some(_)
+                }
             })
         ));
     }

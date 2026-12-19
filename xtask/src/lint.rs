@@ -41,6 +41,7 @@ const STALE_DOC_PHRASES: &[&str] = &[
     "*(parked until M4)*",
     "built-in ALSA MIDI",
     "until native `clack-host` FFI",
+    "klang-desktop",
 ];
 
 pub(crate) fn run() -> Result<()> {

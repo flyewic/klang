@@ -1590,10 +1590,15 @@ dependencies = [
  "anyhow",
  "clap",
  "klang-client",
+ "klang-config",
  "klang-protocol",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1642,24 +1647,6 @@ dependencies = [
  "klang-protocol",
  "serde",
  "serde_json",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "klang-desktop"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "clap",
- "klang-alloc",
- "klang-client",
- "klang-config",
- "klang-protocol",
- "serde",
- "tempfile",
  "tokio",
  "toml",
  "tracing",

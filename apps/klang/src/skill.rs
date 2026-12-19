@@ -66,6 +66,8 @@ klang --source agent --json profile save <name>
 klang --source agent --json profile delete <name>
 klang profile export <name> [--out profile.toml]
 klang --source agent --json profile import <name> <profile.toml> [--load]
+klang --source agent profile hold <name> [--priority 50] [--ttl-secs 60] -- <command...>
+klang --source agent profile watch [--config-dir <dir>]   # evaluates rules.toml against active streams
 
 klang --json config show
 klang --source agent --json config set [--auto-save true|false] [--default-profile <name>] [--max-gain-db 12.0] [--remember-app-routes true|false]

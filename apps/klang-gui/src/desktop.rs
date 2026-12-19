@@ -2,6 +2,7 @@
 //! running with its window closed, and the main window's size and place between runs.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 
 use cpui::{App, AppControl, Bitmap, Frame, Options, Rect, Ui, Waker, Window};
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
@@ -28,6 +29,18 @@ const MENU_MUTE: &str = "mute:";
 /// Applies daemon updates and sends queued commands while no window draws frames.
 pub(crate) type BackgroundSync = Box<dyn FnMut(&mut UiState, &Waker)>;
 
+/// Startup state for `klang-gui --hidden`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenStart {
+    /// Normal launch, or the user explicitly toggled the tray preference in Settings.
+    Off,
+    /// `--hidden` was passed; first `update` still needs to open the window if no tray host exists.
+    PendingFallback,
+    /// `--hidden` session running in the tray; keeps the tray active even when `gui.toml` has
+    /// `tray = false` without mutating `state.tray.enabled`.
+    ActiveInTray,
+}
+
 /// [`KlangApp`] plus what the desktop offers beyond its window.
 pub(crate) struct DesktopApp {
     app: KlangApp,
@@ -52,6 +65,10 @@ pub(crate) struct DesktopApp {
     saved_groups: Vec<(String, Vec<String>)>,
     /// Folded effect chains as last written to `gui.toml`.
     saved_folded: BTreeSet<String>,
+    /// State for `--hidden` tray startup and session-only tray override.
+    hidden_start: HiddenStart,
+    /// Last observed `state.tray.enabled` value so an explicit Settings toggle clears `ActiveInTray`.
+    last_tray_pref: bool,
 }
 
 impl DesktopApp {
@@ -84,6 +101,7 @@ impl DesktopApp {
             saved_layout: app.state.layout_prefs(),
             saved_groups: app.state.group_prefs(),
             saved_folded: app.state.patchbay.folded_chains.clone(),
+            last_tray_pref: app.state.tray.enabled,
             app,
             chrome,
             local,
@@ -95,7 +113,19 @@ impl DesktopApp {
             update_waker: None,
             check_restored_place: geometry.is_some_and(|g| g.x.is_some()),
             geometry,
+            hidden_start: HiddenStart::Off,
         }
+    }
+
+    /// Starts in the system tray without opening the main window, falling back to opening the
+    /// window if no tray host is available on startup.
+    pub(crate) const fn with_start_hidden(mut self) -> Self {
+        self.hidden_start = HiddenStart::PendingFallback;
+        self
+    }
+
+    const fn tray_wanted(&self) -> bool {
+        self.app.state.tray.enabled || !matches!(self.hidden_start, HiddenStart::Off)
     }
 
     /// Options for the main window, opened where it last was.
@@ -136,16 +166,19 @@ impl DesktopApp {
         }
     }
 
-    fn show_main(&mut self, app: &mut AppControl<'_>) {
-        self.show_main_with_token(app, None);
+    fn show_main(&mut self, app: &mut AppControl<'_>) -> bool {
+        self.show_main_with_token(app, None)
     }
 
-    fn show_main_with_token(&mut self, app: &mut AppControl<'_>, token: Option<&str>) {
+    /// Focuses `Window::MAIN` if open or queues opening it; returns `true` when an open was queued.
+    fn show_main_with_token(&mut self, app: &mut AppControl<'_>, token: Option<&str>) -> bool {
         if app.windows().contains(&Window::MAIN) {
             app.focus_window_with_token(Window::MAIN, token);
+            false
         } else {
             self.check_restored_place = self.geometry.is_some_and(|g| g.x.is_some());
             app.open_window(Window::MAIN, self.main_options());
+            true
         }
     }
 
@@ -175,7 +208,11 @@ impl DesktopApp {
 
     /// Makes or drops the tray icon to match the preference.
     fn sync_tray(&mut self, app: &AppControl<'_>) {
-        let wanted = self.app.state.tray.enabled;
+        if self.app.state.tray.enabled != self.last_tray_pref {
+            self.last_tray_pref = self.app.state.tray.enabled;
+            self.hidden_start = HiddenStart::Off;
+        }
+        let wanted = self.tray_wanted();
         if !wanted {
             self.tray = None;
             self.tray_view = None;
@@ -217,33 +254,41 @@ impl DesktopApp {
         self.tray_view = Some(view);
     }
 
-    fn handle_tray_events(&mut self, app: &mut AppControl<'_>) {
+    fn handle_tray_events(&mut self, app: &mut AppControl<'_>) -> bool {
+        let mut opened_main = false;
         let events: Vec<TrayEvent> = self.tray.iter().flat_map(Tray::events).collect();
         for event in events {
             match event {
-                TrayEvent::Clicked => self.show_main(app),
-                TrayEvent::Menu(id) => self.tray_menu_picked(&id, app),
+                TrayEvent::Clicked => opened_main |= self.show_main(app),
+                TrayEvent::Menu(id) => opened_main |= self.tray_menu_picked(&id, app),
                 other => info!(?other, "unhandled tray event"),
             }
         }
+        opened_main
     }
 
-    fn tray_menu_picked(&mut self, id: &str, app: &mut AppControl<'_>) {
+    fn tray_menu_picked(&mut self, id: &str, app: &mut AppControl<'_>) -> bool {
         match MenuPick::parse(id) {
             Some(MenuPick::Show) => self.show_main(app),
             Some(MenuPick::Quit) => {
                 self.save_geometry();
                 app.quit();
+                false
             }
             Some(MenuPick::Profile(name)) => {
                 self.app.state.push_command(UiCommand::LoadProfile { name });
+                false
             }
             Some(MenuPick::Mute(target)) => {
                 self.app
                     .state
                     .push_command(UiCommand::ToggleMute { target });
+                false
             }
-            None => warn!(id, "unknown tray menu item"),
+            None => {
+                warn!(id, "unknown tray menu item");
+                false
+            }
         }
     }
 }
@@ -280,7 +325,8 @@ impl App for DesktopApp {
         self.app.ui(ui);
         self.save_layout_if_changed();
         // Settings flipped the tray switch: `update` makes or drops the icon.
-        if self.app.state.tray.enabled != (self.tray.is_some() || self.tray_tried)
+        if (self.app.state.tray.enabled != self.last_tray_pref
+            || self.tray_wanted() != (self.tray.is_some() || self.tray_tried))
             && let Some(waker) = &self.update_waker
         {
             waker.wake();
@@ -303,22 +349,35 @@ impl App for DesktopApp {
         if self.update_waker.is_none() {
             self.update_waker = Some(app.waker());
         }
+        let mut opening_main = false;
         if let Some(instance) = &self.instance {
             instance.wake_with(app.waker());
             let mut activated = false;
             let mut token: Option<String> = None;
             for activation in instance.activations() {
+                if !activation_wants_window(activation.args()) {
+                    continue;
+                }
                 activated = true;
                 if let Some(t) = activation.activation_token() {
                     token = Some(t.to_owned());
                 }
             }
             if activated {
-                self.show_main_with_token(app, token.as_deref());
+                opening_main |= self.show_main_with_token(app, token.as_deref());
             }
         }
         self.sync_tray(app);
-        self.handle_tray_events(app);
+        if self.hidden_start == HiddenStart::PendingFallback {
+            if self.tray.is_none() && app.windows().is_empty() {
+                warn!("--hidden requested but no tray host is available; opening main window");
+                self.hidden_start = HiddenStart::Off;
+                opening_main |= self.show_main(app);
+            } else {
+                self.hidden_start = HiddenStart::ActiveInTray;
+            }
+        }
+        opening_main |= self.handle_tray_events(app);
 
         let window_open = app.windows().contains(&Window::MAIN);
         if !window_open {
@@ -326,7 +385,12 @@ impl App for DesktopApp {
         }
         self.refresh_tray_menu();
 
-        if app.windows().is_empty() && self.tray.is_none() {
+        let quit_check = QuitCheck {
+            windows_empty: app.windows().is_empty(),
+            opening_main,
+            has_tray: self.tray.is_some(),
+        };
+        if quit_check.should_quit() {
             app.quit();
         }
     }
@@ -414,6 +478,27 @@ impl TrayView {
             menu = menu.separator();
         }
         menu.item(TrayItem::new(MENU_QUIT, "Quit Klang"))
+    }
+}
+
+fn activation_wants_window(args: &[OsString]) -> bool {
+    !args.iter().any(|arg| arg == "--hidden")
+}
+
+/// Inputs deciding whether the background event loop should exit after an `update` tick.
+///
+/// `cpui::AppControl::open_window` queues the open for after `update` returns, so an in-flight
+/// `opening_main` request must prevent quitting on the same tick when no tray host exists.
+#[derive(Debug, Clone, Copy)]
+struct QuitCheck {
+    windows_empty: bool,
+    opening_main: bool,
+    has_tray: bool,
+}
+
+impl QuitCheck {
+    const fn should_quit(self) -> bool {
+        self.windows_empty && !self.opening_main && !self.has_tray
     }
 }
 
@@ -614,6 +699,67 @@ mod tests {
         );
         assert!(desktop.app.state.tray.supported);
         assert!(UiState::default().tray.enabled);
+    }
+
+    #[test]
+    fn start_hidden_keeps_tray_preference_untouched_and_guards_quit_and_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = UiState::default();
+        state.tray.enabled = false;
+        let desktop = DesktopApp::new(
+            KlangApp::new(state),
+            WindowChrome::System,
+            LocalStore::new(Some(dir.path().to_path_buf())),
+            None,
+            Box::new(|_, _| {}),
+        )
+        .with_start_hidden();
+
+        // `--hidden` asks for a tray icon for this session without flipping the saved setting.
+        assert!(!desktop.app.state.tray.enabled);
+        assert!(desktop.tray_wanted());
+
+        // Queuing `Window::MAIN` during `--hidden` no-tray fallback must not quit on the same tick.
+        assert!(
+            !QuitCheck {
+                windows_empty: true,
+                opening_main: true,
+                has_tray: false,
+            }
+            .should_quit()
+        );
+        assert!(
+            QuitCheck {
+                windows_empty: true,
+                opening_main: false,
+                has_tray: false,
+            }
+            .should_quit()
+        );
+        assert!(
+            !QuitCheck {
+                windows_empty: true,
+                opening_main: false,
+                has_tray: true,
+            }
+            .should_quit()
+        );
+        assert!(
+            !QuitCheck {
+                windows_empty: false,
+                opening_main: false,
+                has_tray: false,
+            }
+            .should_quit()
+        );
+
+        // Re-launching `klang-gui --hidden` must not pop open the existing instance's window.
+        assert!(!activation_wants_window(&[OsString::from("--hidden")]));
+        assert!(activation_wants_window(&[]));
+        assert!(activation_wants_window(&[
+            OsString::from("--theme"),
+            OsString::from("dark"),
+        ]));
     }
 
     #[test]

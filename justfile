@@ -9,8 +9,8 @@ systemd_user_dir := env("SYSTEMD_USER_DIR", env("HOME") + "/.config/systemd/user
 applications_dir := env("APPLICATIONS_DIR", prefix + "/share/applications")
 icons_dir := env("ICONS_DIR", prefix + "/share/icons/hicolor")
 
-bins := "klangd klang klang-control klang-desktop klang-gui"
-units := "klangd.service klang-control.service klang-desktop.service"
+bins := "klangd klang klang-control klang-gui"
+units := "klangd.service klang-control.service klang-profile-watch.service"
 desktop_id := "dev.klang.Klang"
 
 # List available recipes
@@ -24,7 +24,7 @@ setup:
 
 # Build release binaries for all Klang apps
 build:
-    cargo build --release -p klangd -p klang -p klang-control -p klang-desktop -p klang-gui
+    cargo build --release -p klangd -p klang -p klang-control -p klang-gui
 
 # Build and install all binaries, systemd user units, desktop entry, and hicolor icons
 install: build
@@ -38,7 +38,16 @@ install: build
       sed "s|%h/.local/bin|{{ bindir }}|g" "assets/systemd/${unit}" > "{{ systemd_user_dir }}/${unit}"
       chmod 644 "{{ systemd_user_dir }}/${unit}"
     done
-    rm -f "{{ applications_dir }}/klang.desktop"
+    desktop_was_enabled=0
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl --user is-enabled --quiet klang-desktop.service 2>/dev/null; then
+        desktop_was_enabled=1
+      fi
+      systemctl --user disable --now klang-desktop.service 2>/dev/null || true
+    fi
+    rm -f "{{ applications_dir }}/klang.desktop" \
+      "{{ bindir }}/klang-desktop" \
+      "{{ systemd_user_dir }}/klang-desktop.service"
     sed "s|^Exec=klang-gui$|Exec={{ bindir }}/klang-gui|" assets/desktop/klang.desktop > "{{ applications_dir }}/{{ desktop_id }}.desktop"
     chmod 644 "{{ applications_dir }}/{{ desktop_id }}.desktop"
     cp -r assets/icons/hicolor/. "{{ icons_dir }}/"
@@ -53,6 +62,9 @@ install: build
     fi
     if command -v systemctl >/dev/null 2>&1; then
       systemctl --user daemon-reload || true
+      if [ "${desktop_was_enabled}" -eq 1 ]; then
+        systemctl --user enable --now klang-profile-watch.service || true
+      fi
     fi
     printf 'Installed Klang binaries to %s, systemd units to %s, desktop entry to %s/%s.desktop, and icons to %s.\n' \
       "{{ bindir }}" "{{ systemd_user_dir }}" "{{ applications_dir }}" "{{ desktop_id }}" "{{ icons_dir }}"
@@ -61,13 +73,19 @@ install: build
 uninstall:
     #!/usr/bin/env bash
     set -euo pipefail
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now klang-desktop.service 2>/dev/null || true
+    fi
     for bin in {{ bins }}; do
       rm -f "{{ bindir }}/${bin}"
     done
     for unit in {{ units }}; do
       rm -f "{{ systemd_user_dir }}/${unit}"
     done
-    rm -f "{{ applications_dir }}/{{ desktop_id }}.desktop" "{{ applications_dir }}/klang.desktop"
+    rm -f "{{ applications_dir }}/{{ desktop_id }}.desktop" \
+      "{{ applications_dir }}/klang.desktop" \
+      "{{ bindir }}/klang-desktop" \
+      "{{ systemd_user_dir }}/klang-desktop.service"
     rm -f "{{ icons_dir }}/scalable/apps/{{ desktop_id }}.svg" \
       "{{ icons_dir }}/symbolic/apps/{{ desktop_id }}-symbolic.svg" \
       "{{ icons_dir }}"/*/apps/{{ desktop_id }}.png
@@ -140,10 +158,6 @@ gui *args:
 # Run klang-control (MIDI/OSC/hotkeys) in the foreground for development
 control *args:
     cargo run -p klang-control --bin klang-control -- {{ args }}
-
-# Run klang-desktop (session profile rules) in the foreground for development
-desktop *args:
-    cargo run -p klang-desktop --bin klang-desktop -- {{ args }}
 
 # Run the klang CLI
 cli *args:

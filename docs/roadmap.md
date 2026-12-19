@@ -7,7 +7,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 | Release | Milestones | Scope |
 |---|---|---|
 | **0.1.0** | **M0 + M1 + M2** | Usable daily-driver daemon + CLI (`--json`, `--skill`) + declarative NixOS/Home Manager config (`klangd`, `klang`, live PipeWire + WirePlumber routing, virtual sinks/sources, profiles, unified undo/redo) |
-| **0.2.0** | **M3 + M4 + M5 + M6** | Inline `pw_filter` RT-safe DSP + `telemetry.sock` meters/FFT, `klang-gui` CPUI desktop client (tray, groups, zoom, app picker, themes), `klang-control` (MIDI/OSC/hotkeys), `klang-desktop` (profile leases), and plugin ecosystem (out-of-process plugins, Luau scripts, CLAP/LV2 DSP with crash isolation) |
+| **0.2.0** | **M3 + M4 + M5 + M6** | Inline `pw_filter` RT-safe DSP + `telemetry.sock` meters/FFT, `klang-gui` CPUI desktop client (tray, groups, zoom, app picker, themes), `klang-control` (MIDI/OSC/hotkeys), `klang profile hold` / `watch` (profile leases), and plugin ecosystem (out-of-process plugins, Luau scripts, CLAP/LV2 DSP with crash isolation) |
 
 ---
 
@@ -20,7 +20,7 @@ Klang is built **daemon-first**: solid PipeWire integration, a reliable socket A
 | **M2** | `0.1.0` | Core Socket API (`control.sock` NDJSON), unified undo/redo engine, `klang` CLI (`--json`, `--skill`), and declarative NixOS/HM `settings` + `profiles` | done |
 | **M3** | `0.2.0` | Inline PipeWire `pw_filter` real-time DSP: Parametric EQ (+ AutoEQ), Noise Suppression, Gate, Compressor, Limiter, De-Esser, `telemetry.sock` meters & off-RT FFT | done |
 | **M4** | `0.2.0` | `klang-gui` desktop client (CPUI thin client): mixer console, docked/floating DSP drawer, patchbay (zoom, groups), 60 Hz telemetry, tray, headless visual snap tests | done |
-| **M5** | `0.2.0` | External control & session daemons (`klang-control` for MIDI/OSC/hotkeys, `klang-desktop` for active-app profile leases) over `control.sock` | done |
+| **M5** | `0.2.0` | External control daemon & profile lease automation (`klang-control` for MIDI/OSC/hotkeys, `klang profile hold` / `watch` for active-app profile leases) over `control.sock` | done |
 | **M6** | `0.2.0` | Plugin ecosystem: out-of-process integration plugins (`plugin.toml` + supervisor), embedded Luau automation scripts (`mlua` + `klang.d.luau`), and native CLAP/LV2 DSP discovery & hosting (with optional crash isolation) | done |
 
 ---
