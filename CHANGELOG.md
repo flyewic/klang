@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
+### Fixed
+- **PipeWire device route sync (`klang-pw`):** re-enumerate `ParamType::Route` after clearing cached `active_routes` on a profile switch so `resolve_node_route` does not stay stuck returning `None` when a `Route` update arrives before `Profile` on reconnect.
+
 ## [0.3.1] - 2026-12-19
 
 ### Added
