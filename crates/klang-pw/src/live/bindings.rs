@@ -491,6 +491,9 @@ pub(super) fn bind_audio_device(
                 && let Some(bound) = proxies_param.borrow_mut().bound_devices.get_mut(&device_id)
             {
                 bound.active_routes.clear();
+                bound
+                    .device
+                    .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
             }
             proxies_param.borrow().notify_graph_changed();
         })
