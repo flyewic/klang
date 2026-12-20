@@ -4,7 +4,7 @@
 
 ## Checklist
 
-- [ ] `just check` (`cargo xtask check`) passes locally
+- [ ] `malm run check` (`cargo xtask check`) passes locally
 - [ ] Crate dependency layering (`cargo xtask deps`) is respected
 - [ ] Headless unit/integration tests added or updated (using `MockPipeWire` where applicable)
 - [ ] Real-time safety rules respected (zero allocations/locks/syscalls/panics in audio callbacks)
