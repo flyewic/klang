@@ -84,7 +84,7 @@ Because `klangd` is the single source of truth, new capabilities follow a predic
 Run the full CI gate locally before opening a PR:
 
 ```sh
-just check
+cargo xtask check   # or: malm run check
 ```
 
 This runs `cargo xtask check`:
