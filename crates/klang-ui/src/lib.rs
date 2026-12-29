@@ -35,7 +35,8 @@ pub use shell::{FrameHook, KlangApp, WindowChrome};
 pub use state::{
     ActiveView, Fetch, FormatFilter, LayoutPrefs, LocalRequest, NodeGroup, PatchbayState,
     PluginKey, PluginLibrary, PluginUsage, PortGrouping, RenameDraft, StripDensity, TrayPrefs,
-    UiCommand, UiState,
+    UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PRESETS, UiCommand, UiState,
+    clamp_ui_scale, ui_scale_percent,
 };
 pub use story::{RecordOptions, STORIES, record_story};
 pub use theme::{

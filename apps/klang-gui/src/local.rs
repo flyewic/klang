@@ -151,6 +151,17 @@ impl LocalStore {
                         ));
                     }
                 }
+                LocalRequest::SaveUiScale => {
+                    let ui_scale = round_ui_scale_f64(state.ui_scale);
+                    if let Err(err) = self.update_gui_state(|s| {
+                        s.ui_scale = Some(ui_scale);
+                    }) {
+                        warn!(%err, "could not save gui.toml");
+                        state.set_toast(format!(
+                            "Setting applied, but it could not be saved for next time: {err}"
+                        ));
+                    }
+                }
                 LocalRequest::OpenReleasesPage => {
                     if let Err(err) = open_url(klang_ui::RELEASES_URL) {
                         warn!(%err, "could not open the releases page");
@@ -197,6 +208,12 @@ impl LocalStore {
             ));
         }
     }
+}
+
+/// Rounds a clamped scale factor to two decimal places as `f64` so `gui.toml` writes `1.1`
+/// instead of `f32`'s `1.100000023841858`.
+fn round_ui_scale_f64(scale: f32) -> f64 {
+    (f64::from(klang_ui::clamp_ui_scale(scale)) * 100.0).round() / 100.0
 }
 
 #[derive(Debug, Default)]
@@ -525,13 +542,20 @@ mod tests {
         let mut state = UiState::default();
         state.install_themes(local.load_themes());
         state.choose_theme("slate-light");
+        state.choose_ui_scale(1.1);
         state.toggle_tray();
         assert!(local.serve(&mut state));
 
         let saved = local.gui_state();
         assert_eq!(saved.theme.as_deref(), Some("slate-light"));
+        assert_eq!(saved.ui_scale, Some(1.1));
         assert_eq!(saved.tray, Some(false));
         assert_eq!(saved.window, Some(window));
+        let raw_toml = fs::read_to_string(dir.path().join("gui.toml")).unwrap();
+        assert!(
+            raw_toml.contains("ui_scale = 1.1\n"),
+            "gui.toml should serialize clean decimal ui_scale: {raw_toml}"
+        );
 
         local.save_window(WindowGeometry {
             maximized: true,
@@ -539,7 +563,37 @@ mod tests {
         });
         let resaved = local.gui_state();
         assert_eq!(resaved.theme.as_deref(), Some("slate-light"));
+        assert_eq!(resaved.ui_scale, Some(1.1));
         assert!(resaved.window.unwrap().maximized);
+    }
+
+    #[test]
+    fn session_ui_scale_override_is_not_persisted_by_unrelated_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("gui.toml"), "ui_scale = 1.25\n").unwrap();
+        let local = LocalStore::new(Some(dir.path().to_path_buf()));
+
+        // Simulate launching with `--ui-scale 2.0`: `set_ui_scale` applies for this session only.
+        let mut state = UiState::default();
+        state.install_themes(local.load_themes());
+        state.set_ui_scale(2.0);
+
+        // Changing unrelated settings (theme, tray) must not overwrite the saved `ui_scale`.
+        state.choose_theme("slate-light");
+        state.toggle_tray();
+        assert!(local.serve(&mut state));
+        let saved = local.gui_state();
+        assert_eq!(saved.theme.as_deref(), Some("slate-light"));
+        assert_eq!(saved.tray, Some(false));
+        assert_eq!(saved.ui_scale, Some(1.25));
+
+        // Explicitly changing the scale in-app persists the new scale while keeping other keys.
+        state.choose_ui_scale(1.5);
+        assert!(local.serve(&mut state));
+        let updated = local.gui_state();
+        assert_eq!(updated.theme.as_deref(), Some("slate-light"));
+        assert_eq!(updated.tray, Some(false));
+        assert_eq!(updated.ui_scale, Some(1.5));
     }
 
     #[test]

@@ -354,6 +354,8 @@ pub struct SnapOptions<'a> {
     pub width: f32,
     /// Logical height in points.
     pub height: f32,
+    /// Interface scale factor (`0.75..=2.0`, `1.0` = 100%).
+    pub ui_scale: f32,
     /// Optional PNG output path.
     pub snap_path: Option<&'a Path>,
     /// Optional AccessKit JSON output path.
@@ -416,6 +418,7 @@ pub fn render_scene(opts: &SnapOptions<'_>) -> Result<()> {
     if !state.set_theme(opts.theme) {
         return Err(UiError::UnknownTheme(opts.theme.to_owned()));
     }
+    state.set_ui_scale(opts.ui_scale);
     let theme = state.theme.ui;
     let mut app = KlangApp::new(state);
     render_app(
@@ -439,6 +442,7 @@ fn render_app(
     let mut target =
         Offscreen::new(width, height, 2.0).map_err(|err| UiError::Cpui(err.to_string()))?;
     let mut ctx = Context::new(*theme);
+    ctx.set_zoom(app.state.ui_scale);
     // Frames run on a clock of our own, so snapshots match from run to run on any machine.
     let start = Instant::now();
     let mut elapsed = Duration::ZERO;
@@ -632,6 +636,7 @@ mod tests {
                 themes: Some(&catalog),
                 width: 800.0,
                 height: 600.0,
+                ui_scale: 1.0,
                 snap_path: Some(&png),
                 tree_path: None,
             })
@@ -645,6 +650,7 @@ mod tests {
                 themes: Some(&catalog),
                 width: 800.0,
                 height: 600.0,
+                ui_scale: 1.0,
                 snap_path: None,
                 tree_path: None,
             }),
