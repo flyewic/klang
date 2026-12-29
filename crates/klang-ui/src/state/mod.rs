@@ -669,11 +669,45 @@ pub(crate) struct Device<'s> {
 const OUTPUT_LABELS: [&str; 8] = ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"];
 const INPUT_LABELS: [&str; 8] = ["I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8"];
 
+/// Minimum supported interface scale factor (`75%`).
+pub const UI_SCALE_MIN: f32 = 0.75;
+/// Maximum supported interface scale factor (`200%`).
+pub const UI_SCALE_MAX: f32 = 2.0;
+/// Default interface scale factor (`100%`).
+pub const UI_SCALE_DEFAULT: f32 = 1.0;
+/// Discrete interface scale presets offered in Settings and keyboard zoom stepping.
+pub const UI_SCALE_PRESETS: [f32; 9] = [0.75, 0.85, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+const UI_SCALE_EPSILON: f32 = 0.005;
+
+/// Clamps an interface scale factor to [`UI_SCALE_MIN`]..=[`UI_SCALE_MAX`], falling back to
+/// [`UI_SCALE_DEFAULT`] for non-finite values.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+    } else {
+        UI_SCALE_DEFAULT
+    }
+}
+
+/// Converts an interface scale factor into a clamped whole percentage (`75..=200`).
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 75..=200 before the cast"
+)]
+pub fn ui_scale_percent(scale: f32) -> u16 {
+    (clamp_ui_scale(scale) * 100.0).round().clamp(75.0, 200.0) as u16
+}
+
 /// Local work the UI asks `klang-gui` to do (file I/O stays out of `klang-ui`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalRequest {
     /// Write the active theme and tray preference to `gui.toml`.
     SaveGuiState,
+    /// Write the active interface scale to `gui.toml`.
+    SaveUiScale,
     /// Reread theme files and call [`UiState::install_themes`].
     ReloadThemes,
     /// Open Klang's releases page ([`crate::RELEASES_URL`]) in the default browser.
@@ -749,6 +783,8 @@ pub struct UiState {
     pub themes: ThemeCatalog,
     /// Active theme.
     pub theme: std::sync::Arc<KlangTheme>,
+    /// Whole-window interface scale factor (`0.75..=2.0`, `1.0` = 100%), layered on display DPI.
+    pub ui_scale: f32,
     /// Local (non-daemon) work for `klang-gui`: persisting GUI state, rereading theme files.
     pub local_requests: Vec<LocalRequest>,
     /// User themes directory shown in Settings (set by `klang-gui`).
@@ -939,6 +975,7 @@ impl Default for UiState {
             density: StripDensity::Standard,
             theme: builtin_themes.default_theme(),
             themes: builtin_themes,
+            ui_scale: UI_SCALE_DEFAULT,
             local_requests: Vec::new(),
             theme_dir: None,
             tray: TrayPrefs::default(),
@@ -1013,6 +1050,62 @@ impl UiState {
     pub fn toggle_tray(&mut self) {
         self.tray.enabled = !self.tray.enabled;
         self.local_requests.push(LocalRequest::SaveGuiState);
+    }
+
+    /// Sets the interface scale factor (clamped to [`UI_SCALE_MIN`]..=[`UI_SCALE_MAX`]) without
+    /// persisting to `gui.toml`. Used for startup, `--ui-scale`, and headless scenes.
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        self.ui_scale = clamp_ui_scale(scale);
+    }
+
+    /// Applies a user-chosen interface scale and asks `klang-gui` to remember it when changed.
+    pub fn choose_ui_scale(&mut self, scale: f32) {
+        let clamped = clamp_ui_scale(scale);
+        if (self.ui_scale - clamped).abs() > 1e-4 {
+            self.ui_scale = clamped;
+            self.local_requests.push(LocalRequest::SaveUiScale);
+        }
+    }
+
+    /// Steps the interface scale up to the next preset in [`UI_SCALE_PRESETS`].
+    pub fn step_ui_scale_up(&mut self) {
+        if let Some(&next) = UI_SCALE_PRESETS
+            .iter()
+            .find(|&&preset| preset > self.ui_scale + UI_SCALE_EPSILON)
+        {
+            self.choose_ui_scale(next);
+        }
+    }
+
+    /// Steps the interface scale down to the previous preset in [`UI_SCALE_PRESETS`].
+    pub fn step_ui_scale_down(&mut self) {
+        if let Some(&prev) = UI_SCALE_PRESETS
+            .iter()
+            .rev()
+            .find(|&&preset| preset < self.ui_scale - UI_SCALE_EPSILON)
+        {
+            self.choose_ui_scale(prev);
+        }
+    }
+
+    /// Resets the interface scale to [`UI_SCALE_DEFAULT`] (`100%`).
+    pub fn reset_ui_scale(&mut self) {
+        self.choose_ui_scale(UI_SCALE_DEFAULT);
+    }
+
+    /// Whether stepping the interface scale down would change it.
+    pub fn can_step_ui_scale_down(&self) -> bool {
+        self.ui_scale > UI_SCALE_MIN + UI_SCALE_EPSILON
+    }
+
+    /// Whether stepping the interface scale up would change it.
+    pub fn can_step_ui_scale_up(&self) -> bool {
+        self.ui_scale < UI_SCALE_MAX - UI_SCALE_EPSILON
+    }
+
+    /// Whether the interface scale is currently at the default `100%`.
+    pub fn is_default_ui_scale(&self) -> bool {
+        (self.ui_scale - UI_SCALE_DEFAULT).abs() <= 1e-4
     }
 
     /// Replaces the loaded themes (startup or reload), keeping the active theme when it still

@@ -81,6 +81,7 @@ fn renders_all_registered_scenes_and_exports_png_and_tree() {
             themes: None,
             width: 1024.0,
             height: 680.0,
+            ui_scale: 1.0,
             snap_path: Some(&png),
             tree_path: Some(&tree),
         })
@@ -98,6 +99,7 @@ fn renders_all_registered_scenes_and_exports_png_and_tree() {
         themes: None,
         width: 1024.0,
         height: 680.0,
+        ui_scale: 1.0,
         snap_path: Some(&light_png),
         tree_path: None,
     })
@@ -108,6 +110,7 @@ fn renders_all_registered_scenes_and_exports_png_and_tree() {
         themes: None,
         width: 1024.0,
         height: 680.0,
+        ui_scale: 1.0,
         snap_path: Some(&slate_png),
         tree_path: None,
     })
@@ -653,4 +656,228 @@ fn midi_layout_editor_creates_preset_and_edits_controls_on_board() {
     // Starting Walk exits layout editing mode cleanly.
     h.click(Role::Button, "Walk the board");
     assert!(!h.app.state.midi_ui.editing_layout);
+}
+
+#[test]
+fn ui_scale_helpers_clamp_and_step_presets() {
+    assert_eq!(clamp_ui_scale(f32::NAN), UI_SCALE_DEFAULT);
+    assert_eq!(clamp_ui_scale(f32::INFINITY), UI_SCALE_DEFAULT);
+    assert_eq!(clamp_ui_scale(0.25), UI_SCALE_MIN);
+    assert_eq!(clamp_ui_scale(3.5), UI_SCALE_MAX);
+    assert_eq!(ui_scale_percent(1.25), 125);
+    assert_eq!(ui_scale_percent(1.18), 118);
+
+    let mut state = UiState::default();
+    assert_eq!(state.ui_scale, 1.0);
+    assert!(state.is_default_ui_scale());
+
+    // `set_ui_scale` updates without emitting SaveUiScale.
+    state.set_ui_scale(1.18);
+    assert!((state.ui_scale - 1.18).abs() < 1e-4);
+    assert_eq!(state.local_requests, []);
+
+    // Stepping up from an arbitrary hand-edited scale lands on the next preset.
+    state.step_ui_scale_up();
+    assert_eq!(state.ui_scale, 1.25);
+    assert_eq!(state.drain_local_requests(), [LocalRequest::SaveUiScale]);
+
+    // Stepping down from an arbitrary hand-edited scale lands on the previous preset.
+    state.set_ui_scale(1.18);
+    state.step_ui_scale_down();
+    assert_eq!(state.ui_scale, 1.1);
+    assert_eq!(state.drain_local_requests(), [LocalRequest::SaveUiScale]);
+
+    // Clamping at boundaries is a no-op with no extra save request.
+    state.set_ui_scale(UI_SCALE_MAX);
+    assert!(!state.can_step_ui_scale_up());
+    state.step_ui_scale_up();
+    assert_eq!(state.local_requests, []);
+
+    state.set_ui_scale(UI_SCALE_MIN);
+    assert!(!state.can_step_ui_scale_down());
+    state.step_ui_scale_down();
+    assert_eq!(state.local_requests, []);
+
+    state.reset_ui_scale();
+    assert_eq!(state.ui_scale, UI_SCALE_DEFAULT);
+    assert_eq!(state.drain_local_requests(), [LocalRequest::SaveUiScale]);
+    state.reset_ui_scale();
+    assert_eq!(state.local_requests, []);
+}
+
+#[test]
+fn ui_scale_shortcuts_step_reset_and_respect_text_editing() {
+    use cpui::Shortcut;
+
+    let mut h = harness(UiState::demo_console(), 1280, 820);
+    assert_eq!(h.app.state.ui_scale, 1.0);
+    assert_eq!(h.ctx.zoom(), 1.0);
+
+    // Ctrl+=, Ctrl+Shift+=, and Ctrl++ all zoom in across keyboard layouts.
+    h.shortcut(Shortcut::command('='));
+    assert_eq!(h.app.state.ui_scale, 1.1);
+    assert_eq!(h.ctx.zoom(), 1.1);
+    assert_eq!(
+        h.app.state.drain_local_requests(),
+        [LocalRequest::SaveUiScale]
+    );
+
+    h.shortcut(Shortcut::command('=').shift());
+    assert_eq!(h.app.state.ui_scale, 1.25);
+    assert_eq!(h.ctx.zoom(), 1.25);
+
+    h.shortcut(Shortcut::command('+'));
+    assert_eq!(h.app.state.ui_scale, 1.5);
+    assert_eq!(h.ctx.zoom(), 1.5);
+
+    h.shortcut(Shortcut::command('-'));
+    assert_eq!(h.app.state.ui_scale, 1.25);
+    assert_eq!(h.ctx.zoom(), 1.25);
+
+    h.shortcut(Shortcut::command('0'));
+    assert_eq!(h.app.state.ui_scale, 1.0);
+    assert_eq!(h.ctx.zoom(), 1.0);
+
+    // While editing text, zoom shortcuts must not hijack input.
+    h.app.state.renaming = Some(RenameDraft {
+        id: "desktop".to_owned(),
+        draft: "Desktop".to_owned(),
+    });
+    h.app.state.local_requests.clear();
+    h.shortcut(Shortcut::command('='));
+    assert_eq!(h.app.state.ui_scale, 1.0);
+    assert_eq!(h.app.state.local_requests, []);
+}
+
+#[test]
+fn settings_interface_scale_controls_step_select_and_reset() {
+    let mut state = UiState::demo_console();
+    state.view = ActiveView::Settings;
+    let mut h = harness(state, 1280, 960);
+
+    h.click(Role::Button, "Zoom in");
+    h.settle();
+    assert_eq!(h.app.state.ui_scale, 1.1);
+    assert_eq!(h.ctx.zoom(), 1.1);
+    assert_eq!(
+        h.app.state.drain_local_requests(),
+        [LocalRequest::SaveUiScale]
+    );
+
+    // Selecting a preset from the dropdown applies and saves it.
+    h.click(Role::ComboBox, "Interface scale");
+    h.settle();
+    h.click(Role::ListBoxOption, "150%");
+    h.settle();
+    assert_eq!(h.app.state.ui_scale, 1.5);
+    assert_eq!(h.ctx.zoom(), 1.5);
+    assert_eq!(
+        h.app.state.drain_local_requests(),
+        [LocalRequest::SaveUiScale]
+    );
+
+    h.click(Role::Button, "Zoom out");
+    h.settle();
+    assert_eq!(h.app.state.ui_scale, 1.25);
+
+    h.click(Role::Button, "Reset");
+    h.settle();
+    assert_eq!(h.app.state.ui_scale, 1.0);
+    assert_eq!(h.ctx.zoom(), 1.0);
+
+    // A non-preset custom scale from gui.toml still displays cleanly in the dropdown.
+    h.app.state.set_ui_scale(1.18);
+    h.settle();
+    let combo = h.get(Role::ComboBox, "Interface scale");
+    assert_eq!(combo.node.value(), Some("118%"));
+}
+
+#[test]
+fn scaled_mixer_and_patchbay_interactions_work_with_zero_idle_repaint() {
+    let mut state = UiState::demo_console();
+    state.set_ui_scale(1.5);
+    let mut h = harness(state, 1920, 1080);
+    h.settle();
+    assert_eq!(h.ctx.zoom(), 1.5);
+    let idle = h.frame();
+    assert!(!idle.repaint && idle.damaged < 1.0);
+
+    // Clicking a routing pill and dragging a custom canvas gain fader at 150%.
+    h.click(Role::Button, "Route Desktop to Headphones");
+    assert!(h.app.state.drain_commands().iter().any(|c| matches!(
+        c,
+        UiCommand::UnlinkNodes { .. } | UiCommand::LinkNodes { .. }
+    )));
+
+    let fader = h.get(Role::Slider, "Desktop gain").rect();
+    let mid_x = fader.x + fader.w * 0.5;
+    let before_db = h.app.state.virtual_nodes[0].gain_db.get();
+    h.drag_at(
+        (mid_x, fader.y + fader.h * 0.4),
+        (mid_x, fader.y + fader.h * 0.8),
+    );
+    assert!(
+        (h.app.state.virtual_nodes[0].gain_db.get() - before_db).abs() > 0.5,
+        "fader drag must respond accurately at 150% scale"
+    );
+
+    // Switch to Patchbay at 150% and verify panning and effect-node clicks work cleanly.
+    h.click(Role::Button, "Patchbay");
+    h.settle();
+    assert_eq!(h.app.state.view, ActiveView::Patchbay);
+    assert_eq!(h.app.state.patchbay.pan, (0.0, 0.0));
+    h.drag_at((640.0, 620.0), (540.0, 580.0));
+    assert_pan(&h, (-100.0, -40.0));
+    h.click(Role::Button, "Center");
+    h.settle();
+    assert_pan(&h, (0.0, 0.0));
+    let eq_node = h
+        .all(Role::Button)
+        .into_iter()
+        .find(|e| e.name() == Some("Param EQ effect"))
+        .expect("demo patchbay has a Param EQ effect node")
+        .center();
+    h.click_at(eq_node);
+    h.settle();
+    h.get(Role::Image, "Parametric EQ response");
+    let patchbay_idle = h.frame();
+    assert!(!patchbay_idle.repaint && patchbay_idle.damaged < 1.0);
+
+    // Switch to 200% and verify idle stability plus headless snapshot difference.
+    h.app.state.choose_ui_scale(2.0);
+    h.settle();
+    assert_eq!(h.ctx.zoom(), 2.0);
+    let idle_200 = h.frame();
+    assert!(!idle_200.repaint && idle_200.damaged < 1.0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let png_100 = dir.path().join("mixer_100.png");
+    let png_150 = dir.path().join("mixer_150.png");
+    render_scene(&SnapOptions {
+        scene: "mixer",
+        theme: "dark",
+        themes: None,
+        width: 1280.0,
+        height: 820.0,
+        ui_scale: 1.0,
+        snap_path: Some(&png_100),
+        tree_path: None,
+    })
+    .unwrap();
+    render_scene(&SnapOptions {
+        scene: "mixer",
+        theme: "dark",
+        themes: None,
+        width: 1280.0,
+        height: 820.0,
+        ui_scale: 1.5,
+        snap_path: Some(&png_150),
+        tree_path: None,
+    })
+    .unwrap();
+    assert_ne!(
+        std::fs::read(&png_100).unwrap(),
+        std::fs::read(&png_150).unwrap(),
+        "scaled headless snapshot must differ from 100%"
+    );
 }

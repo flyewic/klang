@@ -123,11 +123,14 @@ fn read_theme(path: &Path) -> Result<String, String> {
 }
 
 /// Presentation state `klang-gui` keeps between runs (`gui.toml`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuiStateConfig {
     /// Active theme ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Interface scale factor (`0.75..=2.0`, `1.0` = 100%). `None` means `1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_scale: Option<f64>,
     /// Whether to show a tray icon and keep running in it when the window closes. `None` means
     /// the default (on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,6 +250,7 @@ mod tests {
     fn gui_state_roundtrips_and_older_files_still_parse() {
         let full = GuiStateConfig {
             theme: Some("ocean".to_owned()),
+            ui_scale: Some(1.25),
             tray: Some(false),
             view: Some("patchbay".to_owned()),
             density: Some("compact".to_owned()),
@@ -266,11 +270,18 @@ mod tests {
             }),
         };
         let text = toml::to_string(&full).unwrap();
+        assert!(text.contains("ui_scale = 1.25"), "{text}");
         assert_eq!(toml::from_str::<GuiStateConfig>(&text).unwrap(), full);
 
-        // A file from before tray and window were remembered.
+        let clean_decimal = GuiStateConfig {
+            ui_scale: Some(1.1),
+            ..GuiStateConfig::default()
+        };
+        assert_eq!(toml::to_string(&clean_decimal).unwrap(), "ui_scale = 1.1\n");
+
+        // A file from before tray, ui_scale, and window were remembered.
         let old: GuiStateConfig = toml::from_str("theme = \"ocean\"\n").unwrap();
-        assert_eq!((old.tray, old.window), (None, None));
+        assert_eq!((old.tray, old.ui_scale, old.window), (None, None, None));
 
         // Wayland reports no position, and an unmaximized window leaves the flag out.
         let wayland: GuiStateConfig =

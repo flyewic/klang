@@ -130,7 +130,7 @@ impl DesktopApp {
 
     /// Options for the main window, opened where it last was.
     pub(crate) fn main_options(&self) -> Options {
-        restore(window_options(self.chrome), self.geometry.as_ref())
+        restore(window_options(self.chrome), self.geometry.as_ref()).zoom(self.app.state.ui_scale)
     }
 
     /// Writes the layout, patchbay groups, and folded chains to `gui.toml` when they change.
@@ -193,11 +193,14 @@ impl DesktopApp {
         let next = if maximized {
             previous.map(|g| WindowGeometry { maximized, ..g })
         } else {
+            // `ui.window_size()` is scaled down by `ui.zoom()`, whereas `Options::size` takes
+            // unzoomed OS logical pixels.
             let (w, h) = ui.window_size();
+            let zoom = ui.zoom();
             let place = ui.window_position();
             Some(WindowGeometry {
-                width: logical_px(w),
-                height: logical_px(h),
+                width: logical_px(w * zoom),
+                height: logical_px(h * zoom),
                 x: place.map(|(x, _)| logical_coord(x)),
                 y: place.map(|(_, y)| logical_coord(y)),
                 maximized,
@@ -804,5 +807,31 @@ mod tests {
         h.frame();
         h.click(Role::Button, "Pop out effects");
         assert_eq!(local.gui_state().fx_floating, Some(true));
+    }
+
+    #[test]
+    fn zoomed_window_sets_initial_zoom_and_remembers_unzoomed_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::new(Some(dir.path().to_path_buf()));
+        let mut state = UiState::demo_console();
+        state.set_ui_scale(2.0);
+        let desktop = DesktopApp::new(
+            KlangApp::new(state),
+            WindowChrome::System,
+            local.clone(),
+            None,
+            Box::new(|_, _| {}),
+        );
+        assert_eq!(desktop.main_options().zoom, 2.0);
+
+        let mut h = Harness::with(Setup::new().size(1280, 820), desktop);
+        h.settle();
+        assert_eq!(h.ctx.zoom(), 2.0);
+
+        // `track_geometry` must multiply back by `ui.zoom()` so closing at 200% does not shrink
+        // the saved window size to 640x410.
+        h.app.save_geometry();
+        let saved = local.gui_state().window.expect("window geometry saved");
+        assert_eq!((saved.width, saved.height), (1280, 820));
     }
 }

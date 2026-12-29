@@ -154,6 +154,7 @@ impl App for KlangApp {
             ui.set_theme(self.state.theme.ui);
             self.applied_theme = Some(std::sync::Arc::clone(&self.state.theme));
         }
+        sync_ui_zoom(self.state.ui_scale, ui);
         let toast_seq = self.state.toast_seq();
         if toast_seq != self.shown_toast_seq {
             match self.state.toast.as_deref() {
@@ -217,10 +218,18 @@ impl App for KlangApp {
             render_status_bar(&self.state, &theme, body);
         });
         crate::settings_transfer::render_transfer_report(&mut self.state, &theme, ui);
+        sync_ui_zoom(self.state.ui_scale, ui);
 
         if let Some(hook) = &mut self.on_after_frame {
             hook(&mut self.state, ui);
         }
+    }
+}
+
+fn sync_ui_zoom(scale: f32, ui: &mut Ui<'_>) {
+    let clamped = crate::state::clamp_ui_scale(scale);
+    if (ui.zoom() - clamped).abs() > 1e-4 {
+        ui.set_zoom(clamped);
     }
 }
 
@@ -235,6 +244,16 @@ fn handle_shortcuts(state: &mut UiState, ui: &Ui<'_>) {
         state.push_command(UiCommand::Redo);
     } else if ui.shortcut_pressed(Shortcut::command('z')) || ui.key_pressed(Key::Undo) {
         state.push_command(UiCommand::Undo);
+    }
+    if ui.shortcut_pressed(Shortcut::command('='))
+        || ui.shortcut_pressed(Shortcut::command('=').shift())
+        || ui.shortcut_pressed(Shortcut::command('+'))
+    {
+        state.step_ui_scale_up();
+    } else if ui.shortcut_pressed(Shortcut::command('-')) {
+        state.step_ui_scale_down();
+    } else if ui.shortcut_pressed(Shortcut::command('0')) {
+        state.reset_ui_scale();
     }
     for (key, view) in [
         ('1', ActiveView::Mixer),
@@ -620,10 +639,12 @@ fn render_status_bar(state: &UiState, theme: &Theme, ui: &mut Ui<'_>) {
                 .mono()
                 .tabular_nums(true)
                 .text_size(11)
+                .truncate()
                 .text_color(theme.muted_foreground);
             ui.spacer();
             ui.text(hints)
                 .text_size(11)
+                .truncate()
                 .text_color(theme.muted_foreground.alpha(0.8));
         });
 }

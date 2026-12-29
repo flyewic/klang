@@ -5,7 +5,9 @@ use cpui::{FileDialog, IconName, Theme, Ui};
 use klang_protocol::{InstallSource, RuleMatchField, VirtualNodeKind};
 
 use crate::routing::{COMMON_MEDIA_ROLES, find_exact_rule, match_field_label};
-use crate::state::{Fetch, LocalRequest, StripDensity, UiCommand, UiState};
+use crate::state::{
+    Fetch, LocalRequest, StripDensity, UI_SCALE_PRESETS, UiCommand, UiState, ui_scale_percent,
+};
 use crate::theme::ThemeSource;
 use crate::widgets::caption;
 
@@ -191,11 +193,81 @@ fn render_appearance(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
                 }
             },
         );
+        ui.separator();
+        render_ui_scale(state, theme, ui);
         if state.tray.supported {
             ui.separator();
             render_tray(state, theme, ui);
         }
     });
+}
+
+fn render_ui_scale(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {
+    setting_row(
+        theme,
+        ui,
+        "Interface scale",
+        "Scales the interface on top of display DPI · Ctrl+=, Ctrl+-, Ctrl+0.",
+        |ui| {
+            let mut current_pct = ui_scale_percent(state.ui_scale);
+            let mut options: Vec<(u16, String)> = UI_SCALE_PRESETS
+                .iter()
+                .map(|&preset| {
+                    let pct = ui_scale_percent(preset);
+                    (pct, format!("{pct}%"))
+                })
+                .collect();
+            if !options.iter().any(|&(pct, _)| pct == current_pct) {
+                options.push((current_pct, format!("{current_pct}%")));
+                options.sort_by_key(|&(pct, _)| pct);
+            }
+            ui.row().gap(4).items_center().children(|ui| {
+                if ui
+                    .button("Zoom out")
+                    .icon(IconName::Minus)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .disabled(!state.can_step_ui_scale_down())
+                    .tooltip("Zoom out · Ctrl+-")
+                    .clicked()
+                {
+                    state.step_ui_scale_down();
+                }
+                if ui
+                    .select(&mut current_pct, &options)
+                    .small()
+                    .w(92)
+                    .aria_label("Interface scale")
+                    .changed()
+                {
+                    state.choose_ui_scale(f32::from(current_pct) / 100.0);
+                }
+                if ui
+                    .button("Zoom in")
+                    .icon(IconName::Plus)
+                    .small()
+                    .ghost()
+                    .icon_only()
+                    .disabled(!state.can_step_ui_scale_up())
+                    .tooltip("Zoom in · Ctrl+=")
+                    .clicked()
+                {
+                    state.step_ui_scale_up();
+                }
+                if ui
+                    .button("Reset")
+                    .small()
+                    .ghost()
+                    .disabled(state.is_default_ui_scale())
+                    .tooltip("Reset scale to 100% · Ctrl+0")
+                    .clicked()
+                {
+                    state.reset_ui_scale();
+                }
+            });
+        },
+    );
 }
 
 fn render_tray(state: &mut UiState, theme: &Theme, ui: &mut Ui<'_>) {

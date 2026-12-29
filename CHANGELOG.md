@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Interface scaling (`klang-config`, `klang-ui`, `klang-gui`):** added whole-window UI zoom (`75%`–`200%`, default `100%`) layered on top of display DPI using CPUI's native zoom, with Settings → Appearance controls (preset dropdown, `−`/`+` stepper, Reset), keyboard shortcuts (`Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0`), `--ui-scale <FACTOR>` CLI override, `ui_scale` persistence in `gui.toml`, and unzoomed window geometry preservation.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed

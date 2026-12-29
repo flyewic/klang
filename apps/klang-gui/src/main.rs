@@ -17,8 +17,9 @@ use clap::Parser;
 use cpui_desktop::{Acquired, SingleInstance};
 use klang_protocol::{resolve_control_socket_path, resolve_telemetry_socket_path};
 use klang_ui::{
-    APP_ID, KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, ThemeCatalog, UiState,
-    WindowChrome, builtin_theme_toml, record_story, render_scene,
+    APP_ID, KlangApp, RecordOptions, SCENES, STORIES, SnapOptions, ThemeCatalog, UI_SCALE_DEFAULT,
+    UI_SCALE_MAX, UI_SCALE_MIN, UiState, WindowChrome, builtin_theme_toml, record_story,
+    render_scene,
 };
 use tracing::{info, warn};
 use tracing_subscriber::{
@@ -52,6 +53,11 @@ struct Args {
     /// picked in Settings.
     #[arg(long)]
     theme: Option<String>,
+
+    /// Interface scale factor (`0.75..=2.0`, `1.0` = 100%), layered on display DPI. Overrides
+    /// `gui.toml` for this session.
+    #[arg(long, value_name = "FACTOR", conflicts_with = "record")]
+    ui_scale: Option<f32>,
 
     /// Klang config directory for themes and `gui.toml` (defaults to `$XDG_CONFIG_HOME/klang`
     /// with `/etc/klang` as a read-only fallback; an explicit directory has no fallback).
@@ -114,9 +120,28 @@ struct Args {
     height: f32,
 }
 
+/// Validates `--ui-scale` against the supported scale range.
+fn validate_ui_scale(scale: f32) -> Result<f32> {
+    if !scale.is_finite() || !(UI_SCALE_MIN..=UI_SCALE_MAX).contains(&scale) {
+        bail!("--ui-scale must be in {UI_SCALE_MIN}..={UI_SCALE_MAX}");
+    }
+    Ok(scale)
+}
+
+/// Converts a `gui.toml` `ui_scale` (`f64`) into a clamped `f32`, ignoring non-finite values.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "clamped to UI_SCALE_MIN..=UI_SCALE_MAX before narrowing to f32"
+)]
+fn saved_ui_scale_to_f32(raw: f64) -> Option<f32> {
+    raw.is_finite()
+        .then(|| raw.clamp(f64::from(UI_SCALE_MIN), f64::from(UI_SCALE_MAX)) as f32)
+}
+
 /// Renders `scene` without a window: a PNG and tree snapshot, or with `--record` a story's
 /// frames.
-fn render_offline(args: &Args, scene: &str, themes: &ThemeCatalog) -> Result<()> {
+fn render_offline(args: &Args, scene: &str, themes: &ThemeCatalog, ui_scale: f32) -> Result<()> {
     if let Some(out) = args.record.as_deref() {
         if !args.scale.is_finite() || !(0.5..=4.0).contains(&args.scale) {
             bail!("--scale must be in 0.5..=4");
@@ -144,6 +169,7 @@ fn render_offline(args: &Args, scene: &str, themes: &ThemeCatalog) -> Result<()>
         themes: Some(themes),
         width: args.width,
         height: args.height,
+        ui_scale,
         snap_path: args.snap.as_deref(),
         tree_path: args.tree.as_deref(),
     })?;
@@ -179,6 +205,39 @@ fn sync_bridge_modes(bridge: &GuiBridge, ui_state: &UiState) {
     bridge.set_metrics_polling(polling);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Live,
+    Demo,
+}
+
+fn initial_ui_state(
+    mode: LaunchMode,
+    cli_theme: Option<&str>,
+    cli_ui_scale: Option<f32>,
+    local: &LocalStore,
+    themes: ThemeCatalog,
+) -> UiState {
+    let gui_state = local.gui_state();
+    let mut state = match mode {
+        LaunchMode::Demo => UiState::demo_console(),
+        LaunchMode::Live => UiState::default(),
+    };
+    state.install_themes(themes);
+    let preferred = cli_theme.or(gui_state.theme.as_deref());
+    state.apply_startup_theme(preferred);
+    let saved_scale = gui_state.ui_scale.and_then(saved_ui_scale_to_f32);
+    if let Some(scale) = cli_ui_scale.or(saved_scale) {
+        state.set_ui_scale(scale);
+    }
+    state.theme_dir = Some(local.theme_dir().display().to_string());
+    if mode == LaunchMode::Live {
+        state.installed_apps = desktop_apps::discover_installed_apps();
+    }
+    state.tray.enabled = gui_state.tray.unwrap_or(true);
+    state
+}
+
 fn main() -> Result<()> {
     klang_alloc::tune_for_low_rss();
     init_tracing();
@@ -204,11 +263,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let cli_ui_scale = args.ui_scale.map(validate_ui_scale).transpose()?;
+
     let local = LocalStore::new(args.config_dir.clone());
     let themes = local.load_themes();
 
     if let Some(scene) = args.scene.as_deref() {
-        return render_offline(&args, scene, &themes);
+        return render_offline(
+            &args,
+            scene,
+            &themes,
+            cli_ui_scale.unwrap_or(UI_SCALE_DEFAULT),
+        );
     }
 
     let control_socket = resolve_control_socket_path(args.socket);
@@ -224,20 +290,12 @@ fn main() -> Result<()> {
         }
     };
 
-    let gui_state = local.gui_state();
-    let mut state = if args.demo {
-        UiState::demo_console()
+    let mode = if args.demo {
+        LaunchMode::Demo
     } else {
-        UiState::default()
+        LaunchMode::Live
     };
-    state.install_themes(themes);
-    let preferred = args.theme.clone().or(gui_state.theme);
-    state.apply_startup_theme(preferred.as_deref());
-    state.theme_dir = Some(local.theme_dir().display().to_string());
-    if !args.demo {
-        state.installed_apps = desktop_apps::discover_installed_apps();
-    }
-    state.tray.enabled = gui_state.tray.unwrap_or(true);
+    let state = initial_ui_state(mode, args.theme.as_deref(), cli_ui_scale, &local, themes);
 
     let theme_watcher = ThemeWatcher::spawn(local.theme_dir());
     let hook_local = local.clone();
@@ -395,5 +453,68 @@ mod tests {
                 .unwrap();
         }
         assert!(builtin_theme_toml("nope").is_none());
+    }
+
+    #[test]
+    fn parses_and_validates_ui_scale_flag_and_saved_value() {
+        let args = Args::try_parse_from(["klang-gui", "--ui-scale", "1.5"]).unwrap();
+        assert_eq!(args.ui_scale, Some(1.5));
+        assert_eq!(validate_ui_scale(1.5).unwrap(), 1.5);
+        assert_eq!(validate_ui_scale(UI_SCALE_MIN).unwrap(), UI_SCALE_MIN);
+        assert_eq!(validate_ui_scale(UI_SCALE_MAX).unwrap(), UI_SCALE_MAX);
+
+        assert!(validate_ui_scale(0.5).is_err());
+        assert!(validate_ui_scale(2.5).is_err());
+        assert!(validate_ui_scale(f32::NAN).is_err());
+        assert!(validate_ui_scale(f32::INFINITY).is_err());
+
+        assert_eq!(saved_ui_scale_to_f32(1.25), Some(1.25));
+        assert_eq!(saved_ui_scale_to_f32(0.1), Some(UI_SCALE_MIN));
+        assert_eq!(saved_ui_scale_to_f32(9.0), Some(UI_SCALE_MAX));
+        assert_eq!(saved_ui_scale_to_f32(f64::NAN), None);
+
+        // `--ui-scale` cannot be combined with `--record` (which uses `--scale` for pixel density).
+        assert!(
+            Args::try_parse_from([
+                "klang-gui",
+                "--scene",
+                "midi-onboarding",
+                "--record",
+                "/tmp/out.rgba",
+                "--ui-scale",
+                "1.5",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn initial_ui_state_prefers_cli_ui_scale_without_queueing_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalStore::new(Some(dir.path().to_path_buf()));
+
+        // No `gui.toml` and no CLI override falls back to `UI_SCALE_DEFAULT` without saving.
+        let default_state =
+            initial_ui_state(LaunchMode::Demo, None, None, &local, local.load_themes());
+        assert_eq!(default_state.ui_scale, UI_SCALE_DEFAULT);
+        assert_eq!(default_state.local_requests, []);
+
+        // Saved `gui.toml` scale is loaded when `--ui-scale` is absent.
+        std::fs::write(dir.path().join("gui.toml"), "ui_scale = 1.25\n").unwrap();
+        let saved_state =
+            initial_ui_state(LaunchMode::Demo, None, None, &local, local.load_themes());
+        assert_eq!(saved_state.ui_scale, 1.25);
+        assert_eq!(saved_state.local_requests, []);
+
+        // Explicit `--ui-scale` takes precedence over `gui.toml` and queues no save requests.
+        let cli_state = initial_ui_state(
+            LaunchMode::Demo,
+            None,
+            Some(1.75),
+            &local,
+            local.load_themes(),
+        );
+        assert_eq!(cli_state.ui_scale, 1.75);
+        assert_eq!(cli_state.local_requests, []);
     }
 }
