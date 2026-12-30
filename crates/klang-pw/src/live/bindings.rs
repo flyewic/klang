@@ -16,7 +16,7 @@ use pw::spa::utils::dict::DictRef;
 use tracing::debug;
 
 use super::commands::apply_node_volume_param;
-use super::parse::{parse_default_node_name, parse_nonzero_u32};
+use super::parse::{parse_default_node_name, parse_nonzero_u16, parse_nonzero_u32};
 use super::pod::{
     ActiveProfileIndex, parse_active_profile_index, parse_profile_pod, parse_props_pod,
     parse_route_pod,
@@ -314,12 +314,17 @@ pub(super) fn bind_audio_node(
                     bound.route_info = route_info;
                 }
                 route_info.filter(|r| r.device_routes > 0).and_then(|r| {
-                    state
-                        .bound_devices
-                        .get(&r.device_id)?
-                        .active_routes
-                        .get(&r.card_profile_device)
-                        .copied()
+                    let bound_dev = state.bound_devices.get(&r.device_id)?;
+                    if let Some(route) = bound_dev.active_routes.get(&r.card_profile_device) {
+                        Some(*route)
+                    } else {
+                        // Node reports an active device route that is not cached yet (e.g. after
+                        // a WirePlumber restart or profile activation). Re-enumerate device routes.
+                        bound_dev
+                            .device
+                            .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
+                        None
+                    }
                 })
             };
             if let Some(route) = cached_route {
@@ -339,7 +344,9 @@ pub(super) fn bind_audio_node(
                 .get("api.bluez5.address")
                 .filter(|v| !v.is_empty())
                 .map(ToOwned::to_owned);
-            if (device_serial.is_some() || bluetooth_address.is_some())
+            let audio_channels = props.get("audio.channels").and_then(parse_nonzero_u16);
+            let mut channels_changed = false;
+            if (device_serial.is_some() || bluetooth_address.is_some() || audio_channels.is_some())
                 && let Ok(mut guard) = graph_info.write()
                 && let Some(n) = guard.nodes.iter_mut().find(|n| n.id == node_id)
             {
@@ -349,6 +356,13 @@ pub(super) fn bind_audio_node(
                 if bluetooth_address.is_some() {
                     n.bluetooth_address = bluetooth_address;
                 }
+                if audio_channels.is_some() && n.audio_channels != audio_channels {
+                    n.audio_channels = audio_channels;
+                    channels_changed = true;
+                }
+            }
+            if channels_changed {
+                proxies_info.borrow().notify_graph_changed();
             }
         })
         .param(move |_seq, param_type, _index, _next, param| {
@@ -459,7 +473,7 @@ pub(super) fn bind_audio_device(
                 handle_device_route_param(device_id, pod, &proxies_param, &graph_param);
                 return;
             }
-            let mut profile_switched = false;
+            let mut route_refresh = RouteRefreshAction::None;
             if let Ok(mut guard) = graph_param.write()
                 && let Some(dev) = guard.devices.iter_mut().find(|d| d.id == device_id)
             {
@@ -469,11 +483,8 @@ pub(super) fn bind_audio_device(
                             ActiveProfileIndex::None => None,
                             ActiveProfileIndex::Index(idx) => Some(idx),
                         };
-                        if dev.active_profile_index.is_some()
-                            && dev.active_profile_index != new_profile
-                        {
-                            profile_switched = true;
-                        }
+                        route_refresh =
+                            device_route_refresh_action(dev.active_profile_index, new_profile);
                         dev.active_profile_index = new_profile;
                     }
                 } else if param_id == ParamType::EnumProfile
@@ -487,13 +498,15 @@ pub(super) fn bind_audio_device(
                     dev.profiles.sort_by_key(|p| p.index);
                 }
             }
-            if profile_switched
+            if route_refresh != RouteRefreshAction::None
                 && let Some(bound) = proxies_param.borrow_mut().bound_devices.get_mut(&device_id)
             {
                 bound.active_routes.clear();
-                bound
-                    .device
-                    .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
+                if route_refresh == RouteRefreshAction::ClearAndEnumerate {
+                    bound
+                        .device
+                        .enum_params(0, Some(ParamType::Route), 0, u32::MAX);
+                }
             }
             proxies_param.borrow().notify_graph_changed();
         })
@@ -510,4 +523,55 @@ pub(super) fn bind_audio_device(
             active_routes: std::collections::HashMap::new(),
         },
     );
+}
+
+/// Action to take on a device's cached routes after a `ParamType::Profile` update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteRefreshAction {
+    None,
+    ClearOnly,
+    ClearAndEnumerate,
+}
+
+/// Decides how a device `ParamType::Profile` transition should refresh cached `active_routes`.
+///
+/// Covers initial activation (`None -> Some`), profile switches (`Some(a) -> Some(b)`), and
+/// deactivation (`Some(a) -> None`).
+fn device_route_refresh_action(prev: Option<u32>, next: Option<u32>) -> RouteRefreshAction {
+    if prev == next {
+        RouteRefreshAction::None
+    } else if next.is_some() {
+        RouteRefreshAction::ClearAndEnumerate
+    } else {
+        RouteRefreshAction::ClearOnly
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_refresh_runs_on_initial_profile_activation_and_switch() {
+        assert_eq!(
+            device_route_refresh_action(None, None),
+            RouteRefreshAction::None
+        );
+        assert_eq!(
+            device_route_refresh_action(None, Some(1)),
+            RouteRefreshAction::ClearAndEnumerate
+        );
+        assert_eq!(
+            device_route_refresh_action(Some(1), Some(1)),
+            RouteRefreshAction::None
+        );
+        assert_eq!(
+            device_route_refresh_action(Some(1), Some(2)),
+            RouteRefreshAction::ClearAndEnumerate
+        );
+        assert_eq!(
+            device_route_refresh_action(Some(2), None),
+            RouteRefreshAction::ClearOnly
+        );
+    }
 }

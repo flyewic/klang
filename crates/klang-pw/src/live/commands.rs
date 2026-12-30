@@ -848,36 +848,84 @@ fn destroy_live_link(
     Ok(())
 }
 
+/// Returns every link in `snap` attached to `stream_node` whose peer does not match
+/// `target_object`. When `target_object` is `None`, all links attached to `stream_node` are
+/// considered stale so WirePlumber can re-link the stream to the default target.
+fn stale_stream_links(
+    snap: &GraphSnapshot,
+    stream_node: NodeId,
+    target_object: Option<&str>,
+) -> Vec<LinkId> {
+    snap.links
+        .iter()
+        .filter_map(|link| {
+            let peer_id = if link.output_node == stream_node {
+                link.input_node
+            } else if link.input_node == stream_node {
+                link.output_node
+            } else {
+                return None;
+            };
+            let matches_target = target_object.is_some_and(|target| {
+                peer_id.0.to_string() == target
+                    || snap.node(peer_id).is_some_and(|peer| peer.name == target)
+            });
+            (!matches_target).then_some(link.id)
+        })
+        .collect()
+}
+
 fn set_live_target_object(
     proxies: &Rc<RefCell<LiveProxies>>,
     graph: &Arc<RwLock<GraphSnapshot>>,
     stream_node: NodeId,
     target_object: Option<&str>,
 ) -> Result<()> {
-    if graph
-        .read()
-        .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))?
-        .node(stream_node)
-        .is_none()
-    {
-        return Err(PwError::UnknownNode(stream_node));
-    }
-    let borrow = proxies.borrow();
-    let Some((meta, _)) = borrow.default_metadata.as_ref() else {
-        return Err(PwError::Backend(
-            "PipeWire default metadata object not available".to_owned(),
-        ));
+    let stale_links = {
+        let guard = graph
+            .read()
+            .map_err(|_err| PwError::Backend("PipeWire graph lock poisoned".to_owned()))?;
+        if guard.node(stream_node).is_none() {
+            return Err(PwError::UnknownNode(stream_node));
+        }
+        stale_stream_links(&guard, stream_node, target_object)
     };
-    meta.set_property(
-        stream_node.0,
-        TARGET_OBJECT_METADATA_KEY,
-        target_object.map(|_| "Spa:String"),
-        target_object,
-    );
-    if let Ok(mut guard) = graph.write()
-        && let Some(node) = guard.nodes.iter_mut().find(|n| n.id == stream_node)
+
+    let mut dropped_links = Vec::new();
+    let mut dropped_ids = Vec::new();
     {
-        node.target_object = target_object.map(ToOwned::to_owned);
+        let mut state = proxies.borrow_mut();
+        let Some((meta, _)) = state.default_metadata.as_ref() else {
+            return Err(PwError::Backend(
+                "PipeWire default metadata object not available".to_owned(),
+            ));
+        };
+        // Clear legacy `target.node` metadata so it never shadows `target.object` in WirePlumber.
+        meta.set_property(stream_node.0, "target.node", None, None);
+        meta.set_property(
+            stream_node.0,
+            TARGET_OBJECT_METADATA_KEY,
+            target_object.map(|_| "Spa:String"),
+            target_object,
+        );
+        // Drop any `klangd`-owned links (e.g. created by `move_traffic` for Device FX) still
+        // pinning this stream to another node so WirePlumber can re-link it to the new target.
+        for link_id in stale_links {
+            if let Some(link) = state.links.remove(&link_id) {
+                dropped_ids.push(link_id);
+                dropped_links.push(link);
+            }
+        }
+    }
+    drop(dropped_links);
+
+    if let Ok(mut guard) = graph.write() {
+        if let Some(node) = guard.nodes.iter_mut().find(|n| n.id == stream_node) {
+            node.target_object = target_object.map(ToOwned::to_owned);
+        }
+        if !dropped_ids.is_empty() {
+            guard.links.retain(|l| !dropped_ids.contains(&l.id));
+        }
     }
     Ok(())
 }
@@ -1139,5 +1187,125 @@ fn set_live_device_profile(
                 "PipeWire sync after device set_param failed: {err}"
             )))));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{MediaClass, PwLink, PwNode};
+
+    fn test_node(id: u32, name: &str, media_class: MediaClass) -> PwNode {
+        PwNode {
+            id: NodeId(id),
+            name: name.to_owned(),
+            description: name.to_owned(),
+            media_class,
+            klang_managed: false,
+            passive: false,
+            application_name: None,
+            media_name: None,
+            binary: None,
+            media_role: None,
+            pid: None,
+            icon_name: None,
+            target_object: None,
+            device_serial: None,
+            bluetooth_address: None,
+            audio_channels: Some(2),
+            gain_db: 0.0,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn stale_stream_links_identifies_links_to_other_targets() {
+        let snap = GraphSnapshot {
+            sample_rate: 48_000,
+            quantum: 256,
+            default_sink: None,
+            default_source: None,
+            nodes: vec![
+                test_node(10, "firefox", MediaClass::StreamOutputAudio),
+                test_node(20, "klang.sink.fx.a50", MediaClass::VirtualSink),
+                test_node(30, "alsa_output.alc1200", MediaClass::AudioSink),
+                test_node(40, "obs-mic", MediaClass::StreamInputAudio),
+                test_node(50, "klang.source.fx.a50", MediaClass::VirtualSource),
+                test_node(60, "alsa_input.alc1200", MediaClass::AudioSource),
+                test_node(70, "spotify", MediaClass::StreamOutputAudio),
+            ],
+            ports: Vec::new(),
+            links: vec![
+                PwLink {
+                    id: LinkId(1),
+                    output_node: NodeId(10),
+                    output_port: PortId(100),
+                    input_node: NodeId(20),
+                    input_port: PortId(200),
+                },
+                PwLink {
+                    id: LinkId(2),
+                    output_node: NodeId(10),
+                    output_port: PortId(101),
+                    input_node: NodeId(30),
+                    input_port: PortId(300),
+                },
+                // Capture stream links (input side)
+                PwLink {
+                    id: LinkId(3),
+                    output_node: NodeId(50),
+                    output_port: PortId(500),
+                    input_node: NodeId(40),
+                    input_port: PortId(400),
+                },
+                PwLink {
+                    id: LinkId(4),
+                    output_node: NodeId(60),
+                    output_port: PortId(600),
+                    input_node: NodeId(40),
+                    input_port: PortId(401),
+                },
+                // Unrelated stream already linked only to target 30
+                PwLink {
+                    id: LinkId(5),
+                    output_node: NodeId(70),
+                    output_port: PortId(700),
+                    input_node: NodeId(30),
+                    input_port: PortId(301),
+                },
+            ],
+            devices: Vec::new(),
+        };
+
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(10), Some("alsa_output.alc1200")),
+            vec![LinkId(1)]
+        );
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(10), Some("30")),
+            vec![LinkId(1)]
+        );
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(10), None),
+            vec![LinkId(1), LinkId(2)]
+        );
+        // Capture stream (input side): drops only the link from the non-matching source.
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(40), Some("alsa_input.alc1200")),
+            vec![LinkId(3)]
+        );
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(40), Some("60")),
+            vec![LinkId(3)]
+        );
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(40), None),
+            vec![LinkId(3), LinkId(4)]
+        );
+        // All attached links already match target: empty result.
+        assert_eq!(
+            stale_stream_links(&snap, NodeId(70), Some("alsa_output.alc1200")),
+            []
+        );
     }
 }

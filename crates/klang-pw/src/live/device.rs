@@ -203,9 +203,7 @@ impl LivePipeWire {
                 name: &entry.insert_name,
             },
         );
-        if kind == VirtualNodeKind::Sink {
-            drop(self.tx.send(PwCommand::SetVolumeMirror { insert, device }));
-        }
+        drop(self.tx.send(PwCommand::SetVolumeMirror { insert, device }));
         self.device_inserts.insert(device, entry);
         Ok(insert)
     }
@@ -241,12 +239,10 @@ impl LivePipeWire {
         let Some(entry) = self.device_inserts.remove(&device) else {
             return;
         };
-        if entry.kind == VirtualNodeKind::Sink {
-            drop(self.tx.send(PwCommand::ClearVolumeMirror {
-                insert: entry.insert,
-                device,
-            }));
-        }
+        drop(self.tx.send(PwCommand::ClearVolumeMirror {
+            insert: entry.insert,
+            device,
+        }));
         self.move_traffic(
             &entry,
             &Endpoint {
@@ -308,12 +304,17 @@ impl LivePipeWire {
             }
         }
 
-        if raw.node(to.id).is_none() {
+        // Re-snapshot after `SetTargetObject` because it drops stale `klangd`-owned links for
+        // retargeted streams; `client_links` must only move links that still exist.
+        let Ok(after_targets) = self.raw_snapshot() else {
+            return;
+        };
+        if after_targets.node(to.id).is_none() {
             return;
         }
         // The insert's own DSP filter talks to the device directly; leave that hop alone.
         let internal = self.inserts.get(&entry.insert).copied();
-        let moves = client_links(&raw, entry.side(), from.id, to.id, internal);
+        let moves = client_links(&after_targets, entry.side(), from.id, to.id, internal);
         debug!(
             from = from.name,
             to = to.name,

@@ -231,7 +231,7 @@ pub(super) struct LiveProxies {
     pub(super) awaiting_nodes: Vec<AwaitingNode>,
     pub(super) bound_nodes: HashMap<NodeId, BoundNode>,
     pub(super) bound_devices: HashMap<NodeId, BoundDevice>,
-    /// Bidirectional volume/mute mirror pairs (sink Device FX insert <-> hardware sink).
+    /// Bidirectional volume/mute mirror pairs (Device FX insert <-> hardware device).
     pub(super) volume_mirrors: HashMap<NodeId, NodeId>,
     /// Last `(gain_db, muted)` written to each mirrored node so late PipeWire Props echoes and
     /// pre-mirror initial defaults are ignored instead of reverting hardware volumes.

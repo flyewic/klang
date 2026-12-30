@@ -590,7 +590,7 @@ async fn handle_route(client: &KlangClient, action: RouteCommand, mode: OutputMo
                 .assign_app(&AssignAppParams {
                     app_node_id: NodeId(app_node_id),
                     target: target.clone(),
-                    remember,
+                    remember: Some(remember),
                 })
                 .await?;
             mode.emit(

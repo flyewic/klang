@@ -232,7 +232,42 @@ impl KlangEngine {
         ))
     }
 
+    pub(super) fn clear_manual_overrides_matching(&mut self, rule: &RoutingRule) {
+        if self.state.manual_stream_overrides.is_empty() {
+            return;
+        }
+        let Ok(snap) = self.backend.snapshot() else {
+            return;
+        };
+        let pw_rule = [MatchRule {
+            field: match rule.match_field {
+                RuleMatchField::Binary => RuleField::Binary,
+                RuleMatchField::AppName => RuleField::AppName,
+                RuleMatchField::MediaRole => RuleField::MediaRole,
+            },
+            pattern: rule.pattern.clone(),
+            target: rule.target.clone(),
+        }];
+        self.state.manual_stream_overrides.retain(|id, name| {
+            let Some(node) = snap.node(PwNodeId(id.0)) else {
+                return false;
+            };
+            if node.name != *name {
+                return false;
+            }
+            match_stream_to_target(node, &pw_rule).is_none()
+        });
+    }
+
     pub(super) fn apply_routing_rules(&mut self) -> Result<usize, RpcError> {
+        if self.state.rules.is_empty() && self.state.manual_stream_overrides.is_empty() {
+            return Ok(0);
+        }
+        let snap = self.backend.snapshot().map_err(map_pw_err)?;
+        self.state.manual_stream_overrides.retain(|id, name| {
+            snap.node(PwNodeId(id.0))
+                .is_some_and(|node| node.name == *name)
+        });
         if self.state.rules.is_empty() {
             return Ok(0);
         }
@@ -251,13 +286,20 @@ impl KlangEngine {
             })
             .collect();
 
-        let snap = self.backend.snapshot().map_err(map_pw_err)?;
         let mut updates = Vec::new();
         for node in &snap.nodes {
             if !matches!(
                 node.media_class,
                 MediaClass::StreamOutputAudio | MediaClass::StreamInputAudio
             ) {
+                continue;
+            }
+            if self
+                .state
+                .manual_stream_overrides
+                .get(&NodeId(node.id.0))
+                .is_some_and(|name| name == &node.name)
+            {
                 continue;
             }
             if let Some(rule_target) = match_stream_to_target(node, &pw_rules)
@@ -923,6 +965,7 @@ impl KlangEngine {
             virtual_links: Vec::new(),
             device_chains: BTreeMap::new(),
             ab_chains: BTreeMap::new(),
+            manual_stream_overrides: BTreeMap::new(),
         };
         for device in &profile.device_fx {
             let mut chain = Vec::with_capacity(device.dsp_chain.len());

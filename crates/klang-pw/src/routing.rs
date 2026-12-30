@@ -29,7 +29,10 @@ pub fn match_stream_to_target<'a>(stream: &PwNode, rules: &'a [MatchRule]) -> Op
     for rule in rules {
         let candidate = match rule.field {
             RuleField::Binary => stream.binary.as_deref(),
-            RuleField::AppName => stream.application_name.as_deref(),
+            RuleField::AppName => stream
+                .application_name
+                .as_deref()
+                .or_else(|| (!stream.name.is_empty()).then_some(stream.name.as_str())),
             RuleField::MediaRole => stream.media_role.as_deref(),
         };
         if let Some(value) = candidate
@@ -123,6 +126,7 @@ mod tests {
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
+            audio_channels: None,
             gain_db: 0.0,
             muted: false,
         }
@@ -186,5 +190,21 @@ mod tests {
 
         let browser = sample_stream("Firefox", "firefox", Some("Browser"));
         assert_eq!(match_stream_to_target(&browser, &rules), None);
+    }
+
+    #[test]
+    fn app_name_rule_falls_back_to_node_name_when_application_name_is_none() {
+        let mut stream = sample_stream("my-stream", "ignored", None);
+        stream.binary = None;
+        stream.application_name = None;
+        let rules = vec![MatchRule {
+            field: RuleField::AppName,
+            pattern: "my-stream".to_owned(),
+            target: "klang.sink.media".to_owned(),
+        }];
+        assert_eq!(
+            match_stream_to_target(&stream, &rules),
+            Some("klang.sink.media")
+        );
     }
 }

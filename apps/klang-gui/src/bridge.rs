@@ -1425,7 +1425,7 @@ async fn dispatch_command(
                 .assign_app(&AssignAppParams {
                     app_node_id: app_node,
                     target,
-                    remember: false,
+                    remember: None,
                 })
                 .await
         }

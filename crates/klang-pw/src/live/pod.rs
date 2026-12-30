@@ -425,4 +425,83 @@ mod tests {
         let pod = Pod::from_bytes(&bytes).unwrap();
         assert_eq!(parse_route_pod(pod), None);
     }
+
+    #[test]
+    fn parse_route_pod_handles_full_pipewire_route_object() {
+        let props_obj = Object {
+            type_: SpaTypes::ObjectParamProps.as_raw(),
+            id: ParamType::Props.as_raw(),
+            properties: vec![
+                Property::new(pw::spa::sys::SPA_PROP_mute, Value::Bool(true)),
+                Property::new(
+                    pw::spa::sys::SPA_PROP_channelVolumes,
+                    Value::ValueArray(ValueArray::Float(vec![0.5, 0.5])),
+                ),
+                Property::new(
+                    pw::spa::sys::SPA_PROP_channelMap,
+                    Value::ValueArray(ValueArray::Id(vec![
+                        pw::spa::utils::Id(pw::spa::sys::SPA_AUDIO_CHANNEL_FL),
+                        pw::spa::utils::Id(pw::spa::sys::SPA_AUDIO_CHANNEL_FR),
+                    ])),
+                ),
+                Property::new(pw::spa::sys::SPA_PROP_latencyOffsetNsec, Value::Long(0)),
+            ],
+        };
+        let route_obj = Object {
+            type_: SpaTypes::ObjectParamRoute.as_raw(),
+            id: ParamType::Route.as_raw(),
+            properties: vec![
+                Property::new(pw::spa::sys::SPA_PARAM_ROUTE_index, Value::Int(1)),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_direction,
+                    Value::Id(pw::spa::utils::Id(pw::spa::sys::SPA_DIRECTION_OUTPUT)),
+                ),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_name,
+                    Value::String("analog-output".to_owned()),
+                ),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_description,
+                    Value::String("Analog Output".to_owned()),
+                ),
+                Property::new(pw::spa::sys::SPA_PARAM_ROUTE_priority, Value::Int(100)),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_available,
+                    Value::Id(pw::spa::utils::Id(pw::spa::sys::SPA_PARAM_AVAILABILITY_yes)),
+                ),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_info,
+                    Value::Struct(vec![
+                        Value::Int(1),
+                        Value::String("route.hw-mute".to_owned()),
+                        Value::String("true".to_owned()),
+                    ]),
+                ),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_profiles,
+                    Value::ValueArray(ValueArray::Int(vec![2])),
+                ),
+                Property::new(pw::spa::sys::SPA_PARAM_ROUTE_device, Value::Int(5)),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_props,
+                    Value::Object(props_obj),
+                ),
+                Property::new(
+                    pw::spa::sys::SPA_PARAM_ROUTE_devices,
+                    Value::ValueArray(ValueArray::Int(vec![5])),
+                ),
+                Property::new(pw::spa::sys::SPA_PARAM_ROUTE_save, Value::Bool(false)),
+            ],
+        };
+        let (cursor, _) =
+            PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(route_obj)).unwrap();
+        let bytes = cursor.into_inner();
+        let pod = Pod::from_bytes(&bytes).unwrap();
+        let parsed = parse_route_pod(pod).expect("full route pod parsed");
+        assert_eq!(parsed.index, 1);
+        assert_eq!(parsed.device, 5);
+        assert_eq!(parsed.muted, Some(true));
+        let db = parsed.gain_db.expect("gain_db parsed");
+        assert!((db - (-6.02)).abs() < 0.05, "expected ~-6.02 dB, got {db}");
+    }
 }

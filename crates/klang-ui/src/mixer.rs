@@ -931,7 +931,7 @@ fn device_row(
         if let Some(app) = drop.drop() {
             actions.push(MixerAction::Command(UiCommand::AssignApp {
                 app_node: app.node,
-                target: node.id.0.to_string(),
+                target: node.name.clone(),
             }));
         }
         ui.local_mut("dev_hover", || false, |h| *h = hovered);

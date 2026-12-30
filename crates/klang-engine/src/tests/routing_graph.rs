@@ -55,7 +55,7 @@ fn assign_app_resolves_hardware_id_and_restores_on_undo_and_batch_rollback() {
         serde_json::to_value(AssignAppParams {
             app_node_id: discord_id,
             target: speakers_id.to_string(),
-            remember: false,
+            remember: Some(false),
         })
         .unwrap(),
     );
@@ -110,7 +110,7 @@ fn assign_app_resolves_hardware_id_and_restores_on_undo_and_batch_rollback() {
                     params: serde_json::to_value(AssignAppParams {
                         app_node_id: discord_id,
                         target: speakers_id.to_string(),
-                        remember: false,
+                        remember: Some(false),
                     })
                     .unwrap(),
                 },
@@ -488,7 +488,7 @@ fn graph_volume_sync_remember_update_link_restore_and_channel_count() {
         serde_json::to_value(AssignAppParams {
             app_node_id: discord_id,
             target: "comms".to_owned(),
-            remember: true,
+            remember: Some(true),
         })
         .unwrap(),
     );
@@ -512,7 +512,7 @@ fn graph_volume_sync_remember_update_link_restore_and_channel_count() {
         serde_json::to_value(AssignAppParams {
             app_node_id: discord_id,
             target: speakers_id.to_string(),
-            remember: true,
+            remember: Some(true),
         })
         .unwrap(),
     );
@@ -1067,4 +1067,526 @@ fn graph_set_node_volume_marks_profile_dirty_for_autosave() {
         .unwrap();
     assert!((saved_node.gain_db - (-5.0)).abs() < 1e-4);
     assert!(saved_node.muted);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers all four remember x remember_app_routes combinations"
+)]
+fn assign_app_omitted_remember_respects_global_remember_app_routes() {
+    let (_dir, mut engine) = test_engine();
+    for (id, label) in [("comms", "Comms"), ("media", "Media")] {
+        call_ok::<VirtualNodeInfo>(
+            &mut engine,
+            ClientSource::Gui,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+    }
+
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap()
+        .node_id;
+
+    // Default global.remember_app_routes is true: omitting `remember` persists a rule.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "comms".to_owned(),
+            remember: None,
+        })
+        .unwrap(),
+    );
+    let rules_after_default: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_after_default.len(), 1);
+    assert_eq!(rules_after_default[0].target, "comms");
+
+    // Explicit `remember: Some(false)` overrides `global.remember_app_routes = true`.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "media".to_owned(),
+            remember: Some(false),
+        })
+        .unwrap(),
+    );
+    let rules_after_explicit_false: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_after_explicit_false.len(), 1);
+    assert_eq!(rules_after_explicit_false[0].target, "comms");
+
+    // Disabling `remember_app_routes` makes omitted `remember` skip saving rules.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Gui,
+        method::CONFIG_UPDATE,
+        serde_json::json!({ "remember_app_routes": false }),
+    );
+    let spotify_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("spotify"))
+        .unwrap()
+        .node_id;
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: spotify_id,
+            target: "media".to_owned(),
+            remember: None,
+        })
+        .unwrap(),
+    );
+    let rules_after_disabled: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_after_disabled.len(), 1);
+    assert_eq!(rules_after_disabled[0].target, "comms");
+
+    // Explicit `remember: Some(true)` overrides `global.remember_app_routes = false`.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: spotify_id,
+            target: "media".to_owned(),
+            remember: Some(true),
+        })
+        .unwrap(),
+    );
+    let rules_after_explicit_true: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_after_explicit_true.len(), 2);
+    assert!(
+        rules_after_explicit_true
+            .iter()
+            .any(|r| r.pattern.eq_ignore_ascii_case("spotify") && r.target == "media")
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end manual override, reconcile, rule update, and stream restart test"
+)]
+fn manual_assign_app_override_survives_reconcile_until_stream_ends_or_rule_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = super::device_bindings::SharedMockPw::new(MockPipeWire::seeded_desktop());
+    let mut engine = KlangEngine::new(Box::new(shared.clone()), ConfigStore::new(dir.path()));
+
+    for (id, label) in [("comms", "Comms"), ("music", "Music")] {
+        call_ok::<VirtualNodeInfo>(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+    }
+
+    call_ok::<RoutingRule>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::Binary,
+            pattern: "Discord".to_owned(),
+            target: "comms".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap()
+        .node_id;
+    assert_eq!(
+        apps.iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("comms")
+    );
+
+    // One-off manual move must not be snapped back by periodic reconcile_streams(),
+    // including across unrelated undo/redo transactions.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "music".to_owned(),
+            remember: Some(false),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::MIXER_SET_GAIN,
+        serde_json::to_value(SetGainParams {
+            target: "comms".to_owned(),
+            gain_db: Decibels::new(-3.0).unwrap(),
+        })
+        .unwrap(),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    engine.reconcile_streams().unwrap();
+    let apps_after_reconcile: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_after_reconcile
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("music")
+    );
+
+    // Explicitly updating the matching rule clears the manual override and re-routes the stream.
+    call_ok::<RoutingRule>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::Binary,
+            pattern: "Discord".to_owned(),
+            target: "comms".to_owned(),
+        })
+        .unwrap(),
+    );
+    let apps_after_rule_change: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_after_rule_change
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("comms")
+    );
+
+    // Move manually again, then end the stream and spawn a fresh one: the new stream follows the rule.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "music".to_owned(),
+            remember: Some(false),
+        })
+        .unwrap(),
+    );
+    let new_discord_id = shared.with_mut(|mock| {
+        mock.remove_node(klang_pw::NodeId(discord_id.0));
+        mock.add_app_stream("Discord", "Discord", Some("Communication"), 2)
+    });
+    engine.reconcile_streams().unwrap();
+    assert_eq!(
+        engine.manual_stream_override_count(),
+        0,
+        "exited stream override must be pruned"
+    );
+    let apps_fresh: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_fresh
+            .iter()
+            .find(|a| a.node_id == NodeId(new_discord_id.0))
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("comms")
+    );
+}
+
+#[test]
+fn add_rule_replaces_existing_rule_on_another_channel_instead_of_shadowing() {
+    let (_dir, mut engine) = test_engine();
+    for (id, label) in [("chan_a", "Channel A"), ("chan_b", "Channel B")] {
+        call_ok::<VirtualNodeInfo>(
+            &mut engine,
+            ClientSource::Gui,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+    }
+
+    let rule_a: RoutingRule = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::Binary,
+            pattern: "Discord".to_owned(),
+            target: "chan_a".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    // Checking the same app in Channel B's Channel Picker replaces the Channel A rule in place.
+    let rule_b: RoutingRule = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::Binary,
+            pattern: "discord".to_owned(),
+            target: "chan_b".to_owned(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(rule_b.id, rule_a.id);
+
+    let rules: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].target, "chan_b");
+
+    engine.reconcile_streams().unwrap();
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps.iter()
+            .find(|a| a.binary.as_deref() == Some("Discord"))
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("chan_b")
+    );
+
+    // Undoing the replacement restores the original Channel A rule and re-routes Discord back.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Gui,
+        method::HISTORY_UNDO,
+        serde_json::to_value(UndoRedoParams { count: 1 }).unwrap(),
+    );
+    let rules_undone: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    assert_eq!(rules_undone.len(), 1);
+    assert_eq!(rules_undone[0].id, rule_a.id);
+    assert_eq!(rules_undone[0].target, "chan_a");
+    let apps_undone: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_undone
+            .iter()
+            .find(|a| a.binary.as_deref() == Some("Discord"))
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("chan_a")
+    );
+}
+
+#[test]
+fn newer_binary_rule_beats_earlier_media_role_rule_and_remove_restores_fallback() {
+    let (_dir, mut engine) = test_engine();
+    for (id, label) in [("comms", "Comms"), ("music", "Music")] {
+        call_ok::<VirtualNodeInfo>(
+            &mut engine,
+            ClientSource::Cli,
+            method::VIRTUAL_CREATE,
+            serde_json::to_value(CreateVirtualParams {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                kind: VirtualNodeKind::Sink,
+                channels: 2,
+                color: None,
+                dsp: Vec::new(),
+            })
+            .unwrap(),
+        );
+    }
+
+    // Broader MediaRole rule routes Communication streams (including Discord) to comms.
+    call_ok::<RoutingRule>(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_RULES_ADD,
+        serde_json::to_value(AddRuleParams {
+            match_field: RuleMatchField::MediaRole,
+            pattern: "Communication".to_owned(),
+            target: "comms".to_owned(),
+        })
+        .unwrap(),
+    );
+
+    let apps: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Cli,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    let discord_id = apps
+        .iter()
+        .find(|a| a.binary.as_deref() == Some("Discord"))
+        .unwrap()
+        .node_id;
+
+    // Remembered move to music creates a Binary rule that takes precedence over MediaRole.
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_ASSIGN_APP,
+        serde_json::to_value(AssignAppParams {
+            app_node_id: discord_id,
+            target: "music".to_owned(),
+            remember: Some(true),
+        })
+        .unwrap(),
+    );
+    engine.reconcile_streams().unwrap();
+    let apps_after_move: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_after_move
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("music")
+    );
+
+    // Removing the Binary rule immediately falls back to the MediaRole rule.
+    let rules: Vec<RoutingRule> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_LIST,
+        serde_json::Value::Null,
+    );
+    let binary_rule_id = rules
+        .iter()
+        .find(|r| r.match_field == RuleMatchField::Binary)
+        .unwrap()
+        .id
+        .clone();
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_RULES_REMOVE,
+        serde_json::json!({ "id": binary_rule_id }),
+    );
+    let apps_after_remove: Vec<AppStreamInfo> = call_ok(
+        &mut engine,
+        ClientSource::Gui,
+        method::ROUTE_LIST_APPS,
+        serde_json::Value::Null,
+    );
+    assert_eq!(
+        apps_after_remove
+            .iter()
+            .find(|a| a.node_id == discord_id)
+            .unwrap()
+            .target_virtual_id
+            .as_deref(),
+        Some("comms")
+    );
 }

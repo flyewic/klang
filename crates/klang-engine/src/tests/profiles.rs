@@ -633,7 +633,7 @@ fn profile_lease_restores_manual_routes_hardware_volumes_and_excludes_history() 
         serde_json::to_value(AssignAppParams {
             app_node_id: discord_id,
             target: "basebus".to_owned(),
-            remember: false,
+            remember: Some(false),
         })
         .unwrap(),
     );
@@ -688,7 +688,7 @@ fn profile_lease_restores_manual_routes_hardware_volumes_and_excludes_history() 
         serde_json::to_value(AssignAppParams {
             app_node_id: discord_id,
             target: "musicbus".to_owned(),
-            remember: false,
+            remember: Some(false),
         })
         .unwrap(),
     );

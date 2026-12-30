@@ -188,41 +188,72 @@ impl KlangEngine {
         if let Some((stream_name, old_target, binary, app_name)) = stream_info {
             self.record_stream_touch(p.app_node_id, &stream_name, old_target, Some(pw_target));
 
-            if p.remember {
+            let remember = p.remember.unwrap_or(self.global.remember_app_routes);
+            if remember {
+                self.state.manual_stream_overrides.remove(&p.app_node_id);
                 let (field, pattern) = if let Some(bin) = binary {
                     (RuleMatchField::Binary, bin)
                 } else {
                     (RuleMatchField::AppName, app_name.unwrap_or(stream_name))
                 };
-                if let Some(existing) =
-                    self.state.rules.iter_mut().find(|r| {
-                        r.match_field == field && r.pattern.eq_ignore_ascii_case(&pattern)
-                    })
-                {
+                let rule = if let Some(pos) = self.state.rules.iter().position(|r| {
+                    r.match_field == field && r.pattern.eq_ignore_ascii_case(&pattern)
+                }) {
+                    let mut existing = self.state.rules.remove(pos);
                     existing.target.clone_from(&p.target);
+                    let cloned = existing.clone();
+                    self.state.rules.insert(0, existing);
+                    cloned
                 } else {
-                    let id = self.alloc_rule_id();
-                    self.state.rules.push(RoutingRule {
-                        id,
+                    let rule = RoutingRule {
+                        id: self.alloc_rule_id(),
                         match_field: field,
                         pattern,
                         target: p.target.clone(),
-                    });
-                }
+                    };
+                    self.state.rules.insert(0, rule.clone());
+                    rule
+                };
+                self.clear_manual_overrides_matching(&rule);
+                self.apply_routing_rules()?;
+            } else {
+                self.state
+                    .manual_stream_overrides
+                    .insert(p.app_node_id, stream_name);
             }
         }
         Ok(Value::Null)
     }
 
     pub(super) fn op_add_rule(&mut self, p: AddRuleParams) -> Result<Value, RpcError> {
-        let rule = RoutingRule {
-            id: self.alloc_rule_id(),
-            match_field: p.match_field,
-            pattern: p.pattern,
-            target: p.target,
+        let rule = if let Some(pos) = self.state.rules.iter().position(|r| {
+            r.match_field == p.match_field && r.pattern.eq_ignore_ascii_case(&p.pattern)
+        }) {
+            let mut existing = self.state.rules.remove(pos);
+            existing.pattern = p.pattern;
+            existing.target = p.target;
+            let cloned = existing.clone();
+            self.state.rules.insert(0, existing);
+            cloned
+        } else {
+            let rule = RoutingRule {
+                id: self.alloc_rule_id(),
+                match_field: p.match_field,
+                pattern: p.pattern,
+                target: p.target,
+            };
+            self.state.rules.insert(0, rule.clone());
+            rule
         };
+        // Remove any other duplicate rule with the same (match_field, pattern) so first-match-wins
+        // never shadows the updated target.
+        self.state.rules.retain(|r| {
+            r.id == rule.id
+                || !(r.match_field == rule.match_field
+                    && r.pattern.eq_ignore_ascii_case(&rule.pattern))
+        });
         let val = to_json_value(&rule)?;
-        self.state.rules.push(rule);
+        self.clear_manual_overrides_matching(&rule);
         self.apply_routing_rules()?;
         Ok(val)
     }
@@ -237,6 +268,7 @@ impl KlangEngine {
                 RpcError::new(RpcErrorCode::NOT_FOUND, format!("rule {id:?} not found"))
             })?;
         self.state.rules.remove(pos);
+        self.apply_routing_rules()?;
         Ok(Value::Null)
     }
 
