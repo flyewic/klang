@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "klang"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1651,7 +1651,7 @@ dependencies = [
 
 [[package]]
 name = "klang-alloc"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "libmimalloc-sys",
  "mimalloc",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "klang-client"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "klang-protocol",
  "serde",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "klang-config"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "proptest",
  "serde",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "klang-control"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "alsa",
  "anyhow",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "klang-dsp"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "realfft",
  "rtrb",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "klang-effects"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "klang-dsp",
  "nnnoiseless",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "klang-engine"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "klang-config",
  "klang-dsp",
@@ -1737,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "klang-gui"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "klang-plugin-host"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "base64",
  "clack-extensions",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "klang-protocol"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "proptest",
  "schemars",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "klang-pw"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "pipewire",
  "rtrb",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "klang-ui"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "cpui",
  "cpui-test",
@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "klangd"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -4421,7 +4421,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "cargo_metadata",

@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-30
+
 ### Added
-- **Interface scaling (`klang-config`, `klang-ui`, `klang-gui`):** added whole-window UI zoom (`75%`–`200%`, default `100%`) layered on top of display DPI using CPUI's native zoom, with Settings → Appearance controls (preset dropdown, `−`/`+` stepper, Reset), keyboard shortcuts (`Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0`), `--ui-scale <FACTOR>` CLI override, `ui_scale` persistence in `gui.toml`, and unzoomed window geometry preservation.
+- **Interface scaling (`klang-config`, `klang-ui`, `klang-gui`):** added whole-window UI zoom (`75%` to `200%`, default `100%`) layered on top of display DPI using CPUI's native zoom, with Settings -> Appearance controls (preset dropdown, `-`/`+` stepper, Reset), keyboard shortcuts (`Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0`), `--ui-scale <FACTOR>` CLI override, `ui_scale` persistence in `gui.toml`, and unzoomed window geometry preservation.
+
+### Changed
+- **Tooling & dependencies:** migrated developer tasks from `justfile` to `malm.luau`, and updated Rust dependencies (including `zvariant 5.15.2` and `zbus 5.19.2` for `RUSTSEC-2026-0741`).
+
+### Fixed
+- **Device FX boot/hotplug attach and channel resize (`klang-pw`, `klang-engine`):** track `audio.channels` on `PwNode`, wait for expected client-side ports before attaching Device FX instead of permanently poisoning `failed_device_inserts`, and re-attach at the full channel count if late ports arrive after an unknown-channel attach (#132).
+- **Stream retargeting after Device FX `move_traffic` (`klang-pw`):** clear legacy `target.node` metadata and drop stale `klangd`-owned links pinning a stream to another node in `set_live_target_object` so WirePlumber can re-link streams moved off a Device FX insert (#133).
+- **Source Device FX volume/mute mirroring (`klang-pw`):** enable `SetVolumeMirror` and `ClearVolumeMirror` for `VirtualNodeKind::Source` Device FX inserts so `wpctl` controls on `@DEFAULT_AUDIO_SOURCE@` stay in sync with the underlying hardware microphone (#134).
+- **ALSA hardware route mute after WirePlumber restart (`klang-pw`):** re-enumerate `ParamType::Route` on any `active_profile_index` change (including `None -> Some(idx)`) and when a bound node reports `device.routes > 0` for a route not yet cached (#135).
+- **App routing persistence, manual overrides, and Channel Picker rules (`klang-protocol`, `klang-engine`, `klang-pw`, `klang-ui`, `klang-gui`):**
+  - Made `AssignAppParams::remember` optional (defaulting to `global.remember_app_routes`), wired `klang-gui` drag-and-drop to follow it, and passed stable hardware `node.name` targets on device card drops (#136).
+  - Tracked per-stream `manual_stream_overrides` in `EngineState` so `apply_routing_rules` skips manual `remember: false` moves until the stream ends, a matching rule changes, or a new profile loads (#137).
+  - Updated `op_add_rule` and `op_assign_app` to replace matching rules in place and promote newer rules over earlier broader rules, fell back to `stream.name` for `AppName` matching, and re-applied routing rules in `op_remove_rule` (#138).
 
 ## [0.3.2] - 2026-12-20
 
