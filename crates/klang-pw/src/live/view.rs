@@ -156,6 +156,7 @@ mod tests {
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
+            audio_channels: None,
             gain_db: 0.0,
             muted: false,
         }

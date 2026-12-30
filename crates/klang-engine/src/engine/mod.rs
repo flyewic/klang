@@ -345,6 +345,16 @@ impl KlangEngine {
         Arc::clone(&self.telemetry)
     }
 
+    #[cfg(test)]
+    pub(crate) fn manual_stream_override_count(&self) -> usize {
+        self.state.manual_stream_overrides.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_dsp_channels(&self, device_name: &str) -> Option<usize> {
+        self.device_dsp.get(device_name).map(|entry| entry.channels)
+    }
+
     /// Pumps one stereo audio block through a virtual node's inline DSP chain (for headless
     /// mock tests; no-op on live PipeWire).
     ///

@@ -298,3 +298,155 @@ fn passive_telemetry_tap_meters_hardware_without_device_fx() {
         rec.peak_l_db
     );
 }
+
+#[test]
+fn device_fx_waits_for_ports_on_hotplug_instead_of_permanently_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = super::device_bindings::SharedMockPw::new(MockPipeWire::seeded_desktop());
+    let mut engine = KlangEngine::new(Box::new(shared.clone()), ConfigStore::new(dir.path()));
+    let usb_sink = "alsa_output.usb-Logitech_A50-00.analog-stereo";
+    let usb_mic = "alsa_input.usb-Logitech_A50-00.mono-fallback";
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_SET,
+        serde_json::json!({
+            "alias": "a50-sink",
+            "node_name": usb_sink,
+            "dsp_chain": [{
+                "slot_id": "a50-lim",
+                "bypassed": false,
+                "effect": limiter(-12.0),
+            }],
+        }),
+    );
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_SET,
+        serde_json::json!({
+            "alias": "a50-mic",
+            "node_name": usb_mic,
+            "dsp_chain": [{
+                "slot_id": "a50-mic-lim",
+                "bypassed": false,
+                "effect": limiter(-12.0),
+            }],
+        }),
+    );
+
+    // PipeWire announces the nodes before WirePlumber registers their ports.
+    let (sink_id, mic_id) = shared.with_mut(|mock| {
+        let sink =
+            mock.add_hardware_node(usb_sink, "A50 Stereo", klang_pw::MediaClass::AudioSink, 0);
+        mock.set_node_audio_channels(sink, Some(2));
+        let mic = mock.add_hardware_node(usb_mic, "A50 Mic", klang_pw::MediaClass::AudioSource, 0);
+        mock.set_node_audio_channels(mic, Some(1));
+        (sink, mic)
+    });
+
+    // Reconciling with 0 ports must skip without permanently marking the devices as failed.
+    engine.reconcile_streams().unwrap();
+    assert!(
+        processed_peak(&mut engine, NodeId(sink_id.0)) > 0.45,
+        "sink FX should not attach before ports arrive"
+    );
+    assert!(
+        processed_peak(&mut engine, NodeId(mic_id.0)) > 0.45,
+        "mic FX should not attach before ports arrive"
+    );
+
+    // Only 1 of 2 ports arrives for the stereo sink: wait until both ports exist.
+    shared.with_mut(|mock| {
+        mock.add_node_port(
+            sink_id,
+            klang_pw::PortDirection::Input,
+            "playback_FL",
+            Some("FL"),
+        );
+    });
+    engine.reconcile_streams().unwrap();
+    assert!(
+        processed_peak(&mut engine, NodeId(sink_id.0)) > 0.45,
+        "stereo sink FX should wait for all expected channels"
+    );
+
+    // Remaining ports arrive: both sink and mic FX attach cleanly on the next reconcile.
+    shared.with_mut(|mock| {
+        mock.add_node_port(
+            sink_id,
+            klang_pw::PortDirection::Input,
+            "playback_FR",
+            Some("FR"),
+        );
+        mock.add_node_port(
+            mic_id,
+            klang_pw::PortDirection::Output,
+            "capture_MONO",
+            Some("MONO"),
+        );
+    });
+    engine.reconcile_streams().unwrap();
+    assert!(
+        processed_peak(&mut engine, NodeId(sink_id.0)) < 0.3,
+        "sink FX should attach once all ports arrive"
+    );
+    assert!(
+        processed_peak(&mut engine, NodeId(mic_id.0)) < 0.3,
+        "mic FX should attach once port arrives"
+    );
+}
+
+#[test]
+fn device_fx_reattaches_when_late_ports_arrive_after_unknown_channel_count_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = super::device_bindings::SharedMockPw::new(MockPipeWire::seeded_desktop());
+    let mut engine = KlangEngine::new(Box::new(shared.clone()), ConfigStore::new(dir.path()));
+    let usb_sink = "alsa_output.usb-Logitech_A50-00.analog-stereo";
+
+    call_ok::<serde_json::Value>(
+        &mut engine,
+        ClientSource::Cli,
+        method::DEVICES_SET,
+        serde_json::json!({
+            "alias": "a50-sink",
+            "node_name": usb_sink,
+            "dsp_chain": [{
+                "slot_id": "a50-lim",
+                "bypassed": false,
+                "effect": limiter(-12.0),
+            }],
+        }),
+    );
+
+    // PipeWire announces the node without `audio.channels` and delivers only the first port.
+    let sink_id = shared.with_mut(|mock| {
+        let sink =
+            mock.add_hardware_node(usb_sink, "A50 Stereo", klang_pw::MediaClass::AudioSink, 0);
+        mock.set_node_audio_channels(sink, None);
+        mock.add_node_port(
+            sink,
+            klang_pw::PortDirection::Input,
+            "playback_FL",
+            Some("FL"),
+        );
+        sink
+    });
+    engine.reconcile_streams().unwrap();
+    assert_eq!(engine.device_dsp_channels(usb_sink), Some(1));
+
+    // Second port and `Node::info` (`audio.channels = 2`) arrive: Device FX re-attaches at 2ch.
+    shared.with_mut(|mock| {
+        mock.set_node_audio_channels(sink_id, Some(2));
+        mock.add_node_port(
+            sink_id,
+            klang_pw::PortDirection::Input,
+            "playback_FR",
+            Some("FR"),
+        );
+    });
+    engine.reconcile_streams().unwrap();
+    assert_eq!(engine.device_dsp_channels(usb_sink), Some(2));
+    assert!(processed_peak(&mut engine, NodeId(sink_id.0)) < 0.3);
+}

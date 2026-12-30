@@ -45,6 +45,10 @@ pub struct EngineState {
     pub device_chains: BTreeMap<String, Vec<DspSlot>>,
     /// Per-node stored B chain snapshots for `dsp.ab.{store,swap,clear}`, keyed by target string.
     pub ab_chains: BTreeMap<String, Vec<DspSlot>>,
+    /// Active manual stream moves (`route.assign_app` with `remember = false`), keyed by stream
+    /// `NodeId` and storing `node.name` to guard against recycled PipeWire node IDs.
+    /// `apply_routing_rules` skips these streams until they exit or a matching rule changes.
+    pub manual_stream_overrides: BTreeMap<NodeId, String>,
 }
 
 /// Optional profile file mutation paired with an [`UndoRecord`] so `profile.delete` is undoable.

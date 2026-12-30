@@ -273,12 +273,6 @@ fn render_active_section(
 
             if checked != was_checked {
                 if checked {
-                    if !on_this_channel {
-                        commands.push(UiCommand::AssignApp {
-                            app_node: app.node_id,
-                            target: target_id.to_owned(),
-                        });
-                    }
                     if existing.is_none() {
                         commands.push(UiCommand::AddRule {
                             match_field: field,

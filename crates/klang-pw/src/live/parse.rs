@@ -10,6 +10,10 @@ pub(super) fn parse_nonzero_u32(raw: &str) -> Option<u32> {
     raw.trim().parse::<u32>().ok().filter(|&v| v > 0)
 }
 
+pub(super) fn parse_nonzero_u16(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&v| v > 0)
+}
+
 /// Extracts the `"name"` string value from PipeWire's default node metadata JSON
 /// (e.g. `{"name":"alsa_output.usb-headphones"}`).
 pub(super) fn parse_default_node_name(json: &str) -> Option<String> {
@@ -82,6 +86,7 @@ pub(super) fn parse_node(id: u32, props: &DictRef) -> Option<PwNode> {
         target_object: props.get(TARGET_OBJECT_METADATA_KEY).map(ToOwned::to_owned),
         device_serial: props.get("device.serial").map(ToOwned::to_owned),
         bluetooth_address: props.get("api.bluez5.address").map(ToOwned::to_owned),
+        audio_channels: props.get("audio.channels").and_then(parse_nonzero_u16),
         gain_db: 0.0,
         muted: false,
     })

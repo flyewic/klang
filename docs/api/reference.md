@@ -267,14 +267,14 @@ List active application audio streams and their current routing target.
 
 ### `route.assign_app`
 
-Route an active app stream to a target sink or source, optionally persisting a rule.
+Route an active app stream to a target sink or source, optionally persisting a rule (defaults to global.remember_app_routes when remember is omitted).
 
 **Parameters:**
 
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `app_node_id` | [`NodeId`](#type-nodeid) | yes | Application stream node ID. |
-| `remember` | `boolean` | no | When `true`, also save a persistent auto-routing rule for this app. |
+| `remember` | `boolean` \| `null` | no | Whether to also save or update a persistent auto-routing rule for this app. When omitted, falls back to `global.remember_app_routes`. |
 | `target` | `string` | yes | Target sink/source node ID or Klang virtual node logical ID. |
 
 **Result:** `null`
@@ -289,7 +289,7 @@ List persistent application auto-routing rules.
 
 ### `route.rules.add`
 
-Add a persistent application auto-routing rule.
+Add or update a persistent application auto-routing rule (replaces an existing rule with the same match_field and pattern).
 
 **Parameters:**
 

@@ -204,7 +204,7 @@ fn route_methods() -> Vec<MethodSchema> {
         ),
         entry(
             method::ROUTE_ASSIGN_APP,
-            "Route an active app stream to a target sink or source, optionally persisting a rule.",
+            "Route an active app stream to a target sink or source, optionally persisting a rule (defaults to global.remember_app_routes when remember is omitted).",
             Some(schema_value::<AssignAppParams>()),
             None,
         ),
@@ -216,7 +216,7 @@ fn route_methods() -> Vec<MethodSchema> {
         ),
         entry(
             method::ROUTE_RULES_ADD,
-            "Add a persistent application auto-routing rule.",
+            "Add or update a persistent application auto-routing rule (replaces an existing rule with the same match_field and pattern).",
             Some(schema_value::<AddRuleParams>()),
             Some(schema_value::<RoutingRule>()),
         ),

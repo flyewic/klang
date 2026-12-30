@@ -22,10 +22,14 @@ use crate::KlangEngine;
 
 /// Test wrapper allowing hotplug mutations on `MockPipeWire` while owned by `KlangEngine`.
 #[derive(Debug, Clone)]
-struct SharedMockPw(Arc<Mutex<MockPipeWire>>);
+pub(super) struct SharedMockPw(Arc<Mutex<MockPipeWire>>);
 
 impl SharedMockPw {
-    fn with_mut<R>(&self, f: impl FnOnce(&mut MockPipeWire) -> R) -> R {
+    pub(super) fn new(mock: MockPipeWire) -> Self {
+        Self(Arc::new(Mutex::new(mock)))
+    }
+
+    pub(super) fn with_mut<R>(&self, f: impl FnOnce(&mut MockPipeWire) -> R) -> R {
         let mut guard = self.0.lock().unwrap();
         f(&mut guard)
     }

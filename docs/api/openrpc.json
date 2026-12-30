@@ -4778,12 +4778,14 @@
           }
         },
         {
-          "description": "When `true`, also save a persistent auto-routing rule for this app.",
+          "description": "Whether to also save or update a persistent auto-routing rule for this app.\nWhen omitted, falls back to `global.remember_app_routes`.",
           "name": "remember",
           "required": false,
           "schema": {
-            "default": false,
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         {
@@ -4801,7 +4803,7 @@
           "type": "null"
         }
       },
-      "summary": "Route an active app stream to a target sink or source, optionally persisting a rule.",
+      "summary": "Route an active app stream to a target sink or source, optionally persisting a rule (defaults to global.remember_app_routes when remember is omitted).",
       "tags": [
         {
           "name": "route"
@@ -4864,7 +4866,7 @@
           "$ref": "#/components/schemas/RoutingRule"
         }
       },
-      "summary": "Add a persistent application auto-routing rule.",
+      "summary": "Add or update a persistent application auto-routing rule (replaces an existing rule with the same match_field and pattern).",
       "tags": [
         {
           "name": "route"

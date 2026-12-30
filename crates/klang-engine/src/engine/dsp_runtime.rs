@@ -19,7 +19,7 @@ use klang_protocol::{
     ClientSource, Decibels, DspEffectParams, DspSlot, EqChannel, EqFilterKind, EventNotification,
     EventTopic, NodeId, TestSignalKind, VirtualNodeKind,
 };
-use klang_pw::{AudioProcessor, GraphSnapshot, MediaClass, NodeId as PwNodeId};
+use klang_pw::{AudioProcessor, GraphSnapshot, MediaClass, NodeId as PwNodeId, PortDirection};
 use tracing::warn;
 
 use super::{KlangEngine, convert::make_event};
@@ -111,6 +111,7 @@ pub(super) struct PassiveTapDsp {
 #[derive(Debug)]
 pub(super) struct DeviceDsp {
     pub(super) device_id: NodeId,
+    pub(super) channels: usize,
     controller: DspNodeController,
     last_slots: Vec<DspSlot>,
     last_sample_rate_hz: f32,
@@ -1294,28 +1295,48 @@ impl KlangEngine {
         self.sync_device_dsp_with_snapshot(&snap);
     }
 
+    fn live_device_port_state(snap: &GraphSnapshot, name: &str) -> Option<(NodeId, usize, usize)> {
+        let n = snap.node_by_name(name)?;
+        let side = match n.media_class {
+            MediaClass::AudioSink => PortDirection::Input,
+            MediaClass::AudioSource => PortDirection::Output,
+            MediaClass::VirtualSink
+            | MediaClass::VirtualSource
+            | MediaClass::StreamOutputAudio
+            | MediaClass::StreamInputAudio => return None,
+        };
+        let registered_ports = snap
+            .ports
+            .iter()
+            .filter(|p| p.node_id == n.id && p.direction == side)
+            .count();
+        let expected_channels = n.audio_channels.map_or(1, usize::from).max(1);
+        Some((NodeId(n.id.0), registered_ports, expected_channels))
+    }
+
     pub(super) fn sync_device_dsp_with_snapshot(&mut self, snap: &GraphSnapshot) {
         if !self.device_sync_needed() {
             return;
         }
         self.refresh_dsp_frame_config_from(snap);
         let effective = self.effective_device_chains(snap);
-        let live_device = |name: &str| {
-            snap.node_by_name(name)
-                .filter(|n| {
-                    matches!(
-                        n.media_class,
-                        MediaClass::AudioSink | MediaClass::AudioSource
-                    )
-                })
-                .map(|n| NodeId(n.id.0))
-        };
 
         let stale: Vec<String> = self
             .device_dsp
             .iter()
             .filter(|(name, entry)| {
-                !effective.contains_key(name.as_str()) || live_device(name) != Some(entry.device_id)
+                if !effective.contains_key(name.as_str()) {
+                    return true;
+                }
+                match Self::live_device_port_state(snap, name) {
+                    None => true,
+                    Some((id, registered_ports, expected_channels)) => {
+                        id != entry.device_id
+                            || (registered_ports != entry.channels
+                                && registered_ports >= expected_channels
+                                && (1..=8).contains(&registered_ports))
+                    }
+                }
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -1331,15 +1352,21 @@ impl KlangEngine {
             }
         }
 
-        let pending: Vec<(String, NodeId)> = effective
+        let pending: Vec<(String, NodeId, usize, usize)> = effective
             .keys()
-            .filter_map(|name| live_device(name).map(|id| (name.clone(), id)))
+            .filter_map(|name| {
+                Self::live_device_port_state(snap, name).map(
+                    |(id, registered_ports, expected_channels)| {
+                        (name.clone(), id, registered_ports, expected_channels)
+                    },
+                )
+            })
             .collect();
         if pending.is_empty() {
             return;
         }
         let (sample_rate_hz, max_block_size) = self.dsp_frame_config();
-        for (name, device_id) in pending {
+        for (name, device_id, registered_ports, expected_channels) in pending {
             let Some(slots) = effective.get(&name) else {
                 continue;
             };
@@ -1360,6 +1387,11 @@ impl KlangEngine {
                 }
                 continue;
             }
+            if registered_ports < expected_channels {
+                // PipeWire announces `ObjectType::Node` before its `ObjectType::Port` globals.
+                // Skip without marking failed so the port-arrival wake retries cleanly.
+                continue;
+            }
             let key = (name, device_id);
             if self.failed_device_inserts.contains(&key) {
                 continue;
@@ -1368,6 +1400,7 @@ impl KlangEngine {
             if !self.attach_new_device_dsp(
                 &key.0,
                 device_id,
+                registered_ports,
                 &last_slots,
                 sample_rate_hz,
                 max_block_size,
@@ -1381,6 +1414,7 @@ impl KlangEngine {
         &mut self,
         name: &str,
         device_id: NodeId,
+        channels: usize,
         slots: &[DspSlot],
         sample_rate_hz: f32,
         max_block_size: usize,
@@ -1419,6 +1453,7 @@ impl KlangEngine {
             name.to_owned(),
             DeviceDsp {
                 device_id,
+                channels,
                 controller: ctrl,
                 last_slots: slots.to_vec(),
                 last_sample_rate_hz: sample_rate_hz,

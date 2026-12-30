@@ -200,6 +200,8 @@ pub struct PwNode {
     pub device_serial: Option<String>,
     /// Bluetooth MAC address (`api.bluez5.address`) when reported by PipeWire.
     pub bluetooth_address: Option<String>,
+    /// Declared channel count (`audio.channels`) reported by PipeWire, if any.
+    pub audio_channels: Option<u16>,
     /// Current node gain in dB.
     pub gain_db: f32,
     /// Current mute flag.

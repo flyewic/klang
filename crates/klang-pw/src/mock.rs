@@ -145,6 +145,7 @@ impl MockPipeWire {
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
+            audio_channels: (channels > 0).then_some(channels),
             gain_db: 0.0,
             muted: false,
         });
@@ -207,11 +208,38 @@ impl MockPipeWire {
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
+            audio_channels: (channels > 0).then_some(channels),
             gain_db: 0.0,
             muted: false,
         });
         self.add_ports(id, PortDirection::Output, "output", channels);
         id
+    }
+
+    /// Adds a single port to an existing mock node (for simulating staggered PipeWire port arrival).
+    pub fn add_node_port(
+        &mut self,
+        node_id: NodeId,
+        direction: PortDirection,
+        name: &str,
+        channel: Option<&str>,
+    ) -> PortId {
+        let id = self.alloc_port_id();
+        self.graph.ports.push(PwPort {
+            id,
+            node_id,
+            name: name.to_owned(),
+            direction,
+            channel: channel.map(ToOwned::to_owned),
+        });
+        id
+    }
+
+    /// Updates a mock node's declared `audio.channels` property.
+    pub fn set_node_audio_channels(&mut self, node_id: NodeId, channels: Option<u16>) {
+        if let Some(node) = self.graph.nodes.iter_mut().find(|n| n.id == node_id) {
+            node.audio_channels = channels;
+        }
     }
 
     fn alloc_node_id(&mut self) -> NodeId {
@@ -334,6 +362,7 @@ impl PipeWireBackend for MockPipeWire {
             target_object: None,
             device_serial: None,
             bluetooth_address: None,
+            audio_channels: (spec.channels > 0).then_some(spec.channels),
             gain_db: 0.0,
             muted: false,
         });
@@ -522,15 +551,31 @@ impl PipeWireBackend for MockPipeWire {
         let Some(node) = self.graph.node(device) else {
             return Err(PwError::UnknownNode(device));
         };
-        if !matches!(
-            node.media_class,
-            MediaClass::AudioSink | MediaClass::AudioSource
-        ) {
-            return Err(PwError::InvalidSpec(format!(
-                "node {device} is not a hardware sink or source"
-            )));
-        }
+        let side = match node.media_class {
+            MediaClass::AudioSink => PortDirection::Input,
+            MediaClass::AudioSource => PortDirection::Output,
+            MediaClass::VirtualSink
+            | MediaClass::VirtualSource
+            | MediaClass::StreamOutputAudio
+            | MediaClass::StreamInputAudio => {
+                return Err(PwError::InvalidSpec(format!(
+                    "node {device} is not a hardware sink or source"
+                )));
+            }
+        };
         if let Some(proc) = processor {
+            let channels = self
+                .graph
+                .ports
+                .iter()
+                .filter(|p| p.node_id == device && p.direction == side)
+                .count();
+            if !(1..=usize::from(crate::model::MAX_CHANNELS)).contains(&channels) {
+                return Err(PwError::InvalidSpec(format!(
+                    "device FX supports 1..=8 channel devices; {} has {channels} channels",
+                    node.name
+                )));
+            }
             self.processors.insert(device, proc);
         } else {
             self.processors.remove(&device);

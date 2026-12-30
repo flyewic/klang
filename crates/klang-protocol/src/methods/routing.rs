@@ -62,9 +62,10 @@ pub struct AssignAppParams {
     pub app_node_id: NodeId,
     /// Target sink/source node ID or Klang virtual node logical ID.
     pub target: String,
-    /// When `true`, also save a persistent auto-routing rule for this app.
-    #[serde(default)]
-    pub remember: bool,
+    /// Whether to also save or update a persistent auto-routing rule for this app.
+    /// When omitted, falls back to `global.remember_app_routes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<bool>,
 }
 
 /// Persistent app auto-routing rule.
@@ -155,4 +156,36 @@ pub struct AddPatchbayRuleParams {
     /// Whether this rule starts enabled (defaults to `true`).
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assign_app_params_remember_roundtrips_and_omits_when_none() {
+        let omitted: AssignAppParams =
+            serde_json::from_str(r#"{"app_node_id":42,"target":"comms"}"#).unwrap();
+        assert_eq!(omitted.remember, None);
+        let serialized_none = serde_json::to_string(&omitted).unwrap();
+        assert!(
+            !serialized_none.contains("remember"),
+            "None should omit remember key: {serialized_none}"
+        );
+
+        let explicit_null: AssignAppParams =
+            serde_json::from_str(r#"{"app_node_id":42,"target":"comms","remember":null}"#).unwrap();
+        assert_eq!(explicit_null.remember, None);
+
+        for flag in [true, false] {
+            let params = AssignAppParams {
+                app_node_id: NodeId(42),
+                target: "comms".to_owned(),
+                remember: Some(flag),
+            };
+            let json = serde_json::to_string(&params).unwrap();
+            let decoded: AssignAppParams = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, params);
+        }
+    }
 }
