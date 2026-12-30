@@ -128,7 +128,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Nix flake (`flake.nix`):** Crane-cached `klangd` and `klang` packages, `devShell`, overlays, and declarative `nixosModules.klangd` + `homeManagerModules.klangd` with `settings` (`config.toml`), `profiles.<name>` (`profiles/<name>.toml`), and module evaluation checks in `nix flake check`.
 - **Documentation & tooling:** `docs/architecture.md`, `docs/protocol.md`, `docs/roadmap.md`, `docs/plugins.md`, `docs/design.md`, `xtask` (`check`, `deps`, `schema`, `commit-msg`), GitHub Actions CI, and tag-triggered Linux `x86_64`/`aarch64` release builds.
 
-[Unreleased]: https://github.com/flyewic/klang/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/flyewic/klang/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/flyewic/klang/compare/v0.3.2...v0.3.4
+[0.3.2]: https://github.com/flyewic/klang/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/flyewic/klang/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/flyewic/klang/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/flyewic/klang/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/flyewic/klang/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/flyewic/klang/compare/v0.1.0...v0.2.0
